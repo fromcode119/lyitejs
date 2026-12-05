@@ -314,19 +314,22 @@ fn route(request: Request, state: &RwLock<Loaded>, options: &ServeOptions) -> Re
                 .and_then(|t| t.as_array())
                 .map(|keys| keys.iter().filter_map(|k| k.as_str().map(str::to_string)).collect())
                 .unwrap_or_default();
-            let result = match state.read() {
+            // A template the render needs that does not exist — the entry or any include — is 404, so a
+            // caller can tell "not converted yet" from a broken template.
+            let failed = |e: minijinja::Error| (e.kind() == minijinja::ErrorKind::TemplateNotFound, format!("{e:#}"));
+            let result: Result<(String, &'static str), (bool, String)> = match state.read() {
                 Ok(loaded) if wants_report => loaded
                     .renderer
                     .render_report(template, data, &track)
-                    .map_err(|e| format!("{e:#}"))
-                    .and_then(|report| serde_json::to_string(&report).map_err(|e| e.to_string()))
+                    .map_err(failed)
+                    .and_then(|report| serde_json::to_string(&report).map_err(|e| (false, e.to_string())))
                     .map(|body| (body, "application/json")),
                 Ok(loaded) => loaded
                     .renderer
                     .render(template, &data)
-                    .map_err(|e| format!("{e:#}"))
+                    .map_err(failed)
                     .map(|body| (body, "text/html; charset=utf-8")),
-                Err(_) => Err("renderer unavailable".into()),
+                Err(_) => Err((false, "renderer unavailable".into())),
             };
             match result {
                 Ok((body, kind)) => Response {
@@ -335,8 +338,8 @@ fn route(request: Request, state: &RwLock<Loaded>, options: &ServeOptions) -> Re
                     body,
                     timing: Some(format!("{:.3}", started.elapsed().as_secs_f64() * 1e3)),
                 },
-                Err(message) if message.contains("template not found") => Response::text(404, message),
-                Err(message) => Response::text(500, message),
+                Err((true, message)) => Response::text(404, message),
+                Err((false, message)) => Response::text(500, message),
             }
         }
         (_, "/health") | (_, "/render") => Response::text(405, "method not allowed"),
