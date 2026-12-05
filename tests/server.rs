@@ -35,6 +35,7 @@ fn renders_over_http_and_rejects_bad_requests() {
     let socket = dir.join("s.sock").to_string_lossy().to_string();
     let options = ServeOptions {
         templates: dir.clone(),
+        mounts: Vec::new(),
         listen: format!("unix:{socket}"),
         max_connections: 8,
         request_timeout: Duration::from_millis(800),

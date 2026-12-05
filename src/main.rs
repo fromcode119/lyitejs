@@ -1,7 +1,7 @@
 //! lyite render <templates> <template> <data.json>
 //! lyite parity <templates> <template> <data.json> <expected.html>
 //! lyite bench  <templates> <template> <data.json> <runs>
-//! lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--watch] [--max-body bytes]
+//! lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes]
 
 use lyite::server::{serve, ServeOptions};
 use std::process::ExitCode;
@@ -11,7 +11,7 @@ const USAGE: &str = "usage:
   lyite render <templates> <template> <data.json>
   lyite parity <templates> <template> <data.json> <expected.html>
   lyite bench  <templates> <template> <data.json> <runs>
-  lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--watch] [--max-body bytes]";
+  lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes]";
 
 fn render(dir: &str, template: &str, data_path: &str) -> Result<(lyite::Renderer, serde_json::Value, String), String> {
     let renderer = lyite::Renderer::builder()
@@ -108,6 +108,11 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     }
                     "--max-body" => options.max_body = value()?.parse().map_err(|_| "--max-body must be a number")?,
                     "--watch" => options.watch = true,
+                    "--mount" => {
+                        let mount = value()?;
+                        let (prefix, dir) = mount.split_once('=').ok_or("--mount takes prefix=dir")?;
+                        options.mounts.push((prefix.to_string(), dir.into()));
+                    }
                     other => return Err(format!("unknown flag {other}\n{USAGE}")),
                 }
             }

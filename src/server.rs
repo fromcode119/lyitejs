@@ -13,8 +13,10 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 pub struct ServeOptions {
-    /// The templates directory.
+    /// The templates directory; its files are named by their path inside it.
     pub templates: PathBuf,
+    /// More template directories, each under a name prefix: `("plugins/shop", dir)`.
+    pub mounts: Vec<(String, PathBuf)>,
     /// `host:port`, or `unix:/path/to.sock`.
     pub listen: String,
     /// Connections served at the same time; more are answered 503 at once.
@@ -31,6 +33,7 @@ impl Default for ServeOptions {
     fn default() -> Self {
         ServeOptions {
             templates: PathBuf::from("templates"),
+            mounts: Vec::new(),
             listen: "127.0.0.1:7070".into(),
             max_connections: 256,
             request_timeout: Duration::from_secs(10),
@@ -68,13 +71,26 @@ fn newest_change(dir: &Path) -> SystemTime {
     newest
 }
 
-fn load(dir: &Path) -> Result<Loaded, String> {
-    let stamp = newest_change(dir);
-    let renderer = Renderer::builder()
-        .templates_dir(dir)
-        .map_err(|e| format!("{e:#}"))?
-        .build();
-    Ok(Loaded { renderer, stamp })
+fn load(options: &ServeOptions) -> Result<Loaded, String> {
+    let stamp = newest_stamp(options);
+    let mut builder = Renderer::builder()
+        .templates_dir(&options.templates)
+        .map_err(|e| format!("{e:#}"))?;
+    for (prefix, dir) in &options.mounts {
+        builder = builder.templates_dir_as(prefix, dir).map_err(|e| format!("{e:#}"))?;
+    }
+    Ok(Loaded {
+        renderer: builder.build(),
+        stamp,
+    })
+}
+
+fn newest_stamp(options: &ServeOptions) -> SystemTime {
+    options
+        .mounts
+        .iter()
+        .map(|(_, dir)| newest_change(dir))
+        .fold(newest_change(&options.templates), SystemTime::max)
 }
 
 /// A connected client, over TCP or a unix socket.
@@ -268,10 +284,10 @@ fn route(request: Request, state: &RwLock<Loaded>, options: &ServeOptions) -> Re
             if options.watch {
                 let changed = state
                     .read()
-                    .map(|loaded| newest_change(&options.templates) > loaded.stamp)
+                    .map(|loaded| newest_stamp(options) > loaded.stamp)
                     .unwrap_or(false);
                 if changed {
-                    match load(&options.templates) {
+                    match load(options) {
                         Ok(fresh) => {
                             if let Ok(mut loaded) = state.write() {
                                 *loaded = fresh;
@@ -358,7 +374,7 @@ impl Listener {
 
 /// Serves until the process is stopped.
 pub fn serve(options: ServeOptions) -> Result<(), String> {
-    let state = Arc::new(RwLock::new(load(&options.templates)?));
+    let state = Arc::new(RwLock::new(load(&options)?));
     let listener = Listener::bind(&options.listen)?;
     let options = Arc::new(options);
     let open = Arc::new(AtomicUsize::new(0));

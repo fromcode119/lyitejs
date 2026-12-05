@@ -251,3 +251,29 @@ fn javascript_urls_are_blocked_on_every_url_attribute() {
         .unwrap();
     assert_eq!(safe, r#"<i poster="/a.jpg" title="javascript:is-just-text"></i>"#);
 }
+
+#[test]
+fn directories_mount_under_a_prefix_and_include_each_other() {
+    let base = std::env::temp_dir().join(format!("lyite-mount-{}", std::process::id()));
+    let (theme, plugin) = (base.join("theme"), base.join("plugin"));
+    std::fs::create_dir_all(theme.join("blocks")).unwrap();
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        theme.join("page.html"),
+        "<main>{% include 'plugins/shop/card.html' %}</main>",
+    )
+    .unwrap();
+    std::fs::write(plugin.join("card.html"), "<b>{{ name }}</b>").unwrap();
+    let renderer = Renderer::builder()
+        .templates_dir(&theme)
+        .unwrap()
+        .templates_dir_as("plugins/shop", &plugin)
+        .unwrap()
+        .build();
+    assert_eq!(
+        renderer.render("page.html", json!({ "name": "x" })).unwrap(),
+        "<main><b>x</b></main>"
+    );
+    assert!(Renderer::builder().templates_dir_as("../up", &plugin).is_err());
+    let _ = std::fs::remove_dir_all(&base);
+}

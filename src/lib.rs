@@ -196,13 +196,26 @@ impl RendererBuilder {
     }
 
     /// Adds every file under `dir`, named by its path relative to `dir` with `/` separators.
-    pub fn templates_dir(mut self, dir: impl AsRef<Path>) -> Result<Self, Error> {
+    pub fn templates_dir(self, dir: impl AsRef<Path>) -> Result<Self, Error> {
+        self.templates_dir_as("", dir)
+    }
+
+    /// Adds every file under `dir` under a name prefix, so several packages can bring templates without
+    /// colliding: `templates_dir_as("plugins/shop", dir)` makes `dir/card.html` the template `plugins/shop/card.html`.
+    pub fn templates_dir_as(mut self, prefix: &str, dir: impl AsRef<Path>) -> Result<Self, Error> {
+        let prefix = prefix.trim_matches('/').to_string();
+        if prefix.split('/').any(|part| part == ".." || part == ".") {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                format!("template prefix may not contain . or ..: {prefix}"),
+            ));
+        }
         let root = dir.as_ref().to_path_buf();
-        self.load_dir(&root, &root)?;
+        self.load_dir(&prefix, &root, &root)?;
         Ok(self)
     }
 
-    fn load_dir(&mut self, root: &Path, dir: &Path) -> Result<(), Error> {
+    fn load_dir(&mut self, prefix: &str, root: &Path, dir: &Path) -> Result<(), Error> {
         let io = |error: std::io::Error| Error::new(ErrorKind::InvalidOperation, format!("{}: {error}", dir.display()));
         for entry in fs::read_dir(dir).map_err(io)? {
             let path = entry.map_err(io)?.path();
@@ -213,7 +226,7 @@ impl RendererBuilder {
                 continue;
             }
             if path.is_dir() {
-                self.load_dir(root, &path)?;
+                self.load_dir(prefix, root, &path)?;
                 continue;
             }
             let is_template = path
@@ -222,11 +235,16 @@ impl RendererBuilder {
             if !path.is_file() || !is_template {
                 continue;
             }
-            let name = path
+            let relative = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
+            let name = if prefix.is_empty() {
+                relative
+            } else {
+                format!("{prefix}/{relative}")
+            };
             let source = fs::read_to_string(&path).map_err(io)?;
             self.env.add_template_owned(name, compact(&source))?;
         }
