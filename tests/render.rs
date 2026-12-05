@@ -277,3 +277,29 @@ fn directories_mount_under_a_prefix_and_include_each_other() {
     assert!(Renderer::builder().templates_dir_as("../up", &plugin).is_err());
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn a_report_names_the_templates_used_and_the_paths_read() {
+    let renderer = Renderer::builder()
+        .template(
+            "page.html",
+            "<h1>{{ t.nav.home }}</h1>{% include 'plugins/shop/card.html' %}{% for k in t.footer %}{{ k }}{% endfor %}",
+        )
+        .unwrap()
+        .template("plugins/shop/card.html", "<b>{{ t.shop.buy }} {{ price }}</b>")
+        .unwrap()
+        .template("plugins/other/unused.html", "x")
+        .unwrap()
+        .build();
+    let data = json!({
+        "price": 5,
+        "t": { "nav": { "home": "Начало", "about": "За нас" }, "shop": { "buy": "Купи" }, "footer": { "a": 1, "b": 2 } }
+    });
+    let report = renderer
+        .render_report("page.html", data.clone(), &["t".to_string()])
+        .unwrap();
+    assert_eq!(report.html, "<h1>Начало</h1><b>Купи 5</b>ab");
+    assert_eq!(report.html, renderer.render("page.html", &data).unwrap());
+    assert_eq!(report.templates, vec!["page.html", "plugins/shop/card.html"]);
+    assert_eq!(report.reads["t"], vec!["footer", "nav.home", "shop.buy"]);
+}

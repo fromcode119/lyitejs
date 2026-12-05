@@ -11,13 +11,16 @@
 //! ```
 
 pub mod react;
+pub mod report;
 pub mod server;
 
 use minijinja::value::{Kwargs, Rest, Value, ValueKind};
 use minijinja::{AutoEscape, Environment, ErrorKind, Output, State};
 use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 pub use minijinja::Error;
 
@@ -110,6 +113,16 @@ pub const TEMPLATE_EXTENSIONS: &[&str] = &["html", "htm", "svg", "xml", "txt", "
 /// Enough for pages many times larger than a typical storefront page.
 pub const DEFAULT_FUEL: u64 = 50_000_000;
 
+/// One render and what it used.
+#[derive(Debug, serde::Serialize)]
+pub struct Report {
+    pub html: String,
+    /// Every template the render went through, the entry template included.
+    pub templates: Vec<String>,
+    /// For each tracked top-level key, the paths read under it.
+    pub reads: BTreeMap<String, Vec<String>>,
+}
+
 /// A set of templates ready to render. Cheap to share between threads.
 pub struct Renderer {
     env: Environment<'static>,
@@ -123,6 +136,46 @@ impl Renderer {
     /// How many templates are loaded.
     pub fn template_count(&self) -> usize {
         self.env.templates().count()
+    }
+
+    /// Renders `template` and reports which templates it used and which paths it read under each key
+    /// named in `track`. `data` must be a JSON object.
+    pub fn render_report(&self, template: &str, data: serde_json::Value, track: &[String]) -> Result<Report, Error> {
+        let serde_json::Value::Object(map) = data else {
+            return Err(Error::new(ErrorKind::InvalidOperation, "render data must be an object"));
+        };
+        let mut logs: BTreeMap<String, Arc<Mutex<BTreeSet<String>>>> = BTreeMap::new();
+        let context: Vec<(String, Value)> = map
+            .into_iter()
+            .map(|(key, value)| {
+                if track.contains(&key) {
+                    let log = Arc::new(Mutex::new(BTreeSet::new()));
+                    logs.insert(key.clone(), log.clone());
+                    let tracked = report::Tracked::new(Arc::new(value), log);
+                    (key, Value::from_object(tracked))
+                } else {
+                    let value = Value::from_serialize(&value);
+                    (key, value)
+                }
+            })
+            .collect();
+        let context = Value::from_iter(context);
+        let compiled = self.env.get_template(template)?;
+        let (html, templates) = report::collect_used(|| compiled.render(context));
+        let reads = logs
+            .into_iter()
+            .map(|(key, log)| {
+                (
+                    key,
+                    log.lock().map(|set| set.iter().cloned().collect()).unwrap_or_default(),
+                )
+            })
+            .collect();
+        Ok(Report {
+            html: html?,
+            templates: templates.into_iter().collect(),
+            reads,
+        })
     }
 
     /// Renders one template with the given data.
@@ -152,6 +205,7 @@ impl RendererBuilder {
             };
             Ok(Value::from_safe_string(html))
         });
+        env.add_function(report::USED_FUNCTION, report::record_used);
         env.add_function("select_value", |props: Value| react::select_value(&props));
         env.add_function("textarea_content", |props: Value| {
             Value::from_safe_string(react::textarea_content(&props))
@@ -191,7 +245,8 @@ impl RendererBuilder {
 
     /// Adds one template from source.
     pub fn template(mut self, name: &str, source: &str) -> Result<Self, Error> {
-        self.env.add_template_owned(name.to_string(), compact(source))?;
+        self.env
+            .add_template_owned(name.to_string(), report::with_marker(name, compact(source)))?;
         Ok(self)
     }
 
@@ -246,7 +301,8 @@ impl RendererBuilder {
                 format!("{prefix}/{relative}")
             };
             let source = fs::read_to_string(&path).map_err(io)?;
-            self.env.add_template_owned(name, compact(&source))?;
+            let source = report::with_marker(&name, compact(&source));
+            self.env.add_template_owned(name, source)?;
         }
         Ok(())
     }

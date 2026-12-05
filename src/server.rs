@@ -306,17 +306,36 @@ fn route(request: Request, state: &RwLock<Loaded>, options: &ServeOptions) -> Re
             };
             let data = input.get("data").cloned().unwrap_or(serde_json::Value::Null);
             let started = Instant::now();
+            // With "report": true the answer is JSON: the HTML, the templates used and the paths read
+            // under each key named in "track".
+            let wants_report = input.get("report").and_then(|r| r.as_bool()).unwrap_or(false);
+            let track: Vec<String> = input
+                .get("track")
+                .and_then(|t| t.as_array())
+                .map(|keys| keys.iter().filter_map(|k| k.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
             let result = match state.read() {
-                Ok(loaded) => loaded.renderer.render(template, &data).map_err(|e| format!("{e:#}")),
+                Ok(loaded) if wants_report => loaded
+                    .renderer
+                    .render_report(template, data, &track)
+                    .map_err(|e| format!("{e:#}"))
+                    .and_then(|report| serde_json::to_string(&report).map_err(|e| e.to_string()))
+                    .map(|body| (body, "application/json")),
+                Ok(loaded) => loaded
+                    .renderer
+                    .render(template, &data)
+                    .map_err(|e| format!("{e:#}"))
+                    .map(|body| (body, "text/html; charset=utf-8")),
                 Err(_) => Err("renderer unavailable".into()),
             };
             match result {
-                Ok(html) => Response {
+                Ok((body, kind)) => Response {
                     status: 200,
-                    kind: "text/html; charset=utf-8",
-                    body: html,
+                    kind,
+                    body,
                     timing: Some(format!("{:.3}", started.elapsed().as_secs_f64() * 1e3)),
                 },
+                Err(message) if message.contains("template not found") => Response::text(404, message),
                 Err(message) => Response::text(500, message),
             }
         }

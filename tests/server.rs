@@ -40,7 +40,7 @@ fn renders_over_http_and_rejects_bad_requests() {
         max_connections: 8,
         request_timeout: Duration::from_millis(800),
         watch: true,
-        max_body: 64,
+        max_body: 120,
     };
     std::thread::spawn(move || serve(options).unwrap());
 
@@ -60,7 +60,7 @@ fn renders_over_http_and_rejects_bad_requests() {
 
     assert!(post(&socket, "not json").starts_with("HTTP/1.1 400"));
     assert!(post(&socket, r#"{"data":{}}"#).starts_with("HTTP/1.1 400"));
-    assert!(post(&socket, r#"{"template":"missing.html"}"#).starts_with("HTTP/1.1 500"));
+    assert!(post(&socket, r#"{"template":"missing.html"}"#).starts_with("HTTP/1.1 404"));
     let big = format!(r#"{{"template":"hello.html","data":{{"name":"{}"}}}}"#, "x".repeat(100));
     assert!(post(&socket, &big).starts_with("HTTP/1.1 413"));
     assert!(call(&socket, "GET /render HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 405"));
@@ -78,6 +78,17 @@ fn renders_over_http_and_rejects_bad_requests() {
     slow.read_to_string(&mut answer).unwrap();
     assert!(answer.starts_with("HTTP/1.1 408"), "{answer}");
     assert!(started.elapsed() < Duration::from_secs(2));
+
+    let report = post(
+        &socket,
+        r#"{"template":"hello.html","data":{"name":"R","t":{"a":{"b":"x"}}},"report":true,"track":["t"]}"#,
+    );
+    assert!(report.contains("Content-Type: application/json"), "{report}");
+    assert!(
+        report.ends_with(r#"{"html":"<h2>R</h2>","templates":["hello.html"],"reads":{"t":[]}}"#),
+        "{report}"
+    );
+    assert!(post(&socket, r#"{"template":"nope.html"}"#).starts_with("HTTP/1.1 404"));
 
     let chunked = call(
         &socket,
