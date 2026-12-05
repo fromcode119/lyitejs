@@ -319,3 +319,13 @@ fn javascript_split_replace_and_once() {
     // `once` starts over on every render.
     assert_eq!(renderer.render("t.html", &data).unwrap(), expected);
 }
+
+#[test]
+fn raw_blocks_keep_their_line_breaks() {
+    let renderer = lyite::Renderer::builder()
+        .template("r.html", "<div>\n  {% raw %}<style>a {\n  b: c;\n}</style>{% endraw %}\n  <p>{{ x }}</p>\n</div>")
+        .unwrap()
+        .build();
+    let html = renderer.render("r.html", serde_json::json!({ "x": 1 })).unwrap();
+    assert_eq!(html, "<div><style>a {\n  b: c;\n}</style><p>1</p></div>");
+}

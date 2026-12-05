@@ -70,8 +70,47 @@ pub fn js_number(value: f64) -> String {
 /// Template sources are written indented over many lines for people; that whitespace is not markup.
 /// Each line loses its leading indentation and the lines are joined, so a space that matters is written
 /// explicitly inside a line.
+///
+/// What sits between `{% raw %}` and `{% endraw %}` is kept byte for byte: raw text is text, line breaks
+/// included (a stylesheet, a preformatted block).
 pub fn compact(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some((start, open_len)) = find_tag(rest, "raw") {
+        out.push_str(&compact_lines(&rest[..start]));
+        let body_from = start + open_len;
+        match find_tag(&rest[body_from..], "endraw") {
+            Some((end, close_len)) => {
+                out.push_str(&rest[start..body_from + end + close_len]);
+                rest = &rest[body_from + end + close_len..];
+            }
+            None => {
+                out.push_str(&rest[start..]);
+                return out;
+            }
+        }
+    }
+    out.push_str(&compact_lines(rest));
+    out
+}
+
+fn compact_lines(source: &str) -> String {
     source.lines().map(str::trim_start).collect()
+}
+
+/// Where the block tag `{% name %}` (with optional `-` trims and spacing) starts, and its length.
+fn find_tag(source: &str, name: &str) -> Option<(usize, usize)> {
+    let mut from = 0;
+    while let Some(at) = source[from..].find("{%") {
+        let start = from + at;
+        let end = source[start..].find("%}")? + start + 2;
+        let inner = source[start + 2..end - 2].trim_matches(|c: char| c == '-' || c == '+' || c.is_whitespace());
+        if inner == name {
+            return Some((start, end - start));
+        }
+        from = start + 2;
+    }
+    None
 }
 
 /// `encodeURIComponent`.
