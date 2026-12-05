@@ -1,0 +1,39 @@
+{
+  "attrs": [
+    {"className": "card big", "id": "x"},
+    {"htmlFor": "email", "tabIndex": 0},
+    {"tabIndex": -1, "role": "button", "dir": "rtl"},
+    {"disabled": true, "readOnly": true, "hidden": false, "required": ""},
+    {"autoFocus": true, "multiple": 1, "muted": 0},
+    {"data-x": true, "data-y": false, "aria-hidden": true, "data-z": 0, "title": true},
+    {"title": "a\"b'<c>&d", "alt": null, "lang": 0},
+    {"href": ""},
+    {"href": "javascript:alert(1)"},
+    {"href": " \tJava\nScript:alert(1)"},
+    {"href": "/a?b=1&c=2", "src": "a b.png"},
+    {"download": true},
+    {"download": "file.pdf", "capture": false},
+    {"cols": 0, "rows": 2, "size": "3", "span": "x"},
+    {"rowSpan": "x", "start": 2},
+    {"contentEditable": true, "spellCheck": false, "draggable": "true", "value": 0},
+    {"onClick": "x", "onmouseover": "y", "one": "z"},
+    {"strokeWidth": 2, "fillOpacity": 0.5, "xlinkHref": "#a", "viewBox": "0 0 1 1", "xmlLang": "bg"},
+    {"suppressHydrationWarning": true, "defaultValue": "v", "defaultChecked": true},
+    {"data-arr": [1, 2, null], "title": {"a": 1}, "width": 1.5, "height": 1e21},
+    {"style": {"marginTop": 4, "lineHeight": 1.5, "opacity": 0, "zIndex": 3, "WebkitTransition": "all 1s", "msTransform": "none", "--gap": " 4px ", "color": "", "padding": null, "width": "10%", "flexGrow": 1, "border": true, "fontSize": 0.5}},
+    {"style": {}},
+    {"style": {"color": "<red>&"}, "itemScope": true, "acceptCharset": "utf-8", "httpEquiv": "refresh"}
+  ],
+  "text": [
+    ["a", "b"],
+    [1, " ", 2],
+    ["a", null, "b"],
+    ["a", "", "b"],
+    ["x", true, "y", false],
+    [1.5, 0],
+    ["<&>\"'"],
+    [["a", "b"], "c"],
+    [],
+    [3.0, 0.1, 1e21]
+  ]
+}

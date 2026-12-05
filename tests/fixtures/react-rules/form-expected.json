@@ -1,0 +1,29 @@
+{
+ "react": "19.0.0",
+ "elements": [
+  "<input type=\"checkbox\" id=\"x\" name=\"a\" checked=\"\"/>",
+  "<input/>",
+  "<input checked=\"\" value=\"0\"/>",
+  "<input placeholder=\"p\" value=\"\"/>",
+  "<input readOnly=\"\" type=\"submit\" formAction=\"/go\" formMethod=\"post\" value=\"&lt;d&gt;\"/>",
+  "<input size=\"4\" maxLength=\"10\" value=\"false\"/>",
+  "<button type=\"submit\" class=\"btn\" name=\"b\" formAction=\"javascript:throw new Error(&#x27;React has blocked a javascript: URL as a security precaution.&#x27;)\"></button>",
+  "<form id=\"f\" noValidate=\"\" action=\"/send\" encType=\"multipart/form-data\" method=\"post\"></form>",
+  "<select name=\"s\"></select>"
+ ],
+ "options": [
+  "<select><option value=\"b\" selected=\"\">Bee</option></select>",
+  "<select><option value=\"c\">Cee</option></select>",
+  "<select><option selected=\"\">b</option></select>",
+  "<select><option value=\"2\" selected=\"\">Two</option></select>",
+  "<select multiple=\"\"><option value=\"c\" selected=\"\">Cee</option></select>",
+  "<select><option value=\"x\" selected=\"\">X</option></select>",
+  "<select><option value=\"y\" disabled=\"\">Y</option></select>"
+ ],
+ "textareas": [
+  "<textarea rows=\"3\">hello &lt;b&gt;</textarea>",
+  "<textarea>\n\nstarts with newline</textarea>",
+  "<textarea name=\"n\">0</textarea>",
+  "<textarea></textarea>"
+ ]
+}

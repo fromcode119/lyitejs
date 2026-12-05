@@ -50,8 +50,10 @@ fn indentation_and_line_breaks_are_not_markup() {
 
 #[test]
 fn localized_picks_the_current_language() {
-    let renderer = Renderer::builder().template("t", "{{ title | localized }}").unwrap().locale("bg").build();
-    assert_eq!(renderer.render("t", json!({ "title": { "en": "Hello", "bg": "Здравей" } })).unwrap(), "Здравей");
+    let renderer = Renderer::builder().template("t", "{{ title | localized }}").unwrap().build();
+    let title = json!({ "en": "Hello", "bg": "Здравей" });
+    assert_eq!(renderer.render("t", json!({ "locale": "bg", "title": title })).unwrap(), "Здравей");
+    assert_eq!(renderer.render("t", json!({ "locale": "en", "title": title })).unwrap(), "Hello");
 }
 
 #[test]
@@ -65,4 +67,75 @@ fn fill_replaces_named_placeholders_and_escapes() {
 fn uri_component_matches_encode_uri_component() {
     let renderer = Renderer::builder().template("t", "{{ v | uri_component }}").unwrap().build();
     assert_eq!(renderer.render("t", json!({ "v": "/a b?x=1&y=ж" })).unwrap(), "%2Fa%20b%3Fx%3D1%26y%3D%D0%B6");
+}
+
+fn react_rules() -> (serde_json::Value, serde_json::Value) {
+    let cases = serde_json::from_str(&fixture("react-rules", "cases.json")).unwrap();
+    let expected = serde_json::from_str(&fixture("react-rules", "expected.json")).unwrap();
+    (cases, expected)
+}
+
+#[test]
+fn attributes_match_react_for_every_case() {
+    let (cases, expected) = react_rules();
+    let renderer = Renderer::builder().template("t", "<i{{ attrs(p) }}></i>").unwrap().build();
+    for (index, props) in cases["attrs"].as_array().unwrap().iter().enumerate() {
+        let html = renderer.render("t", json!({ "p": props })).unwrap();
+        assert_eq!(html, expected["attrs"][index].as_str().unwrap(), "case {index}: {props}");
+    }
+}
+
+#[test]
+fn text_children_match_react_for_every_case() {
+    let (cases, expected) = react_rules();
+    let renderer = Renderer::builder().template("t", "<p>{{ text(*c) }}</p>").unwrap().build();
+    for (index, children) in cases["text"].as_array().unwrap().iter().enumerate() {
+        let html = renderer.render("t", json!({ "c": children })).unwrap();
+        assert_eq!(html, expected["text"][index].as_str().unwrap(), "case {index}: {children}");
+    }
+}
+
+#[test]
+fn json_script_cannot_close_the_script_tag() {
+    let renderer = Renderer::builder().template("t", "{{ d | json_script }}").unwrap().build();
+    let html = renderer.render("t", json!({ "d": { "x": "</script><!-- & \u{2028}" } })).unwrap();
+    assert_eq!(html, r#"{"x":"\u003c/script\u003e\u003c!-- \u0026 \u2028"}"#);
+    let back: serde_json::Value = serde_json::from_str(&html).unwrap();
+    assert_eq!(back["x"], "</script><!-- & \u{2028}");
+}
+
+#[test]
+fn a_runaway_template_stops_instead_of_hanging() {
+    let renderer = Renderer::builder()
+        .template("t", "{% for a in range(10000) %}{% for b in range(10000) %}x{% endfor %}{% endfor %}")
+        .unwrap()
+        .fuel(Some(100_000))
+        .build();
+    assert!(renderer.render("t", json!({})).is_err());
+}
+
+#[test]
+fn form_controls_match_react_for_every_case() {
+    let cases: serde_json::Value = serde_json::from_str(&fixture("react-rules", "form-cases.json")).unwrap();
+    let expected: serde_json::Value = serde_json::from_str(&fixture("react-rules", "form-expected.json")).unwrap();
+    let renderer = Renderer::builder()
+        .template("element", "{% if tag == 'input' %}<input{{ attrs(p, tag=tag) }}/>{% else %}<{{ tag }}{{ attrs(p, tag=tag) }}></{{ tag }}>{% endif %}")
+        .unwrap()
+        .template("option", "<select{{ attrs(s, tag='select') }}><option{{ attrs(o, tag='option', select=select_value(s), label=label) }}>{{ text(label) }}</option></select>")
+        .unwrap()
+        .template("textarea", "<textarea{{ attrs(p, tag='textarea') }}>{{ textarea_content(p) }}</textarea>")
+        .unwrap()
+        .build();
+    for (index, case) in cases["elements"].as_array().unwrap().iter().enumerate() {
+        let html = renderer.render("element", json!({ "tag": case[0], "p": case[1] })).unwrap();
+        assert_eq!(html, expected["elements"][index].as_str().unwrap(), "element {index}: {case}");
+    }
+    for (index, case) in cases["options"].as_array().unwrap().iter().enumerate() {
+        let html = renderer.render("option", json!({ "s": case[0], "o": case[1], "label": case[2] })).unwrap();
+        assert_eq!(html, expected["options"][index].as_str().unwrap(), "option {index}: {case}");
+    }
+    for (index, props) in cases["textareas"].as_array().unwrap().iter().enumerate() {
+        let html = renderer.render("textarea", json!({ "p": props })).unwrap();
+        assert_eq!(html, expected["textareas"][index].as_str().unwrap(), "textarea {index}: {props}");
+    }
 }

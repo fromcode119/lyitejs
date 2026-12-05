@@ -10,7 +10,10 @@
 //! assert_eq!(html, "<h1>Hello, Tom &amp; Jerry</h1>");
 //! ```
 
-use minijinja::value::{Kwargs, Value, ValueKind};
+pub mod react;
+pub mod server;
+
+use minijinja::value::{Kwargs, Rest, Value, ValueKind};
 use minijinja::{AutoEscape, Environment, ErrorKind, Output, State};
 use serde::Serialize;
 use std::fs;
@@ -46,7 +49,7 @@ pub fn js_number(value: f64) -> String {
         return "0".into();
     }
     let magnitude = value.abs();
-    if magnitude >= 1e21 || magnitude < 1e-6 {
+    if !(1e-6..1e21).contains(&magnitude) {
         let text = format!("{value:e}");
         return match text.split_once('e') {
             Some((mantissa, exponent)) if !exponent.starts_with('-') => format!("{mantissa}e+{exponent}"),
@@ -97,6 +100,12 @@ fn write_value(out: &mut Output, state: &State, value: &Value) -> Result<(), Err
     out.write_str(&escape(&value.to_string())).map_err(fail)
 }
 
+/// Files `templates_dir` loads; anything else in the directory (notes, data, sockets) is left alone.
+pub const TEMPLATE_EXTENSIONS: &[&str] = &["html", "htm", "svg", "xml", "txt", "jinja", "j2"];
+
+/// Enough for pages many times larger than a typical storefront page.
+pub const DEFAULT_FUEL: u64 = 50_000_000;
+
 /// A set of templates ready to render. Cheap to share between threads.
 pub struct Renderer {
     env: Environment<'static>,
@@ -105,6 +114,11 @@ pub struct Renderer {
 impl Renderer {
     pub fn builder() -> RendererBuilder {
         RendererBuilder::new()
+    }
+
+    /// How many templates are loaded.
+    pub fn template_count(&self) -> usize {
+        self.env.templates().count()
     }
 
     /// Renders one template with the given data.
@@ -123,6 +137,31 @@ impl RendererBuilder {
         let mut env = Environment::new();
         env.set_auto_escape_callback(|_| AutoEscape::Html);
         env.set_formatter(write_value);
+        env.add_function("attrs", |props: Value, kwargs: Kwargs| -> Result<Value, Error> {
+            let tag: Option<String> = kwargs.get("tag")?;
+            let select: Option<Value> = kwargs.get("select")?;
+            let label: Option<String> = kwargs.get("label")?;
+            kwargs.assert_all_used()?;
+            let html = match tag {
+                Some(tag) => react::element_attrs(&props, &tag, select.as_ref(), label.as_deref()),
+                None => react::attrs(&props),
+            };
+            Ok(Value::from_safe_string(html))
+        });
+        env.add_function("select_value", |props: Value| react::select_value(&props));
+        env.add_function("textarea_content", |props: Value| Value::from_safe_string(react::textarea_content(&props)));
+        env.add_function("css", |style: Value| Value::from_safe_string(react::css(&style)));
+        env.add_function("text", |children: Rest<Value>| Value::from_safe_string(react::text(&children)));
+        env.add_filter("json_script", |value: Value| Value::from_safe_string(react::json_script(&value)));
+        // The page's language comes from `locale` in the data of each render.
+        env.add_filter("localized", |state: &State, value: Value| -> Value {
+            if value.kind() != ValueKind::Map {
+                return value;
+            }
+            let locale = state.lookup("locale").and_then(|l| l.as_str().map(str::to_string)).unwrap_or_default();
+            value.get_attr(&locale).unwrap_or(Value::UNDEFINED)
+        });
+        env.set_fuel(Some(DEFAULT_FUEL));
         env.add_filter("uri_component", |text: String| encode_uri_component(&text));
         env.add_filter("fixed", |value: f64, decimals: usize| format!("{value:.decimals$}"));
         // Named placeholders in a translated sentence: "Hi {{name}}" | fill(name=user.name).
@@ -154,8 +193,15 @@ impl RendererBuilder {
         let io = |error: std::io::Error| Error::new(ErrorKind::InvalidOperation, format!("{}: {error}", dir.display()));
         for entry in fs::read_dir(dir).map_err(io)? {
             let path = entry.map_err(io)?.path();
+            if path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.')) {
+                continue;
+            }
             if path.is_dir() {
                 self.load_dir(root, &path)?;
+                continue;
+            }
+            let is_template = path.extension().is_some_and(|ext| TEMPLATE_EXTENSIONS.contains(&ext.to_string_lossy().as_ref()));
+            if !path.is_file() || !is_template {
                 continue;
             }
             let name = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
@@ -165,16 +211,10 @@ impl RendererBuilder {
         Ok(())
     }
 
-    /// Picks the entry for `locale` out of values stored per language: `title | localized`.
-    pub fn locale(mut self, locale: &str) -> Self {
-        let locale = locale.to_string();
-        self.env.add_filter("localized", move |value: Value| -> Value {
-            if value.kind() == ValueKind::Map {
-                value.get_attr(&locale).unwrap_or(Value::UNDEFINED)
-            } else {
-                value
-            }
-        });
+    /// The most work one render may do before it stops with an error, so a template that loops
+    /// without end cannot hold a process. `None` removes the limit.
+    pub fn fuel(mut self, fuel: Option<u64>) -> Self {
+        self.env.set_fuel(fuel);
         self
     }
 

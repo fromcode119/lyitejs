@@ -1,0 +1,55 @@
+#![cfg(unix)]
+use lyite::server::{serve, ServeOptions};
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+fn call(socket: &str, request: &str) -> String {
+    for _ in 0..50 {
+        if let Ok(mut stream) = UnixStream::connect(socket) {
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            return response;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("server did not start");
+}
+
+fn post(socket: &str, body: &str) -> String {
+    call(socket, &format!("POST /render HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
+}
+
+#[test]
+fn renders_over_http_and_rejects_bad_requests() {
+    let dir = std::env::temp_dir().join(format!("lyite-server-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("hello.html"), "<h1>\n  Hi {{ name }}\n</h1>").unwrap();
+    let socket = dir.join("s.sock").to_string_lossy().to_string();
+    let options = ServeOptions { templates: dir.clone(), listen: format!("unix:{socket}"), threads: 2, watch: true, max_body: 64 };
+    std::thread::spawn(move || serve(options).unwrap());
+
+    let health = call(&socket, "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+    assert!(health.ends_with(r#"{"status":"ok","templates":1}"#), "{health}");
+
+    let ok = post(&socket, r#"{"template":"hello.html","data":{"name":"<Ann>"}}"#);
+    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+    assert!(ok.contains("Server-Timing: render;dur="), "{ok}");
+    assert!(ok.ends_with("<h1>Hi &lt;Ann&gt;</h1>"), "{ok}");
+
+    std::thread::sleep(Duration::from_millis(1100));
+    std::fs::write(dir.join("hello.html"), "<h2>{{ name }}</h2>").unwrap();
+    let reloaded = post(&socket, r#"{"template":"hello.html","data":{"name":"B"}}"#);
+    assert!(reloaded.ends_with("<h2>B</h2>"), "{reloaded}");
+
+    assert!(post(&socket, "not json").starts_with("HTTP/1.1 400"));
+    assert!(post(&socket, r#"{"data":{}}"#).starts_with("HTTP/1.1 400"));
+    assert!(post(&socket, r#"{"template":"missing.html"}"#).starts_with("HTTP/1.1 500"));
+    let big = format!(r#"{{"template":"hello.html","data":{{"name":"{}"}}}}"#, "x".repeat(100));
+    assert!(post(&socket, &big).starts_with("HTTP/1.1 413"));
+    assert!(call(&socket, "GET /render HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 405"));
+    assert!(call(&socket, "GET /x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 404"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

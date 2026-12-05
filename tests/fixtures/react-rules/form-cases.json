@@ -1,0 +1,28 @@
+{
+  "elements": [
+    ["input", {"type": "checkbox", "checked": true, "name": "a", "id": "x"}],
+    ["input", {"checked": false, "defaultChecked": true}],
+    ["input", {"defaultChecked": true, "value": 0}],
+    ["input", {"value": "", "defaultValue": "d", "placeholder": "p"}],
+    ["input", {"defaultValue": "<d>", "readOnly": true, "formAction": "/go", "formMethod": "post", "type": "submit"}],
+    ["input", {"value": false, "size": 4, "maxLength": 10}],
+    ["button", {"name": "b", "type": "submit", "formAction": "javascript:x", "className": "btn"}],
+    ["form", {"action": "/send", "method": "post", "id": "f", "encType": "multipart/form-data", "noValidate": true}],
+    ["select", {"value": "b", "defaultValue": "a", "name": "s", "multiple": false}]
+  ],
+  "options": [
+    [{"value": "b"}, {"value": "b"}, "Bee"],
+    [{"value": "b"}, {"value": "c"}, "Cee"],
+    [{"value": "b"}, {}, "b"],
+    [{"defaultValue": 2}, {"value": 2}, "Two"],
+    [{"value": ["a", "c"], "multiple": true}, {"value": "c"}, "Cee"],
+    [{}, {"value": "x", "selected": true}, "X"],
+    [{}, {"value": "y", "selected": false, "disabled": true}, "Y"]
+  ],
+  "textareas": [
+    {"value": "hello <b>", "rows": 3},
+    {"defaultValue": "\nstarts with newline"},
+    {"value": 0, "name": "n"},
+    {}
+  ]
+}

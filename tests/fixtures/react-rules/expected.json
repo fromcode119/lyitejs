@@ -1,0 +1,40 @@
+{
+ "react": "19.0.0",
+ "attrs": [
+  "<i class=\"card big\" id=\"x\"></i>",
+  "<i for=\"email\" tabindex=\"0\"></i>",
+  "<i tabindex=\"-1\" role=\"button\" dir=\"rtl\"></i>",
+  "<i disabled=\"\" readOnly=\"\"></i>",
+  "<i autofocus=\"\" multiple=\"\"></i>",
+  "<i data-x=\"true\" data-y=\"false\" aria-hidden=\"true\" data-z=\"0\"></i>",
+  "<i title=\"a&quot;b&#x27;&lt;c&gt;&amp;d\" lang=\"0\"></i>",
+  "<i></i>",
+  "<i href=\"javascript:throw new Error(&#x27;React has blocked a javascript: URL as a security precaution.&#x27;)\"></i>",
+  "<i href=\"javascript:throw new Error(&#x27;React has blocked a javascript: URL as a security precaution.&#x27;)\"></i>",
+  "<i href=\"/a?b=1&amp;c=2\" src=\"a b.png\"></i>",
+  "<i download=\"\"></i>",
+  "<i download=\"file.pdf\"></i>",
+  "<i rows=\"2\" size=\"3\"></i>",
+  "<i start=\"2\"></i>",
+  "<i contentEditable=\"true\" spellCheck=\"false\" draggable=\"true\" value=\"0\"></i>",
+  "<i></i>",
+  "<i stroke-width=\"2\" fill-opacity=\"0.5\" xlink:href=\"#a\" viewBox=\"0 0 1 1\" xml:lang=\"bg\"></i>",
+  "<i></i>",
+  "<i data-arr=\"1,2,\" title=\"[object Object]\" width=\"1.5\" height=\"1e+21\"></i>",
+  "<i style=\"margin-top:4px;line-height:1.5;opacity:0;z-index:3;-webkit-transition:all 1s;-ms-transform:none;--gap:4px;width:10%;flex-grow:1;font-size:0.5px\"></i>",
+  "<i></i>",
+  "<i style=\"color:&lt;red&gt;&amp;\" itemScope=\"\" accept-charset=\"utf-8\" http-equiv=\"refresh\"></i>"
+ ],
+ "text": [
+  "<p>a<!-- -->b</p>",
+  "<p>1<!-- --> <!-- -->2</p>",
+  "<p>a<!-- -->b</p>",
+  "<p>a<!-- -->b</p>",
+  "<p>x<!-- -->y</p>",
+  "<p>1.5<!-- -->0</p>",
+  "<p>&lt;&amp;&gt;&quot;&#x27;</p>",
+  "<p>a<!-- -->b<!-- -->c</p>",
+  "<p></p>",
+  "<p>3<!-- -->0.1<!-- -->1e+21</p>"
+ ]
+}
