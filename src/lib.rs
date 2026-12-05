@@ -13,6 +13,7 @@
 pub mod react;
 pub mod report;
 pub mod server;
+pub mod text;
 
 use minijinja::value::{Kwargs, Rest, Value, ValueKind};
 use minijinja::{AutoEscape, Environment, ErrorKind, Output, State};
@@ -161,6 +162,7 @@ impl Renderer {
             .collect();
         let context = Value::from_iter(context);
         let compiled = self.env.get_template(template)?;
+        text::begin_render();
         let (html, templates) = report::collect_used(|| compiled.render(context));
         let reads = logs
             .into_iter()
@@ -180,7 +182,9 @@ impl Renderer {
 
     /// Renders one template with the given data.
     pub fn render<S: Serialize>(&self, template: &str, data: S) -> Result<String, Error> {
-        self.env.get_template(template)?.render(Value::from_serialize(&data))
+        let compiled = self.env.get_template(template)?;
+        text::begin_render();
+        compiled.render(Value::from_serialize(&data))
     }
 }
 
@@ -227,6 +231,12 @@ impl RendererBuilder {
                 .and_then(|l| l.as_str().map(str::to_string))
                 .unwrap_or_default();
             value.get_attr(&locale).unwrap_or(Value::UNDEFINED)
+        });
+        // JavaScript string semantics, and output a component library writes once per page.
+        env.add_function("once", text::once);
+        env.add_filter("js_split", |value: String, pattern: String| text::js_split(&value, &pattern));
+        env.add_filter("js_replace", |value: String, pattern: String, replacement: String| {
+            text::js_replace(&value, &pattern, &replacement)
         });
         env.set_fuel(Some(DEFAULT_FUEL));
         env.add_filter("uri_component", |text: String| encode_uri_component(&text));

@@ -303,3 +303,19 @@ fn a_report_names_the_templates_used_and_the_paths_read() {
     assert_eq!(report.templates, vec!["page.html", "plugins/shop/card.html"]);
     assert_eq!(report.reads["t"], vec!["footer", "nav.home", "shop.buy"]);
 }
+
+#[test]
+fn javascript_split_replace_and_once() {
+    let renderer = lyite::Renderer::builder()
+        .template(
+            "t.html",
+            r#"{{ a|js_split("\*\*(.+?)\*\*")|join("/") }}|{{ "x,y,,z"|js_split(",")|join("/") }}|{{ "abc"|js_split("")|join("/") }}|{{ "a1b2c"|js_split("(\d)")|join("/") }}|{{ h|lower|js_replace("[^\p{L}\p{N}]+", "-")|js_replace("^-+|-+$", "") }}|{{ "ab12"|js_replace("(\d)", "[$1x]") }}|{{ "ab"|js_replace("b", "$&$&$$") }}|{% for i in [1, 2, 3] %}{% if once("k") %}first{% endif %}{% endfor %}"#,
+        )
+        .unwrap()
+        .build();
+    let data = serde_json::json!({ "a": "a **b** c **d**", "h": "  Политика за поверителност! 2026 " });
+    let expected = r#"a /b/ c /d/|x/y//z|a/b/c|a/1/b/2/c|политика-за-поверителност-2026|ab[1x][2x]|abb$|first"#;
+    assert_eq!(renderer.render("t.html", &data).unwrap(), expected);
+    // `once` starts over on every render.
+    assert_eq!(renderer.render("t.html", &data).unwrap(), expected);
+}

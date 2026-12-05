@@ -21,6 +21,7 @@ path = "src/main.rs"
 minijinja = { version = "2", features = ["builtins", "loop_controls", "preserve_order", "fuel"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case", "unicode-gencat"] }
 
 [profile.release]
 opt-level = 3
