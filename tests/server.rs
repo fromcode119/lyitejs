@@ -18,7 +18,13 @@ fn call(socket: &str, request: &str) -> String {
 }
 
 fn post(socket: &str, body: &str) -> String {
-    call(socket, &format!("POST /render HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
+    call(
+        socket,
+        &format!(
+            "POST /render HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
 }
 
 #[test]
@@ -27,7 +33,13 @@ fn renders_over_http_and_rejects_bad_requests() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("hello.html"), "<h1>\n  Hi {{ name }}\n</h1>").unwrap();
     let socket = dir.join("s.sock").to_string_lossy().to_string();
-    let options = ServeOptions { templates: dir.clone(), listen: format!("unix:{socket}"), threads: 2, watch: true, max_body: 64 };
+    let options = ServeOptions {
+        templates: dir.clone(),
+        listen: format!("unix:{socket}"),
+        threads: 2,
+        watch: true,
+        max_body: 64,
+    };
     std::thread::spawn(move || serve(options).unwrap());
 
     let health = call(&socket, "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");

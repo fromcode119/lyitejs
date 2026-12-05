@@ -14,7 +14,10 @@ const USAGE: &str = "usage:
   lyite serve  <templates> [--listen host:port|unix:/path] [--threads n] [--watch] [--max-body bytes]";
 
 fn render(dir: &str, template: &str, data_path: &str) -> Result<(lyite::Renderer, serde_json::Value, String), String> {
-    let renderer = lyite::Renderer::builder().templates_dir(dir).map_err(|e| format!("{e:#}"))?.build();
+    let renderer = lyite::Renderer::builder()
+        .templates_dir(dir)
+        .map_err(|e| format!("{e:#}"))?
+        .build();
     let text = std::fs::read_to_string(data_path).map_err(|e| format!("{data_path}: {e}"))?;
     let data: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{data_path}: {e}"))?;
     let html = renderer.render(template, &data).map_err(|e| format!("{e:#}"))?;
@@ -23,7 +26,11 @@ fn render(dir: &str, template: &str, data_path: &str) -> Result<(lyite::Renderer
 
 /// Where two renders first differ, with the text around it from each side.
 fn first_difference(actual: &str, expected: &str) -> Option<String> {
-    let at = actual.bytes().zip(expected.bytes()).position(|(a, b)| a != b).or_else(|| (actual.len() != expected.len()).then(|| actual.len().min(expected.len())))?;
+    let at = actual
+        .bytes()
+        .zip(expected.bytes())
+        .position(|(a, b)| a != b)
+        .or_else(|| (actual.len() != expected.len()).then(|| actual.len().min(expected.len())))?;
     let around = |text: &str| {
         let mut start = at.saturating_sub(60);
         while !text.is_char_boundary(start) {
@@ -36,11 +43,17 @@ fn first_difference(actual: &str, expected: &str) -> Option<String> {
         text[start..end].to_string()
     };
     let line = expected[..at.min(expected.len())].matches('\n').count() + 1;
-    Some(format!("first difference at byte {at} (line {line})\n  lyite: {}\n  react: {}", around(actual), around(expected)))
+    Some(format!(
+        "first difference at byte {at} (line {line})\n  lyite: {}\n  react: {}",
+        around(actual),
+        around(expected)
+    ))
 }
 
 fn run(args: &[String]) -> Result<ExitCode, String> {
-    let Some(command) = args.first() else { return Err(USAGE.into()) };
+    let Some(command) = args.first() else {
+        return Err(USAGE.into());
+    };
     match (command.as_str(), &args[1..]) {
         ("render", [dir, template, data]) => {
             print!("{}", render(dir, template, data)?.2);
@@ -69,11 +82,18 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 std::hint::black_box(renderer.render(template, &data).map_err(|e| e.to_string())?);
             }
             let per = started.elapsed() / runs.max(1);
-            println!("{} bytes, {:.3} ms per render over {runs} runs", html.len(), per.as_secs_f64() * 1e3);
+            println!(
+                "{} bytes, {:.3} ms per render over {runs} runs",
+                html.len(),
+                per.as_secs_f64() * 1e3
+            );
             Ok(ExitCode::SUCCESS)
         }
         ("serve", [dir, rest @ ..]) => {
-            let mut options = ServeOptions { templates: dir.into(), ..ServeOptions::default() };
+            let mut options = ServeOptions {
+                templates: dir.into(),
+                ..ServeOptions::default()
+            };
             let mut flags = rest.iter();
             while let Some(flag) = flags.next() {
                 let mut value = || flags.next().cloned().ok_or(format!("{flag} needs a value"));

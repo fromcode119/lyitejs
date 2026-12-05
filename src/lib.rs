@@ -43,7 +43,11 @@ pub fn js_number(value: f64) -> String {
         return "NaN".into();
     }
     if value.is_infinite() {
-        return if value > 0.0 { "Infinity".into() } else { "-Infinity".into() };
+        return if value > 0.0 {
+            "Infinity".into()
+        } else {
+            "-Infinity".into()
+        };
     }
     if value == 0.0 {
         return "0".into();
@@ -149,16 +153,25 @@ impl RendererBuilder {
             Ok(Value::from_safe_string(html))
         });
         env.add_function("select_value", |props: Value| react::select_value(&props));
-        env.add_function("textarea_content", |props: Value| Value::from_safe_string(react::textarea_content(&props)));
+        env.add_function("textarea_content", |props: Value| {
+            Value::from_safe_string(react::textarea_content(&props))
+        });
         env.add_function("css", |style: Value| Value::from_safe_string(react::css(&style)));
-        env.add_function("text", |children: Rest<Value>| Value::from_safe_string(react::text(&children)));
-        env.add_filter("json_script", |value: Value| Value::from_safe_string(react::json_script(&value)));
+        env.add_function("text", |children: Rest<Value>| {
+            Value::from_safe_string(react::text(&children))
+        });
+        env.add_filter("json_script", |value: Value| {
+            Value::from_safe_string(react::json_script(&value))
+        });
         // The page's language comes from `locale` in the data of each render.
         env.add_filter("localized", |state: &State, value: Value| -> Value {
             if value.kind() != ValueKind::Map {
                 return value;
             }
-            let locale = state.lookup("locale").and_then(|l| l.as_str().map(str::to_string)).unwrap_or_default();
+            let locale = state
+                .lookup("locale")
+                .and_then(|l| l.as_str().map(str::to_string))
+                .unwrap_or_default();
             value.get_attr(&locale).unwrap_or(Value::UNDEFINED)
         });
         env.set_fuel(Some(DEFAULT_FUEL));
@@ -193,18 +206,27 @@ impl RendererBuilder {
         let io = |error: std::io::Error| Error::new(ErrorKind::InvalidOperation, format!("{}: {error}", dir.display()));
         for entry in fs::read_dir(dir).map_err(io)? {
             let path = entry.map_err(io)?.path();
-            if path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.')) {
+            if path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+            {
                 continue;
             }
             if path.is_dir() {
                 self.load_dir(root, &path)?;
                 continue;
             }
-            let is_template = path.extension().is_some_and(|ext| TEMPLATE_EXTENSIONS.contains(&ext.to_string_lossy().as_ref()));
+            let is_template = path
+                .extension()
+                .is_some_and(|ext| TEMPLATE_EXTENSIONS.contains(&ext.to_string_lossy().as_ref()));
             if !path.is_file() || !is_template {
                 continue;
             }
-            let name = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            let name = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
             let source = fs::read_to_string(&path).map_err(io)?;
             self.env.add_template_owned(name, compact(&source))?;
         }

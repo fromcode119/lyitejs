@@ -23,7 +23,13 @@ pub struct ServeOptions {
 
 impl Default for ServeOptions {
     fn default() -> Self {
-        ServeOptions { templates: PathBuf::from("templates"), listen: "127.0.0.1:7070".into(), threads: 2, watch: false, max_body: 8 << 20 }
+        ServeOptions {
+            templates: PathBuf::from("templates"),
+            listen: "127.0.0.1:7070".into(),
+            threads: 2,
+            watch: false,
+            max_body: 8 << 20,
+        }
     }
 }
 
@@ -55,7 +61,10 @@ fn newest_change(dir: &Path) -> SystemTime {
 
 fn load(dir: &Path) -> Result<Loaded, String> {
     let stamp = newest_change(dir);
-    let renderer = Renderer::builder().templates_dir(dir).map_err(|e| format!("{e:#}"))?.build();
+    let renderer = Renderer::builder()
+        .templates_dir(dir)
+        .map_err(|e| format!("{e:#}"))?
+        .build();
     Ok(Loaded { renderer, stamp })
 }
 
@@ -64,7 +73,9 @@ fn header(text: &str) -> Header {
 }
 
 fn reply(request: Request, status: u16, kind: &str, body: String) {
-    let response = Response::from_string(body).with_status_code(status).with_header(header(&format!("Content-Type: {kind}")));
+    let response = Response::from_string(body)
+        .with_status_code(status)
+        .with_header(header(&format!("Content-Type: {kind}")));
     let _ = request.respond(response);
 }
 
@@ -73,7 +84,11 @@ fn read_body(request: &mut Request, limit: usize) -> Result<Vec<u8>, u16> {
         return Err(413);
     }
     let mut body = Vec::new();
-    request.as_reader().take(limit as u64 + 1).read_to_end(&mut body).map_err(|_| 400u16)?;
+    request
+        .as_reader()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| 400u16)?;
     if body.len() > limit {
         return Err(413);
     }
@@ -85,11 +100,19 @@ fn handle(mut request: Request, state: &RwLock<Loaded>, options: &ServeOptions) 
     match (request.method().clone(), path.as_str()) {
         (Method::Get, "/health") => {
             let count = state.read().map(|loaded| loaded.renderer.template_count()).unwrap_or(0);
-            reply(request, 200, "application/json", format!("{{\"status\":\"ok\",\"templates\":{count}}}"));
+            reply(
+                request,
+                200,
+                "application/json",
+                format!("{{\"status\":\"ok\",\"templates\":{count}}}"),
+            );
         }
         (Method::Post, "/render") => {
             if options.watch {
-                let changed = state.read().map(|loaded| newest_change(&options.templates) > loaded.stamp).unwrap_or(false);
+                let changed = state
+                    .read()
+                    .map(|loaded| newest_change(&options.templates) > loaded.stamp)
+                    .unwrap_or(false);
                 if changed {
                     match load(&options.templates) {
                         Ok(fresh) => {
@@ -103,14 +126,33 @@ fn handle(mut request: Request, state: &RwLock<Loaded>, options: &ServeOptions) 
             }
             let body = match read_body(&mut request, options.max_body) {
                 Ok(body) => body,
-                Err(status) => return reply(request, status, "text/plain; charset=utf-8", "request body rejected".into()),
+                Err(status) => {
+                    return reply(
+                        request,
+                        status,
+                        "text/plain; charset=utf-8",
+                        "request body rejected".into(),
+                    )
+                }
             };
             let input: serde_json::Value = match serde_json::from_slice(&body) {
                 Ok(input) => input,
-                Err(error) => return reply(request, 400, "text/plain; charset=utf-8", format!("body is not JSON: {error}")),
+                Err(error) => {
+                    return reply(
+                        request,
+                        400,
+                        "text/plain; charset=utf-8",
+                        format!("body is not JSON: {error}"),
+                    )
+                }
             };
             let Some(template) = input.get("template").and_then(|t| t.as_str()) else {
-                return reply(request, 400, "text/plain; charset=utf-8", "\"template\" is required".into());
+                return reply(
+                    request,
+                    400,
+                    "text/plain; charset=utf-8",
+                    "\"template\" is required".into(),
+                );
             };
             let data = input.get("data").cloned().unwrap_or(serde_json::Value::Null);
             let started = Instant::now();
@@ -129,7 +171,9 @@ fn handle(mut request: Request, state: &RwLock<Loaded>, options: &ServeOptions) 
                 Err(message) => reply(request, 500, "text/plain; charset=utf-8", message),
             }
         }
-        (_, "/health") | (_, "/render") => reply(request, 405, "text/plain; charset=utf-8", "method not allowed".into()),
+        (_, "/health") | (_, "/render") => {
+            reply(request, 405, "text/plain; charset=utf-8", "method not allowed".into())
+        }
         _ => reply(request, 404, "text/plain; charset=utf-8", "not found".into()),
     }
 }
@@ -149,7 +193,11 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
     .map_err(|e| format!("cannot listen on {}: {e}", options.listen))?;
     let server = Arc::new(server);
     let options = Arc::new(options);
-    eprintln!("lyite: serving {} templates on {}", state.read().map(|l| l.renderer.template_count()).unwrap_or(0), options.listen);
+    eprintln!(
+        "lyite: serving {} templates on {}",
+        state.read().map(|l| l.renderer.template_count()).unwrap_or(0),
+        options.listen
+    );
     let workers: Vec<_> = (0..options.threads.max(1))
         .map(|_| {
             let (server, state, options) = (server.clone(), state.clone(), options.clone());
