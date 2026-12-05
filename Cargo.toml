@@ -21,7 +21,6 @@ path = "src/main.rs"
 minijinja = { version = "2", features = ["builtins", "loop_controls", "preserve_order", "fuel"] }
 serde = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
-tiny_http = "0.12"
 
 [profile.release]
 opt-level = 3

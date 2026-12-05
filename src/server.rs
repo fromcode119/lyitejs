@@ -1,20 +1,26 @@
 //! A small HTTP server around one set of templates: `POST /render` and `GET /health`.
 //! Run one process per site, each with its own user, so sites stay apart.
+//!
+//! Every connection has a deadline for its whole request, so a client that sends slowly is cut off
+//! instead of holding the server, and the number of open connections has a ceiling.
 
 use crate::Renderer;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Instant, SystemTime};
-use tiny_http::{Header, Method, Request, Response, Server};
+use std::time::{Duration, Instant, SystemTime};
 
 pub struct ServeOptions {
     /// The templates directory.
     pub templates: PathBuf,
     /// `host:port`, or `unix:/path/to.sock`.
     pub listen: String,
-    /// Worker threads answering requests.
-    pub threads: usize,
+    /// Connections served at the same time; more are answered 503 at once.
+    pub max_connections: usize,
+    /// The time a client has to send its whole request.
+    pub request_timeout: Duration,
     /// Reload the templates when a file under the directory changes (for development).
     pub watch: bool,
     /// The largest request body accepted, in bytes.
@@ -26,12 +32,15 @@ impl Default for ServeOptions {
         ServeOptions {
             templates: PathBuf::from("templates"),
             listen: "127.0.0.1:7070".into(),
-            threads: 2,
+            max_connections: 256,
+            request_timeout: Duration::from_secs(10),
             watch: false,
             max_body: 8 << 20,
         }
     }
 }
+
+const MAX_HEADER_BYTES: usize = 16 << 10;
 
 struct Loaded {
     renderer: Renderer,
@@ -68,46 +77,180 @@ fn load(dir: &Path) -> Result<Loaded, String> {
     Ok(Loaded { renderer, stamp })
 }
 
-fn header(text: &str) -> Header {
-    text.parse::<Header>().expect("static header")
+/// A connected client, over TCP or a unix socket.
+trait Connection: Read + Write + Send {
+    fn set_timeouts(&self, timeout: Option<Duration>) -> std::io::Result<()>;
 }
 
-fn reply(request: Request, status: u16, kind: &str, body: String) {
-    let response = Response::from_string(body)
-        .with_status_code(status)
-        .with_header(header(&format!("Content-Type: {kind}")));
-    let _ = request.respond(response);
-}
-
-fn read_body(request: &mut Request, limit: usize) -> Result<Vec<u8>, u16> {
-    if request.body_length().is_some_and(|length| length > limit) {
-        return Err(413);
+impl Connection for std::net::TcpStream {
+    fn set_timeouts(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.set_read_timeout(timeout)?;
+        self.set_write_timeout(timeout)
     }
-    let mut body = Vec::new();
-    request
-        .as_reader()
-        .take(limit as u64 + 1)
-        .read_to_end(&mut body)
-        .map_err(|_| 400u16)?;
-    if body.len() > limit {
-        return Err(413);
-    }
-    Ok(body)
 }
 
-fn handle(mut request: Request, state: &RwLock<Loaded>, options: &ServeOptions) {
-    let path = request.url().split('?').next().unwrap_or("").to_string();
-    match (request.method().clone(), path.as_str()) {
-        (Method::Get, "/health") => {
-            let count = state.read().map(|loaded| loaded.renderer.template_count()).unwrap_or(0);
-            reply(
-                request,
-                200,
-                "application/json",
-                format!("{{\"status\":\"ok\",\"templates\":{count}}}"),
-            );
+#[cfg(unix)]
+impl Connection for std::os::unix::net::UnixStream {
+    fn set_timeouts(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.set_read_timeout(timeout)?;
+        self.set_write_timeout(timeout)
+    }
+}
+
+struct Response {
+    status: u16,
+    kind: &'static str,
+    body: String,
+    timing: Option<String>,
+}
+
+impl Response {
+    fn text(status: u16, body: impl Into<String>) -> Self {
+        Response {
+            status,
+            kind: "text/plain; charset=utf-8",
+            body: body.into(),
+            timing: None,
         }
-        (Method::Post, "/render") => {
+    }
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "",
+    }
+}
+
+fn write_response(stream: &mut dyn Connection, response: &Response) {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        response.status,
+        reason(response.status),
+        response.kind,
+        response.body.len()
+    );
+    if let Some(timing) = &response.timing {
+        head.push_str(&format!("Server-Timing: render;dur={timing}\r\n"));
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(response.body.as_bytes());
+    let _ = stream.flush();
+}
+
+/// Reads into `buffer` until `done` says enough, never past the deadline and never past `limit` bytes.
+fn read_until(
+    stream: &mut dyn Connection,
+    buffer: &mut Vec<u8>,
+    deadline: Instant,
+    done: impl Fn(&[u8]) -> bool,
+    limit: usize,
+    too_large: u16,
+) -> Result<(), u16> {
+    let mut chunk = [0u8; 8192];
+    while !done(buffer) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(408);
+        }
+        stream.set_timeouts(Some(left)).map_err(|_| 400u16)?;
+        match stream.read(&mut chunk) {
+            Ok(0) => return Err(400),
+            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(408)
+            }
+            Err(_) => return Err(400),
+        }
+        if buffer.len() > limit {
+            return Err(too_large);
+        }
+    }
+    Ok(())
+}
+
+struct Request {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+}
+
+fn header_end(data: &[u8]) -> Option<usize> {
+    data.windows(4).position(|w| w == b"\r\n\r\n").map(|at| at + 4)
+}
+
+fn read_request(stream: &mut dyn Connection, options: &ServeOptions) -> Result<Request, u16> {
+    let deadline = Instant::now() + options.request_timeout;
+    let mut buffer = Vec::new();
+    read_until(
+        stream,
+        &mut buffer,
+        deadline,
+        |data| header_end(data).is_some(),
+        MAX_HEADER_BYTES,
+        431,
+    )?;
+    let split = header_end(&buffer).ok_or(400u16)?;
+    let head = std::str::from_utf8(&buffer[..split]).map_err(|_| 400u16)?;
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next().unwrap_or("").split(' ');
+    let method = first.next().unwrap_or("").to_string();
+    let path = first.next().unwrap_or("").split('?').next().unwrap_or("").to_string();
+    let mut length = 0usize;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        if name == "content-length" {
+            length = value.trim().parse().map_err(|_| 400u16)?;
+        } else if name == "transfer-encoding" {
+            return Err(411);
+        }
+    }
+    if length > options.max_body {
+        return Err(413);
+    }
+    let mut body = buffer[split..].to_vec();
+    read_until(
+        stream,
+        &mut body,
+        deadline,
+        |data| data.len() >= length,
+        length.max(1) + MAX_HEADER_BYTES,
+        413,
+    )?;
+    body.truncate(length);
+    Ok(Request { method, path, body })
+}
+
+fn route(request: Request, state: &RwLock<Loaded>, options: &ServeOptions) -> Response {
+    match (request.method.as_str(), request.path.as_str()) {
+        ("GET", "/health") => {
+            let count = state.read().map(|loaded| loaded.renderer.template_count()).unwrap_or(0);
+            Response {
+                status: 200,
+                kind: "application/json",
+                body: format!("{{\"status\":\"ok\",\"templates\":{count}}}"),
+                timing: None,
+            }
+        }
+        ("POST", "/render") => {
             if options.watch {
                 let changed = state
                     .read()
@@ -120,39 +263,16 @@ fn handle(mut request: Request, state: &RwLock<Loaded>, options: &ServeOptions) 
                                 *loaded = fresh;
                             }
                         }
-                        Err(message) => return reply(request, 500, "text/plain; charset=utf-8", message),
+                        Err(message) => return Response::text(500, message),
                     }
                 }
             }
-            let body = match read_body(&mut request, options.max_body) {
-                Ok(body) => body,
-                Err(status) => {
-                    return reply(
-                        request,
-                        status,
-                        "text/plain; charset=utf-8",
-                        "request body rejected".into(),
-                    )
-                }
-            };
-            let input: serde_json::Value = match serde_json::from_slice(&body) {
+            let input: serde_json::Value = match serde_json::from_slice(&request.body) {
                 Ok(input) => input,
-                Err(error) => {
-                    return reply(
-                        request,
-                        400,
-                        "text/plain; charset=utf-8",
-                        format!("body is not JSON: {error}"),
-                    )
-                }
+                Err(error) => return Response::text(400, format!("body is not JSON: {error}")),
             };
             let Some(template) = input.get("template").and_then(|t| t.as_str()) else {
-                return reply(
-                    request,
-                    400,
-                    "text/plain; charset=utf-8",
-                    "\"template\" is required".into(),
-                );
+                return Response::text(400, "\"template\" is required");
             };
             let data = input.get("data").cloned().unwrap_or(serde_json::Value::Null);
             let started = Instant::now();
@@ -161,55 +281,94 @@ fn handle(mut request: Request, state: &RwLock<Loaded>, options: &ServeOptions) 
                 Err(_) => Err("renderer unavailable".into()),
             };
             match result {
-                Ok(html) => {
-                    let timing = format!("Server-Timing: render;dur={:.3}", started.elapsed().as_secs_f64() * 1e3);
-                    let response = Response::from_string(html)
-                        .with_header(header("Content-Type: text/html; charset=utf-8"))
-                        .with_header(header(&timing));
-                    let _ = request.respond(response);
-                }
-                Err(message) => reply(request, 500, "text/plain; charset=utf-8", message),
+                Ok(html) => Response {
+                    status: 200,
+                    kind: "text/html; charset=utf-8",
+                    body: html,
+                    timing: Some(format!("{:.3}", started.elapsed().as_secs_f64() * 1e3)),
+                },
+                Err(message) => Response::text(500, message),
             }
         }
-        (_, "/health") | (_, "/render") => {
-            reply(request, 405, "text/plain; charset=utf-8", "method not allowed".into())
+        (_, "/health") | (_, "/render") => Response::text(405, "method not allowed"),
+        _ => Response::text(404, "not found"),
+    }
+}
+
+fn serve_connection(mut stream: Box<dyn Connection>, state: &RwLock<Loaded>, options: &ServeOptions) {
+    let response = match read_request(stream.as_mut(), options) {
+        Ok(request) => route(request, state, options),
+        Err(status) => Response::text(status, reason(status)),
+    };
+    let _ = stream.set_timeouts(Some(options.request_timeout));
+    write_response(stream.as_mut(), &response);
+}
+
+enum Listener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixListener),
+}
+
+impl Listener {
+    fn bind(address: &str) -> Result<Self, String> {
+        let failed = |e: std::io::Error| format!("cannot listen on {address}: {e}");
+        if let Some(socket) = address.strip_prefix("unix:") {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                if std::fs::symlink_metadata(socket).is_ok_and(|m| m.file_type().is_socket()) {
+                    let _ = std::fs::remove_file(socket);
+                }
+                return std::os::unix::net::UnixListener::bind(socket)
+                    .map(Listener::Unix)
+                    .map_err(failed);
+            }
+            #[cfg(not(unix))]
+            return Err(format!("unix sockets are not available here: {socket}"));
         }
-        _ => reply(request, 404, "text/plain; charset=utf-8", "not found".into()),
+        TcpListener::bind(address).map(Listener::Tcp).map_err(failed)
+    }
+
+    fn accept(&self) -> std::io::Result<Box<dyn Connection>> {
+        match self {
+            Listener::Tcp(listener) => listener
+                .accept()
+                .map(|(stream, _)| Box::new(stream) as Box<dyn Connection>),
+            #[cfg(unix)]
+            Listener::Unix(listener) => listener
+                .accept()
+                .map(|(stream, _)| Box::new(stream) as Box<dyn Connection>),
+        }
     }
 }
 
 /// Serves until the process is stopped.
 pub fn serve(options: ServeOptions) -> Result<(), String> {
     let state = Arc::new(RwLock::new(load(&options.templates)?));
-    let server = match options.listen.strip_prefix("unix:") {
-        Some(socket) => {
-            if std::fs::symlink_metadata(socket).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
-                let _ = std::fs::remove_file(socket);
-            }
-            Server::http_unix(Path::new(socket))
-        }
-        None => Server::http(options.listen.as_str()),
-    }
-    .map_err(|e| format!("cannot listen on {}: {e}", options.listen))?;
-    let server = Arc::new(server);
+    let listener = Listener::bind(&options.listen)?;
     let options = Arc::new(options);
+    let open = Arc::new(AtomicUsize::new(0));
     eprintln!(
         "lyite: serving {} templates on {}",
         state.read().map(|l| l.renderer.template_count()).unwrap_or(0),
         options.listen
     );
-    let workers: Vec<_> = (0..options.threads.max(1))
-        .map(|_| {
-            let (server, state, options) = (server.clone(), state.clone(), options.clone());
-            std::thread::spawn(move || {
-                for request in server.incoming_requests() {
-                    handle(request, &state, &options);
-                }
-            })
-        })
-        .collect();
-    for worker in workers {
-        let _ = worker.join();
+    loop {
+        let Ok(mut stream) = listener.accept() else { continue };
+        if open.fetch_add(1, Ordering::SeqCst) >= options.max_connections.max(1) {
+            open.fetch_sub(1, Ordering::SeqCst);
+            let _ = stream.set_timeouts(Some(Duration::from_secs(1)));
+            write_response(stream.as_mut(), &Response::text(503, "busy"));
+            continue;
+        }
+        let (state, options, counter) = (state.clone(), options.clone(), open.clone());
+        let spawned = std::thread::Builder::new().spawn(move || {
+            serve_connection(stream, &state, &options);
+            counter.fetch_sub(1, Ordering::SeqCst);
+        });
+        if spawned.is_err() {
+            open.fetch_sub(1, Ordering::SeqCst);
+        }
     }
-    Ok(())
 }

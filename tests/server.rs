@@ -36,7 +36,8 @@ fn renders_over_http_and_rejects_bad_requests() {
     let options = ServeOptions {
         templates: dir.clone(),
         listen: format!("unix:{socket}"),
-        threads: 2,
+        max_connections: 8,
+        request_timeout: Duration::from_millis(800),
         watch: true,
         max_body: 64,
     };
@@ -63,5 +64,24 @@ fn renders_over_http_and_rejects_bad_requests() {
     assert!(post(&socket, &big).starts_with("HTTP/1.1 413"));
     assert!(call(&socket, "GET /render HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 405"));
     assert!(call(&socket, "GET /x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 404"));
+
+    // A client that never finishes its request is cut off, and others are served meanwhile.
+    let mut slow = UnixStream::connect(&socket).unwrap();
+    slow.write_all(b"POST /render HTTP/1.1\r\nContent-Length: 40\r\n\r\n{\"temp")
+        .unwrap();
+    let started = std::time::Instant::now();
+    let meanwhile = call(&socket, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(meanwhile.starts_with("HTTP/1.1 200"), "{meanwhile}");
+    assert!(started.elapsed() < Duration::from_millis(300));
+    let mut answer = String::new();
+    slow.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 408"), "{answer}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    let chunked = call(
+        &socket,
+        "POST /render HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    );
+    assert!(chunked.starts_with("HTTP/1.1 411"), "{chunked}");
     let _ = std::fs::remove_dir_all(&dir);
 }

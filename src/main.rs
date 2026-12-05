@@ -1,7 +1,7 @@
 //! lyite render <templates> <template> <data.json>
 //! lyite parity <templates> <template> <data.json> <expected.html>
 //! lyite bench  <templates> <template> <data.json> <runs>
-//! lyite serve  <templates> [--listen host:port|unix:/path] [--threads n] [--watch] [--max-body bytes]
+//! lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--watch] [--max-body bytes]
 
 use lyite::server::{serve, ServeOptions};
 use std::process::ExitCode;
@@ -11,7 +11,7 @@ const USAGE: &str = "usage:
   lyite render <templates> <template> <data.json>
   lyite parity <templates> <template> <data.json> <expected.html>
   lyite bench  <templates> <template> <data.json> <runs>
-  lyite serve  <templates> [--listen host:port|unix:/path] [--threads n] [--watch] [--max-body bytes]";
+  lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--watch] [--max-body bytes]";
 
 fn render(dir: &str, template: &str, data_path: &str) -> Result<(lyite::Renderer, serde_json::Value, String), String> {
     let renderer = lyite::Renderer::builder()
@@ -99,7 +99,13 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 let mut value = || flags.next().cloned().ok_or(format!("{flag} needs a value"));
                 match flag.as_str() {
                     "--listen" => options.listen = value()?,
-                    "--threads" => options.threads = value()?.parse().map_err(|_| "--threads must be a number")?,
+                    "--max-connections" => {
+                        options.max_connections = value()?.parse().map_err(|_| "--max-connections must be a number")?
+                    }
+                    "--timeout" => {
+                        let seconds: f64 = value()?.parse().map_err(|_| "--timeout must be a number of seconds")?;
+                        options.request_timeout = std::time::Duration::from_secs_f64(seconds.max(0.1));
+                    }
                     "--max-body" => options.max_body = value()?.parse().map_err(|_| "--max-body must be a number")?,
                     "--watch" => options.watch = true,
                     other => return Err(format!("unknown flag {other}\n{USAGE}")),

@@ -198,6 +198,29 @@ const STRINGIFIED: &[&str] = &[
     "preserveAlpha",
 ];
 
+/// Attributes whose value a browser may load or follow as a URL, compared in lower case.
+const URL_ATTRIBUTES: &[&str] = &[
+    "href",
+    "src",
+    "action",
+    "formaction",
+    "xlink:href",
+    "poster",
+    "data",
+    "codebase",
+    "cite",
+    "background",
+    "ping",
+    "srcset",
+    "manifest",
+    "longdesc",
+    "archive",
+    "profile",
+    "usemap",
+    "lowsrc",
+    "dynsrc",
+];
+
 const BLOCKED_URL: &str = "javascript:throw new Error('React has blocked a javascript: URL as a security precaution.')";
 
 fn is_nothing(value: &Value) -> bool {
@@ -490,7 +513,16 @@ fn push_attribute(out: &mut String, name: &str, value: &Value) {
                     return;
                 }
             }
-            push(out, name, &escape(&js_string(value)));
+            let text = js_string(value);
+            // React checks only the URL props above, by their exact names. Any other spelling or URL-bearing
+            // attribute is checked here too, so data can never place a `javascript:` URL in the page.
+            let lower = name.to_ascii_lowercase();
+            let text = if URL_ATTRIBUTES.contains(&lower.as_str()) && is_javascript_url(&text) {
+                BLOCKED_URL.to_string()
+            } else {
+                text
+            };
+            push(out, name, &escape(&text));
         }
     }
 }

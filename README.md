@@ -61,12 +61,15 @@ Add your own through `RendererBuilder::environment()`.
 ## Server
 
 ```bash
-lyite serve templates --listen unix:/run/site.sock --threads 2
+lyite serve templates --listen unix:/run/site.sock
 ```
 
 - `POST /render` with `{"template": "page.html", "data": {...}}` returns the HTML, with a `Server-Timing` header.
 - `GET /health` returns `{"status":"ok","templates":N}`.
 - Bodies over `--max-body` (8 MB by default) are refused with 413.
+- A client has `--timeout` seconds (10 by default) to send its whole request, then it is answered 408 and
+  dropped, so a slow sender cannot hold the server. Past `--max-connections` (256) open connections, new ones
+  get 503 at once. Chunked bodies are refused with 411; send `Content-Length`.
 - `--watch` reloads the templates when a file changes, for development.
 
 Run one process per site under its own user; a process with a small set of templates stays near 3 MB.
@@ -86,7 +89,7 @@ locale data your browser bundle uses. Add it as your own filter and check it wit
 lyite render <templates> <template> <data.json>
 lyite parity <templates> <template> <data.json> <expected.html>   # exit 1 and the first difference
 lyite bench  <templates> <template> <data.json> <runs>
-lyite serve  <templates> [--listen host:port|unix:/path] [--threads n] [--watch] [--max-body bytes]
+lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--watch] [--max-body bytes]
 ```
 
 ## License

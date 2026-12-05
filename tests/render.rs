@@ -217,3 +217,37 @@ fn form_controls_match_react_for_every_case() {
         );
     }
 }
+
+#[test]
+fn javascript_urls_are_blocked_on_every_url_attribute() {
+    let renderer = Renderer::builder()
+        .template("t", "<i{{ attrs(p) }}></i>")
+        .unwrap()
+        .build();
+    let blocked =
+        "javascript:throw new Error(&#x27;React has blocked a javascript: URL as a security precaution.&#x27;)";
+    for name in [
+        "HREF",
+        "Src",
+        "poster",
+        "data",
+        "cite",
+        "background",
+        "ping",
+        "formaction",
+        "xlink:href",
+        "codebase",
+    ] {
+        let html = renderer
+            .render("t", json!({ "p": { name: " JaVa\tscript:alert(1)" } }))
+            .unwrap();
+        assert_eq!(html, format!("<i {name}=\"{blocked}\"></i>"), "{name}");
+    }
+    let safe = renderer
+        .render(
+            "t",
+            json!({ "p": { "poster": "/a.jpg", "title": "javascript:is-just-text" } }),
+        )
+        .unwrap();
+    assert_eq!(safe, r#"<i poster="/a.jpg" title="javascript:is-just-text"></i>"#);
+}
