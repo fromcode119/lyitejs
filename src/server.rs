@@ -131,7 +131,9 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-fn write_response(stream: &mut dyn Connection, response: &Response) {
+/// Writes the response within one deadline for the whole write, so a client that reads slowly is
+/// dropped when the time is up instead of holding the connection one chunk at a time.
+fn write_response(stream: &mut dyn Connection, response: &Response, deadline: Instant) {
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         response.status,
@@ -143,8 +145,20 @@ fn write_response(stream: &mut dyn Connection, response: &Response) {
         head.push_str(&format!("Server-Timing: render;dur={timing}\r\n"));
     }
     head.push_str("\r\n");
-    let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(response.body.as_bytes());
+    for part in [head.as_bytes(), response.body.as_bytes()] {
+        let mut rest = part;
+        while !rest.is_empty() {
+            // Each single write may wait only for what is left of the deadline.
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || stream.set_timeouts(Some(left)).is_err() {
+                return;
+            }
+            match stream.write(&rest[..rest.len().min(16 << 10)]) {
+                Ok(0) | Err(_) => return,
+                Ok(written) => rest = &rest[written..],
+            }
+        }
+    }
     let _ = stream.flush();
 }
 
@@ -300,8 +314,7 @@ fn serve_connection(mut stream: Box<dyn Connection>, state: &RwLock<Loaded>, opt
         Ok(request) => route(request, state, options),
         Err(status) => Response::text(status, reason(status)),
     };
-    let _ = stream.set_timeouts(Some(options.request_timeout));
-    write_response(stream.as_mut(), &response);
+    write_response(stream.as_mut(), &response, Instant::now() + options.request_timeout);
 }
 
 enum Listener {
@@ -355,11 +368,21 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
         options.listen
     );
     loop {
-        let Ok(mut stream) = listener.accept() else { continue };
+        let mut stream = match listener.accept() {
+            Ok(stream) => stream,
+            Err(_) => {
+                // Out of file descriptors or a passing network error: wait instead of spinning.
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
         if open.fetch_add(1, Ordering::SeqCst) >= options.max_connections.max(1) {
             open.fetch_sub(1, Ordering::SeqCst);
-            let _ = stream.set_timeouts(Some(Duration::from_secs(1)));
-            write_response(stream.as_mut(), &Response::text(503, "busy"));
+            write_response(
+                stream.as_mut(),
+                &Response::text(503, "busy"),
+                Instant::now() + Duration::from_secs(1),
+            );
             continue;
         }
         let (state, options, counter) = (state.clone(), options.clone(), open.clone());
