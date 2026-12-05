@@ -1,0 +1,11 @@
+<article class="card" data-id="{{ p.id }}">
+  <img src="{{ p.image }}" alt="{{ p.title }}" loading="lazy"/>
+  <h3>{{ p.title }}</h3>
+  <p class="price">{{ p.price }}<!-- --> <!-- -->{{ p.currency }}</p>
+  {% if p.tags %}
+    <ul>
+      {% for tag in p.tags %}<li>{{ tag }}</li>{% endfor %}
+    </ul>
+  {% endif %}
+  <a href="/p/{{ p.id }}">Buy &quot;<!-- -->{{ p.title }}<!-- -->&quot; now</a>
+</article>

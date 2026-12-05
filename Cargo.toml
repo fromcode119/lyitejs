@@ -1,0 +1,29 @@
+[package]
+name = "lyite"
+version = "0.1.0"
+edition = "2021"
+description = "React-compatible server rendering in Rust. Templates produce the same HTML as React's renderToString, so React hydrates it, with no JavaScript on the server."
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["ssr", "react", "hydration", "templates", "html"]
+categories = ["template-engine", "web-programming"]
+publish = false
+
+[lib]
+name = "lyite"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lyite"
+path = "src/main.rs"
+
+[dependencies]
+minijinja = { version = "2", features = ["builtins", "loop_controls"] }
+serde = "1"
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
