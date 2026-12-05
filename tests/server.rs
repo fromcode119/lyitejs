@@ -34,6 +34,7 @@ fn renders_over_http_and_rejects_bad_requests() {
     std::fs::write(dir.join("hello.html"), "<h1>\n  Hi {{ name }}\n</h1>").unwrap();
     std::fs::write(dir.join("inc.html"), r#"{% include "b-" ~ k ~ ".html" %}"#).unwrap();
     std::fs::write(dir.join("b-a.html"), "<p>{{ v }}</p>").unwrap();
+    std::fs::write(dir.join("deep.html"), r#"<div>{% include "inc.html" %}</div>"#).unwrap();
     std::fs::write(dir.join("no.html"), "<p>{{ fallback(\"odd\") }}</p>").unwrap();
     let socket = dir.join("s.sock").to_string_lossy().to_string();
     let options = ServeOptions {
@@ -49,13 +50,16 @@ fn renders_over_http_and_rejects_bad_requests() {
 
     let health = call(&socket, "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     assert!(health.starts_with("HTTP/1.1 200"), "{health}");
-    assert!(health.ends_with(r#"{"status":"ok","templates":4}"#), "{health}");
+    assert!(health.ends_with(r#"{"status":"ok","templates":5}"#), "{health}");
 
     // A missing include is "not converted yet" (404); text that merely says so is just text (200).
     let missing = post(&socket, r#"{"template":"inc.html","data":{"k":"z"}}"#);
     assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
     let words = post(&socket, r#"{"template":"inc.html","data":{"k":"a","v":"template not found"}}"#);
     assert!(words.starts_with("HTTP/1.1 200") && words.ends_with("<p>template not found</p>"), "{words}");
+    // Two includes deep, a missing template is still "not converted yet", and the answer names it.
+    let nested = post(&socket, r#"{"template":"deep.html","data":{"k":"z"}}"#);
+    assert!(nested.starts_with("HTTP/1.1 404") && nested.contains("b-z.html"), "{nested}");
     let declined = post(&socket, r#"{"template":"no.html","data":{}}"#);
     assert!(declined.starts_with("HTTP/1.1 404") && declined.contains("not handled by templates: odd"), "{declined}");
     let ok = post(&socket, r#"{"template":"hello.html","data":{"name":"<Ann>"}}"#);

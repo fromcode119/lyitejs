@@ -25,6 +25,39 @@ use std::sync::{Arc, Mutex};
 
 pub use minijinja::Error;
 
+/// Every error in the chain, outermost first: an include wraps the error of the template it included,
+/// and the useful line is usually the innermost one.
+fn chain(error: &Error) -> Vec<&Error> {
+    let mut errors = vec![error];
+    let mut current: &dyn std::error::Error = error;
+    while let Some(next) = current.source() {
+        match next.downcast_ref::<Error>() {
+            Some(inner) => errors.push(inner),
+            None => break,
+        }
+        current = next;
+    }
+    errors
+}
+
+/// The error and each error it wraps, with template names and lines: what a person reading a log needs.
+pub fn describe(error: &Error) -> String {
+    chain(error)
+        .iter()
+        .map(|e| match (e.name(), e.line()) {
+            (Some(name), Some(line)) => format!("{} ({name}:{line})", e.detail().unwrap_or(&e.kind().to_string())),
+            _ => e.detail().map(str::to_string).unwrap_or_else(|| e.kind().to_string()),
+        })
+        .collect::<Vec<_>>()
+        .join(" <- ")
+}
+
+/// Whether the render stopped because a template it needs does not exist (or declined the case), at
+/// any depth of includes.
+pub fn is_missing_template(error: &Error) -> bool {
+    chain(error).iter().any(|e| e.kind() == ErrorKind::TemplateNotFound)
+}
+
 /// Escapes text exactly as React does for text content and attribute values.
 pub fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len() + 16);

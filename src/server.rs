@@ -316,7 +316,7 @@ fn route(request: Request, state: &RwLock<Loaded>, options: &ServeOptions) -> Re
                 .unwrap_or_default();
             // A template the render needs that does not exist — the entry or any include — is 404, so a
             // caller can tell "not converted yet" from a broken template.
-            let failed = |e: minijinja::Error| (e.kind() == minijinja::ErrorKind::TemplateNotFound, format!("{e:#}"));
+            let failed = |e: minijinja::Error| (crate::is_missing_template(&e), crate::describe(&e));
             let result: Result<(String, &'static str), (bool, String)> = match state.read() {
                 Ok(loaded) if wants_report => loaded
                     .renderer

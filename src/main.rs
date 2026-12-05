@@ -20,7 +20,7 @@ fn render(dir: &str, template: &str, data_path: &str) -> Result<(lyite::Renderer
         .build();
     let text = std::fs::read_to_string(data_path).map_err(|e| format!("{data_path}: {e}"))?;
     let data: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{data_path}: {e}"))?;
-    let html = renderer.render(template, &data).map_err(|e| format!("{e:#}"))?;
+    let html = renderer.render(template, &data).map_err(|e| lyite::describe(&e))?;
     Ok((renderer, data, html))
 }
 
