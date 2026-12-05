@@ -370,8 +370,20 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
     loop {
         let mut stream = match listener.accept() {
             Ok(stream) => stream,
+            // One client's failure (it hung up before being accepted, a signal): take the next one at once.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue
+            }
+            // Out of file descriptors or memory: wait for some to free instead of spinning.
             Err(_) => {
-                // Out of file descriptors or a passing network error: wait instead of spinning.
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
