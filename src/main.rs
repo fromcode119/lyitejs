@@ -4,7 +4,7 @@
 //! lyite page        <page dir> [data.json]
 //! lyite page-parity <page dir> <data.json> <expected.html>
 //! lyite page-bench  <page dir> <runs>
-//! lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n]
+//! lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--write-token-file path]
 
 use lyite::server::{serve, ServeOptions};
 use std::process::ExitCode;
@@ -17,7 +17,7 @@ const USAGE: &str = "usage:
   lyite page        <page dir> [data.json]
   lyite page-parity <page dir> <data.json> <expected.html>
   lyite page-bench  <page dir> <runs>
-  lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n]";
+  lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--write-token-file path]";
 
 fn render(dir: &str, template: &str, data_path: &str) -> Result<(lyite::Renderer, serde_json::Value, String), String> {
     let renderer = lyite::Renderer::builder()
@@ -172,6 +172,11 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     "--max-body" => options.max_body = value()?.parse().map_err(|_| "--max-body must be a number")?,
                     "--watch" => options.watch = true,
                     "--pages" => options.pages = Some(value()?.into()),
+                    "--write-token-file" => {
+                        let file = value()?;
+                        let token = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
+                        options.write_token = Some(token.trim().to_string());
+                    }
                     "--max-results" => {
                         options.max_results = value()?.parse().map_err(|_| "--max-results must be a number")?
                     }

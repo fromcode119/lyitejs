@@ -1,5 +1,5 @@
 // lyite-compile compile <host module> <data.json> <out dir> [--check <lyite binary>]
-// lyite-compile publish <host module> --pages <dir> --lyite <binary> [--server http://host:port] [--port n]
+// lyite-compile publish <host module> --pages <dir> --lyite <binary> --token-file <path> [--server http://host:port] [--port n]
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -11,7 +11,7 @@ import { Publisher } from './publish.ts';
 
 const USAGE = `usage:
   lyite-compile compile <host module> <data.json> <out dir> [--check <lyite binary>]
-  lyite-compile publish <host module> --pages <dir> --lyite <binary> [--server http://host:port] [--port n]`;
+  lyite-compile publish <host module> --pages <dir> --lyite <binary> --token-file <path> [--server http://host:port] [--port n]`;
 
 function flag(args: string[], name: string): string | undefined {
   const i = args.indexOf(name);
@@ -55,9 +55,11 @@ async function compile(args: string[]): Promise<number> {
 
 async function publish(args: string[]): Promise<number> {
   const [hostModule] = args;
-  const pages = flag(args, '--pages'), lyite = flag(args, '--lyite');
-  if (!hostModule || !pages || !lyite) { console.error(USAGE); return 2; }
-  const publisher = await Publisher.start({ host: hostModule, pages, lyite, server: flag(args, '--server') });
+  const pages = flag(args, '--pages'), lyite = flag(args, '--lyite'), tokenFile = flag(args, '--token-file');
+  if (!hostModule || !pages || !lyite || !tokenFile) { console.error(USAGE); return 2; }
+  const token = fs.readFileSync(tokenFile, 'utf8').trim();
+  if (token.length < 16) { console.error('the token must be at least 16 characters'); return 2; }
+  const publisher = await Publisher.start({ host: hostModule, pages, lyite, token, server: flag(args, '--server') });
   const port = Number(flag(args, '--port') ?? 7071);
   publisher.listen(port);
   console.error(`lyite-compile: publishing into ${pages} on 127.0.0.1:${port}`);

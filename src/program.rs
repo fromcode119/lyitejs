@@ -64,7 +64,10 @@ struct Output {
 struct Computed {
     deps: Vec<Vec<Value>>,
     results: HashMap<String, Output>,
+    /// Outputs stored after loading, oldest first; only these are forgotten to make room.
     order: VecDeque<String>,
+    /// Outputs the page was published with: never replaced or forgotten.
+    published: HashSet<String>,
 }
 
 /// A computed part has no output yet for the values the data gives it.
@@ -528,16 +531,18 @@ impl Page {
                 .as_array()
                 .map(|d| d.iter().map(|p| p.as_array().cloned().unwrap_or_default()).collect())
                 .unwrap_or_default();
-            page.computed.push(Computed {
+            let mut part = Computed {
                 deps,
                 results: HashMap::new(),
                 order: VecDeque::new(),
-            });
-            let i = page.computed.len() - 1;
+                published: HashSet::new(),
+            };
             for e in c["entries"].as_array().into_iter().flatten() {
                 let key = serde_json::to_string(&e["values"]).unwrap_or_default();
-                page.store(i, key, &e["tree"]);
+                part.results.insert(key.clone(), output(&e["tree"]));
+                part.published.insert(key);
             }
+            page.computed.push(part);
         }
         Ok(page)
     }
@@ -552,10 +557,17 @@ impl Page {
         serde_json::to_string(&Value::Array(values)).unwrap_or_default()
     }
 
-    /// Stores a computed part's output (its tree, as the compiler writes it) for a key.
-    pub fn store(&mut self, part: usize, key: String, tree: &Value) {
+    /// Stores a computed part's output (its tree, as the compiler writes it) for a key. The outputs the page was
+    /// published with are kept as they are; at most `max_results` others are kept, the oldest forgotten first.
+    /// Returns false when the key is one the page was published with.
+    pub fn store(&mut self, part: usize, key: String, tree: &Value) -> bool {
         let max = self.max_results;
-        let Some(c) = self.computed.get_mut(part) else { return };
+        let Some(c) = self.computed.get_mut(part) else {
+            return false;
+        };
+        if c.published.contains(&key) {
+            return false;
+        }
         if c.results.insert(key.clone(), output(tree)).is_none() {
             c.order.push_back(key);
         }
@@ -564,6 +576,7 @@ impl Page {
                 c.results.remove(&oldest);
             }
         }
+        true
     }
 
     /// The number of computed parts.

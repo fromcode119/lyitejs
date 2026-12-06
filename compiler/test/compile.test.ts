@@ -49,10 +49,12 @@ test('publishing keeps the program when only shown texts change, compiles when t
   const pages = path.join(tmp, 'pages');
   fs.mkdirSync(pages);
   const port = 20000 + (process.pid % 20000);
-  const server = spawn(LYITE, ['serve', path.join(tmp, 'none'), '--pages', pages, '--listen', `127.0.0.1:${port}`], { stdio: 'ignore' });
+  const token = 'test-token-0123456789abcdef';
+  fs.writeFileSync(path.join(tmp, 'token'), token);
+  const server = spawn(LYITE, ['serve', path.join(tmp, 'none'), '--pages', pages, '--listen', `127.0.0.1:${port}`, '--write-token-file', path.join(tmp, 'token')], { stdio: 'ignore' });
   const base = `http://127.0.0.1:${port}`;
   for (let i = 0; i < 100; i++) { try { await fetch(`${base}/health`); break; } catch { await new Promise((r) => setTimeout(r, 30)); } }
-  const publisher = await Publisher.start({ host: HOST, pages, lyite: LYITE, server: base });
+  const publisher = await Publisher.start({ host: HOST, pages, lyite: LYITE, server: base, token });
   const referee = new Referee(HOST);
   try {
     const one = await publisher.publish('notes', DATA);
@@ -85,6 +87,26 @@ test('publishing keeps the program when only shown texts change, compiles when t
     res = await fetch(`${base}/page/notes`, { method: 'POST', body: JSON.stringify(unseen) });
     assert.equal(res.status, 200);
     assert.equal(await res.text(), await referee.render(unseen));
+
+    // Changing a page needs the token.
+    assert.equal((await fetch(`${base}/page/notes/reload`, { method: 'POST' })).status, 401);
+    const put = (auth?: string) => fetch(`${base}/page/notes/computed/0`, { method: 'PUT', headers: auth ? { authorization: auth } : {}, body: JSON.stringify({ key: '["x"]', tree: [{ t: 'p', p: {}, c: [], h: '<script>alert(1)</script>' }] }) });
+    assert.equal((await put()).status, 401);
+    assert.equal((await put('Bearer wrong-token-0123456789ab')).status, 401);
+    assert.equal((await put(`Bearer ${token}`)).status, 204);
+
+    // The publisher's own listener: the token, JSON, and no browser.
+    const listener = publisher.listen(port + 1);
+    try {
+      const at = `http://127.0.0.1:${port + 1}/publish/notes`;
+      const body = JSON.stringify(unseen);
+      assert.equal((await fetch(at, { method: 'POST', headers: { 'content-type': 'application/json' }, body })).status, 401);
+      assert.equal((await fetch(at, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, origin: 'http://example.test' }, body })).status, 401);
+      assert.equal((await fetch(at, { method: 'POST', headers: { 'content-type': 'text/plain', authorization: `Bearer ${token}` }, body })).status, 401);
+      const ok = await fetch(at, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body });
+      assert.equal(ok.status, 200, await ok.clone().text());
+      assert.equal((await ok.json()).compiled, false);
+    } finally { listener.close(); }
 
     // Only the newest versions are kept.
     assert.ok(fs.readdirSync(path.join(pages, '.versions', 'notes')).length <= 3);

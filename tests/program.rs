@@ -28,21 +28,31 @@ fn missing_computed_output_is_named_and_can_be_stored() {
     data["posts"][0]["summary"] = "Never published.".into();
     let missing = page.render(&data).unwrap_err();
     assert_eq!(missing.key, page.key(missing.part, &data));
-    page.store(
+    assert!(page.store(
         missing.part,
         missing.key.clone(),
         &serde_json::json!([{"t": "p", "p": {}, "c": ["stored"]}]),
-    );
+    ));
     assert!(page.render(&data).unwrap().contains("<p>stored</p>"));
+    // What the page was published with is not replaced.
+    let published = page.key(0, &page.data.clone());
+    assert!(!page.store(0, published, &serde_json::json!(["replaced"])));
+    assert!(!page.render(&page.data).unwrap().contains("replaced"));
 }
 
 #[test]
-fn computed_outputs_are_capped() {
+fn stored_outputs_are_capped_and_published_ones_stay() {
     let mut page = Page::load_with(&dir(), 2).unwrap();
-    let tree = serde_json::json!(["x"]);
+    let mut data = page.data.clone();
     for i in 0..5 {
-        page.store(0, format!("[{i}]"), &tree);
+        data["posts"][0]["summary"] = format!("text {i}").into();
+        let key = page.key(0, &data);
+        assert!(page.store(0, key, &serde_json::json!([format!("output {i}")])));
     }
-    // The page's own outputs were stored first, so they are the ones forgotten.
-    assert!(page.render(&page.data).is_err());
+    // The two newest stored outputs are kept, the older ones are forgotten.
+    assert!(page.render(&data).unwrap().contains("output 4"));
+    data["posts"][0]["summary"] = "text 0".into();
+    assert!(page.render(&data).is_err());
+    // The page's own outputs were never at risk.
+    assert_eq!(page.render(&page.data).unwrap(), read("react.html"));
 }

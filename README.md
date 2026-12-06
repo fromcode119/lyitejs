@@ -70,11 +70,17 @@ compares Lyite's HTML with React's byte for byte, refuses a publish that differs
 page at the new version and tells the server to reload it:
 
 ```bash
-lyite serve none --pages pages --listen 127.0.0.1:7070
-node compiler/src/cli.ts publish compiler/example/host.ts --pages pages --lyite target/release/lyite --server http://127.0.0.1:7070 --port 7071
-curl -X POST --data @compiler/example/data.json http://127.0.0.1:7071/publish/notes
+openssl rand -hex 24 > token          # shared by the publisher and the server; keep it private
+lyite serve none --pages pages --listen 127.0.0.1:7070 --write-token-file token
+node compiler/src/cli.ts publish compiler/example/host.ts --pages pages --lyite target/release/lyite \
+  --token-file token --server http://127.0.0.1:7070 --port 7071
+curl -X POST -H "Authorization: Bearer $(cat token)" -H 'Content-Type: application/json' \
+  --data @compiler/example/data.json http://127.0.0.1:7071/publish/notes
 curl http://127.0.0.1:7070/page/notes
 ```
+
+`/publish` answers only a request with the token, a JSON body and no `Origin` header (a browser always sends
+one), so a web page cannot publish through a visitor's browser.
 
 ## React helpers
 
@@ -125,9 +131,11 @@ lyite serve templates --listen unix:/run/site.sock
     the body.
   - A computed part with no output for that data answers 409 with `{"missing": {"page", "part", "key", "values"}}`.
     The caller computes it (by publishing that data, or itself) and stores it with
-    `PUT /page/<name>/computed/<part>` `{"key", "tree"}`, then asks again. `--max-results` (64) outputs are kept
-    per computed part.
+    `PUT /page/<name>/computed/<part>` `{"key", "tree"}`, then asks again. Besides the outputs the page was
+    published with, which are never replaced, `--max-results` (64) stored outputs are kept per computed part.
   - `POST /page/<name>/reload` loads the page's current version; the publisher calls it.
+  - Changing a page (storing an output, reloading) needs `Authorization: Bearer <token>` with the token in
+    `--write-token-file`. Without that flag pages are read-only.
   - An embedder adds its own answer shape (a document head, its JSON) with `ServeOptions::finish`, which receives
     the page and its HTML.
 

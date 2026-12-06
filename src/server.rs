@@ -41,6 +41,9 @@ pub struct ServeOptions {
     /// Turns a page's HTML into the answer sent back, with its content type. Without it the answer is the
     /// HTML itself. This is where a host adds what its own pages need (a document head, its own JSON shape).
     pub finish: Option<Finish>,
+    /// The token a client must send as `Authorization: Bearer <token>` to change a page (store a computed output,
+    /// reload). `None` turns page changes off.
+    pub write_token: Option<String>,
 }
 
 /// See [`ServeOptions::finish`].
@@ -60,6 +63,7 @@ impl Default for ServeOptions {
             pages: None,
             max_results: crate::program::DEFAULT_MAX_RESULTS,
             finish: None,
+            write_token: None,
         }
     }
 }
@@ -174,6 +178,27 @@ fn load_pages(options: &ServeOptions) -> Result<HashMap<String, Arc<RwLock<Page>
     Ok(pages)
 }
 
+/// May this request change a page? Only with the server's write token, compared in constant time.
+fn may_write(request: &Request, options: &ServeOptions) -> Result<(), Response> {
+    let Some(token) = options.write_token.as_deref().filter(|t| !t.is_empty()) else {
+        return Err(Response::text(
+            403,
+            "page changes are off; start the server with a write token",
+        ));
+    };
+    let sent = request
+        .authorization
+        .as_deref()
+        .and_then(|a| a.strip_prefix("Bearer "))
+        .unwrap_or("");
+    let same = sent.len() == token.len() && sent.bytes().zip(token.bytes()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0;
+    if same {
+        Ok(())
+    } else {
+        Err(Response::text(401, "a page change needs the write token"))
+    }
+}
+
 fn json(status: u16, value: serde_json::Value) -> Response {
     Response {
         status,
@@ -193,6 +218,9 @@ fn route_page(request: &Request, rest: &str, pages: &Pages, options: &ServeOptio
         return Response::text(400, "a page name is letters, digits, '-', '_' and '.'");
     }
     if (request.method.as_str(), action) == ("POST", "reload") {
+        if let Err(refused) = may_write(request, options) {
+            return refused;
+        }
         return match load_page(options, name) {
             Ok(page) => match pages.write() {
                 Ok(mut all) => {
@@ -222,6 +250,9 @@ fn route_page(request: &Request, rest: &str, pages: &Pages, options: &ServeOptio
         if request.method != "PUT" {
             return Response::text(405, "method not allowed");
         }
+        if let Err(refused) = may_write(request, options) {
+            return refused;
+        }
         let Ok(part) = part.parse::<usize>() else {
             return Response::text(400, "a computed part is a number");
         };
@@ -234,8 +265,11 @@ fn route_page(request: &Request, rest: &str, pages: &Pages, options: &ServeOptio
         };
         return match page.write() {
             Ok(mut page) if part < page.computed_parts() => {
-                page.store(part, key.to_string(), tree);
-                Response::text(204, "")
+                if page.store(part, key.to_string(), tree) {
+                    Response::text(204, "")
+                } else {
+                    Response::text(409, "the page was published with this output; it is not replaced")
+                }
             }
             Ok(_) => Response::text(404, format!("no computed part {part}")),
             Err(_) => Response::text(500, "page unavailable"),
@@ -409,6 +443,7 @@ struct Request {
     method: String,
     path: String,
     body: Vec<u8>,
+    authorization: Option<String>,
 }
 
 fn header_end(data: &[u8]) -> Option<usize> {
@@ -433,12 +468,15 @@ fn read_request(stream: &mut dyn Connection, options: &ServeOptions) -> Result<R
     let method = first.next().unwrap_or("").to_string();
     let path = first.next().unwrap_or("").split('?').next().unwrap_or("").to_string();
     let mut length = 0usize;
+    let mut authorization = None;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
         let name = name.trim().to_ascii_lowercase();
-        if name == "content-length" {
+        if name == "authorization" {
+            authorization = Some(value.trim().to_string());
+        } else if name == "content-length" {
             length = value.trim().parse().map_err(|_| 400u16)?;
         } else if name == "transfer-encoding" {
             return Err(411);
@@ -457,7 +495,12 @@ fn read_request(stream: &mut dyn Connection, options: &ServeOptions) -> Result<R
         413,
     )?;
     body.truncate(length);
-    Ok(Request { method, path, body })
+    Ok(Request {
+        method,
+        path,
+        body,
+        authorization,
+    })
 }
 
 fn route(

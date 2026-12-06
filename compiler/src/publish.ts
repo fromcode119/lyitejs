@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { loadHost } from './host.ts';
 import { Session } from './session.ts';
@@ -26,6 +27,9 @@ export interface PublisherOptions {
   server?: string;
   /** Versions kept per page, the current one included. */
   keep?: number;
+  /** The token both sides share: `/publish` requires it as `Authorization: Bearer <token>`, and it is sent to the
+   *  Lyite server (started with the same token) to reload a page. */
+  token: string;
 }
 
 export interface Published { name: string; version: string; compiled: boolean; ms: number; bytes: number }
@@ -131,7 +135,7 @@ export class Publisher {
   }
 
   private async reload(name: string): Promise<void> {
-    const res = await fetch(`${this.options.server}/page/${encodeURIComponent(name)}/reload`, { method: 'POST' });
+    const res = await fetch(`${this.options.server}/page/${encodeURIComponent(name)}/reload`, { method: 'POST', headers: { authorization: `Bearer ${this.options.token}` } });
     if (res.status !== 204) throw new Error(`the Lyite server did not reload ${name}: ${res.status} ${await res.text()}`);
   }
 
@@ -142,11 +146,25 @@ export class Publisher {
     for (const v of old.slice(keep - 1)) fs.rmSync(path.join(all, v), { recursive: true, force: true });
   }
 
-  /** `POST /publish/<name>` with the page's data as the body: 200 with what was published, 409 when refused. */
+  /** Is this request from a holder of the token, and not from a browser page? */
+  private allowed(req: http.IncomingMessage): string | null {
+    const sent = Buffer.from(String(req.headers.authorization ?? '').replace(/^Bearer /, ''));
+    const token = Buffer.from(this.options.token);
+    if (!this.options.token || sent.length !== token.length || !timingSafeEqual(sent, token)) return 'a publish needs the token';
+    // A browser always says where a request came from; the services that publish never do.
+    if (req.headers.origin !== undefined) return 'not accepted from a browser';
+    if (!String(req.headers['content-type'] ?? '').startsWith('application/json')) return 'the body must be application/json';
+    return null;
+  }
+
+  /** `POST /publish/<name>` with the page's data as the body and the token: 200 with what was published, 409 when
+   *  refused. */
   listen(port: number, host = '127.0.0.1'): http.Server {
     const server = http.createServer((req, res) => {
       const name = decodeURIComponent((req.url ?? '').replace(/^\/publish\//, '').split('?')[0]);
       if (req.method !== 'POST' || !(req.url ?? '').startsWith('/publish/')) { res.writeHead(404).end('not found'); return; }
+      const refused = this.allowed(req);
+      if (refused) { res.writeHead(401).end(refused); req.resume(); return; }
       const chunks: Buffer[] = [];
       req.on('data', (c) => chunks.push(c));
       req.on('end', async () => {
