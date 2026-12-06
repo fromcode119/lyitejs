@@ -65,7 +65,8 @@ lyite serve templates --listen unix:/run/site.sock
 ```
 
 - `POST /render` with `{"template": "page.html", "data": {...}}` returns the HTML, with a `Server-Timing` header.
-- `GET /health` returns `{"status":"ok","templates":N}`.
+- `GET /health` returns `{"status":"ok","templates":N,"pid":P}`; a caller that started the process can check `pid`
+  to know it reached that process and not an older one on the same socket path.
 - `PUT /shared/<name>` stores a JSON value, and a render's `"shared": {"key": "<name>"}` places it under `key`
   beside `data`. A large value that rarely changes (a dictionary) is then sent once instead of with every
   render. A name that is not stored answers 409, so the client stores it and renders again. The 32 most

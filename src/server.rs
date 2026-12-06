@@ -324,7 +324,10 @@ fn route(request: Request, state: &RwLock<Loaded>, shared: &RwLock<Shared>, opti
             Response {
                 status: 200,
                 kind: "application/json",
-                body: format!("{{\"status\":\"ok\",\"templates\":{count}}}"),
+                body: format!(
+                    "{{\"status\":\"ok\",\"templates\":{count},\"pid\":{}}}",
+                    std::process::id()
+                ),
                 timing: None,
             }
         }

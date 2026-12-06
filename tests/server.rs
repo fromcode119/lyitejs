@@ -51,7 +51,8 @@ fn renders_over_http_and_rejects_bad_requests() {
 
     let health = call(&socket, "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     assert!(health.starts_with("HTTP/1.1 200"), "{health}");
-    assert!(health.ends_with(r#"{"status":"ok","templates":5}"#), "{health}");
+    let expected = format!(r#"{{"status":"ok","templates":5,"pid":{}}}"#, std::process::id());
+    assert!(health.ends_with(&expected), "{health}");
 
     // A missing include is "not converted yet" (404); text that merely says so is just text (200).
     let missing = post(&socket, r#"{"template":"inc.html","data":{"k":"z"}}"#);
