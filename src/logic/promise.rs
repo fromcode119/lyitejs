@@ -98,7 +98,10 @@ impl<'p> Interp<'p> {
     }
 
     pub fn is_promise(v: &V) -> bool {
-        matches!(v.obj().map(|o| matches!(o.0.borrow().kind, Kind::Promise(_))), Some(true))
+        matches!(
+            v.obj().map(|o| matches!(o.0.borrow().kind, Kind::Promise(_))),
+            Some(true)
+        )
     }
 
     fn state_of(o: &O) -> Option<PState> {
@@ -115,11 +118,18 @@ impl<'p> Interp<'p> {
             let Kind::Promise(state) = &mut d.kind else { return };
             let PState::Pending(list) = state else { return };
             let list = std::mem::take(list);
-            *state = if fulfilled { PState::Fulfilled(value.clone()) } else { PState::Rejected(value.clone()) };
+            *state = if fulfilled {
+                PState::Fulfilled(value.clone())
+            } else {
+                PState::Rejected(value.clone())
+            };
             list
         };
         for r in reactions {
-            self.jobs.0.borrow_mut().push_back(Job::Reaction(r, fulfilled, value.clone()));
+            self.jobs
+                .0
+                .borrow_mut()
+                .push_back(Job::Reaction(r, fulfilled, value.clone()));
         }
     }
 
@@ -135,7 +145,14 @@ impl<'p> Interp<'p> {
                 match state {
                     PState::Fulfilled(x) => self.settle(p, true, x),
                     PState::Rejected(x) => self.settle(p, false, x),
-                    PState::Pending(_) => self.add_reaction(v, Reaction { on_fulfilled: V::Undef, on_rejected: V::Undef, derived: Some(p.clone()) }),
+                    PState::Pending(_) => self.add_reaction(
+                        v,
+                        Reaction {
+                            on_fulfilled: V::Undef,
+                            on_rejected: V::Undef,
+                            derived: Some(p.clone()),
+                        },
+                    ),
                 }
                 return Ok(());
             }
@@ -148,7 +165,10 @@ impl<'p> Interp<'p> {
                 Err(e) => return Err(e),
             };
             if then.type_of() == "function" {
-                self.jobs.0.borrow_mut().push_back(Job::Adopt(p.clone(), value.clone(), then));
+                self.jobs
+                    .0
+                    .borrow_mut()
+                    .push_back(Job::Adopt(p.clone(), value.clone(), then));
                 return Ok(());
             }
         }
@@ -232,7 +252,10 @@ impl<'p> Interp<'p> {
                     }
                 }
                 Job::Adopt(p, thenable, then) => {
-                    let res = V::Obj(O::new(Kind::Native("promise.resolve-fn", Some(V::Obj(p.clone()))), None));
+                    let res = V::Obj(O::new(
+                        Kind::Native("promise.resolve-fn", Some(V::Obj(p.clone()))),
+                        None,
+                    ));
                     let rej = V::Obj(O::new(Kind::Native("promise.reject-fn", Some(V::Obj(p.clone()))), None));
                     match self.call(&then, thenable, vec![res, rej]) {
                         Ok(_) => {}
@@ -274,10 +297,7 @@ impl<'p> Interp<'p> {
     /// The result of calling an `async` function: its body ran to the end (or threw) already.
     pub fn async_result(&self, result: R<V>) -> R<V> {
         match result {
-            Ok(v) => self.resolved(v).and_then(|p| {
-                // `return promise` from an async function adopts it rather than nesting it.
-                Ok(p)
-            }),
+            Ok(v) => self.resolved(v),
             Err(Ctl::Throw(e)) if !self.is_unsupported(&e) => Ok(self.rejected(e)),
             Err(e) => Err(e),
         }
@@ -289,7 +309,10 @@ impl<'p> Interp<'p> {
             return self.type_error("Promise resolver is not a function");
         }
         let p = self.new_promise();
-        let res = V::Obj(O::new(Kind::Native("promise.resolve-fn", Some(V::Obj(p.clone()))), None));
+        let res = V::Obj(O::new(
+            Kind::Native("promise.resolve-fn", Some(V::Obj(p.clone()))),
+            None,
+        ));
         let rej = V::Obj(O::new(Kind::Native("promise.reject-fn", Some(V::Obj(p.clone()))), None));
         match self.call(&executor, V::Undef, vec![res, rej]) {
             Ok(_) => {}
@@ -304,7 +327,14 @@ impl<'p> Interp<'p> {
             return self.type_error("Promise.prototype.then called on a value that is not a promise");
         };
         let derived = self.new_promise();
-        self.add_reaction(&p, Reaction { on_fulfilled, on_rejected, derived: Some(derived.clone()) });
+        self.add_reaction(
+            &p,
+            Reaction {
+                on_fulfilled,
+                on_rejected,
+                derived: Some(derived.clone()),
+            },
+        );
         Ok(V::Obj(derived))
     }
 
@@ -333,7 +363,21 @@ impl<'p> Interp<'p> {
                     if let Some(PState::Rejected(v)) = states.iter().find(|s| matches!(s, PState::Rejected(_))) {
                         Some((false, v.clone()))
                     } else if states.iter().all(done) {
-                        Some((true, self.array(states.iter().map(|s| if let PState::Fulfilled(v) = s { v.clone() } else { V::Undef }).collect())))
+                        Some((
+                            true,
+                            self.array(
+                                states
+                                    .iter()
+                                    .map(|s| {
+                                        if let PState::Fulfilled(v) = s {
+                                            v.clone()
+                                        } else {
+                                            V::Undef
+                                        }
+                                    })
+                                    .collect(),
+                            ),
+                        ))
                     } else {
                         None
                     }
@@ -383,11 +427,15 @@ impl<'p> Interp<'p> {
             }
             pending.retain(|p| matches!(Self::state_of(p), Some(PState::Pending(_))));
             // Nothing left to wait on and no outcome (`Promise.race([])`): it stays pending, as in JavaScript.
-            let Some(first) = pending.first().cloned() else { return Ok(V::Obj(out)) };
+            let Some(first) = pending.first().cloned() else {
+                return Ok(V::Obj(out));
+            };
             let before = self.jobs.0.borrow().len();
             self.run_jobs(Some(&first))?;
             if matches!(Self::state_of(&first), Some(PState::Pending(_))) && before == 0 {
-                return self.unsupported(format!("Promise.{name} of something that does not settle while rendering"));
+                return self.unsupported(format!(
+                    "Promise.{name} of something that does not settle while rendering"
+                ));
             }
         }
     }

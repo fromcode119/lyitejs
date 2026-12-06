@@ -20,7 +20,14 @@ struct Parts {
     opaque: bool,
 }
 
-const SPECIAL: &[(&str, &str)] = &[("http", "80"), ("https", "443"), ("ws", "80"), ("wss", "443"), ("ftp", "21"), ("file", "")];
+const SPECIAL: &[(&str, &str)] = &[
+    ("http", "80"),
+    ("https", "443"),
+    ("ws", "80"),
+    ("wss", "443"),
+    ("ftp", "21"),
+    ("file", ""),
+];
 
 fn is_special(scheme: &str) -> bool {
     SPECIAL.iter().any(|(s, _)| *s == scheme)
@@ -29,7 +36,7 @@ fn is_special(scheme: &str) -> bool {
 fn encode(s: &str, keep: impl Fn(u8) -> bool) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
-        if b >= 0x80 || b < 0x21 || b == 0x7f || !keep(b) {
+        if !(0x21..0x80).contains(&b) || b == 0x7f || !keep(b) {
             out.push_str(&format!("%{b:02X}"));
         } else {
             out.push(b as char);
@@ -41,7 +48,7 @@ fn path_keep(b: u8) -> bool {
     !matches!(b, b'"' | b'#' | b'<' | b'>' | b'?' | b'`' | b'{' | b'}')
 }
 fn query_keep(special: bool) -> impl Fn(u8) -> bool {
-    move |b| !matches!(b, b'"' | b'#' | b'<' | b'>') && !(special && b == b'\'')
+    move |b| !(matches!(b, b'"' | b'#' | b'<' | b'>') || special && b == b'\'')
 }
 fn fragment_keep(b: u8) -> bool {
     !matches!(b, b'"' | b'<' | b'>' | b'`')
@@ -56,11 +63,15 @@ impl Parts {
     }
     fn host_text(&self) -> String {
         let h = self.host.clone().unwrap_or_default();
-        if self.port.is_empty() { h } else { format!("{h}:{}", self.port) }
+        if self.port.is_empty() {
+            h
+        } else {
+            format!("{h}:{}", self.port)
+        }
     }
     fn href(&self) -> String {
         let mut s = format!("{}:", self.scheme);
-        if let Some(_) = &self.host {
+        if self.host.is_some() {
             s.push_str("//");
             if !self.username.is_empty() || !self.password.is_empty() {
                 s.push_str(&self.username);
@@ -93,7 +104,11 @@ impl Parts {
 }
 
 fn normalize_path(path: &str, special: bool) -> String {
-    let path = if special { path.replace('\\', "/") } else { path.to_string() };
+    let path = if special {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    };
     let mut out: Vec<String> = Vec::new();
     let segments: Vec<&str> = path.split('/').skip(1).collect();
     let n = segments.len();
@@ -147,13 +162,22 @@ fn parse_authority(auth: &str, scheme: &str) -> Option<(String, String, String, 
             return None;
         }
         let n = n.to_string();
-        if SPECIAL.iter().any(|(s, d)| *s == scheme && *d == n) { String::new() } else { n }
+        if SPECIAL.iter().any(|(s, d)| *s == scheme && *d == n) {
+            String::new()
+        } else {
+            n
+        }
     };
     let host = host.to_ascii_lowercase();
     if host.is_empty() && scheme != "file" && is_special(scheme) {
         return None;
     }
-    if host.chars().any(|c| matches!(c, ' ' | '#' | '%' | '/' | ':' | '<' | '>' | '?' | '@' | '\\' | '^' | '|') && !host.starts_with('[')) {
+    if host.chars().any(|c| {
+        matches!(
+            c,
+            ' ' | '#' | '%' | '/' | ':' | '<' | '>' | '?' | '@' | '\\' | '^' | '|'
+        ) && !host.starts_with('[')
+    }) {
         return None;
     }
     Some((encode(user, userinfo_keep), encode(pass, userinfo_keep), host, port))
@@ -171,11 +195,27 @@ fn finish(mut p: Parts, rest: &str) -> Parts {
     };
     let special = p.special();
     p.path = if p.opaque {
-        path.bytes().map(|b| if b < 0x20 || b >= 0x7f { format!("%{b:02X}") } else { (b as char).to_string() }).collect()
+        path.bytes()
+            .map(|b| {
+                if !(0x20..0x7f).contains(&b) {
+                    format!("%{b:02X}")
+                } else {
+                    (b as char).to_string()
+                }
+            })
+            .collect()
     } else if path.is_empty() {
-        if special { "/".into() } else { String::new() }
+        if special {
+            "/".into()
+        } else {
+            String::new()
+        }
     } else {
-        let path = if path.starts_with('/') || (special && path.starts_with('\\')) { path.to_string() } else { format!("/{path}") };
+        let path = if path.starts_with('/') || (special && path.starts_with('\\')) {
+            path.to_string()
+        } else {
+            format!("/{path}")
+        };
         normalize_path(&path, special)
     };
     p.query = query.map(|q| encode(q, query_keep(special)));
@@ -189,7 +229,11 @@ fn parse(input: &str, base: Option<&Parts>) -> Option<Parts> {
     let s = clean.as_str();
     let scheme_end = s.find(':').filter(|&i| {
         let sch = &s[..i];
-        !sch.is_empty() && sch.chars().next().unwrap().is_ascii_alphabetic() && sch.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        !sch.is_empty()
+            && sch.chars().next().unwrap().is_ascii_alphabetic()
+            && sch
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
     });
     if let Some(i) = scheme_end {
         let scheme = s[..i].to_ascii_lowercase();
@@ -201,17 +245,35 @@ fn parse(input: &str, base: Option<&Parts>) -> Option<Parts> {
             let rest = rest.trim_start_matches(['/', '\\']);
             let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
             let (username, password, host, port) = parse_authority(&rest[..end], &scheme)?;
-            let p = Parts { scheme, username, password, host: Some(host), port, ..Default::default() };
+            let p = Parts {
+                scheme,
+                username,
+                password,
+                host: Some(host),
+                port,
+                ..Default::default()
+            };
             return Some(finish(p, &rest[end..]));
         }
         if let Some(after) = rest.strip_prefix("//") {
             let end = after.find(['/', '?', '#']).unwrap_or(after.len());
             let (username, password, host, port) = parse_authority(&after[..end], &scheme)?;
-            let p = Parts { scheme, username, password, host: Some(host), port, ..Default::default() };
+            let p = Parts {
+                scheme,
+                username,
+                password,
+                host: Some(host),
+                port,
+                ..Default::default()
+            };
             return Some(finish(p, &after[end..]));
         }
         let opaque = !rest.starts_with('/');
-        let p = Parts { scheme, opaque, ..Default::default() };
+        let p = Parts {
+            scheme,
+            opaque,
+            ..Default::default()
+        };
         return Some(finish(p, rest));
     }
     relative(s, base?)
@@ -219,7 +281,10 @@ fn parse(input: &str, base: Option<&Parts>) -> Option<Parts> {
 
 fn relative(s: &str, base: &Parts) -> Option<Parts> {
     if base.opaque {
-        return if s.starts_with('#') { Some(Parts { fragment: Some(encode(&s[1..], fragment_keep)), ..base.clone() }) } else { None };
+        return s.strip_prefix('#').map(|f| Parts {
+            fragment: Some(encode(f, fragment_keep)),
+            ..base.clone()
+        });
     }
     let special = base.special();
     let slash = |c: char| c == '/' || (special && c == '\\');
@@ -227,25 +292,62 @@ fn relative(s: &str, base: &Parts) -> Option<Parts> {
     match (chars.next(), chars.next()) {
         (Some(a), Some(b)) if slash(a) && slash(b) => {
             let after = &s[2..];
-            let end = after.find(|c: char| slash(c) || c == '?' || c == '#').unwrap_or(after.len());
+            let end = after
+                .find(|c: char| slash(c) || c == '?' || c == '#')
+                .unwrap_or(after.len());
             let (username, password, host, port) = parse_authority(&after[..end], &base.scheme)?;
-            let p = Parts { scheme: base.scheme.clone(), username, password, host: Some(host), port, ..Default::default() };
+            let p = Parts {
+                scheme: base.scheme.clone(),
+                username,
+                password,
+                host: Some(host),
+                port,
+                ..Default::default()
+            };
             Some(finish(p, &after[end..]))
         }
-        (Some(a), _) if slash(a) => Some(finish(Parts { path: String::new(), query: None, fragment: None, ..base.clone() }, s)),
+        (Some(a), _) if slash(a) => Some(finish(
+            Parts {
+                path: String::new(),
+                query: None,
+                fragment: None,
+                ..base.clone()
+            },
+            s,
+        )),
         (Some('?'), _) => {
-            let mut p = finish(Parts { query: None, fragment: None, ..base.clone() }, &format!("/{s}"));
+            let mut p = finish(
+                Parts {
+                    query: None,
+                    fragment: None,
+                    ..base.clone()
+                },
+                &format!("/{s}"),
+            );
             p.path = base.path.clone();
             Some(p)
         }
-        (Some('#'), _) => Some(Parts { fragment: Some(encode(&s[1..], fragment_keep)), ..base.clone() }),
-        (None, _) => Some(Parts { fragment: None, ..base.clone() }),
+        (Some('#'), _) => Some(Parts {
+            fragment: Some(encode(&s[1..], fragment_keep)),
+            ..base.clone()
+        }),
+        (None, _) => Some(Parts {
+            fragment: None,
+            ..base.clone()
+        }),
         _ => {
             let dir = match base.path.rfind('/') {
                 Some(i) => &base.path[..=i],
                 None => "/",
             };
-            Some(finish(Parts { query: None, fragment: None, ..base.clone() }, &format!("{dir}{s}")))
+            Some(finish(
+                Parts {
+                    query: None,
+                    fragment: None,
+                    ..base.clone()
+                },
+                &format!("{dir}{s}"),
+            ))
         }
     }
 }
@@ -286,20 +388,42 @@ fn form_parse(q: &str) -> Vec<(String, String)> {
         .filter(|p| !p.is_empty())
         .map(|p| {
             let (k, v) = p.split_once('=').unwrap_or((p, ""));
-            (percent_decode(&k.replace('+', " ")), percent_decode(&v.replace('+', " ")))
+            (
+                percent_decode(&k.replace('+', " ")),
+                percent_decode(&v.replace('+', " ")),
+            )
         })
         .collect()
 }
 
-const URL_GETTERS: &[&str] = &["href", "origin", "protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash", "searchParams"];
+const URL_GETTERS: &[&str] = &[
+    "href",
+    "origin",
+    "protocol",
+    "username",
+    "password",
+    "host",
+    "hostname",
+    "port",
+    "pathname",
+    "search",
+    "hash",
+    "searchParams",
+];
 
 impl<'p> Interp<'p> {
     fn url_proto(&self) -> O {
         self.cached_proto("URL.prototype", |p| {
             for g in URL_GETTERS {
                 let get = self.native(url_name("url.get.", g));
-                let set = if matches!(*g, "origin" | "searchParams") { None } else { Some(self.native(url_name("url.set.", g))) };
-                p.0.borrow_mut().props.insert(Rc::from(*g), Slot::Accessor(Some(get), set));
+                let set = if matches!(*g, "origin" | "searchParams") {
+                    None
+                } else {
+                    Some(self.native(url_name("url.set.", g)))
+                };
+                p.0.borrow_mut()
+                    .props
+                    .insert(Rc::from(*g), Slot::Accessor(Some(get), set));
             }
             p.set_own("toString", self.native("url.get.href"));
             p.set_own("toJSON", self.native("url.get.href"));
@@ -308,16 +432,23 @@ impl<'p> Interp<'p> {
 
     fn params_proto(&self) -> O {
         self.cached_proto("URLSearchParams.prototype", |p| {
-            for m in ["get", "getAll", "set", "append", "has", "delete", "toString", "forEach", "entries", "keys", "values", "sort"] {
+            for m in [
+                "get", "getAll", "set", "append", "has", "delete", "toString", "forEach", "entries", "keys", "values",
+                "sort",
+            ] {
                 p.set_own(m, self.native(url_name("usp.", m)));
             }
             p.set_own("@@Symbol.iterator", self.native("usp.entries"));
-            p.0.borrow_mut().props.insert(Rc::from("size"), Slot::Accessor(Some(self.native("usp.size")), None));
+            p.0.borrow_mut()
+                .props
+                .insert(Rc::from("size"), Slot::Accessor(Some(self.native("usp.size")), None));
         })
     }
 
     fn parts_of(&self, url: &V) -> R<Parts> {
-        let Some(o) = url.obj() else { return self.type_error("not a URL") };
+        let Some(o) = url.obj() else {
+            return self.type_error("not a URL");
+        };
         let text = match o.own("@@href") {
             Some(Slot::Data(V::Str(s))) => s,
             _ => return self.type_error("not a URL"),
@@ -338,7 +469,11 @@ impl<'p> Interp<'p> {
     }
 
     fn pairs(&self, list: Vec<(String, String)>) -> V {
-        self.array(list.into_iter().map(|(k, v)| self.array(vec![V::str(&k), V::str(&v)])).collect())
+        self.array(
+            list.into_iter()
+                .map(|(k, v)| self.array(vec![V::str(&k), V::str(&v)]))
+                .collect(),
+        )
     }
 
     fn list_of(&self, params: &V) -> R<Vec<(String, String)>> {
@@ -348,7 +483,10 @@ impl<'p> Interp<'p> {
         };
         let mut out = Vec::new();
         for pair in self.iterate(&list)? {
-            out.push((self.to_str(&self.get_str(&pair, "0")?)?.to_string(), self.to_str(&self.get_str(&pair, "1")?)?.to_string()));
+            out.push((
+                self.to_str(&self.get_str(&pair, "0")?)?.to_string(),
+                self.to_str(&self.get_str(&pair, "1")?)?.to_string(),
+            ));
         }
         Ok(out)
     }
@@ -356,7 +494,11 @@ impl<'p> Interp<'p> {
     /// Writes a changed list back, and into the URL it belongs to.
     fn store_list(&self, params: &V, list: Vec<(String, String)>) -> R<()> {
         let Some(o) = params.obj() else { return Ok(()) };
-        let text = list.iter().map(|(k, v)| format!("{}={}", form_encode(k), form_encode(v))).collect::<Vec<_>>().join("&");
+        let text = list
+            .iter()
+            .map(|(k, v)| format!("{}={}", form_encode(k), form_encode(v)))
+            .collect::<Vec<_>>()
+            .join("&");
         o.set_own("@@list", self.pairs(list));
         if let Some(Slot::Data(owner)) = o.own("@@owner") {
             let mut p = self.parts_of(&owner)?;
@@ -378,7 +520,10 @@ impl<'p> Interp<'p> {
                 V::Obj(o) if o.is_array() || self.has(&init, "@@Symbol.iterator") => {
                     let mut l = Vec::new();
                     for pair in self.iterate(&init)? {
-                        l.push((self.to_str(&self.get_str(&pair, "0")?)?.to_string(), self.to_str(&self.get_str(&pair, "1")?)?.to_string()));
+                        l.push((
+                            self.to_str(&self.get_str(&pair, "0")?)?.to_string(),
+                            self.to_str(&self.get_str(&pair, "1")?)?.to_string(),
+                        ));
                     }
                     let _ = o;
                     l
@@ -417,7 +562,10 @@ impl<'p> Interp<'p> {
         let url = V::Obj(o.clone());
         o.set_own("@@href", V::Str(Rc::from(parts.href())));
         let params = O::new(Kind::Plain, Some(self.params_proto()));
-        params.set_own("@@list", self.pairs(parts.query.as_deref().map(form_parse).unwrap_or_default()));
+        params.set_own(
+            "@@list",
+            self.pairs(parts.query.as_deref().map(form_parse).unwrap_or_default()),
+        );
         params.set_own("@@owner", url.clone());
         o.set_own("@@params", V::Obj(params));
         Ok(url)
@@ -455,8 +603,18 @@ impl<'p> Interp<'p> {
                 "hostname" => p.host.clone().unwrap_or_default(),
                 "port" => p.port.clone(),
                 "pathname" => p.path.clone(),
-                "search" => p.query.as_deref().filter(|q| !q.is_empty()).map(|q| format!("?{q}")).unwrap_or_default(),
-                "hash" => p.fragment.as_deref().filter(|f| !f.is_empty()).map(|f| format!("#{f}")).unwrap_or_default(),
+                "search" => p
+                    .query
+                    .as_deref()
+                    .filter(|q| !q.is_empty())
+                    .map(|q| format!("?{q}"))
+                    .unwrap_or_default(),
+                "hash" => p
+                    .fragment
+                    .as_deref()
+                    .filter(|f| !f.is_empty())
+                    .map(|f| format!("#{f}"))
+                    .unwrap_or_default(),
                 _ => return self.unsupported(name),
             };
             return Ok(V::Str(Rc::from(text)));
@@ -471,14 +629,26 @@ impl<'p> Interp<'p> {
                 },
                 "search" => {
                     let q = value.strip_prefix('?').unwrap_or(&value);
-                    p.query = if q.is_empty() { None } else { Some(encode(q, query_keep(p.special()))) };
+                    p.query = if q.is_empty() {
+                        None
+                    } else {
+                        Some(encode(q, query_keep(p.special())))
+                    };
                 }
                 "hash" => {
                     let f = value.strip_prefix('#').unwrap_or(&value);
-                    p.fragment = if f.is_empty() { None } else { Some(encode(f, fragment_keep)) };
+                    p.fragment = if f.is_empty() {
+                        None
+                    } else {
+                        Some(encode(f, fragment_keep))
+                    };
                 }
                 "pathname" if !p.opaque => {
-                    let path = if value.starts_with('/') { value } else { format!("/{value}") };
+                    let path = if value.starts_with('/') {
+                        value
+                    } else {
+                        format!("/{value}")
+                    };
                     p.path = normalize_path(&path, p.special());
                 }
                 "hostname" | "host" => {
@@ -491,7 +661,11 @@ impl<'p> Interp<'p> {
                 }
                 "port" => {
                     let digits: String = value.chars().take_while(|c| c.is_ascii_digit()).collect();
-                    p.port = if SPECIAL.iter().any(|(s, d)| *s == p.scheme && *d == digits) { String::new() } else { digits };
+                    p.port = if SPECIAL.iter().any(|(s, d)| *s == p.scheme && *d == digits) {
+                        String::new()
+                    } else {
+                        digits
+                    };
                 }
                 "protocol" => {
                     let s = value.trim_end_matches(':').to_ascii_lowercase();
@@ -511,7 +685,10 @@ impl<'p> Interp<'p> {
             "usp.size" => V::Num(list.len() as f64),
             "usp.get" => {
                 let k = self.to_str(&a(0))?;
-                list.iter().find(|(x, _)| **x == *k).map(|(_, v)| V::str(v)).unwrap_or(V::Null)
+                list.iter()
+                    .find(|(x, _)| **x == *k)
+                    .map(|(_, v)| V::str(v))
+                    .unwrap_or(V::Null)
             }
             "usp.getAll" => {
                 let k = self.to_str(&a(0))?;
@@ -558,7 +735,12 @@ impl<'p> Interp<'p> {
                 self.store_list(this, list)?;
                 V::Undef
             }
-            "usp.toString" => V::Str(Rc::from(list.iter().map(|(k, v)| format!("{}={}", form_encode(k), form_encode(v))).collect::<Vec<_>>().join("&"))),
+            "usp.toString" => V::Str(Rc::from(
+                list.iter()
+                    .map(|(k, v)| format!("{}={}", form_encode(k), form_encode(v)))
+                    .collect::<Vec<_>>()
+                    .join("&"),
+            )),
             "usp.forEach" => {
                 for (k, v) in list {
                     self.call(&a(0), a(1), vec![V::str(&v), V::str(&k), this.clone()])?;
@@ -575,11 +757,41 @@ impl<'p> Interp<'p> {
 
 fn url_name(prefix: &str, field: &str) -> &'static str {
     const NAMES: &[&str] = &[
-        "url.get.href", "url.get.origin", "url.get.protocol", "url.get.username", "url.get.password", "url.get.host", "url.get.hostname",
-        "url.get.port", "url.get.pathname", "url.get.search", "url.get.hash", "url.get.searchParams", "url.set.href", "url.set.protocol",
-        "url.set.username", "url.set.password", "url.set.host", "url.set.hostname", "url.set.port", "url.set.pathname", "url.set.search",
-        "url.set.hash", "usp.get", "usp.getAll", "usp.set", "usp.append", "usp.has", "usp.delete", "usp.toString", "usp.forEach",
-        "usp.entries", "usp.keys", "usp.values", "usp.sort", "usp.size",
+        "url.get.href",
+        "url.get.origin",
+        "url.get.protocol",
+        "url.get.username",
+        "url.get.password",
+        "url.get.host",
+        "url.get.hostname",
+        "url.get.port",
+        "url.get.pathname",
+        "url.get.search",
+        "url.get.hash",
+        "url.get.searchParams",
+        "url.set.href",
+        "url.set.protocol",
+        "url.set.username",
+        "url.set.password",
+        "url.set.host",
+        "url.set.hostname",
+        "url.set.port",
+        "url.set.pathname",
+        "url.set.search",
+        "url.set.hash",
+        "usp.get",
+        "usp.getAll",
+        "usp.set",
+        "usp.append",
+        "usp.has",
+        "usp.delete",
+        "usp.toString",
+        "usp.forEach",
+        "usp.entries",
+        "usp.keys",
+        "usp.values",
+        "usp.sort",
+        "usp.size",
     ];
     let full = format!("{prefix}{field}");
     NAMES.iter().copied().find(|n| *n == full).expect("known URL member")

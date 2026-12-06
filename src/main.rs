@@ -150,7 +150,12 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                         std::hint::black_box(world.render(entry, &args, host.now)?);
                     }
                     let per = started.elapsed() / runs;
-                    println!("identical: {} bytes, {:.3} ms per render ({:.3} ms the first, which evaluates the modules)", html.len(), per.as_secs_f64() * 1e3, first.as_secs_f64() * 1e3);
+                    println!(
+                        "identical: {} bytes, {:.3} ms per render ({:.3} ms the first, which evaluates the modules)",
+                        html.len(),
+                        per.as_secs_f64() * 1e3,
+                        first.as_secs_f64() * 1e3
+                    );
                     Ok(ExitCode::SUCCESS)
                 }
                 Some(report) => {
@@ -168,7 +173,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let logic = lyite::logic::Logic::from_json(&text)?;
             let mut calls = Vec::new();
             for pair in pairs.chunks(2) {
-                let call: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&pair[0]).map_err(|e| format!("{}: {e}", pair[0]))?).map_err(|e| format!("{}: {e}", pair[0]))?;
+                let call: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&pair[0]).map_err(|e| format!("{}: {e}", pair[0]))?)
+                        .map_err(|e| format!("{}: {e}", pair[0]))?;
                 let expected = std::fs::read_to_string(&pair[1]).map_err(|e| format!("{}: {e}", pair[1]))?;
                 calls.push((pair[0].clone(), call, expected));
             }
@@ -178,15 +185,24 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let started = Instant::now();
             for pass in 0..passes {
                 for (name, call, expected) in &calls {
-                    let args = call.get("args").and_then(|a| a.as_array()).map_or(&[][..], |a| a.as_slice());
+                    let args = call
+                        .get("args")
+                        .and_then(|a| a.as_array())
+                        .map_or(&[][..], |a| a.as_slice());
                     let now = call.get("now").and_then(|n| n.as_f64()).unwrap_or(0.0);
                     renders += 1;
                     match world.render(entry, args, now) {
                         Ok(html) => match first_difference(&html, expected) {
                             None => same += 1,
-                            Some(report) => { different += 1; println!("pass {pass} {name}: {report}"); }
+                            Some(report) => {
+                                different += 1;
+                                println!("pass {pass} {name}: {report}");
+                            }
                         },
-                        Err(e) => { different += 1; println!("pass {pass} {name}: {e}"); }
+                        Err(e) => {
+                            different += 1;
+                            println!("pass {pass} {name}: {e}");
+                        }
                     }
                 }
             }
@@ -194,7 +210,11 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let before = world.heap_size();
             let freed = world.collect();
             println!("{same} identical, {different} different, {renders} renders in one world, {:.3} ms per render; heap {before} -> {} after collecting ({freed} freed)", elapsed.as_secs_f64() * 1e3 / renders as f64, world.heap_size());
-            Ok(if different == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+            Ok(if different == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
         }
         ("render", [dir, template, data]) => {
             print!("{}", render(dir, template, data)?.2);

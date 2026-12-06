@@ -116,7 +116,14 @@ pub struct Resolved {
 impl Scope {
     fn make(layout: Rc<Layout>, parent: Option<Rc<Scope>>) -> Rc<Scope> {
         let slots = std::iter::repeat_with(|| None).take(layout.names.len()).collect();
-        Rc::new(Scope { layout, slots: RefCell::new(slots), extra: RefCell::new(Vec::new()), parent, mark: Cell::new(0), tracked: Cell::new(false) })
+        Rc::new(Scope {
+            layout,
+            slots: RefCell::new(slots),
+            extra: RefCell::new(Vec::new()),
+            parent,
+            mark: Cell::new(0),
+            tracked: Cell::new(false),
+        })
     }
     /// Hands this scope and the ones above it to the collector, because a closure or a class now keeps it: that
     /// is the only way a scope becomes part of a cycle (the closure is reachable from a variable of the scope).
@@ -143,7 +150,10 @@ impl Scope {
     }
     pub fn declare(&self, name: &Rc<str>, value: V) {
         let names = &self.layout.names;
-        let slot = names.iter().position(|n| Rc::ptr_eq(n, name)).or_else(|| names.iter().position(|n| n == name));
+        let slot = names
+            .iter()
+            .position(|n| Rc::ptr_eq(n, name))
+            .or_else(|| names.iter().position(|n| n == name));
         if let Some(i) = slot {
             self.slots.borrow_mut()[i] = Some(value);
             return;
@@ -162,7 +172,11 @@ impl Scope {
                 return Some(v.clone());
             }
         }
-        self.extra.borrow().iter().find(|(n, _)| &**n == name).map(|(_, v)| v.clone())
+        self.extra
+            .borrow()
+            .iter()
+            .find(|(n, _)| &**n == name)
+            .map(|(_, v)| v.clone())
     }
     pub fn lookup(&self, name: &str) -> Option<V> {
         let mut scope = self;
@@ -235,7 +249,13 @@ impl Scope {
 
 impl O {
     pub fn new(kind: Kind, proto: Option<O>) -> O {
-        Heap::object(O(Rc::new(RefCell::new(Data { kind, props: Default::default(), proto, frozen: false, mark: Cell::new(0) }))))
+        Heap::object(O(Rc::new(RefCell::new(Data {
+            kind,
+            props: Default::default(),
+            proto,
+            frozen: false,
+            mark: Cell::new(0),
+        }))))
     }
     /// A data property read along a chain of plain objects; `None` for anything else (an accessor, a built-in
     /// kind, the end of the chain), which the full lookup then answers.
@@ -272,7 +292,7 @@ impl O {
     /// `set_own` with a key the caller already holds, so a new one is not allocated.
     pub fn set_own_rc(&self, key: &Rc<str>, value: V) {
         let mut d = self.0.borrow_mut();
-        if let Some(slot) = d.props.get_mut(&**key) {
+        if let Some(slot) = d.props.get_mut(key) {
             *slot = Slot::Data(value);
         } else {
             d.props.insert(key.clone(), Slot::Data(value));
@@ -293,7 +313,10 @@ impl O {
         matches!(self.0.borrow().kind, Kind::Array(_))
     }
     pub fn is_callable(&self) -> bool {
-        matches!(self.0.borrow().kind, Kind::Func(_) | Kind::Native(..) | Kind::Bound(..) | Kind::Class(_))
+        matches!(
+            self.0.borrow().kind,
+            Kind::Func(_) | Kind::Native(..) | Kind::Bound(..) | Kind::Class(_)
+        )
     }
     /// Own enumerable keys in JavaScript's order: integer keys ascending, then the rest as inserted.
     pub fn keys(&self) -> Vec<Rc<str>> {
@@ -382,7 +405,10 @@ impl V {
             J::Array(items) => V::Obj(O::new(Kind::Array(items.iter().map(V::from_json).collect()), None)),
             J::Object(map) => {
                 let o = O::new(Kind::Plain, None);
-                let props: Vec<(Rc<str>, Slot)> = map.iter().map(|(k, v)| (Rc::from(k.as_str()), Slot::Data(V::from_json(v)))).collect();
+                let props: Vec<(Rc<str>, Slot)> = map
+                    .iter()
+                    .map(|(k, v)| (Rc::from(k.as_str()), Slot::Data(V::from_json(v))))
+                    .collect();
                 o.0.borrow_mut().props.extend(props);
                 V::Obj(o)
             }
@@ -406,7 +432,9 @@ pub fn str_to_num(s: &str) -> f64 {
             return u64::from_str_radix(rest, radix).map(|n| n as f64).unwrap_or(f64::NAN);
         }
     }
-    if t.chars().any(|c| !(c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'))) {
+    if t.chars()
+        .any(|c| !(c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-')))
+    {
         return f64::NAN;
     }
     t.parse::<f64>().unwrap_or(f64::NAN)
@@ -477,6 +505,10 @@ impl Heap {
 
     pub fn len(&self) -> usize {
         self.objects.borrow().len() + self.scopes.borrow().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 

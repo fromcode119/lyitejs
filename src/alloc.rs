@@ -29,7 +29,10 @@ struct List {
     len: usize,
 }
 
-const EMPTY: List = List { head: null_mut(), len: 0 };
+const EMPTY: List = List {
+    head: null_mut(),
+    len: 0,
+};
 
 struct Lists(UnsafeCell<[List; CLASSES]>);
 
@@ -91,7 +94,9 @@ pub struct Small;
 unsafe impl GlobalAlloc for Small {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let Some(c) = class(&layout) else { return unsafe { System.alloc(layout) } };
+        let Some(c) = class(&layout) else {
+            return unsafe { System.alloc(layout) };
+        };
         if on() {
             let p = LISTS.with(|l| unsafe {
                 let list = &mut (*l.0.get())[c];
@@ -111,7 +116,9 @@ unsafe impl GlobalAlloc for Small {
 
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        let Some(c) = class(&layout) else { return unsafe { System.dealloc(ptr, layout) } };
+        let Some(c) = class(&layout) else {
+            return unsafe { System.dealloc(ptr, layout) };
+        };
         if on() {
             let kept = LISTS.with(|l| unsafe {
                 let list = &mut (*l.0.get())[c];

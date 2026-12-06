@@ -55,7 +55,7 @@ const GLOBALS = new Set(['Proxy', 'Array', 'Object', 'String', 'Number', 'Boolea
  * packages may both say `@lib/*`), lists them in `projects`: a file inside a project's directory resolves its
  * imports with that project's options, as the package's own build would.
  */
-export function translate(options: { tsconfig: string; projects?: { dir: string; tsconfig: string }[]; root?: string; entries: { file: string; name: string }[] }): Program {
+export function translate(options: { tsconfig: string; projects?: { dir: string; tsconfig: string }[]; root?: string; entries: { file: string; name: string; as?: string }[] }): Program {
   const parse = (file: string) => ts.getParsedCommandLineOfConfigFile(file, {}, { ...ts.sys, onUnRecoverableConfigFileDiagnostic: (d) => { throw new Error(ts.flattenDiagnosticMessageText(d.messageText, '\n')); } })!;
   const config = parse(options.tsconfig);
   const projects = (options.projects ?? []).map((p) => ({ dir: path.resolve(p.dir) + path.sep, config: parse(p.tsconfig) })).sort((a, b) => b.dir.length - a.dir.length);
@@ -687,10 +687,13 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     const exp = sym && checker.getExportsOfModule(sym).find((s) => s.name === e.name);
     if (!exp) throw new Error(`${e.file} does not export ${e.name}`);
     const target = exp.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(exp) : exp;
-    out.entries[e.name] = idOf(target.valueDeclaration ?? target.declarations![0]);
+    // An entry is called by its export name, or by `as` when several files export the same name.
+    const called = e.as ?? e.name;
+    if (out.entries[called]) throw new Error(`two entries are called ${called}`);
+    out.entries[called] = idOf(target.valueDeclaration ?? target.declarations![0]);
     const order = bootOrder(path.resolve(e.file));
     for (const f of order) effectsOf(f);
-    out.boot[e.name] = order.map((f) => path.relative(root, f)).filter((id) => out.effects[id]?.length);
+    out.boot[called] = order.map((f) => path.relative(root, f)).filter((id) => out.effects[id]?.length);
   }
   while (queue.length) { const { id, decl } = queue.shift()!; top(id, decl); }
   return out;
@@ -713,25 +716,3 @@ function decodeEntities(s: string): string {
   return s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e: string) => e[0] === '#' ? String.fromCodePoint(e[1].toLowerCase() === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10)) : named[e] ?? m);
 }
 
-if (import.meta.main) {
-  const argv = process.argv.slice(2);
-  const projects: { dir: string; tsconfig: string }[] = [];
-  let root: string | undefined;
-  while (argv[0]?.startsWith('--')) {
-    const flag = argv.shift()!;
-    const value = argv.shift() ?? '';
-    if (flag === '--project') { const at = value.lastIndexOf('='); projects.push({ dir: value.slice(0, at), tsconfig: value.slice(at + 1) }); }
-    else if (flag === '--root') root = value;
-    else { console.error(`unknown flag ${flag}`); process.exit(2); }
-  }
-  const [tsconfig, outFile, ...specs] = argv;
-  if (!tsconfig || !outFile || !specs.length) {
-    console.error('usage: translate.ts [--project <dir>=<tsconfig.json>]... [--root <dir>] <tsconfig.json> <out.json> <file>#<ExportName>...');
-    process.exit(2);
-  }
-  const t0 = performance.now();
-  const program = translate({ tsconfig, projects, root, entries: specs.map((s) => { const at = s.lastIndexOf('#'); return { file: s.slice(0, at), name: s.slice(at + 1) }; }) });
-  fs.writeFileSync(outFile, JSON.stringify(program));
-  console.log(`${Object.keys(program.globals).length} declarations, ${program.problems.length} problems, ${(performance.now() - t0).toFixed(0)} ms`);
-  for (const p of program.problems) console.log('  ' + p);
-}

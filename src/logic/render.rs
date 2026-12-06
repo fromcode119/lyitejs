@@ -12,19 +12,57 @@ use super::value::{Kind, Slot, O, V};
 use crate::{escape, js_number, react};
 
 const REACT_NAMES: &[&str] = &[
-    "React", "React.Component", "React.PureComponent", "React.createElement", "React.cloneElement", "React.createContext",
-    "React.createRef", "React.forwardRef", "React.memo", "React.isValidElement", "React.startTransition", "React.createPortal",
-    "React.Children", "React.Children.map", "React.Children.forEach", "React.Children.toArray", "React.Children.count",
-    "React.Children.only", "React.useState", "React.useReducer", "React.useMemo", "React.useCallback", "React.useRef",
-    "React.useContext", "React.useEffect", "React.useLayoutEffect", "React.useInsertionEffect", "React.useId",
-    "React.useSyncExternalStore", "React.useTransition", "React.useDeferredValue", "React.useOptimistic",
-    "React.useActionState", "React.useImperativeHandle", "React.useDebugValue", "React.use", "React.lazy",
-    "React.setState", "React.forceUpdate", "React.noop", "React.flushSync", "React.renderToString", "React.renderToStaticMarkup",
+    "React",
+    "React.Component",
+    "React.PureComponent",
+    "React.createElement",
+    "React.cloneElement",
+    "React.createContext",
+    "React.createRef",
+    "React.forwardRef",
+    "React.memo",
+    "React.isValidElement",
+    "React.startTransition",
+    "React.createPortal",
+    "React.Children",
+    "React.Children.map",
+    "React.Children.forEach",
+    "React.Children.toArray",
+    "React.Children.count",
+    "React.Children.only",
+    "React.useState",
+    "React.useReducer",
+    "React.useMemo",
+    "React.useCallback",
+    "React.useRef",
+    "React.useContext",
+    "React.useEffect",
+    "React.useLayoutEffect",
+    "React.useInsertionEffect",
+    "React.useId",
+    "React.useSyncExternalStore",
+    "React.useTransition",
+    "React.useDeferredValue",
+    "React.useOptimistic",
+    "React.useActionState",
+    "React.useImperativeHandle",
+    "React.useDebugValue",
+    "React.use",
+    "React.lazy",
+    "React.setState",
+    "React.forceUpdate",
+    "React.noop",
+    "React.flushSync",
+    "React.renderToString",
+    "React.renderToStaticMarkup",
 ];
 
 const SUSPENDED_OUTSIDE_BOUNDARY: &str = "A component suspended while responding to synchronous input. This will cause the UI to be replaced with a loading indicator. To fix, updates that suspend should be wrapped with startTransition.";
 
-const VOID: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "input", "keygen", "link", "meta", "param", "source", "track", "wbr"];
+const VOID: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "keygen", "link", "meta", "param", "source", "track",
+    "wbr",
+];
 
 #[derive(Default)]
 pub struct ReactState {
@@ -191,7 +229,13 @@ impl<'p> Interp<'p> {
         el.set_own("$$typeof", self.registered_symbol("react.transitional.element"));
         el.set_own("type", ty);
         el.set_own("key", key);
-        el.set_own("ref", props.own("ref").and_then(|s| if let Slot::Data(v) = s { Some(v) } else { None }).unwrap_or(V::Null));
+        el.set_own(
+            "ref",
+            props
+                .own("ref")
+                .and_then(|s| if let Slot::Data(v) = s { Some(v) } else { None })
+                .unwrap_or(V::Null),
+        );
         el.set_own("props", V::Obj(props));
         el.0.borrow_mut().frozen = true;
         V::Obj(el)
@@ -207,7 +251,10 @@ impl<'p> Interp<'p> {
 
     /// Class components still get `defaultProps` for props left undefined.
     fn default_props(&self, ty: &V, props: &O) -> R<()> {
-        if !matches!(ty.obj().map(|o| matches!(o.0.borrow().kind, Kind::Class(_))), Some(true)) {
+        if !matches!(
+            ty.obj().map(|o| matches!(o.0.borrow().kind, Kind::Class(_))),
+            Some(true)
+        ) {
             return Ok(());
         }
         let defaults = self.get_str(ty, "defaultProps")?;
@@ -233,7 +280,11 @@ impl<'p> Interp<'p> {
                     let k = self.key(&self.eval(k, cx)?)?;
                     let value = self.eval(v, cx)?;
                     if &*k == "key" {
-                        key = if matches!(value, V::Undef) { V::Null } else { V::Str(self.to_str(&value)?) };
+                        key = if matches!(value, V::Undef) {
+                            V::Null
+                        } else {
+                            V::Str(self.to_str(&value)?)
+                        };
                     } else {
                         p.set_own(&k, value);
                     }
@@ -244,7 +295,11 @@ impl<'p> Interp<'p> {
                         for k in s.keys() {
                             let value = self.get_str(&src, &k)?;
                             if &*k == "key" {
-                                key = if matches!(value, V::Undef) { V::Null } else { V::Str(self.to_str(&value)?) };
+                                key = if matches!(value, V::Undef) {
+                                    V::Null
+                                } else {
+                                    V::Str(self.to_str(&value)?)
+                                };
                             } else {
                                 p.set_own(&k, value);
                             }
@@ -301,7 +356,13 @@ impl<'p> Interp<'p> {
                     for k in c.keys() {
                         let value = self.get_str(&config, &k)?;
                         match &*k {
-                            "key" => key = if matches!(value, V::Undef) { V::Null } else { V::Str(self.to_str(&value)?) },
+                            "key" => {
+                                key = if matches!(value, V::Undef) {
+                                    V::Null
+                                } else {
+                                    V::Str(self.to_str(&value)?)
+                                }
+                            }
                             "__self" | "__source" => {}
                             _ => p.set_own(&k, value),
                         }
@@ -312,7 +373,9 @@ impl<'p> Interp<'p> {
                 self.make_element(ty, p, key)
             }
             "React.cloneElement" => {
-                let Some((ty, old)) = self.element_parts(&a(0)) else { return self.type_error("cloneElement of a value that is not an element") };
+                let Some((ty, old)) = self.element_parts(&a(0)) else {
+                    return self.type_error("cloneElement of a value that is not an element");
+                };
                 let p = O::new(Kind::Plain, None);
                 if let V::Obj(o) = &old {
                     self.copy_props(&old, &p)?;
@@ -348,7 +411,11 @@ impl<'p> Interp<'p> {
                 let select = std::mem::take(&mut *self.react.select.borrow_mut());
                 let last = self.react.last_text.get();
                 let hoisted = std::mem::take(&mut *self.react.hoisted.borrow_mut());
-                let scopes = (self.react.in_svg.replace(0), self.react.in_picture.replace(0), self.react.in_noscript.replace(0));
+                let scopes = (
+                    self.react.in_svg.replace(0),
+                    self.react.in_picture.replace(0),
+                    self.react.in_noscript.replace(0),
+                );
                 let html = self.render_to_string(&a(0));
                 *self.react.hoisted.borrow_mut() = hoisted;
                 self.react.in_svg.set(scopes.0);
@@ -356,7 +423,9 @@ impl<'p> Interp<'p> {
                 self.react.in_noscript.set(scopes.2);
                 // A component that suspends outside any Suspense boundary: React's own error.
                 let html = match html {
-                    Err(Ctl::Throw(e)) if self.is_suspension(&e) => Err(Ctl::Throw(self.error("Error", SUSPENDED_OUTSIDE_BOUNDARY))),
+                    Err(Ctl::Throw(e)) if self.is_suspension(&e) => {
+                        Err(Ctl::Throw(self.error("Error", SUSPENDED_OUTSIDE_BOUNDARY)))
+                    }
                     other => other,
                 };
                 *self.react.providers.borrow_mut() = providers;
@@ -445,7 +514,10 @@ impl<'p> Interp<'p> {
             }
             "React.Children.only" => {
                 if self.element_parts(&a(0)).is_none() {
-                    return Err(Ctl::Throw(self.error("Error", "React.Children.only expected to receive a single React element child.")));
+                    return Err(Ctl::Throw(self.error(
+                        "Error",
+                        "React.Children.only expected to receive a single React element child.",
+                    )));
                 }
                 a(0)
             }
@@ -457,7 +529,11 @@ impl<'p> Interp<'p> {
                 } else {
                     a(1)
                 };
-                let value = if name == "React.useState" && init.type_of() == "function" { self.call(&init, V::Undef, vec![])? } else { init };
+                let value = if name == "React.useState" && init.type_of() == "function" {
+                    self.call(&init, V::Undef, vec![])?
+                } else {
+                    init
+                };
                 self.array(vec![value, self.native("React.noop")])
             }
             "React.useMemo" => self.call(&a(0), V::Undef, vec![])?,
@@ -470,7 +546,10 @@ impl<'p> Interp<'p> {
             "React.useContext" | "React.use" => match &a(0) {
                 V::Obj(o) if matches!(o.0.borrow().kind, Kind::Context) => self.context_value(o),
                 V::Obj(o) if name == "React.use" && matches!(o.0.borrow().kind, Kind::Promise(_)) => {
-                    let state = match &o.0.borrow().kind { Kind::Promise(p) => p.settled(), _ => None };
+                    let state = match &o.0.borrow().kind {
+                        Kind::Promise(p) => p.settled(),
+                        _ => None,
+                    };
                     match state {
                         Some(Ok(v)) => v,
                         Some(Err(e)) => return Err(Ctl::Throw(e)),
@@ -479,7 +558,13 @@ impl<'p> Interp<'p> {
                 }
                 _ => return self.unsupported("use() of something other than a context"),
             },
-            "React.useEffect" | "React.useLayoutEffect" | "React.useInsertionEffect" | "React.useImperativeHandle" | "React.useDebugValue" | "React.noop" | "React.forceUpdate" => V::Undef,
+            "React.useEffect"
+            | "React.useLayoutEffect"
+            | "React.useInsertionEffect"
+            | "React.useImperativeHandle"
+            | "React.useDebugValue"
+            | "React.noop"
+            | "React.forceUpdate" => V::Undef,
             "React.useId" => {
                 // React 19.0 writes ids as `:R<n>:` from the tree position; only the first one is known to match.
                 let n = self.react.id_counter.get();
@@ -498,7 +583,11 @@ impl<'p> Interp<'p> {
                 // Only `componentWillMount` can reach this while rendering on the server: the update applies at once.
                 let state = self.get_str(this, "state")?;
                 let props = self.get_str(this, "props")?;
-                let partial = if a(0).type_of() == "function" { self.call(&a(0), this.clone(), vec![state.clone(), props])? } else { a(0) };
+                let partial = if a(0).type_of() == "function" {
+                    self.call(&a(0), this.clone(), vec![state.clone(), props])?
+                } else {
+                    a(0)
+                };
                 if !partial.is_nullish() {
                     let next = O::new(Kind::Plain, None);
                     self.copy_props(&state, &next)?;
@@ -507,7 +596,9 @@ impl<'p> Interp<'p> {
                 }
                 V::Undef
             }
-            "React" | "React.Children" | "React.Component" | "React.PureComponent" => return self.type_error(format!("{name} is not a function")),
+            "React" | "React.Children" | "React.Component" | "React.PureComponent" => {
+                return self.type_error(format!("{name} is not a function"))
+            }
             _ => return self.unsupported(format!("{name}()")),
         })
     }
@@ -561,13 +652,21 @@ impl<'p> Interp<'p> {
                 let charset = matches!(self.get_str(props, "charSet")?, V::Str(_));
                 let viewport = matches!(self.get_str(props, "name")?, V::Str(ref n) if &**n == "viewport");
                 let mut h = self.react.hoisted.borrow_mut();
-                if charset { h.charset.push_str(&html) } else if viewport { h.viewport.push_str(&html) } else { h.hoistable.push_str(&html) }
+                if charset {
+                    h.charset.push_str(&html)
+                } else if viewport {
+                    h.viewport.push_str(&html)
+                } else {
+                    h.hoistable.push_str(&html)
+                }
                 Ok(true)
             }
             "link" if !in_svg && !in_noscript && !item_prop => {
                 let rel = self.get_str(props, "rel")?;
                 let href = self.get_str(props, "href")?;
-                let (V::Str(rel), V::Str(href)) = (rel, href) else { return Ok(false) };
+                let (V::Str(rel), V::Str(href)) = (rel, href) else {
+                    return Ok(false);
+                };
                 if href.is_empty() {
                     return Ok(false);
                 }
@@ -588,7 +687,11 @@ impl<'p> Interp<'p> {
             "script" if !in_svg && !in_noscript && !item_prop => {
                 let src = self.get_str(props, "src")?;
                 let is_async = matches!(self.get_str(props, "async")?, V::Bool(true));
-                if matches!(&src, V::Str(s) if !s.is_empty()) && is_async && self.get_str(props, "onLoad")?.is_nullish() && self.get_str(props, "onError")?.is_nullish() {
+                if matches!(&src, V::Str(s) if !s.is_empty())
+                    && is_async
+                    && self.get_str(props, "onLoad")?.is_nullish()
+                    && self.get_str(props, "onError")?.is_nullish()
+                {
                     return self.unsupported("an async script resource");
                 }
                 Ok(false)
@@ -615,11 +718,20 @@ impl<'p> Interp<'p> {
         let is_data = |v: &V| matches!(v, V::Str(s) if s.starts_with("data:") || s.starts_with("Data:") || s.starts_with("DATA:"));
         let loading = self.get_str(props, "loading")?;
         let priority = self.get_str(props, "fetchPriority")?;
-        if matches!(&loading, V::Str(l) if &**l == "lazy") || !(src.truthy() || src_set.truthy()) || !ok_type(&src) || !ok_type(&src_set)
-            || matches!(&priority, V::Str(p) if &**p == "low") || is_data(&src) || is_data(&src_set) {
+        if matches!(&loading, V::Str(l) if &**l == "lazy")
+            || !(src.truthy() || src_set.truthy())
+            || !ok_type(&src)
+            || !ok_type(&src_set)
+            || matches!(&priority, V::Str(p) if &**p == "low")
+            || is_data(&src)
+            || is_data(&src_set)
+        {
             return Ok(());
         }
-        let sizes = match self.get_str(props, "sizes")? { V::Str(s) => Some(s), _ => None };
+        let sizes = match self.get_str(props, "sizes")? {
+            V::Str(s) => Some(s),
+            _ => None,
+        };
         let key = match &src_set {
             V::Str(set) if !set.is_empty() => format!("{set}\n{}", sizes.as_deref().unwrap_or("")),
             _ => self.to_str(&src)?.to_string(),
@@ -637,7 +749,11 @@ impl<'p> Interp<'p> {
             return Ok(());
         }
         let cross_origin = match self.get_str(props, "crossOrigin")? {
-            V::Str(c) => V::str(if &*c == "use-credentials" { "use-credentials" } else { "" }),
+            V::Str(c) => V::str(if &*c == "use-credentials" {
+                "use-credentials"
+            } else {
+                ""
+            }),
             _ => V::Undef,
         };
         let link: Vec<(&str, V)> = vec![
@@ -657,7 +773,10 @@ impl<'p> Interp<'p> {
         for (k, v) in link {
             map.push((k.to_string(), self.to_mj(&v)?));
         }
-        let html = format!("<link{}/>", react::element_attrs(&Mj::from_iter(map), "link", None, None));
+        let html = format!(
+            "<link{}/>",
+            react::element_attrs(&Mj::from_iter(map), "link", None, None)
+        );
         let mut h = self.react.hoisted.borrow_mut();
         let i = h.images.len();
         h.images.push(html);
@@ -676,7 +795,11 @@ impl<'p> Interp<'p> {
         let child = match &children {
             V::Obj(o) if o.is_array() => {
                 let items = self.iterate(&children)?;
-                if items.len() < 2 { items.into_iter().next().unwrap_or(V::Undef) } else { V::Undef }
+                if items.len() < 2 {
+                    items.into_iter().next().unwrap_or(V::Undef)
+                } else {
+                    V::Undef
+                }
             }
             other => other.clone(),
         };
@@ -737,7 +860,9 @@ impl<'p> Interp<'p> {
                     }
                     return Ok(());
                 }
-                Err(Ctl::Throw(self.error("Error", "Objects are not valid as a React child")))
+                Err(Ctl::Throw(
+                    self.error("Error", "Objects are not valid as a React child"),
+                ))
             }
         }
     }
@@ -796,7 +921,11 @@ impl<'p> Interp<'p> {
                             Some("react.forward_ref") => {
                                 let render = self.get_str(ty, "render")?;
                                 let r = self.get_str(props, "ref")?;
-                                let child = self.call(&render, V::Undef, vec![props.clone(), if r.is_nullish() { V::Null } else { r }])?;
+                                let child = self.call(
+                                    &render,
+                                    V::Undef,
+                                    vec![props.clone(), if r.is_nullish() { V::Null } else { r }],
+                                )?;
                                 self.render_node(&child, out)
                             }
                             Some("react.lazy") => {
@@ -815,7 +944,13 @@ impl<'p> Interp<'p> {
                     }
                 }
             }
-            _ => Err(Ctl::Throw(self.error("Error", &format!("Element type is invalid: expected a string or a class/function but got: {}", ty.type_of())))),
+            _ => Err(Ctl::Throw(self.error(
+                "Error",
+                &format!(
+                    "Element type is invalid: expected a string or a class/function but got: {}",
+                    ty.type_of()
+                ),
+            ))),
         }
     }
 
@@ -850,9 +985,9 @@ impl<'p> Interp<'p> {
         let status = self.get_str(&payload, "_status")?;
         let result = self.get_str(&payload, "_result")?;
         let thenable = match status {
-            V::Num(n) if n == 1.0 => return self.get_str(&result, "default"),
-            V::Num(n) if n == 2.0 => return Err(Ctl::Throw(result)),
-            V::Num(n) if n == 0.0 => result,
+            V::Num(1.0) => return self.get_str(&result, "default"),
+            V::Num(2.0) => return Err(Ctl::Throw(result)),
+            V::Num(0.0) => result,
             _ => {
                 let t = self.call(&result, V::Undef, vec![])?;
                 self.set(&payload, "_status", V::Num(0.0))?;
@@ -860,7 +995,13 @@ impl<'p> Interp<'p> {
                 t
             }
         };
-        let settled = match &thenable { V::Obj(o) => match &o.0.borrow().kind { Kind::Promise(p) => p.settled(), _ => None }, _ => None };
+        let settled = match &thenable {
+            V::Obj(o) => match &o.0.borrow().kind {
+                Kind::Promise(p) => p.settled(),
+                _ => None,
+            },
+            _ => None,
+        };
         match settled {
             Some(Ok(module)) => {
                 self.set(&payload, "_status", V::Num(1.0))?;
@@ -893,7 +1034,15 @@ impl<'p> Interp<'p> {
         let inst = self.construct(ctor, vec![props.clone(), context.clone()])?;
         let state = self.get_str(&inst, "state")?;
         self.set(&inst, "props", props.clone())?;
-        self.set(&inst, "state", if matches!(state, V::Undef) { V::Null } else { state.clone() })?;
+        self.set(
+            &inst,
+            "state",
+            if matches!(state, V::Undef) {
+                V::Null
+            } else {
+                state.clone()
+            },
+        )?;
         self.set(&inst, "context", context)?;
         let derive = self.get_str(ctor, "getDerivedStateFromProps")?;
         if derive.type_of() == "function" {
@@ -985,7 +1134,8 @@ impl<'p> Interp<'p> {
     fn render_host(&self, tag: &str, props: &V, out: &mut String) -> R<()> {
         // React's own check: a tag name from data can never break out of the tag.
         let mut chars = tag.chars();
-        let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '.' | '-'));
+        let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '.' | '-'));
         if !valid {
             return Err(Ctl::Throw(self.error("Error", &format!("Invalid tag: {tag}"))));
         }
@@ -1007,7 +1157,11 @@ impl<'p> Interp<'p> {
         match tag {
             "option" => {
                 let selected = self.react.select.borrow().last().cloned();
-                let label = if selected.is_some() { Some(self.text_content(&children)?) } else { None };
+                let label = if selected.is_some() {
+                    Some(self.text_content(&children)?)
+                } else {
+                    None
+                };
                 out.push_str(&react::element_attrs(&attrs, tag, selected.as_ref(), label.as_deref()));
             }
             _ => out.push_str(&react::element_attrs(&attrs, tag, None, None)),

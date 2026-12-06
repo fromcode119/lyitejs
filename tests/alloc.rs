@@ -7,13 +7,18 @@ use std::thread;
 static ALLOC: lyite::alloc::Small = lyite::alloc::Small;
 
 fn fill(n: usize, seed: u8) -> Vec<Vec<u8>> {
-    (0..n).map(|i| vec![seed.wrapping_add(i as u8); 1 + (i * 7) % 300]).collect()
+    (0..n)
+        .map(|i| vec![seed.wrapping_add(i as u8); 1 + (i * 7) % 300])
+        .collect()
 }
 
 fn check(blocks: &[Vec<u8>], seed: u8) {
     for (i, b) in blocks.iter().enumerate() {
         assert_eq!(b.len(), 1 + (i * 7) % 300);
-        assert!(b.iter().all(|&x| x == seed.wrapping_add(i as u8)), "block {i} was overwritten");
+        assert!(
+            b.iter().all(|&x| x == seed.wrapping_add(i as u8)),
+            "block {i} was overwritten"
+        );
     }
 }
 

@@ -132,7 +132,10 @@ pub enum Pat {
     #[serde(rename = "obj")]
     Obj { props: Vec<PatProp>, rest: Option<Rc<str>> },
     #[serde(rename = "arr")]
-    Arr { items: Vec<Option<PatItem>>, rest: Option<Rc<str>> },
+    Arr {
+        items: Vec<Option<PatItem>>,
+        rest: Option<Rc<str>>,
+    },
     /// In a destructuring assignment, any assignable place: `[a[i], a[j]] = [a[j], a[i]]`.
     #[serde(rename = "target")]
     Target { t: Box<E> },

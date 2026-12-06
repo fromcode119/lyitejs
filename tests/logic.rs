@@ -17,7 +17,14 @@ fn program(ret: Value) -> Logic {
 }
 
 fn run(ret: Value, x: Value) -> Result<String, String> {
-    program(ret).render("f", &[x], &Host { env: json!({}), now: 0.0 })
+    program(ret).render(
+        "f",
+        &[x],
+        &Host {
+            env: json!({}),
+            now: 0.0,
+        },
+    )
 }
 
 fn global_call(name: &str) -> Value {
@@ -34,7 +41,10 @@ fn percent_followed_by_a_multibyte_character_is_a_uri_error_not_a_crash() {
     assert!(err.contains("URIError"), "{err}");
     let err = run(global_call("decodeURIComponent"), json!("abc%")).unwrap_err();
     assert!(err.contains("URIError"), "{err}");
-    assert_eq!(run(global_call("decodeURIComponent"), json!("a%20b%C3%A9")).unwrap(), "a b\u{e9}");
+    assert_eq!(
+        run(global_call("decodeURIComponent"), json!("a%20b%C3%A9")).unwrap(),
+        "a b\u{e9}"
+    );
 }
 
 #[test]
@@ -82,7 +92,10 @@ fn one_render_cannot_build_a_huge_string() {
     assert!(err.contains("not translatable yet") && err.contains("MB"), "{err}");
     let doubled = json!({ "k": "bin", "op": "+", "a": { "k": "var", "n": "x" }, "b": { "k": "var", "n": "x" } });
     assert!(run(doubled, json!("a".repeat(20 << 20))).unwrap_err().contains("MB"));
-    assert_eq!(run(method_call("repeat", json!({ "k": "lit", "v": 3 })), json!("ab")).unwrap(), "ababab");
+    assert_eq!(
+        run(method_call("repeat", json!({ "k": "lit", "v": 3 })), json!("ab")).unwrap(),
+        "ababab"
+    );
 }
 
 /// `function f(x) { return f(x); }`, called on a thread with a small native stack, as a server thread has.
@@ -99,7 +112,16 @@ fn endless_recursion_is_a_range_error_not_a_crashed_process() {
     let text = p.to_string();
     let err = std::thread::Builder::new()
         .stack_size(2 << 20)
-        .spawn(move || Logic::from_json(&text).unwrap().render("f", &[json!(1)], &Host { env: json!({}), now: 0.0 }))
+        .spawn(move || {
+            Logic::from_json(&text).unwrap().render(
+                "f",
+                &[json!(1)],
+                &Host {
+                    env: json!({}),
+                    now: 0.0,
+                },
+            )
+        })
         .unwrap()
         .join()
         .unwrap()
@@ -129,6 +151,10 @@ fn joining_many_copies_of_a_big_string_stops_before_building_it() {
 
 /// `function f(n) { return n > 0 ? f(n - 1) : "deep"; }`: ordinary deep code still runs on a 2 MB thread.
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "an unoptimised build spends many times the native stack per call; run with --release"
+)]
 fn deep_but_finite_recursion_still_runs() {
     let n = json!({ "k": "var", "n": "x" });
     let p = json!({
@@ -145,9 +171,21 @@ fn deep_but_finite_recursion_still_runs() {
     let text = p.to_string();
     let depth = |d: u32| {
         let text = text.clone();
-        std::thread::Builder::new().stack_size(2 << 20)
-            .spawn(move || Logic::from_json(&text).unwrap().render("f", &[json!(d)], &Host { env: json!({}), now: 0.0 }))
-            .unwrap().join().unwrap()
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || {
+                Logic::from_json(&text).unwrap().render(
+                    "f",
+                    &[json!(d)],
+                    &Host {
+                        env: json!({}),
+                        now: 0.0,
+                    },
+                )
+            })
+            .unwrap()
+            .join()
+            .unwrap()
     };
     let mut ok = 0;
     while ok < 5000 && depth(ok + 10).is_ok() {
@@ -160,7 +198,10 @@ fn deep_but_finite_recursion_still_runs() {
 fn a_pattern_from_data_never_reaches_the_backtracking_engine() {
     let new_re = json!({ "k": "new", "f": { "k": "global", "n": "RegExp" }, "a": [{ "k": "var", "n": "x" }] });
     let err = run(new_re, json!("(?=(a+)+)b")).unwrap_err();
-    assert!(err.contains("not translatable yet") && err.contains("lookaround"), "{err}");
+    assert!(
+        err.contains("not translatable yet") && err.contains("lookaround"),
+        "{err}"
+    );
     // The same pattern written in the program's code runs, with JavaScript's semantics.
     let literal = json!({ "k": "call", "f": { "k": "get", "o": { "k": "regex", "src": "a(?=b)", "flags": "" }, "p": { "k": "lit", "v": "test" } }, "a": [{ "k": "var", "n": "x" }] });
     let text = json!({ "k": "tpl", "parts": ["", literal, ""] });

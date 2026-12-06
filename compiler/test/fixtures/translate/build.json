@@ -1,0 +1,5 @@
+{
+  "tsconfig": "tsconfig.json",
+  "entries": [{ "file": "app.tsx", "export": "page", "as": "home" }],
+  "out": "../../.build-out/program.json"
+}

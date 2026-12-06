@@ -85,7 +85,11 @@ impl Interp<'_> {
             if d.mark.get() == epoch {
                 continue;
             }
-            garbage.push((std::mem::replace(&mut d.kind, Kind::Plain), std::mem::take(&mut d.props), d.proto.take()));
+            garbage.push((
+                std::mem::replace(&mut d.kind, Kind::Plain),
+                std::mem::take(&mut d.props),
+                d.proto.take(),
+            ));
             freed += 1;
         }
         let mut scope_garbage = Vec::new();
@@ -94,7 +98,10 @@ impl Interp<'_> {
             if s.mark.get() == epoch {
                 continue;
             }
-            scope_garbage.push((std::mem::take(&mut *s.slots.borrow_mut()), std::mem::take(&mut *s.extra.borrow_mut())));
+            scope_garbage.push((
+                std::mem::take(&mut *s.slots.borrow_mut()),
+                std::mem::take(&mut *s.extra.borrow_mut()),
+            ));
             freed += 1;
         }
         drop(garbage);

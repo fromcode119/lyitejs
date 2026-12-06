@@ -44,7 +44,11 @@ pub struct Caps<'h> {
 
 impl<'h> Caps<'h> {
     fn span(&self, s: Option<(usize, usize)>) -> Option<M<'h>> {
-        s.map(|(start, end)| M { hay: self.hay, start, end })
+        s.map(|(start, end)| M {
+            hay: self.hay,
+            start,
+            end,
+        })
     }
     pub fn get(&self, i: usize) -> Option<M<'h>> {
         self.spans.get(i).copied().flatten().and_then(|s| self.span(Some(s)))
@@ -63,14 +67,23 @@ impl<'h> Caps<'h> {
 impl Re {
     pub fn linear(r: regex::Regex) -> Re {
         let names = r.capture_names().flatten().map(String::from).collect();
-        Re { engine: Engine::Linear(r), names }
+        Re {
+            engine: Engine::Linear(r),
+            names,
+        }
     }
 
     /// The ECMAScript engine, for a pattern the linear engine cannot express.
     pub fn full(src: &str, flags: &str) -> Result<Re, String> {
-        let own: String = flags.chars().filter(|c| matches!(c, 'i' | 'm' | 's' | 'u' | 'v')).collect();
+        let own: String = flags
+            .chars()
+            .filter(|c| matches!(c, 'i' | 'm' | 's' | 'u' | 'v'))
+            .collect();
         let r = regress::Regex::with_flags(src, own.as_str()).map_err(|e| e.to_string())?;
-        Ok(Re { engine: Engine::Full(r), names: group_names(src) })
+        Ok(Re {
+            engine: Engine::Full(r),
+            names: group_names(src),
+        })
     }
 
     /// Whether this pattern runs on the backtracking engine (it was written in the program's code).
@@ -87,7 +100,11 @@ impl Re {
             Engine::Linear(r) => r.captures_at(hay, start).map(|c| Caps {
                 hay,
                 spans: c.iter().map(|g| g.map(|g| (g.start(), g.end()))).collect(),
-                named: self.names.iter().map(|n| (n.clone(), c.name(n).map(|g| (g.start(), g.end())))).collect(),
+                named: self
+                    .names
+                    .iter()
+                    .map(|n| (n.clone(), c.name(n).map(|g| (g.start(), g.end()))))
+                    .collect(),
             }),
             Engine::Full(r) => {
                 if start > hay.len() {
@@ -96,7 +113,11 @@ impl Re {
                 r.find_from(hay, start).next().map(|m| Caps {
                     hay,
                     spans: m.groups().map(|g| g.map(|g| (g.start, g.end))).collect(),
-                    named: self.names.iter().map(|n| (n.clone(), m.named_group(n).map(|g| (g.start, g.end)))).collect(),
+                    named: self
+                        .names
+                        .iter()
+                        .map(|n| (n.clone(), m.named_group(n).map(|g| (g.start, g.end))))
+                        .collect(),
                 })
             }
         }
@@ -114,7 +135,11 @@ impl Re {
                 .map(|c| Caps {
                     hay,
                     spans: c.iter().map(|g| g.map(|g| (g.start(), g.end()))).collect(),
-                    named: self.names.iter().map(|n| (n.clone(), c.name(n).map(|g| (g.start(), g.end())))).collect(),
+                    named: self
+                        .names
+                        .iter()
+                        .map(|n| (n.clone(), c.name(n).map(|g| (g.start(), g.end()))))
+                        .collect(),
                 })
                 .collect(),
             Engine::Full(_) => {
@@ -124,7 +149,11 @@ impl Re {
                 while at <= hay.len() {
                     let Some(c) = self.captures_at(hay, at) else { break };
                     let (s, e) = c.spans[0].unwrap();
-                    at = if e > s { e } else { e + hay[e..].chars().next().map_or(1, char::len_utf8) };
+                    at = if e > s {
+                        e
+                    } else {
+                        e + hay[e..].chars().next().map_or(1, char::len_utf8)
+                    };
                     out.push(c);
                 }
                 out
@@ -156,7 +185,11 @@ fn group_names(src: &str) -> Vec<String> {
             '\\' => i += 1,
             '[' => in_class = true,
             ']' => in_class = false,
-            '(' if !in_class && chars.get(i + 1) == Some(&'?') && chars.get(i + 2) == Some(&'<') && !matches!(chars.get(i + 3), Some('=' | '!')) => {
+            '(' if !in_class
+                && chars.get(i + 1) == Some(&'?')
+                && chars.get(i + 2) == Some(&'<')
+                && !matches!(chars.get(i + 3), Some('=' | '!')) =>
+            {
                 let end = chars[i + 3..].iter().position(|&c| c == '>').map(|p| p + i + 3);
                 if let Some(end) = end {
                     names.push(chars[i + 3..end].iter().collect());

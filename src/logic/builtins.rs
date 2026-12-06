@@ -10,19 +10,156 @@ use std::rc::Rc;
 use super::interp::{to_i32, utf16_cmp, Ctl, Interp, R};
 use super::value::{num_to_str, same_value_zero, strict_eq, Kind, Slot, O, V};
 
-const STRING: &[&str] = &["s.split", "s.trim", "s.trimStart", "s.trimEnd", "s.toLowerCase", "s.toUpperCase", "s.toLocaleLowerCase", "s.toLocaleUpperCase", "s.replace", "s.replaceAll", "s.startsWith", "s.endsWith", "s.includes", "s.indexOf", "s.lastIndexOf", "s.slice", "s.substring", "s.substr", "s.charAt", "s.charCodeAt", "s.codePointAt", "s.padStart", "s.padEnd", "s.repeat", "s.concat", "s.at", "s.match", "s.matchAll", "s.search", "s.localeCompare", "s.normalize", "s.toString", "s.valueOf"];
-const NUMBER: &[&str] = &["n.toFixed", "n.toString", "n.toLocaleString", "n.toPrecision", "n.valueOf"];
-const ARRAY: &[&str] = &["a.map", "a.filter", "a.forEach", "a.find", "a.findIndex", "a.findLast", "a.findLastIndex", "a.some", "a.every", "a.reduce", "a.reduceRight", "a.flatMap", "a.flat", "a.includes", "a.indexOf", "a.lastIndexOf", "a.join", "a.slice", "a.splice", "a.concat", "a.push", "a.pop", "a.shift", "a.unshift", "a.reverse", "a.sort", "a.keys", "a.values", "a.entries", "a.at", "a.fill", "a.toString", "a.toSorted", "a.toReversed", "a.with"];
-const OBJECT: &[&str] = &["o.hasOwnProperty", "o.toString", "o.valueOf", "o.isPrototypeOf", "o.propertyIsEnumerable", "o.toLocaleString"];
+const STRING: &[&str] = &[
+    "s.split",
+    "s.trim",
+    "s.trimStart",
+    "s.trimEnd",
+    "s.toLowerCase",
+    "s.toUpperCase",
+    "s.toLocaleLowerCase",
+    "s.toLocaleUpperCase",
+    "s.replace",
+    "s.replaceAll",
+    "s.startsWith",
+    "s.endsWith",
+    "s.includes",
+    "s.indexOf",
+    "s.lastIndexOf",
+    "s.slice",
+    "s.substring",
+    "s.substr",
+    "s.charAt",
+    "s.charCodeAt",
+    "s.codePointAt",
+    "s.padStart",
+    "s.padEnd",
+    "s.repeat",
+    "s.concat",
+    "s.at",
+    "s.match",
+    "s.matchAll",
+    "s.search",
+    "s.localeCompare",
+    "s.normalize",
+    "s.toString",
+    "s.valueOf",
+];
+const NUMBER: &[&str] = &[
+    "n.toFixed",
+    "n.toString",
+    "n.toLocaleString",
+    "n.toPrecision",
+    "n.valueOf",
+];
+const ARRAY: &[&str] = &[
+    "a.map",
+    "a.filter",
+    "a.forEach",
+    "a.find",
+    "a.findIndex",
+    "a.findLast",
+    "a.findLastIndex",
+    "a.some",
+    "a.every",
+    "a.reduce",
+    "a.reduceRight",
+    "a.flatMap",
+    "a.flat",
+    "a.includes",
+    "a.indexOf",
+    "a.lastIndexOf",
+    "a.join",
+    "a.slice",
+    "a.splice",
+    "a.concat",
+    "a.push",
+    "a.pop",
+    "a.shift",
+    "a.unshift",
+    "a.reverse",
+    "a.sort",
+    "a.keys",
+    "a.values",
+    "a.entries",
+    "a.at",
+    "a.fill",
+    "a.toString",
+    "a.toSorted",
+    "a.toReversed",
+    "a.with",
+];
+const OBJECT: &[&str] = &[
+    "o.hasOwnProperty",
+    "o.toString",
+    "o.valueOf",
+    "o.isPrototypeOf",
+    "o.propertyIsEnumerable",
+    "o.toLocaleString",
+];
 const FUNCTION: &[&str] = &["f.call", "f.apply", "f.bind", "f.toString"];
-const MAP: &[&str] = &["map.get", "map.set", "map.has", "map.delete", "map.clear", "map.keys", "map.values", "map.entries", "map.forEach"];
-const SET: &[&str] = &["set.add", "set.has", "set.delete", "set.clear", "set.keys", "set.values", "set.entries", "set.forEach"];
+const MAP: &[&str] = &[
+    "map.get",
+    "map.set",
+    "map.has",
+    "map.delete",
+    "map.clear",
+    "map.keys",
+    "map.values",
+    "map.entries",
+    "map.forEach",
+];
+const SET: &[&str] = &[
+    "set.add",
+    "set.has",
+    "set.delete",
+    "set.clear",
+    "set.keys",
+    "set.values",
+    "set.entries",
+    "set.forEach",
+];
 const REGEX: &[&str] = &["re.test", "re.exec", "re.toString"];
-const DATE: &[&str] = &["d.getTime", "d.valueOf", "d.getFullYear", "d.getMonth", "d.getDate", "d.getDay", "d.getHours", "d.getMinutes", "d.getSeconds", "d.getMilliseconds", "d.getUTCFullYear", "d.getUTCMonth", "d.getUTCDate", "d.getUTCDay", "d.getUTCHours", "d.getUTCMinutes", "d.getUTCSeconds", "d.getTimezoneOffset", "d.toISOString", "d.toJSON", "d.toString", "d.setDate", "d.setHours", "d.setMonth", "d.setFullYear", "d.setTime", "d.setMinutes", "d.setSeconds", "d.setMilliseconds"];
+const DATE: &[&str] = &[
+    "d.getTime",
+    "d.valueOf",
+    "d.getFullYear",
+    "d.getMonth",
+    "d.getDate",
+    "d.getDay",
+    "d.getHours",
+    "d.getMinutes",
+    "d.getSeconds",
+    "d.getMilliseconds",
+    "d.getUTCFullYear",
+    "d.getUTCMonth",
+    "d.getUTCDate",
+    "d.getUTCDay",
+    "d.getUTCHours",
+    "d.getUTCMinutes",
+    "d.getUTCSeconds",
+    "d.getTimezoneOffset",
+    "d.toISOString",
+    "d.toJSON",
+    "d.toString",
+    "d.setDate",
+    "d.setHours",
+    "d.setMonth",
+    "d.setFullYear",
+    "d.setTime",
+    "d.setMinutes",
+    "d.setSeconds",
+    "d.setMilliseconds",
+];
 
 fn find(list: &'static [&'static str], key: &str) -> Option<&'static str> {
     // Every entry is `<prefix>.<method>`: match the method part without searching each name for the dot.
-    list.iter().copied().find(|n| n.len() > key.len() && n.ends_with(key) && n.as_bytes()[n.len() - key.len() - 1] == b'.' && !n[..n.len() - key.len() - 1].contains('.'))
+    list.iter().copied().find(|n| {
+        n.len() > key.len()
+            && n.ends_with(key)
+            && n.as_bytes()[n.len() - key.len() - 1] == b'.'
+            && !n[..n.len() - key.len() - 1].contains('.')
+    })
 }
 
 /// The built-in method every function has under `key` (`call`, `apply`, `bind`, …), when it has one.
@@ -35,7 +172,13 @@ pub fn method_for(v: &V, key: &str) -> Option<&'static str> {
     match v {
         V::Str(_) => find(STRING, key),
         V::Num(_) => find(NUMBER, key),
-        V::Bool(_) => if key == "toString" || key == "valueOf" { Some("b.toString") } else { None },
+        V::Bool(_) => {
+            if key == "toString" || key == "valueOf" {
+                Some("b.toString")
+            } else {
+                None
+            }
+        }
         V::Obj(o) => {
             let d = o.0.borrow();
             let own = match &d.kind {
@@ -59,9 +202,14 @@ pub fn date_to_string(t: f64) -> String {
     }
     let (y, mo, d, h, mi, s, _) = civil(t);
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
     let wd = weekday(t);
-    format!("{} {} {:02} {:04} {:02}:{:02}:{:02} GMT+0000 (Coordinated Universal Time)", DAYS[wd], MONTHS[mo as usize], d, y, h, mi, s)
+    format!(
+        "{} {} {:02} {:04} {:02}:{:02}:{:02} GMT+0000 (Coordinated Universal Time)",
+        DAYS[wd], MONTHS[mo as usize], d, y, h, mi, s
+    )
 }
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -88,7 +236,15 @@ fn civil(t: f64) -> (i64, i64, i64, i64, i64, i64, i64) {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
-    (y, m - 1, d, rem / 3_600_000, rem / 60_000 % 60, rem / 1000 % 60, rem % 1000)
+    (
+        y,
+        m - 1,
+        d,
+        rem / 3_600_000,
+        rem / 60_000 % 60,
+        rem / 1000 % 60,
+        rem % 1000,
+    )
 }
 
 fn weekday(t: f64) -> usize {
@@ -110,14 +266,31 @@ fn parse_date(s: &str) -> f64 {
     // Compiled once: a page may parse a date for every item of a list.
     static DATE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = DATE.get_or_init(|| regex::Regex::new(r"^([+-]?\d{4,6})(?:-(\d{2})(?:-(\d{2}))?)?(?:([T ])(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?)?\s*(Z|[+-]\d{2}(?::?\d{2})?)?$").unwrap());
-    let Some(c) = re.captures(s.trim()) else { return f64::NAN };
+    let Some(c) = re.captures(s.trim()) else {
+        return f64::NAN;
+    };
     // An hours-only offset (`+00`, as Postgres writes it) is read by the legacy form with a space, not by ISO's `T`.
     if c.get(4).is_some_and(|t| t.as_str() == "T") && c.get(9).is_some_and(|z| z.as_str().len() == 3) {
         return f64::NAN;
     }
     let n = |i: usize, d: f64| c.get(i).map(|m| m.as_str().parse::<f64>().unwrap_or(d)).unwrap_or(d);
-    let ms = c.get(8).map(|m| format!("{:0<3}", &m.as_str()[..m.as_str().len().min(3)]).parse::<f64>().unwrap_or(0.0)).unwrap_or(0.0);
-    let mut t = make_time(n(1, 0.0), n(2, 1.0) - 1.0, n(3, 1.0), n(5, 0.0), n(6, 0.0), n(7, 0.0), ms);
+    let ms = c
+        .get(8)
+        .map(|m| {
+            format!("{:0<3}", &m.as_str()[..m.as_str().len().min(3)])
+                .parse::<f64>()
+                .unwrap_or(0.0)
+        })
+        .unwrap_or(0.0);
+    let mut t = make_time(
+        n(1, 0.0),
+        n(2, 1.0) - 1.0,
+        n(3, 1.0),
+        n(5, 0.0),
+        n(6, 0.0),
+        n(7, 0.0),
+        ms,
+    );
     if let Some(z) = c.get(9) {
         let z = z.as_str();
         if z != "Z" {
@@ -133,7 +306,13 @@ fn parse_date(s: &str) -> f64 {
 
 fn iso(t: f64) -> String {
     let (y, mo, d, h, mi, s, ms) = civil(t);
-    let year = if (0..=9999).contains(&y) { format!("{y:04}") } else if y < 0 { format!("-{:06}", -y) } else { format!("+{y:06}") };
+    let year = if (0..=9999).contains(&y) {
+        format!("{y:04}")
+    } else if y < 0 {
+        format!("-{:06}", -y)
+    } else {
+        format!("+{y:06}")
+    };
     format!("{year}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", mo + 1, d, h, mi, s, ms)
 }
 
@@ -172,7 +351,11 @@ pub fn js_regex(src: &str, flags: &str) -> Result<String, String> {
                 '/' => out.push('/'),
                 '1'..='9' if !in_class => return Err(format!("back-reference in /{src}/")),
                 'u' if chars.get(i + 2) == Some(&'{') => {
-                    let end = chars[i..].iter().position(|&c| c == '}').map(|p| p + i).ok_or("bad \\u{}")?;
+                    let end = chars[i..]
+                        .iter()
+                        .position(|&c| c == '}')
+                        .map(|p| p + i)
+                        .ok_or("bad \\u{}")?;
                     out.push_str("\\x{");
                     out.extend(&chars[i + 3..end]);
                     out.push('}');
@@ -312,7 +495,11 @@ pub fn to_fixed(x: f64, digits: usize) -> String {
     }
     let s: String = digits_v.iter().map(|d| (d + b'0') as char).collect();
     let split = s.len() - digits;
-    let body = if digits == 0 { s } else { format!("{}.{}", &s[..split], &s[split..]) };
+    let body = if digits == 0 {
+        s
+    } else {
+        format!("{}.{}", &s[..split], &s[split..])
+    };
     let zero = body.chars().all(|c| c == '0' || c == '.');
     if x < 0.0 && !zero {
         format!("-{body}")
@@ -324,7 +511,7 @@ pub fn to_fixed(x: f64, digits: usize) -> String {
 fn group(int: &str, sep: &str) -> String {
     let mut out = String::new();
     for (i, c) in int.chars().enumerate() {
-        if i > 0 && (int.len() - i) % 3 == 0 {
+        if i > 0 && (int.len() - i).is_multiple_of(3) {
             out.push_str(sep);
         }
         out.push(c);
@@ -402,15 +589,26 @@ impl<'p> Interp<'p> {
             None => {
                 // Patterns can come from data (`new RegExp(text)`): each is bounded in size, and so is the cache.
                 let r = match js_regex(src, flags) {
-                    Ok(t) => match regex::RegexBuilder::new(&t).size_limit(1 << 20).dfa_size_limit(1 << 20).build() {
+                    Ok(t) => match regex::RegexBuilder::new(&t)
+                        .size_limit(1 << 20)
+                        .dfa_size_limit(1 << 20)
+                        .build()
+                    {
                         Ok(r) => Rc::new(Re::linear(r)),
                         Err(e) => return self.unsupported(format!("regular expression /{src}/{flags}: {e}")),
                     },
                     // Lookaround and back-references: JavaScript's own semantics, on the backtracking engine.
-                    Err(e) if trusted && (e.starts_with("lookaround") || e.starts_with("back-reference")) => match Re::full(src, flags) {
-                        Ok(r) => Rc::new(r),
-                        Err(e) => return Err(Ctl::Throw(self.error("SyntaxError", &format!("Invalid regular expression: /{src}/{flags}: {e}")))),
-                    },
+                    Err(e) if trusted && (e.starts_with("lookaround") || e.starts_with("back-reference")) => {
+                        match Re::full(src, flags) {
+                            Ok(r) => Rc::new(r),
+                            Err(e) => {
+                                return Err(Ctl::Throw(self.error(
+                                    "SyntaxError",
+                                    &format!("Invalid regular expression: /{src}/{flags}: {e}"),
+                                )))
+                            }
+                        }
+                    }
                     Err(e) => return self.unsupported(format!("regular expression: {e}")),
                 };
                 REGEX_CACHE.with(|c| {
@@ -450,10 +648,16 @@ impl<'p> Interp<'p> {
         if let Some(x) = constant {
             return Ok(Some(V::Num(x)));
         }
-        if n == "Symbol" {
-            if matches!(key, "iterator" | "asyncIterator" | "toPrimitive" | "toStringTag" | "hasInstance") {
-                return Ok(Some(V::Obj(O::new(Kind::Symbol(Rc::from(format!("Symbol.{key}"))), None))));
-            }
+        if n == "Symbol"
+            && matches!(
+                key,
+                "iterator" | "asyncIterator" | "toPrimitive" | "toStringTag" | "hasInstance"
+            )
+        {
+            return Ok(Some(V::Obj(O::new(
+                Kind::Symbol(Rc::from(format!("Symbol.{key}"))),
+                None,
+            ))));
         }
         let full: Option<&'static str> = match (n, key) {
             ("Array", "isArray") => Some("Array.isArray"),
@@ -489,12 +693,30 @@ impl<'p> Interp<'p> {
             ("String", "fromCharCode") => Some("String.fromCharCode"),
             ("String", "fromCodePoint") => Some("String.fromCodePoint"),
             ("Math", m) => match m {
-                "max" => Some("Math.max"), "min" => Some("Math.min"), "round" => Some("Math.round"), "floor" => Some("Math.floor"),
-                "ceil" => Some("Math.ceil"), "abs" => Some("Math.abs"), "pow" => Some("Math.pow"), "sqrt" => Some("Math.sqrt"),
-                "sign" => Some("Math.sign"), "trunc" => Some("Math.trunc"), "log" => Some("Math.log"), "log10" => Some("Math.log10"),
-                "log2" => Some("Math.log2"), "exp" => Some("Math.exp"), "sin" => Some("Math.sin"), "cos" => Some("Math.cos"),
-                "tan" => Some("Math.tan"), "atan" => Some("Math.atan"), "atan2" => Some("Math.atan2"), "hypot" => Some("Math.hypot"),
-                "cbrt" => Some("Math.cbrt"), "asin" => Some("Math.asin"), "acos" => Some("Math.acos"), "random" => Some("Math.random"),
+                "max" => Some("Math.max"),
+                "min" => Some("Math.min"),
+                "round" => Some("Math.round"),
+                "floor" => Some("Math.floor"),
+                "ceil" => Some("Math.ceil"),
+                "abs" => Some("Math.abs"),
+                "pow" => Some("Math.pow"),
+                "sqrt" => Some("Math.sqrt"),
+                "sign" => Some("Math.sign"),
+                "trunc" => Some("Math.trunc"),
+                "log" => Some("Math.log"),
+                "log10" => Some("Math.log10"),
+                "log2" => Some("Math.log2"),
+                "exp" => Some("Math.exp"),
+                "sin" => Some("Math.sin"),
+                "cos" => Some("Math.cos"),
+                "tan" => Some("Math.tan"),
+                "atan" => Some("Math.atan"),
+                "atan2" => Some("Math.atan2"),
+                "hypot" => Some("Math.hypot"),
+                "cbrt" => Some("Math.cbrt"),
+                "asin" => Some("Math.asin"),
+                "acos" => Some("Math.acos"),
+                "random" => Some("Math.random"),
                 _ => None,
             },
             ("JSON", "stringify") => Some("JSON.stringify"),
@@ -597,7 +819,15 @@ impl<'p> Interp<'p> {
                     many => {
                         let n: Vec<f64> = many.iter().map(|v| v.num()).collect();
                         let g = |i: usize, d: f64| n.get(i).copied().unwrap_or(d);
-                        make_time(g(0, 0.0), g(1, 0.0), g(2, 1.0), g(3, 0.0), g(4, 0.0), g(5, 0.0), g(6, 0.0))
+                        make_time(
+                            g(0, 0.0),
+                            g(1, 0.0),
+                            g(2, 1.0),
+                            g(3, 0.0),
+                            g(4, 0.0),
+                            g(5, 0.0),
+                            g(6, 0.0),
+                        )
                     }
                 };
                 V::Obj(O::new(Kind::Date(t), None))
@@ -607,7 +837,9 @@ impl<'p> Interp<'p> {
                 let (src, flags, trusted) = match a(0) {
                     V::Obj(o) if matches!(o.0.borrow().kind, Kind::Regex(..)) => {
                         let d = o.0.borrow();
-                        let Kind::Regex(re, s, f, _) = &d.kind else { unreachable!() };
+                        let Kind::Regex(re, s, f, _) = &d.kind else {
+                            unreachable!()
+                        };
                         (s.to_string(), f.to_string(), re.is_full())
                     }
                     v => (self.to_str(&v)?.to_string(), String::new(), false),
@@ -661,12 +893,21 @@ impl<'p> Interp<'p> {
                 V::Bool(match &this {
                     V::Obj(o) => {
                         let d = o.0.borrow();
-                        d.props.contains_key(&*k) || matches!(&d.kind, Kind::Array(items) if k.parse::<usize>().map(|i| i < items.len()).unwrap_or(false))
+                        d.props.contains_key(&k)
+                            || matches!(&d.kind, Kind::Array(items) if k.parse::<usize>().map(|i| i < items.len()).unwrap_or(false))
                     }
                     _ => false,
                 })
             }
-            "o.propertyIsEnumerable" => V::Bool(this.obj().map(|o| o.0.borrow().props.contains_key(&*self.key(&a(0)).unwrap_or_else(|_| Rc::from("")))).unwrap_or(false)),
+            "o.propertyIsEnumerable" => V::Bool(
+                this.obj()
+                    .map(|o| {
+                        o.0.borrow()
+                            .props
+                            .contains_key(&self.key(&a(0)).unwrap_or_else(|_| Rc::from("")))
+                    })
+                    .unwrap_or(false),
+            ),
             "o.isPrototypeOf" => {
                 let target = this.obj().cloned();
                 let mut cur = a(0).obj().and_then(|o| o.0.borrow().proto.clone());
@@ -705,7 +946,11 @@ impl<'p> Interp<'p> {
                 return self.call(&this, t, rest);
             }
             "f.apply" => {
-                let list = if a(1).is_nullish() { vec![] } else { self.iterate(&a(1))? };
+                let list = if a(1).is_nullish() {
+                    vec![]
+                } else {
+                    self.iterate(&a(1))?
+                };
                 return self.call(&this, a(0), list);
             }
             "f.bind" => {
@@ -720,7 +965,10 @@ impl<'p> Interp<'p> {
             "Array.from" => {
                 let src = a(0);
                 let mut items = match &src {
-                    V::Obj(o) if !matches!(o.0.borrow().kind, Kind::Array(_) | Kind::Map(_) | Kind::Set(_)) && !self.has(&src, "@@Symbol.iterator") => {
+                    V::Obj(o)
+                        if !matches!(o.0.borrow().kind, Kind::Array(_) | Kind::Map(_) | Kind::Set(_))
+                            && !self.has(&src, "@@Symbol.iterator") =>
+                    {
                         let len = self.to_num(&self.get_str(&src, "length")?)?;
                         let len = if len.is_nan() { 0 } else { len as usize };
                         let mut v = Vec::with_capacity(len);
@@ -771,23 +1019,31 @@ impl<'p> Interp<'p> {
                 for k in keys.into_iter().filter(|k| !k.starts_with("@@")) {
                     // An own data property is taken as it is; a getter, an item or a proxy is read.
                     let own = match &src {
-                        V::Obj(o) if !matches!(o.0.borrow().kind, Kind::Proxy(..)) => match o.0.borrow().props.get(&*k) {
-                            Some(Slot::Data(v)) => Some(v.clone()),
-                            _ => None,
-                        },
+                        V::Obj(o) if !matches!(o.0.borrow().kind, Kind::Proxy(..)) => {
+                            match o.0.borrow().props.get(&k) {
+                                Some(Slot::Data(v)) => Some(v.clone()),
+                                _ => None,
+                            }
+                        }
                         _ => None,
                     };
                     let v = match own {
                         Some(v) => v,
                         None => self.get_str(&src, &k)?,
                     };
-                    out.push(if name == "Object.values" { v } else { self.array(vec![V::Str(k), v]) });
+                    out.push(if name == "Object.values" {
+                        v
+                    } else {
+                        self.array(vec![V::Str(k), v])
+                    });
                 }
                 self.array(out)
             }
             "Object.assign" => {
                 let target = a(0);
-                let Some(t) = target.obj().cloned() else { return self.type_error("Object.assign target") };
+                let Some(t) = target.obj().cloned() else {
+                    return self.type_error("Object.assign target");
+                };
                 for src in args.iter().skip(1) {
                     if !src.is_nullish() {
                         if let V::Obj(s) = src {
@@ -818,7 +1074,11 @@ impl<'p> Interp<'p> {
             }
             "Object.isFrozen" => V::Bool(a(0).obj().map(|o| o.0.borrow().frozen).unwrap_or(true)),
             "Object.create" => V::Obj(O::new(Kind::Plain, a(0).obj().cloned())),
-            "Object.getPrototypeOf" => a(0).obj().and_then(|o| o.0.borrow().proto.clone()).map(V::Obj).unwrap_or(V::Null),
+            "Object.getPrototypeOf" => a(0)
+                .obj()
+                .and_then(|o| o.0.borrow().proto.clone())
+                .map(V::Obj)
+                .unwrap_or(V::Null),
             "Object.setPrototypeOf" => {
                 if let V::Obj(o) = &a(0) {
                     o.0.borrow_mut().proto = a(1).obj().cloned();
@@ -826,12 +1086,17 @@ impl<'p> Interp<'p> {
                 a(0)
             }
             "Object.defineProperty" => {
-                let (Some(o), desc) = (a(0).obj().cloned(), a(2)) else { return self.type_error("defineProperty on a primitive") };
+                let (Some(o), desc) = (a(0).obj().cloned(), a(2)) else {
+                    return self.type_error("defineProperty on a primitive");
+                };
                 let k = self.key(&a(1))?;
                 let get = self.get_str(&desc, "get")?;
                 let set = self.get_str(&desc, "set")?;
                 if !get.is_nullish() || !set.is_nullish() {
-                    o.0.borrow_mut().props.insert(k, Slot::Accessor((!get.is_nullish()).then_some(get), (!set.is_nullish()).then_some(set)));
+                    o.0.borrow_mut().props.insert(
+                        k,
+                        Slot::Accessor((!get.is_nullish()).then_some(get), (!set.is_nullish()).then_some(set)),
+                    );
                 } else {
                     o.set_own(&k, self.get_str(&desc, "value")?);
                 }
@@ -858,19 +1123,28 @@ impl<'p> Interp<'p> {
                 }
             }
             "Object.is" => V::Bool(match (&a(0), &a(1)) {
-                (V::Num(x), V::Num(y)) => (x.is_nan() && y.is_nan()) || (x == y && x.is_sign_negative() == y.is_sign_negative()),
+                (V::Num(x), V::Num(y)) => {
+                    (x.is_nan() && y.is_nan()) || (x == y && x.is_sign_negative() == y.is_sign_negative())
+                }
                 (x, y) => strict_eq(x, y),
             }),
             "String" => match a(0) {
                 V::Obj(o) if matches!(o.0.borrow().kind, Kind::Symbol(_)) => V::Str(self.to_str(&a(0))?),
-                v if args.is_empty() => { let _ = v; V::str("") }
+                v if args.is_empty() => {
+                    let _ = v;
+                    V::str("")
+                }
                 v => V::Str(self.to_str(&v)?),
             },
             "String.fromCharCode" => {
                 let u: Vec<u16> = args.iter().map(|v| v.num() as u32 as u16).collect();
                 from_units(&u)
             }
-            "String.fromCodePoint" => V::Str(Rc::from(args.iter().filter_map(|v| char::from_u32(v.num() as u32)).collect::<String>())),
+            "String.fromCodePoint" => V::Str(Rc::from(
+                args.iter()
+                    .filter_map(|v| char::from_u32(v.num() as u32))
+                    .collect::<String>(),
+            )),
             "Number" => V::Num(if args.is_empty() { 0.0 } else { self.to_num(&a(0))? }),
             "Number.isFinite" => V::Bool(matches!(a(0), V::Num(n) if n.is_finite())),
             "Number.isNaN" => V::Bool(matches!(a(0), V::Num(n) if n.is_nan())),
@@ -882,8 +1156,24 @@ impl<'p> Interp<'p> {
                 let s = self.to_str(&a(0))?;
                 let t = s.trim_start();
                 static FLOAT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-                let re = FLOAT.get_or_init(|| regex::Regex::new(r"^[+-]?(Infinity|\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)").unwrap());
-                V::Num(re.find(t).map(|m| if m.as_str().ends_with("Infinity") { if m.as_str().starts_with('-') { f64::NEG_INFINITY } else { f64::INFINITY } } else { m.as_str().parse::<f64>().unwrap_or(f64::NAN) }).unwrap_or(f64::NAN))
+                let re = FLOAT.get_or_init(|| {
+                    regex::Regex::new(r"^[+-]?(Infinity|\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)").unwrap()
+                });
+                V::Num(
+                    re.find(t)
+                        .map(|m| {
+                            if m.as_str().ends_with("Infinity") {
+                                if m.as_str().starts_with('-') {
+                                    f64::NEG_INFINITY
+                                } else {
+                                    f64::INFINITY
+                                }
+                            } else {
+                                m.as_str().parse::<f64>().unwrap_or(f64::NAN)
+                            }
+                        })
+                        .unwrap_or(f64::NAN),
+                )
             }
             "parseInt" => {
                 let s = self.to_str(&a(0))?;
@@ -918,7 +1208,11 @@ impl<'p> Interp<'p> {
                 }
             }
             "Math.max" | "Math.min" => {
-                let mut r = if name == "Math.max" { f64::NEG_INFINITY } else { f64::INFINITY };
+                let mut r = if name == "Math.max" {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                };
                 for v in &args {
                     let n = self.to_num(v)?;
                     if n.is_nan() {
@@ -929,7 +1223,9 @@ impl<'p> Interp<'p> {
                 V::Num(r)
             }
             "Math.round" => V::Num((self.to_num(&a(0))? + 0.5).floor()),
-            "Math.random" => return self.unsupported("Math.random while rendering (the output would differ every time)"),
+            "Math.random" => {
+                return self.unsupported("Math.random while rendering (the output would differ every time)")
+            }
             n if n.starts_with("Math.") => {
                 let x = self.to_num(&a(0))?;
                 let y = self.to_num(&a(1))?;
@@ -939,7 +1235,15 @@ impl<'p> Interp<'p> {
                     "Math.abs" => x.abs(),
                     "Math.pow" => x.powf(y),
                     "Math.sqrt" => x.sqrt(),
-                    "Math.sign" => if x.is_nan() { f64::NAN } else if x == 0.0 { x } else { x.signum() },
+                    "Math.sign" => {
+                        if x.is_nan() {
+                            f64::NAN
+                        } else if x == 0.0 {
+                            x
+                        } else {
+                            x.signum()
+                        }
+                    }
                     "Math.trunc" => x.trunc(),
                     "Math.log" => x.ln(),
                     "Math.log10" => x.log10(),
@@ -985,7 +1289,11 @@ impl<'p> Interp<'p> {
                 let s = self.to_str(&a(0))?;
                 match serde_json::from_str::<serde_json::Value>(&s) {
                     Ok(j) => V::from_json(&j),
-                    Err(e) => return Err(Ctl::Throw(self.error("SyntaxError", &format!("Unexpected token in JSON: {e}")))),
+                    Err(e) => {
+                        return Err(Ctl::Throw(
+                            self.error("SyntaxError", &format!("Unexpected token in JSON: {e}")),
+                        ))
+                    }
                 }
             }
             "Date" => V::str(&date_to_string(self.now.get())),
@@ -994,7 +1302,15 @@ impl<'p> Interp<'p> {
             "Date.UTC" => {
                 let n: Vec<f64> = args.iter().map(|v| v.num()).collect();
                 let g = |i: usize, d: f64| n.get(i).copied().unwrap_or(d);
-                V::Num(make_time(g(0, 0.0), g(1, 0.0), g(2, 1.0), g(3, 0.0), g(4, 0.0), g(5, 0.0), g(6, 0.0)))
+                V::Num(make_time(
+                    g(0, 0.0),
+                    g(1, 0.0),
+                    g(2, 1.0),
+                    g(3, 0.0),
+                    g(4, 0.0),
+                    g(5, 0.0),
+                    g(6, 0.0),
+                ))
             }
             "Symbol" => {
                 let mut c = self.symbols.borrow_mut();
@@ -1023,7 +1339,11 @@ impl<'p> Interp<'p> {
             "ns.export" => return self.namespace_export(&this),
             "encodeURIComponent" | "encodeURI" => {
                 let s = self.to_str(&a(0))?;
-                let keep: &[u8] = if name == "encodeURI" { b"-_.!~*'();/?:@&=+$,#" } else { b"-_.!~*'()" };
+                let keep: &[u8] = if name == "encodeURI" {
+                    b"-_.!~*'();/?:@&=+$,#"
+                } else {
+                    b"-_.!~*'()"
+                };
                 let mut out = String::new();
                 for b in s.as_bytes() {
                     if b.is_ascii_alphanumeric() || keep.contains(b) {
@@ -1058,7 +1378,9 @@ impl<'p> Interp<'p> {
                     Err(_) => return Err(Ctl::Throw(self.error("URIError", "URI malformed"))),
                 }
             }
-            "Object.prototype" | "Array.prototype" | "Math" | "JSON" | "Reflect" | "Intl" | "console" => return self.type_error(format!("{name} is not a function")),
+            "Object.prototype" | "Array.prototype" | "Math" | "JSON" | "Reflect" | "Intl" | "console" => {
+                return self.type_error(format!("{name} is not a function"))
+            }
             _ => return self.unsupported(format!("{name}()")),
         })
     }
@@ -1103,7 +1425,11 @@ impl<'p> Interp<'p> {
         Ok({
             {
                 let inner = format!("{cur}{indent}");
-                let (open, close, sep) = if indent.is_empty() { (String::new(), String::new(), ",".to_string()) } else { (format!("\n{inner}"), format!("\n{cur}"), format!(",\n{inner}")) };
+                let (open, close, sep) = if indent.is_empty() {
+                    (String::new(), String::new(), ",".to_string())
+                } else {
+                    (format!("\n{inner}"), format!("\n{cur}"), format!(",\n{inner}"))
+                };
                 let items = match &o.0.borrow().kind {
                     Kind::Array(items) => Some(items.clone()),
                     _ => None,
@@ -1197,9 +1523,12 @@ impl<'p> Interp<'p> {
                 let all = u();
                 let found = if name == "s.indexOf" {
                     let from = clamp(int(&a(1), 0.0)?.max(0.0), all.len());
-                    (from..=all.len().saturating_sub(p.len())).find(|&i| all.len() >= p.len() && all[i..].starts_with(&p))
+                    (from..=all.len().saturating_sub(p.len()))
+                        .find(|&i| all.len() >= p.len() && all[i..].starts_with(&p))
                 } else {
-                    (0..=all.len().saturating_sub(p.len())).rev().find(|&i| all.len() >= p.len() && all[i..].starts_with(&p))
+                    (0..=all.len().saturating_sub(p.len()))
+                        .rev()
+                        .find(|&i| all.len() >= p.len() && all[i..].starts_with(&p))
                 };
                 V::Num(found.map(|i| i as f64).unwrap_or(-1.0))
             }
@@ -1207,7 +1536,11 @@ impl<'p> Interp<'p> {
                 let all = u();
                 let start = clamp(int(&a(0), 0.0)?, all.len());
                 let end = clamp(int(&a(1), all.len() as f64)?, all.len());
-                if start >= end { V::str("") } else { from_units(&all[start..end]) }
+                if start >= end {
+                    V::str("")
+                } else {
+                    from_units(&all[start..end])
+                }
             }
             "s.substring" => {
                 let all = u();
@@ -1230,13 +1563,24 @@ impl<'p> Interp<'p> {
                 }
                 match all.get(i as usize).filter(|_| i >= 0.0) {
                     Some(c) => from_units(&[*c]),
-                    None => if name == "s.at" { V::Undef } else { V::str("") },
+                    None => {
+                        if name == "s.at" {
+                            V::Undef
+                        } else {
+                            V::str("")
+                        }
+                    }
                 }
             }
             "s.charCodeAt" => {
                 let all = u();
                 let i = int(&a(0), 0.0)?;
-                V::Num(all.get(i as usize).filter(|_| i >= 0.0).map(|c| *c as f64).unwrap_or(f64::NAN))
+                V::Num(
+                    all.get(i as usize)
+                        .filter(|_| i >= 0.0)
+                        .map(|c| *c as f64)
+                        .unwrap_or(f64::NAN),
+                )
             }
             "s.codePointAt" => {
                 let all = u();
@@ -1264,7 +1608,11 @@ impl<'p> Interp<'p> {
                 self.string_size(target.saturating_mul(3))?;
                 self.charge(target.saturating_mul(2))?;
                 let pad: Vec<u16> = fill.iter().copied().cycle().take(need).collect();
-                let out: Vec<u16> = if name == "s.padStart" { pad.into_iter().chain(all).collect() } else { all.into_iter().chain(pad).collect() };
+                let out: Vec<u16> = if name == "s.padStart" {
+                    pad.into_iter().chain(all).collect()
+                } else {
+                    all.into_iter().chain(pad).collect()
+                };
                 from_units(&out)
             }
             "s.repeat" => {
@@ -1288,11 +1636,13 @@ impl<'p> Interp<'p> {
             }
             "s.localeCompare" => {
                 let other = self.to_str(&a(0))?;
-                V::Num(match s.to_lowercase().cmp(&other.to_lowercase()).then(utf16_cmp(&s, &other)) {
-                    std::cmp::Ordering::Less => -1.0,
-                    std::cmp::Ordering::Equal => 0.0,
-                    std::cmp::Ordering::Greater => 1.0,
-                })
+                V::Num(
+                    match s.to_lowercase().cmp(&other.to_lowercase()).then(utf16_cmp(&s, &other)) {
+                        std::cmp::Ordering::Less => -1.0,
+                        std::cmp::Ordering::Equal => 0.0,
+                        std::cmp::Ordering::Greater => 1.0,
+                    },
+                )
             }
             "s.normalize" => V::Str(s),
             "s.split" => {
@@ -1308,7 +1658,11 @@ impl<'p> Interp<'p> {
                         let mut out = Vec::new();
                         let mut last = 0;
                         if s.is_empty() {
-                            if re.is_match("") { vec![] } else { vec![V::str("")] }
+                            if re.is_match("") {
+                                vec![]
+                            } else {
+                                vec![V::str("")]
+                            }
                         } else {
                             for c in re.captures_iter(&s) {
                                 let m = c.get(0).unwrap();
@@ -1369,16 +1723,28 @@ impl<'p> Interp<'p> {
                 let mut out = String::new();
                 let mut rest: &str = &s;
                 let mut offset = 0;
-                loop {
-                    let Some(at) = rest.find(&*needle) else { break };
+                while let Some(at) = rest.find(&*needle) {
                     out.push_str(&rest[..at]);
                     let matched = &rest[at..at + needle.len()];
                     if rep.type_of() == "function" {
-                        let r = self.call(&rep, V::Undef, vec![V::str(matched), V::Num(utf16_index(&s, offset + at) as f64), V::Str(s.clone())])?;
+                        let r = self.call(
+                            &rep,
+                            V::Undef,
+                            vec![
+                                V::str(matched),
+                                V::Num(utf16_index(&s, offset + at) as f64),
+                                V::Str(s.clone()),
+                            ],
+                        )?;
                         out.push_str(&self.to_str(&r)?);
                     } else {
                         let r = self.to_str(&rep)?;
-                        out.push_str(&expand_simple(&r, matched, &s[..offset + at], &s[offset + at + needle.len()..]));
+                        out.push_str(&expand_simple(
+                            &r,
+                            matched,
+                            &s[..offset + at],
+                            &s[offset + at + needle.len()..],
+                        ));
                     }
                     let step = at + needle.len().max(if needle.is_empty() { 1 } else { 0 });
                     if needle.is_empty() {
@@ -1405,7 +1771,10 @@ impl<'p> Interp<'p> {
                 let pat = match a(0) {
                     V::Obj(o) if matches!(o.0.borrow().kind, Kind::Regex(..)) => V::Obj(o),
                     V::Undef => self.regex("(?:)", "")?,
-                    other => self.regex(&regex_escape_src(&self.to_str(&other)?), if name == "s.matchAll" { "g" } else { "" })?,
+                    other => self.regex(
+                        &regex_escape_src(&self.to_str(&other)?),
+                        if name == "s.matchAll" { "g" } else { "" },
+                    )?,
                 };
                 let o = pat.obj().unwrap().clone();
                 let re = regex_of(&o);
@@ -1414,14 +1783,22 @@ impl<'p> Interp<'p> {
                     "s.search" => V::Num(re.find(&s).map(|m| utf16_index(&s, m.start()) as f64).unwrap_or(-1.0)),
                     "s.match" if global => {
                         let all: Vec<V> = re.find_iter(&s).into_iter().map(|m| V::str(m.as_str())).collect();
-                        if all.is_empty() { V::Null } else { self.array(all) }
+                        if all.is_empty() {
+                            V::Null
+                        } else {
+                            self.array(all)
+                        }
                     }
                     "s.match" => match re.captures(&s) {
                         Some(c) => self.match_array(&re, &c, &s),
                         None => V::Null,
                     },
                     _ => {
-                        let all: Vec<V> = re.captures_iter(&s).into_iter().map(|c| self.match_array(&re, &c, &s)).collect();
+                        let all: Vec<V> = re
+                            .captures_iter(&s)
+                            .into_iter()
+                            .map(|c| self.match_array(&re, &c, &s))
+                            .collect();
                         self.array(all)
                     }
                 }
@@ -1431,7 +1808,10 @@ impl<'p> Interp<'p> {
     }
 
     pub fn match_array(&self, re: &Re, c: &Caps, s: &str) -> V {
-        let items: Vec<V> = c.iter().map(|g| g.map(|g| V::str(g.as_str())).unwrap_or(V::Undef)).collect();
+        let items: Vec<V> = c
+            .iter()
+            .map(|g| g.map(|g| V::str(g.as_str())).unwrap_or(V::Undef))
+            .collect();
         let arr = O::new(Kind::Array(items), None);
         arr.set_own("index", V::Num(utf16_index(s, c.get(0).unwrap().start()) as f64));
         arr.set_own("input", V::str(s));
@@ -1451,7 +1831,10 @@ impl<'p> Interp<'p> {
     fn replacement(&self, rep: &V, c: &Caps, s: &str) -> R<String> {
         let m = c.get(0).unwrap();
         if rep.type_of() == "function" {
-            let mut args: Vec<V> = c.iter().map(|g| g.map(|g| V::str(g.as_str())).unwrap_or(V::Undef)).collect();
+            let mut args: Vec<V> = c
+                .iter()
+                .map(|g| g.map(|g| V::str(g.as_str())).unwrap_or(V::Undef))
+                .collect();
             args.push(V::Num(utf16_index(s, m.start()) as f64));
             args.push(V::str(s));
             let r = self.call(rep, V::Undef, args)?;
@@ -1465,12 +1848,31 @@ impl<'p> Interp<'p> {
             if chars[i] == '$' && i + 1 < chars.len() {
                 let n = chars[i + 1];
                 match n {
-                    '$' => { out.push('$'); i += 2; continue; }
-                    '&' => { out.push_str(m.as_str()); i += 2; continue; }
-                    '`' => { out.push_str(&s[..m.start()]); i += 2; continue; }
-                    '\'' => { out.push_str(&s[m.end()..]); i += 2; continue; }
+                    '$' => {
+                        out.push('$');
+                        i += 2;
+                        continue;
+                    }
+                    '&' => {
+                        out.push_str(m.as_str());
+                        i += 2;
+                        continue;
+                    }
+                    '`' => {
+                        out.push_str(&s[..m.start()]);
+                        i += 2;
+                        continue;
+                    }
+                    '\'' => {
+                        out.push_str(&s[m.end()..]);
+                        i += 2;
+                        continue;
+                    }
                     d if d.is_ascii_digit() => {
-                        let two: Option<usize> = chars.get(i + 2).filter(|c| c.is_ascii_digit()).map(|c2| format!("{d}{c2}").parse().unwrap());
+                        let two: Option<usize> = chars
+                            .get(i + 2)
+                            .filter(|c| c.is_ascii_digit())
+                            .map(|c2| format!("{d}{c2}").parse().unwrap());
                         if let Some(g) = two.filter(|g| *g > 0 && *g < c.len()) {
                             out.push_str(c.get(g).map(|x| x.as_str()).unwrap_or(""));
                             i += 3;
@@ -1511,7 +1913,9 @@ impl<'p> Interp<'p> {
                     v => self.to_num(&v)?.trunc(),
                 };
                 if !(0.0..=100.0).contains(&d) {
-                    return Err(Ctl::Throw(self.error("RangeError", "toFixed() digits argument must be between 0 and 100")));
+                    return Err(Ctl::Throw(
+                        self.error("RangeError", "toFixed() digits argument must be between 0 and 100"),
+                    ));
                 }
                 V::Str(Rc::from(to_fixed(x, d as usize)))
             }
@@ -1543,7 +1947,11 @@ impl<'p> Interp<'p> {
                 p => {
                     let p = self.to_num(&p)? as usize;
                     if x == 0.0 || !x.is_finite() {
-                        return Ok(V::Str(Rc::from(if x == 0.0 { to_fixed(0.0, p.saturating_sub(1)) } else { num_to_str(x) })));
+                        return Ok(V::Str(Rc::from(if x == 0.0 {
+                            to_fixed(0.0, p.saturating_sub(1))
+                        } else {
+                            num_to_str(x)
+                        })));
                     }
                     let e = x.abs().log10().floor() as i32;
                     if e < -6 || e >= p as i32 {
@@ -1595,7 +2003,10 @@ impl<'p> Interp<'p> {
                 }
                 Ok((o.clone(), v))
             }
-            V::Str(s) => Ok((O::new(Kind::Plain, None), s.chars().map(|c| V::str(&c.to_string())).collect())),
+            V::Str(s) => Ok((
+                O::new(Kind::Plain, None),
+                s.chars().map(|c| V::str(&c.to_string())).collect(),
+            )),
             _ => self.type_error("Array method called on a value that is not an array"),
         }
     }
@@ -1640,10 +2051,25 @@ impl<'p> Interp<'p> {
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
         let cb = a(0);
         let cb_this = a(1);
-        let each = |i: usize, item: &V| -> R<V> { self.call(&cb, cb_this.clone(), vec![item.clone(), V::Num(i as f64), this.clone()]) };
+        let each = |i: usize, item: &V| -> R<V> {
+            self.call(&cb, cb_this.clone(), vec![item.clone(), V::Num(i as f64), this.clone()])
+        };
         let rel = |v: &V, len: usize, d: f64| -> R<usize> {
-            let n = if matches!(v, V::Undef) { d } else { let n = self.to_num(v)?; if n.is_nan() { 0.0 } else { n.trunc() } };
-            Ok(if n < 0.0 { ((len as f64) + n).max(0.0) as usize } else { n.min(len as f64) as usize })
+            let n = if matches!(v, V::Undef) {
+                d
+            } else {
+                let n = self.to_num(v)?;
+                if n.is_nan() {
+                    0.0
+                } else {
+                    n.trunc()
+                }
+            };
+            Ok(if n < 0.0 {
+                ((len as f64) + n).max(0.0) as usize
+            } else {
+                n.min(len as f64) as usize
+            })
         };
         Ok(match name {
             "a.map" => {
@@ -1671,18 +2097,34 @@ impl<'p> Interp<'p> {
             "a.find" | "a.findIndex" => {
                 for (i, item) in items.iter().enumerate() {
                     if each(i, item)?.truthy() {
-                        return Ok(if name == "a.find" { item.clone() } else { V::Num(i as f64) });
+                        return Ok(if name == "a.find" {
+                            item.clone()
+                        } else {
+                            V::Num(i as f64)
+                        });
                     }
                 }
-                if name == "a.find" { V::Undef } else { V::Num(-1.0) }
+                if name == "a.find" {
+                    V::Undef
+                } else {
+                    V::Num(-1.0)
+                }
             }
             "a.findLast" | "a.findLastIndex" => {
                 for (i, item) in items.iter().enumerate().rev() {
                     if each(i, item)?.truthy() {
-                        return Ok(if name == "a.findLast" { item.clone() } else { V::Num(i as f64) });
+                        return Ok(if name == "a.findLast" {
+                            item.clone()
+                        } else {
+                            V::Num(i as f64)
+                        });
                     }
                 }
-                if name == "a.findLast" { V::Undef } else { V::Num(-1.0) }
+                if name == "a.findLast" {
+                    V::Undef
+                } else {
+                    V::Num(-1.0)
+                }
             }
             "a.some" => {
                 for (i, item) in items.iter().enumerate() {
@@ -1701,7 +2143,11 @@ impl<'p> Interp<'p> {
                 V::Bool(true)
             }
             "a.reduce" | "a.reduceRight" => {
-                let order: Vec<usize> = if name == "a.reduce" { (0..items.len()).collect() } else { (0..items.len()).rev().collect() };
+                let order: Vec<usize> = if name == "a.reduce" {
+                    (0..items.len()).collect()
+                } else {
+                    (0..items.len()).rev().collect()
+                };
                 let mut it = order.into_iter();
                 let mut acc = if args.len() >= 2 {
                     a(1)
@@ -1712,7 +2158,11 @@ impl<'p> Interp<'p> {
                     }
                 };
                 for i in it {
-                    acc = self.call(&cb, V::Undef, vec![acc, items[i].clone(), V::Num(i as f64), this.clone()])?;
+                    acc = self.call(
+                        &cb,
+                        V::Undef,
+                        vec![acc, items[i].clone(), V::Num(i as f64), this.clone()],
+                    )?;
                 }
                 acc
             }
@@ -1749,8 +2199,20 @@ impl<'p> Interp<'p> {
                 self.array(out)
             }
             "a.includes" => V::Bool(Interp::includes(&items, &a(0))),
-            "a.indexOf" => V::Num(items.iter().position(|x| strict_eq(x, &a(0))).map(|i| i as f64).unwrap_or(-1.0)),
-            "a.lastIndexOf" => V::Num(items.iter().rposition(|x| strict_eq(x, &a(0))).map(|i| i as f64).unwrap_or(-1.0)),
+            "a.indexOf" => V::Num(
+                items
+                    .iter()
+                    .position(|x| strict_eq(x, &a(0)))
+                    .map(|i| i as f64)
+                    .unwrap_or(-1.0),
+            ),
+            "a.lastIndexOf" => V::Num(
+                items
+                    .iter()
+                    .rposition(|x| strict_eq(x, &a(0)))
+                    .map(|i| i as f64)
+                    .unwrap_or(-1.0),
+            ),
             "a.join" | "a.toString" => {
                 let sep = match a(0) {
                     V::Undef => Rc::from(","),
@@ -1772,12 +2234,20 @@ impl<'p> Interp<'p> {
             "a.slice" => {
                 let start = rel(&a(0), items.len(), 0.0)?;
                 let end = rel(&a(1), items.len(), items.len() as f64)?;
-                self.array(if start < end { items[start..end].to_vec() } else { vec![] })
+                self.array(if start < end {
+                    items[start..end].to_vec()
+                } else {
+                    vec![]
+                })
             }
             "a.at" => {
                 let n = self.to_num(&a(0))?.trunc();
                 let i = if n < 0.0 { items.len() as f64 + n } else { n };
-                if i < 0.0 { V::Undef } else { items.get(i as usize).cloned().unwrap_or(V::Undef) }
+                if i < 0.0 {
+                    V::Undef
+                } else {
+                    items.get(i as usize).cloned().unwrap_or(V::Undef)
+                }
             }
             "a.concat" => {
                 let mut out = items.clone();
@@ -1792,15 +2262,19 @@ impl<'p> Interp<'p> {
             "a.keys" => self.array((0..items.len()).map(|i| V::Num(i as f64)).collect()),
             "a.values" => self.array(items),
             "a.entries" => {
-                let out = items.iter().enumerate().map(|(i, v)| self.array(vec![V::Num(i as f64), v.clone()])).collect();
+                let out = items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| self.array(vec![V::Num(i as f64), v.clone()]))
+                    .collect();
                 self.array(out)
             }
             "a.push" => V::Num({
                 self.charge(args.len() * 16)?;
                 self.with_items(&o, |v| {
-                v.extend(args.iter().cloned());
-                v.len()
-            })? as f64
+                    v.extend(args.iter().cloned());
+                    v.len()
+                })? as f64
             }),
             "a.unshift" => V::Num(self.with_items(&o, |v| {
                 for (i, x) in args.iter().enumerate() {
@@ -1863,7 +2337,17 @@ impl<'p> Interp<'p> {
                             (Err(e), _) | (_, Err(e)) => Err(e),
                         }
                     } else {
-                        self.call(&cmp, V::Undef, vec![x.clone(), y.clone()]).and_then(|r| self.to_num(&r)).map(|n| if n < 0.0 { std::cmp::Ordering::Less } else if n > 0.0 { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal })
+                        self.call(&cmp, V::Undef, vec![x.clone(), y.clone()])
+                            .and_then(|r| self.to_num(&r))
+                            .map(|n| {
+                                if n < 0.0 {
+                                    std::cmp::Ordering::Less
+                                } else if n > 0.0 {
+                                    std::cmp::Ordering::Greater
+                                } else {
+                                    std::cmp::Ordering::Equal
+                                }
+                            })
                     };
                     r.unwrap_or_else(|e| {
                         *failure.borrow_mut() = Some(e);
@@ -1893,12 +2377,18 @@ impl<'p> Interp<'p> {
     }
 
     fn collection_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
-        let Some(o) = this.obj().cloned() else { return self.type_error("not a collection") };
+        let Some(o) = this.obj().cloned() else {
+            return self.type_error("not a collection");
+        };
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
         let is_map = matches!(o.0.borrow().kind, Kind::Map(_));
         Ok(match name {
             "map.get" => match &o.0.borrow().kind {
-                Kind::Map(m) => m.iter().find(|(k, _)| same_value_zero(k, &a(0))).map(|(_, v)| v.clone()).unwrap_or(V::Undef),
+                Kind::Map(m) => m
+                    .iter()
+                    .find(|(k, _)| same_value_zero(k, &a(0)))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or(V::Undef),
                 _ => V::Undef,
             },
             "map.set" => {
@@ -1951,11 +2441,14 @@ impl<'p> Interp<'p> {
                     Kind::Set(s) => s.iter().map(|v| (v.clone(), v.clone())).collect(),
                     _ => vec![],
                 };
-                let out = pairs.into_iter().map(|(k, v)| match name.split('.').nth(1).unwrap() {
-                    "keys" => k,
-                    "values" => v,
-                    _ => self.array(vec![k, v]),
-                }).collect();
+                let out = pairs
+                    .into_iter()
+                    .map(|(k, v)| match name.split('.').nth(1).unwrap() {
+                        "keys" => k,
+                        "values" => v,
+                        _ => self.array(vec![k, v]),
+                    })
+                    .collect();
                 self.array(out)
             }
             "map.forEach" | "set.forEach" => {
@@ -1975,7 +2468,9 @@ impl<'p> Interp<'p> {
     }
 
     fn regex_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
-        let Some(o) = this.obj().cloned() else { return self.type_error("not a RegExp") };
+        let Some(o) = this.obj().cloned() else {
+            return self.type_error("not a RegExp");
+        };
         let s = self.to_str(&args.first().cloned().unwrap_or(V::Undef))?;
         let re = regex_of(&o);
         let flags = regex_flags(&o);
@@ -1992,15 +2487,25 @@ impl<'p> Interp<'p> {
             set_last(&o, 0);
             return Ok(if name == "re.test" { V::Bool(false) } else { V::Null });
         }
-        let found = re.captures_at(&s, start).filter(|c| !flags.contains('y') || c.get(0).unwrap().start() == start);
+        let found = re
+            .captures_at(&s, start)
+            .filter(|c| !flags.contains('y') || c.get(0).unwrap().start() == start);
         match found {
             Some(c) => {
                 if sticky_or_global {
                     let m = c.get(0).unwrap();
-                    let end = if m.start() == m.end() { m.end() + s[m.end()..].chars().next().map(|c| c.len_utf8()).unwrap_or(1) } else { m.end() };
+                    let end = if m.start() == m.end() {
+                        m.end() + s[m.end()..].chars().next().map(|c| c.len_utf8()).unwrap_or(1)
+                    } else {
+                        m.end()
+                    };
                     set_last(&o, utf16_index(&s, end.min(s.len())) + usize::from(end > s.len()));
                 }
-                Ok(if name == "re.test" { V::Bool(true) } else { self.match_array(&re, &c, &s) })
+                Ok(if name == "re.test" {
+                    V::Bool(true)
+                } else {
+                    self.match_array(&re, &c, &s)
+                })
             }
             None => {
                 if sticky_or_global {
@@ -2012,7 +2517,9 @@ impl<'p> Interp<'p> {
     }
 
     fn date_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
-        let Some(o) = this.obj().cloned() else { return self.type_error("not a Date") };
+        let Some(o) = this.obj().cloned() else {
+            return self.type_error("not a Date");
+        };
         let t = match &o.0.borrow().kind {
             Kind::Date(t) => *t,
             _ => return self.type_error("not a Date"),
@@ -2053,13 +2560,69 @@ impl<'p> Interp<'p> {
             }
             "d.toString" => V::Str(Rc::from(date_to_string(t))),
             "d.setTime" => set(n(0)?),
-            "d.setFullYear" => set(make_time(n(0)?, field(1), field(2), field(3), field(4), field(5), field(6))),
-            "d.setMonth" => set(make_time(field(0), n(0)?, field(2), field(3), field(4), field(5), field(6))),
-            "d.setDate" => set(make_time(field(0), field(1), n(0)?, field(3), field(4), field(5), field(6))),
-            "d.setHours" => set(make_time(field(0), field(1), field(2), n(0)?, if args.len() > 1 { n(1)? } else { field(4) }, if args.len() > 2 { n(2)? } else { field(5) }, if args.len() > 3 { n(3)? } else { field(6) })),
-            "d.setMinutes" => set(make_time(field(0), field(1), field(2), field(3), n(0)?, field(5), field(6))),
-            "d.setSeconds" => set(make_time(field(0), field(1), field(2), field(3), field(4), n(0)?, field(6))),
-            "d.setMilliseconds" => set(make_time(field(0), field(1), field(2), field(3), field(4), field(5), n(0)?)),
+            "d.setFullYear" => set(make_time(
+                n(0)?,
+                field(1),
+                field(2),
+                field(3),
+                field(4),
+                field(5),
+                field(6),
+            )),
+            "d.setMonth" => set(make_time(
+                field(0),
+                n(0)?,
+                field(2),
+                field(3),
+                field(4),
+                field(5),
+                field(6),
+            )),
+            "d.setDate" => set(make_time(
+                field(0),
+                field(1),
+                n(0)?,
+                field(3),
+                field(4),
+                field(5),
+                field(6),
+            )),
+            "d.setHours" => set(make_time(
+                field(0),
+                field(1),
+                field(2),
+                n(0)?,
+                if args.len() > 1 { n(1)? } else { field(4) },
+                if args.len() > 2 { n(2)? } else { field(5) },
+                if args.len() > 3 { n(3)? } else { field(6) },
+            )),
+            "d.setMinutes" => set(make_time(
+                field(0),
+                field(1),
+                field(2),
+                field(3),
+                n(0)?,
+                field(5),
+                field(6),
+            )),
+            "d.setSeconds" => set(make_time(
+                field(0),
+                field(1),
+                field(2),
+                field(3),
+                field(4),
+                n(0)?,
+                field(6),
+            )),
+            "d.setMilliseconds" => set(make_time(
+                field(0),
+                field(1),
+                field(2),
+                field(3),
+                field(4),
+                field(5),
+                n(0)?,
+            )),
             _ => return self.unsupported(format!("Date.prototype.{}", &name[2..])),
         })
     }
@@ -2118,10 +2681,22 @@ fn expand_simple(rep: &str, matched: &str, before: &str, after: &str) -> String 
     while let Some(c) = chars.next() {
         if c == '$' {
             match chars.peek() {
-                Some('$') => { out.push('$'); chars.next(); }
-                Some('&') => { out.push_str(matched); chars.next(); }
-                Some('`') => { out.push_str(before); chars.next(); }
-                Some('\'') => { out.push_str(after); chars.next(); }
+                Some('$') => {
+                    out.push('$');
+                    chars.next();
+                }
+                Some('&') => {
+                    out.push_str(matched);
+                    chars.next();
+                }
+                Some('`') => {
+                    out.push_str(before);
+                    chars.next();
+                }
+                Some('\'') => {
+                    out.push_str(after);
+                    chars.next();
+                }
                 _ => out.push('$'),
             }
         } else {

@@ -49,3 +49,33 @@ test('a translated app renders exactly what React renders', async () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('lyite-compile build translates what a build file describes', () => {
+  const cli = path.join(here, '..', 'src', 'cli.ts');
+  const out = path.join(here, '.build-out');
+  try {
+    const log = execFileSync(process.execPath, [cli, 'build', path.join(FIXTURE, 'build.json')], { encoding: 'utf8' });
+    assert.match(log, /entries home;/);
+    const program = JSON.parse(fs.readFileSync(path.join(out, 'program.json'), 'utf8'));
+    assert.deepEqual(Object.keys(program.entries), ['home']);
+    assert.deepEqual(program.problems, []);
+    // The program runs under the name the build file gave it.
+    const call = path.join(out, 'call.json');
+    fs.writeFileSync(call, JSON.stringify({ args: [DATA[1]], env: {}, now: 0 }));
+    assert.match(execFileSync(LYITE, ['logic', path.join(out, 'program.json'), 'home', call], { encoding: 'utf8' }), /Plain/);
+  } finally {
+    fs.rmSync(out, { recursive: true, force: true });
+  }
+});
+
+test('lyite-compile build names what is wrong with a build file', () => {
+  const cli = path.join(here, '..', 'src', 'cli.ts');
+  const dir = fs.mkdtempSync(path.join(here, '.build-bad-'));
+  try {
+    const file = path.join(dir, 'build.json');
+    fs.writeFileSync(file, JSON.stringify({ tsconfig: 'tsconfig.json', entries: [], out: 'p.json' }));
+    assert.throws(() => execFileSync(process.execPath, [cli, 'build', file], { encoding: 'utf8', stdio: 'pipe' }), /"entries" must list at least one entry/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

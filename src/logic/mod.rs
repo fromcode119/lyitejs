@@ -9,8 +9,8 @@ pub mod ir;
 mod promise;
 mod props;
 mod regexp;
-mod resolve;
 mod render;
+mod resolve;
 mod url;
 pub mod value;
 
@@ -36,9 +36,17 @@ impl Logic {
     pub fn from_json(text: &str) -> Result<Logic, String> {
         let mut program: ir::Program = serde_json::from_str(text).map_err(|e| format!("translated program: {e}"))?;
         if program.version != 1 {
-            return Err(format!("translated program version {} is not supported", program.version));
+            return Err(format!(
+                "translated program version {} is not supported",
+                program.version
+            ));
         }
-        program.global_index = program.globals.keys().enumerate().map(|(i, id)| (id.clone(), i)).collect();
+        program.global_index = program
+            .globals
+            .keys()
+            .enumerate()
+            .map(|(i, id)| (id.clone(), i))
+            .collect();
         resolve::program(&program);
         Ok(Logic { program })
     }
@@ -62,7 +70,11 @@ impl Logic {
             let _current = Heap::enter(&heap);
             Interp::new(&self.program, V::from_json(env), 0.0)
         };
-        World { interp, heap, live: Cell::new(0) }
+        World {
+            interp,
+            heap,
+            live: Cell::new(0),
+        }
     }
 }
 
@@ -103,30 +115,40 @@ impl World<'_> {
 }
 
 fn call(interp: &Interp, entry: &str, args: &[serde_json::Value]) -> Result<String, String> {
-        let id = interp.prog.entries.get(entry).ok_or_else(|| format!("{entry} is not an entry of this program"))?;
-        let run = || -> Result<String, Ctl> {
-            interp.boot(entry)?;
-            let f = interp.global(id)?;
-            let args = args.iter().map(V::from_json).collect();
-            let node = interp.call(&f, V::Undef, args)?;
-            interp.run_jobs(None)?;
-            let node = interp.await_value(node)?;
-            // What the entry returns: an element is rendered, a string is the answer, anything else is written as JSON.
-            match &node {
-                V::Str(s) => Ok(s.to_string()),
-                V::Obj(o) if !matches!(o.0.borrow().kind, value::Kind::Element) && !o.is_array() => interp.json_text(&node),
-                _ => interp.render_to_string(&node),
+    let id = interp
+        .prog
+        .entries
+        .get(entry)
+        .ok_or_else(|| format!("{entry} is not an entry of this program"))?;
+    let run = || -> Result<String, Ctl> {
+        interp.boot(entry)?;
+        let f = interp.global(id)?;
+        let args = args.iter().map(V::from_json).collect();
+        let node = interp.call(&f, V::Undef, args)?;
+        interp.run_jobs(None)?;
+        let node = interp.await_value(node)?;
+        // What the entry returns: an element is rendered, a string is the answer, anything else is written as JSON.
+        match &node {
+            V::Str(s) => Ok(s.to_string()),
+            V::Obj(o) if !matches!(o.0.borrow().kind, value::Kind::Element) && !o.is_array() => interp.json_text(&node),
+            _ => interp.render_to_string(&node),
+        }
+    };
+    run().map_err(|e| match e {
+        Ctl::Throw(v) => {
+            let text = interp
+                .to_str(&v)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|_| "an error".into());
+            if interp.is_unsupported(&v) {
+                format!(
+                    "not translatable yet: {}",
+                    text.trim_start_matches("LyiteUnsupported: ")
+                )
+            } else {
+                format!("uncaught {text}")
             }
-        };
-        run().map_err(|e| match e {
-            Ctl::Throw(v) => {
-                let text = interp.to_str(&v).map(|s| s.to_string()).unwrap_or_else(|_| "an error".into());
-                if interp.is_unsupported(&v) {
-                    format!("not translatable yet: {}", text.trim_start_matches("LyiteUnsupported: "))
-                } else {
-                    format!("uncaught {text}")
-                }
-            }
-            Ctl::Ret(_) | Ctl::Brk(_) | Ctl::Cont(_) => "control flow escaped a function".into(),
-        })
+        }
+        Ctl::Ret(_) | Ctl::Brk(_) | Ctl::Cont(_) => "control flow escaped a function".into(),
+    })
 }

@@ -23,7 +23,13 @@ thread_local! {
 
 /// The shared string for a `typeof` answer.
 fn type_name(t: &str) -> Rc<str> {
-    TYPE_NAMES.with(|names| names.iter().find(|n| &***n == t).cloned().unwrap_or_else(|| Rc::from(t)))
+    TYPE_NAMES.with(|names| {
+        names
+            .iter()
+            .find(|n| &***n == t)
+            .cloned()
+            .unwrap_or_else(|| Rc::from(t))
+    })
 }
 
 /// An operator on two numbers, as JavaScript computes it; `None` for one that is not simple arithmetic or comparison.
@@ -149,7 +155,10 @@ impl<'p> Interp<'p> {
         let total = self.allocated.get().saturating_add(bytes);
         self.allocated.set(total);
         if total > RENDER_BUDGET {
-            return self.unsupported(format!("a render that builds more than {} MB of strings and arrays", RENDER_BUDGET >> 20));
+            return self.unsupported(format!(
+                "a render that builds more than {} MB of strings and arrays",
+                RENDER_BUDGET >> 20
+            ));
         }
         Ok(())
     }
@@ -198,10 +207,21 @@ impl<'p> Interp<'p> {
             return Ok(v);
         }
         if !self.busy.borrow_mut().insert(id.to_string()) {
-            return Err(Ctl::Throw(self.error("ReferenceError", &format!("{id} is used before it is initialised"))));
+            return Err(Ctl::Throw(
+                self.error("ReferenceError", &format!("{id} is used before it is initialised")),
+            ));
         }
-        let def = self.prog.globals.get(id).ok_or_else(|| Ctl::Throw(self.error("ReferenceError", &format!("{id} is not in the program"))))?;
-        let cx = Cx { scope: self.root.clone(), this: V::Undef, home: None, class: None };
+        let def = self
+            .prog
+            .globals
+            .get(id)
+            .ok_or_else(|| Ctl::Throw(self.error("ReferenceError", &format!("{id} is not in the program"))))?;
+        let cx = Cx {
+            scope: self.root.clone(),
+            this: V::Undef,
+            home: None,
+            class: None,
+        };
         let value = if let Some(f) = &def.func {
             self.closure(f, &cx)
         } else if let Some(c) = &def.cls {
@@ -236,7 +256,15 @@ impl<'p> Interp<'p> {
     pub fn closure(&self, func: &Rc<Func>, cx: &Cx) -> V {
         let this = if func.arrow { Some(cx.this.clone()) } else { None };
         cx.scope.capture();
-        V::Obj(O::new(Kind::Func(Rc::new(Closure { func: func.clone(), env: cx.scope.clone(), this, home: if func.arrow { cx.home.clone() } else { None } })), None))
+        V::Obj(O::new(
+            Kind::Func(Rc::new(Closure {
+                func: func.clone(),
+                env: cx.scope.clone(),
+                this,
+                home: if func.arrow { cx.home.clone() } else { None },
+            })),
+            None,
+        ))
     }
 
     // ---- classes ---------------------------------------------------------------------------------------------
@@ -255,39 +283,90 @@ impl<'p> Interp<'p> {
         };
         let prototype = O::new(Kind::Plain, parent_proto);
         cx.scope.capture();
-        let data = Rc::new(ClassData { cls: c.clone(), env: cx.scope.clone(), parent: parent.clone(), prototype: prototype.clone(), name: Rc::from(name) });
+        let data = Rc::new(ClassData {
+            cls: c.clone(),
+            env: cx.scope.clone(),
+            parent: parent.clone(),
+            prototype: prototype.clone(),
+            name: Rc::from(name),
+        });
         let class_obj = O::new(Kind::Class(data), parent.as_ref().and_then(|p| p.obj().cloned()));
         let class_v = V::Obj(class_obj.clone());
         prototype.set_own("constructor", class_v.clone());
         for (m, f) in &c.methods {
-            let clo = Closure { func: f.clone(), env: cx.scope.clone(), this: None, home: Some(prototype.clone()) };
-            prototype.0.borrow_mut().props.insert(Rc::from(m.as_str()), Slot::Data(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))));
+            let clo = Closure {
+                func: f.clone(),
+                env: cx.scope.clone(),
+                this: None,
+                home: Some(prototype.clone()),
+            };
+            prototype.0.borrow_mut().props.insert(
+                Rc::from(m.as_str()),
+                Slot::Data(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))),
+            );
         }
         for (g, f) in &c.getters {
-            let clo = Closure { func: f.clone(), env: cx.scope.clone(), this: None, home: Some(prototype.clone()) };
-            prototype.0.borrow_mut().props.insert(Rc::from(g.as_str()), Slot::Accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None));
+            let clo = Closure {
+                func: f.clone(),
+                env: cx.scope.clone(),
+                this: None,
+                home: Some(prototype.clone()),
+            };
+            prototype.0.borrow_mut().props.insert(
+                Rc::from(g.as_str()),
+                Slot::Accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None),
+            );
         }
         for (m, f) in &c.statics {
-            let clo = Closure { func: f.clone(), env: cx.scope.clone(), this: None, home: Some(class_obj.clone()) };
+            let clo = Closure {
+                func: f.clone(),
+                env: cx.scope.clone(),
+                this: None,
+                home: Some(class_obj.clone()),
+            };
             class_obj.set_own(m, V::Obj(O::new(Kind::Func(Rc::new(clo)), None)));
         }
         for (g, f) in &c.static_getters {
-            let clo = Closure { func: f.clone(), env: cx.scope.clone(), this: None, home: Some(class_obj.clone()) };
-            class_obj.0.borrow_mut().props.insert(Rc::from(g.as_str()), Slot::Accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None));
+            let clo = Closure {
+                func: f.clone(),
+                env: cx.scope.clone(),
+                this: None,
+                home: Some(class_obj.clone()),
+            };
+            class_obj.0.borrow_mut().props.insert(
+                Rc::from(g.as_str()),
+                Slot::Accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None),
+            );
         }
         // A setter joins the getter of the same name, if there is one.
         for (setters, home) in [(&c.setters, &prototype), (&c.static_setters, &class_obj)] {
             for (n, f) in setters {
-                let clo = Closure { func: f.clone(), env: cx.scope.clone(), this: None, home: Some(home.clone()) };
+                let clo = Closure {
+                    func: f.clone(),
+                    env: cx.scope.clone(),
+                    this: None,
+                    home: Some(home.clone()),
+                };
                 let set = V::Obj(O::new(Kind::Func(Rc::new(clo)), None));
-                let get = match home.own(n) { Some(Slot::Accessor(g, _)) => g, _ => None };
-                home.0.borrow_mut().props.insert(Rc::from(n.as_str()), Slot::Accessor(get, Some(set)));
+                let get = match home.own(n) {
+                    Some(Slot::Accessor(g, _)) => g,
+                    _ => None,
+                };
+                home.0
+                    .borrow_mut()
+                    .props
+                    .insert(Rc::from(n.as_str()), Slot::Accessor(get, Some(set)));
             }
         }
         if let Some(id) = register {
             self.set_global(id, class_v.clone());
         }
-        let scx = Cx { scope: cx.scope.clone(), this: class_v.clone(), home: Some(class_obj.clone()), class: None };
+        let scx = Cx {
+            scope: cx.scope.clone(),
+            this: class_v.clone(),
+            home: Some(class_obj.clone()),
+            class: None,
+        };
         for f in &c.static_fields {
             if let Some(block) = &f.block {
                 let bcx = self.scoped(&scx, &f.layout);
@@ -299,7 +378,11 @@ impl<'p> Interp<'p> {
                 None if c.assign => continue,
                 None => V::Undef,
             };
-            if c.assign { self.set(&class_v, &f.n, v)?; } else { class_obj.set_own(&f.n, v); }
+            if c.assign {
+                self.set(&class_v, &f.n, v)?;
+            } else {
+                class_obj.set_own(&f.n, v);
+            }
         }
         if c.member_decorators.is_empty() && c.decorators.is_empty() {
             return Ok(class_v);
@@ -308,21 +391,35 @@ impl<'p> Interp<'p> {
         let describe = self.native("Object.getOwnPropertyDescriptor");
         let define = self.native("Object.defineProperty");
         for m in &c.member_decorators {
-            let target = if m.is_static { class_v.clone() } else { V::Obj(prototype.clone()) };
+            let target = if m.is_static {
+                class_v.clone()
+            } else {
+                V::Obj(prototype.clone())
+            };
             let key = V::str(&m.n);
-            let mut desc = if m.desc { self.call(&describe, V::Undef, vec![target.clone(), key.clone()])? } else { V::Undef };
+            let mut desc = if m.desc {
+                self.call(&describe, V::Undef, vec![target.clone(), key.clone()])?
+            } else {
+                V::Undef
+            };
             let ds = m.ds.iter().map(|d| self.eval(d, cx)).collect::<R<Vec<_>>>()?;
             for d in ds.iter().rev() {
                 let r = self.call(d, V::Undef, vec![target.clone(), key.clone(), desc.clone()])?;
-                if r.truthy() { desc = r; }
+                if r.truthy() {
+                    desc = r;
+                }
             }
-            if desc.truthy() { self.call(&define, V::Undef, vec![target, key, desc])?; }
+            if desc.truthy() {
+                self.call(&define, V::Undef, vec![target, key, desc])?;
+            }
         }
         let mut result = class_v;
         let ds = c.decorators.iter().map(|d| self.eval(d, cx)).collect::<R<Vec<_>>>()?;
         for d in ds.iter().rev() {
             let r = self.call(d, V::Undef, vec![result.clone()])?;
-            if r.truthy() { result = r; }
+            if r.truthy() {
+                result = r;
+            }
         }
         if let Some(id) = register {
             self.set_global(id, result.clone());
@@ -331,7 +428,9 @@ impl<'p> Interp<'p> {
     }
 
     pub fn construct(&self, f: &V, args: Vec<V>) -> R<V> {
-        let Some(o) = f.obj() else { return self.type_error("not a constructor") };
+        let Some(o) = f.obj() else {
+            return self.type_error("not a constructor");
+        };
         let kind_is_class = matches!(o.0.borrow().kind, Kind::Class(_));
         if kind_is_class {
             let proto = match self.get_str(f, "prototype")? {
@@ -375,7 +474,12 @@ impl<'p> Interp<'p> {
         match &data.cls.ctor {
             Some(ctor) => {
                 let scope = self.fn_scope(ctor, &data.env);
-                let cx = Cx { scope, this: inst.clone(), home: Some(data.prototype.clone()), class: Some(class.clone()) };
+                let cx = Cx {
+                    scope,
+                    this: inst.clone(),
+                    home: Some(data.prototype.clone()),
+                    class: Some(class.clone()),
+                };
                 if data.parent.is_none() {
                     self.init_fields(&data, inst)?;
                 }
@@ -400,14 +504,23 @@ impl<'p> Interp<'p> {
 
     fn init_fields(&self, data: &ClassData, inst: &V) -> R<()> {
         // Field initialisers declare nothing, so they run in the scope the class was made in.
-        let cx = Cx { scope: data.env.clone(), this: inst.clone(), home: Some(data.prototype.clone()), class: None };
+        let cx = Cx {
+            scope: data.env.clone(),
+            this: inst.clone(),
+            home: Some(data.prototype.clone()),
+            class: None,
+        };
         for f in &data.cls.fields {
             let v = match &f.v {
                 Some(e) => self.eval(e, &cx)?,
                 None if data.cls.assign => continue,
                 None => V::Undef,
             };
-            if data.cls.assign { self.set(inst, &f.n, v)?; } else { self.define(inst, &f.n, v); }
+            if data.cls.assign {
+                self.set(inst, &f.n, v)?;
+            } else {
+                self.define(inst, &f.n, v);
+            }
         }
         Ok(())
     }
@@ -420,13 +533,17 @@ impl<'p> Interp<'p> {
 
     // ---- functions -------------------------------------------------------------------------------------------
     pub fn call(&self, f: &V, this: V, args: Vec<V>) -> R<V> {
-        let Some(o) = f.obj() else { return self.type_error(format!("{} is not a function", self.describe(f))) };
+        let Some(o) = f.obj() else {
+            return self.type_error(format!("{} is not a function", self.describe(f)));
+        };
         let kind = {
             let d = o.0.borrow();
             match &d.kind {
                 Kind::Func(c) => Ok(c.clone()),
                 Kind::Native(n, bound) => Err((Some(*n), bound.clone(), None)),
-                Kind::Bound(target, bthis, bargs) => Err((None, Some(bthis.clone()), Some((target.clone(), bargs.clone())))),
+                Kind::Bound(target, bthis, bargs) => {
+                    Err((None, Some(bthis.clone()), Some((target.clone(), bargs.clone()))))
+                }
                 Kind::Class(_) => return self.type_error("Class constructor cannot be invoked without 'new'"),
                 Kind::Proxy(t, _) => {
                     let t = t.clone();
@@ -453,7 +570,12 @@ impl<'p> Interp<'p> {
             return self.unsupported("a generator function was called while rendering");
         }
         let scope = self.fn_scope(&clo.func, &clo.env);
-        let cx = Cx { scope, this: clo.this.clone().unwrap_or(this), home: clo.home.clone(), class: None };
+        let cx = Cx {
+            scope,
+            this: clo.this.clone().unwrap_or(this),
+            home: clo.home.clone(),
+            class: None,
+        };
         if clo.func.args {
             let list = V::Obj(O::new(Kind::Array(args.clone()), None));
             cx.scope.declare(&Rc::from("arguments"), list);
@@ -535,7 +657,15 @@ impl<'p> Interp<'p> {
                             }
                         }
                     }
-                    self.bind(&Pat::Id { n: r.clone(), r: Default::default() }, V::Obj(out), cx, declare)?;
+                    self.bind(
+                        &Pat::Id {
+                            n: r.clone(),
+                            r: Default::default(),
+                        },
+                        V::Obj(out),
+                        cx,
+                        declare,
+                    )?;
                 }
             }
             Pat::Arr { items, rest } => {
@@ -543,7 +673,11 @@ impl<'p> Interp<'p> {
                 if rest.is_none() {
                     let direct = match &v {
                         V::Obj(o) => match &o.0.borrow().kind {
-                            Kind::Array(list) => Some((0..items.len()).map(|i| list.get(i).cloned().unwrap_or(V::Undef)).collect::<Vec<V>>()),
+                            Kind::Array(list) => Some(
+                                (0..items.len())
+                                    .map(|i| list.get(i).cloned().unwrap_or(V::Undef))
+                                    .collect::<Vec<V>>(),
+                            ),
                             _ => None,
                         },
                         _ => None,
@@ -577,7 +711,15 @@ impl<'p> Interp<'p> {
                 }
                 if let Some(r) = rest {
                     let rest: Vec<V> = it.collect();
-                    self.bind(&Pat::Id { n: r.clone(), r: Default::default() }, V::Obj(O::new(Kind::Array(rest), None)), cx, declare)?;
+                    self.bind(
+                        &Pat::Id {
+                            n: r.clone(),
+                            r: Default::default(),
+                        },
+                        V::Obj(O::new(Kind::Array(rest), None)),
+                        cx,
+                        declare,
+                    )?;
                 }
             }
         }
@@ -588,7 +730,11 @@ impl<'p> Interp<'p> {
     pub fn exec_body(&self, body: &[S], cx: &Cx) -> R<()> {
         // Function declarations are usable before the line they are written on.
         for s in body {
-            if let S::Let { pat: Pat::Id { n, .. }, v: E::Fn { func } } = s {
+            if let S::Let {
+                pat: Pat::Id { n, .. },
+                v: E::Fn { func },
+            } = s
+            {
                 if !func.arrow {
                     cx.scope.declare(n, self.closure(func, cx));
                 }
@@ -605,8 +751,14 @@ impl<'p> Interp<'p> {
     fn scoped(&self, cx: &Cx, lay: &Lay) -> Option<Cx> {
         match lay.get() {
             Some(l) if l.names.is_empty() => None,
-            Some(l) => Some(Cx { scope: Scope::with_layout(&cx.scope, l), ..cx.clone() }),
-            None => Some(Cx { scope: Scope::child(&cx.scope), ..cx.clone() }),
+            Some(l) => Some(Cx {
+                scope: Scope::with_layout(&cx.scope, l),
+                ..cx.clone()
+            }),
+            None => Some(Cx {
+                scope: Scope::child(&cx.scope),
+                ..cx.clone()
+            }),
         }
     }
 
@@ -669,7 +821,14 @@ impl<'p> Interp<'p> {
                 }
                 Ok(())
             }
-            S::For { init, c, step, body, lo, lb } => {
+            S::For {
+                init,
+                c,
+                step,
+                body,
+                lo,
+                lb,
+            } => {
                 let outer = self.scoped(cx, lo);
                 let outer = outer.as_ref().unwrap_or(cx);
                 for s in init {
@@ -716,7 +875,15 @@ impl<'p> Interp<'p> {
             S::Break { label } => Err(Ctl::Brk(label.clone())),
             S::Continue { label } => Err(Ctl::Cont(label.clone())),
             S::Throw { v } => Err(Ctl::Throw(self.eval(v, cx)?)),
-            S::Try { body, param, handler, fin, lb, lc, lf } => {
+            S::Try {
+                body,
+                param,
+                handler,
+                fin,
+                lb,
+                lc,
+                lf,
+            } => {
                 let mut result = self.block(body, lb, cx);
                 if let (Err(Ctl::Throw(err)), Some(h)) = (&result, handler) {
                     if self.is_unsupported(err) {
@@ -772,7 +939,9 @@ impl<'p> Interp<'p> {
     pub fn is_unsupported(&self, v: &V) -> bool {
         match v {
             // Neither a gap in translation nor a suspended render is the application's error to catch.
-            V::Obj(o) => matches!(o.own("name"), Some(Slot::Data(V::Str(s))) if &*s == "LyiteUnsupported" || &*s == "LyiteSuspended"),
+            V::Obj(o) => {
+                matches!(o.own("name"), Some(Slot::Data(V::Str(s))) if &*s == "LyiteUnsupported" || &*s == "LyiteSuspended")
+            }
             _ => false,
         }
     }
@@ -792,7 +961,9 @@ impl<'p> Interp<'p> {
                 }
                 self.eval_full(e, cx)
             }
-            E::Lit { j: None, cache, v } if !v.is_object() && !v.is_array() => Ok(cache.get_or_init(|| V::from_json(v)).clone()),
+            E::Lit { j: None, cache, v } if !v.is_object() && !v.is_array() => {
+                Ok(cache.get_or_init(|| V::from_json(v)).clone())
+            }
             E::This => Ok(cx.this.clone()),
             E::Ref { g, .. } => {
                 let known = g.get().and_then(|&i| self.globals.borrow()[i].clone());
@@ -833,7 +1004,9 @@ impl<'p> Interp<'p> {
                     let rhs = self.eval(v, cx)?;
                     let bop = &op[..op.len() - 1];
                     match (&cur, &rhs) {
-                        (V::Num(x), V::Num(y)) if num_binary(bop.as_bytes(), *x, *y).is_some() => num_binary(bop.as_bytes(), *x, *y).unwrap(),
+                        (V::Num(x), V::Num(y)) if num_binary(bop.as_bytes(), *x, *y).is_some() => {
+                            num_binary(bop.as_bytes(), *x, *y).unwrap()
+                        }
                         _ => self.binary(bop, cur, rhs)?,
                     }
                 };
@@ -864,7 +1037,9 @@ impl<'p> Interp<'p> {
             E::Un { op, a } if op == "!" => Ok(V::Bool(!self.eval(a, cx)?.truthy())),
             E::Un { op, a } if op == "typeof" => {
                 let v = match &**a {
-                    E::Var { n, r } => r.get().map_or_else(|| cx.scope.lookup(n), |r| cx.scope.get_resolved(r, n)),
+                    E::Var { n, r } => r
+                        .get()
+                        .map_or_else(|| cx.scope.lookup(n), |r| cx.scope.get_resolved(r, n)),
                     _ => Some(self.eval(a, cx)?),
                 };
                 Ok(V::Str(type_name(v.as_ref().map_or("undefined", V::type_of))))
@@ -885,7 +1060,10 @@ impl<'p> Interp<'p> {
                     return Ok(o.clone());
                 }
                 let o = match j {
-                    Some(text) => V::from_json(&serde_json::from_str(text).map_err(|e| Ctl::Throw(self.error("SyntaxError", &format!("data in the program: {e}"))))?),
+                    Some(text) => V::from_json(
+                        &serde_json::from_str(text)
+                            .map_err(|e| Ctl::Throw(self.error("SyntaxError", &format!("data in the program: {e}"))))?,
+                    ),
                     None => V::from_json(v),
                 };
                 self.lits.borrow_mut().insert(key, o.clone());
@@ -894,7 +1072,10 @@ impl<'p> Interp<'p> {
             }
             E::Lit { v, cache, .. } => Ok(cache.get_or_init(|| V::from_json(v)).clone()),
             E::Undef => Ok(V::Undef),
-            E::Var { n, r } => match r.get().map_or_else(|| cx.scope.lookup(n), |r| cx.scope.get_resolved(r, n)) {
+            E::Var { n, r } => match r
+                .get()
+                .map_or_else(|| cx.scope.lookup(n), |r| cx.scope.get_resolved(r, n))
+            {
                 Some(v) => Ok(v),
                 None => Err(Ctl::Throw(self.error("ReferenceError", &format!("{n} is not defined")))),
             },
@@ -916,7 +1097,9 @@ impl<'p> Interp<'p> {
             E::Get { .. } | E::Call { .. } => Ok(self.eval_chain(e, cx)?.unwrap_or(V::Undef)),
             E::SuperCall { a } => {
                 let args = self.args(a, cx)?;
-                let Some(class) = &cx.class else { return self.type_error("super() outside a constructor") };
+                let Some(class) = &cx.class else {
+                    return self.type_error("super() outside a constructor");
+                };
                 let data = match &class.obj().unwrap().0.borrow().kind {
                     Kind::Class(d) => d.clone(),
                     _ => return self.type_error("super() outside a class"),
@@ -942,7 +1125,9 @@ impl<'p> Interp<'p> {
             E::Un { op, a } => {
                 if op == "typeof" {
                     if let E::Var { n, r } = &**a {
-                        let v = r.get().map_or_else(|| cx.scope.lookup(n), |r| cx.scope.get_resolved(r, n));
+                        let v = r
+                            .get()
+                            .map_or_else(|| cx.scope.lookup(n), |r| cx.scope.get_resolved(r, n));
                         return Ok(V::str(v.map(|v| v.type_of()).unwrap_or("undefined")));
                     }
                     return Ok(V::str(self.eval(a, cx)?.type_of()));
@@ -974,7 +1159,7 @@ impl<'p> Interp<'p> {
                     let o = self.eval(o, cx)?;
                     let k = self.key(&self.eval(p, cx)?)?;
                     if let V::Obj(obj) = o {
-                        obj.0.borrow_mut().props.shift_remove(&*k);
+                        obj.0.borrow_mut().props.shift_remove(&k);
                     }
                 }
                 Ok(V::Bool(true))
@@ -1047,8 +1232,16 @@ impl<'p> Interp<'p> {
                         E::Getter { key, func } => {
                             let k = self.key(&self.eval(key, cx)?)?;
                             cx.scope.capture();
-                            let clo = Closure { func: func.clone(), env: cx.scope.clone(), this: None, home: None };
-                            o.0.borrow_mut().props.insert(k, Slot::Accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None));
+                            let clo = Closure {
+                                func: func.clone(),
+                                env: cx.scope.clone(),
+                                this: None,
+                                home: None,
+                            };
+                            o.0.borrow_mut().props.insert(
+                                k,
+                                Slot::Accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None),
+                            );
                         }
                         E::Spread { v } => {
                             let src = self.eval(v, cx)?;
@@ -1091,7 +1284,9 @@ impl<'p> Interp<'p> {
             }
             E::Import { .. } => self.unsupported("import() of a module named at run time"),
             E::Ns { id } => Ok(self.namespace(id)),
-            E::Prop { .. } | E::Getter { .. } | E::Spread { .. } | E::Pattern { .. } => self.unsupported("misplaced expression"),
+            E::Prop { .. } | E::Getter { .. } | E::Spread { .. } | E::Pattern { .. } => {
+                self.unsupported("misplaced expression")
+            }
         }
     }
 
@@ -1103,7 +1298,11 @@ impl<'p> Interp<'p> {
                 {
                     let from = s.0.borrow();
                     let simple = matches!(from.kind, Kind::Plain)
-                        && from.props.iter().all(|(k, v)| matches!(v, Slot::Data(_)) && !k.as_bytes().first().is_some_and(u8::is_ascii_digit) && !k.starts_with("@@"));
+                        && from.props.iter().all(|(k, v)| {
+                            matches!(v, Slot::Data(_))
+                                && !k.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                                && !k.starts_with("@@")
+                        });
                     if simple && !s.ptr_eq(into) {
                         let mut to = into.0.borrow_mut();
                         if to.props.is_empty() {
@@ -1115,7 +1314,7 @@ impl<'p> Interp<'p> {
                 let keys = s.keys();
                 for k in keys {
                     // An own data property is copied as it is; anything else (a getter, an array item, a proxy) is read.
-                    let own = match s.0.borrow().props.get(&*k) {
+                    let own = match s.0.borrow().props.get(&k) {
                         Some(Slot::Data(v)) => Some(v.clone()),
                         _ => None,
                     };
@@ -1178,7 +1377,13 @@ impl<'p> Interp<'p> {
             }
             E::Call { f, a, opt, chain } => {
                 // A method call keeps the object as `this`.
-                if let E::Get { o, p, opt: gopt, chain: gchain } = &**f {
+                if let E::Get {
+                    o,
+                    p,
+                    opt: gopt,
+                    chain: gchain,
+                } = &**f
+                {
                     let base = if *gchain && matches!(**o, E::Get { .. } | E::Call { .. }) {
                         match self.eval_chain(o, cx)? {
                             Some(v) => v,
@@ -1226,7 +1431,12 @@ impl<'p> Interp<'p> {
                     return Ok(None);
                 }
                 if !matches!(func, V::Obj(_)) {
-                    let what = match &**f { E::Var { n, .. } => n.to_string(), E::Ref { id, .. } => id.clone(), E::Global { n } | E::Host { n } => n.to_string(), _ => self.describe(&func) };
+                    let what = match &**f {
+                        E::Var { n, .. } => n.to_string(),
+                        E::Ref { id, .. } => id.clone(),
+                        E::Global { n } | E::Host { n } => n.to_string(),
+                        _ => self.describe(&func),
+                    };
                     return self.type_error(format!("{what} is not a function"));
                 }
                 let args = self.args(a, cx)?;
@@ -1334,7 +1544,9 @@ impl<'p> Interp<'p> {
     }
 
     pub fn instance_of(&self, v: &V, class: &V) -> R<bool> {
-        let Some(proto) = self.get_str(class, "prototype")?.obj().cloned() else { return Ok(false) };
+        let Some(proto) = self.get_str(class, "prototype")?.obj().cloned() else {
+            return Ok(false);
+        };
         let mut cur = match v {
             V::Obj(o) => o.0.borrow().proto.clone(),
             _ => return Ok(false),
@@ -1354,7 +1566,10 @@ impl<'p> Interp<'p> {
                     "URL" => d.props.contains_key("@@href"),
                     "Promise" => matches!(d.kind, Kind::Promise(_)),
                     "URLSearchParams" => d.props.contains_key("@@list"),
-                    "Function" => matches!(d.kind, Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..)),
+                    "Function" => matches!(
+                        d.kind,
+                        Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..)
+                    ),
                     _ => false,
                 });
             }
@@ -1373,7 +1588,7 @@ impl<'p> Interp<'p> {
         let V::Obj(o) = v else { return Ok(v.clone()) };
         let is_date = matches!(o.0.borrow().kind, Kind::Date(_));
         if is_date {
-            return Ok(V::Str(Rc::from(self.to_str(v)?)));
+            return Ok(V::Str(self.to_str(v)?));
         }
         // A class with its own toString / valueOf.
         for name in ["valueOf", "toString"] {
@@ -1384,7 +1599,7 @@ impl<'p> Interp<'p> {
                 }
             }
         }
-        Ok(V::Str(Rc::from(self.to_str(v)?)))
+        Ok(V::Str(self.to_str(v)?))
     }
 
     fn user_method(&self, o: &O, name: &str) -> Option<V> {
@@ -1427,7 +1642,9 @@ impl<'p> Interp<'p> {
                         Kind::Regex(_, src, flags, _) => Ok(format!("/{src}/{flags}")),
                         Kind::Date(t) => Ok(super::builtins::date_to_string(*t)),
                         Kind::Error => Ok(String::new()),
-                        Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..) => Ok("function () { [native code] }".into()),
+                        Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..) => {
+                            Ok("function () { [native code] }".into())
+                        }
                         Kind::Symbol(d) => Ok(format!("Symbol({d})")),
                         _ => Ok("[object Object]".into()),
                     }
@@ -1448,7 +1665,11 @@ impl<'p> Interp<'p> {
                     Ok(t) if t.is_empty() => {
                         let name = self.to_str(&self.get_str(v, "name")?)?;
                         let msg = self.to_str(&self.get_str(v, "message")?)?;
-                        Rc::from(if msg.is_empty() { name.to_string() } else { format!("{name}: {msg}") })
+                        Rc::from(if msg.is_empty() {
+                            name.to_string()
+                        } else {
+                            format!("{name}: {msg}")
+                        })
                     }
                     Ok(t) => Rc::from(t),
                 }
@@ -1501,7 +1722,10 @@ impl<'p> Interp<'p> {
     /// `target[key]` with `receiver` as `this` for getters (what `super.x` needs).
     pub fn get_from(&self, target: &V, key: &str, receiver: &V) -> R<V> {
         match target {
-            V::Undef | V::Null => self.type_error(format!("Cannot read properties of {} (reading '{key}')", self.describe(target))),
+            V::Undef | V::Null => self.type_error(format!(
+                "Cannot read properties of {} (reading '{key}')",
+                self.describe(target)
+            )),
             V::Str(s) => {
                 if key == "length" {
                     return Ok(V::Num(s.encode_utf16().count() as f64));
@@ -1509,9 +1733,13 @@ impl<'p> Interp<'p> {
                 if let Ok(i) = key.parse::<usize>() {
                     return Ok(utf16_at(s, i).map(|c| V::Str(Rc::from(c))).unwrap_or(V::Undef));
                 }
-                Ok(super::builtins::method_for(target, key).map(|n| V::Obj(O::new(Kind::Native(n, Some(target.clone())), None))).unwrap_or(V::Undef))
+                Ok(super::builtins::method_for(target, key)
+                    .map(|n| V::Obj(O::new(Kind::Native(n, Some(target.clone())), None)))
+                    .unwrap_or(V::Undef))
             }
-            V::Num(_) | V::Bool(_) => Ok(super::builtins::method_for(target, key).map(|n| V::Obj(O::new(Kind::Native(n, Some(target.clone())), None))).unwrap_or(V::Undef)),
+            V::Num(_) | V::Bool(_) => Ok(super::builtins::method_for(target, key)
+                .map(|n| V::Obj(O::new(Kind::Native(n, Some(target.clone())), None)))
+                .unwrap_or(V::Undef)),
             V::Obj(o) => {
                 // Built-in kinds first: an array's length and items, a proxy's trap, a map's size.
                 {
@@ -1569,7 +1797,9 @@ impl<'p> Interp<'p> {
                                     return Ok(v);
                                 }
                                 // What every function has: `call`, `apply`, `bind`.
-                                return Ok(super::builtins::method_for(target, key).map(|m| V::Obj(O::new(Kind::Native(m, Some(receiver.clone())), None))).unwrap_or(V::Undef));
+                                return Ok(super::builtins::method_for(target, key)
+                                    .map(|m| V::Obj(O::new(Kind::Native(m, Some(receiver.clone())), None)))
+                                    .unwrap_or(V::Undef));
                             }
                         }
                         _ => {}
@@ -1609,7 +1839,10 @@ impl<'p> Interp<'p> {
         // What `get_from` answers before the prototype chain (lengths, items, a proxy's trap, a function's
         // `prototype`, a built-in's statics) is left to it.
         let special = key.as_bytes().first().is_some_and(u8::is_ascii_digit)
-            || matches!(key, "length" | "size" | "prototype" | "name" | "source" | "flags" | "global" | "lastIndex");
+            || matches!(
+                key,
+                "length" | "size" | "prototype" | "name" | "source" | "flags" | "global" | "lastIndex"
+            );
         match base {
             V::Str(_) | V::Num(_) | V::Bool(_) if !special => {
                 Ok(super::builtins::method_for(base, key).map_or(Callee::Value(V::Undef), Callee::Native))
@@ -1620,7 +1853,9 @@ impl<'p> Interp<'p> {
                     let slot = cur.0.borrow().props.get(key).cloned();
                     match slot {
                         Some(Slot::Data(v)) => return Ok(Callee::Value(v)),
-                        Some(Slot::Accessor(Some(g), _)) => return Ok(Callee::Value(self.call(&g, base.clone(), vec![])?)),
+                        Some(Slot::Accessor(Some(g), _)) => {
+                            return Ok(Callee::Value(self.call(&g, base.clone(), vec![])?))
+                        }
                         Some(Slot::Accessor(None, _)) => return Ok(Callee::Value(V::Undef)),
                         None => {}
                     }
@@ -1669,7 +1904,10 @@ impl<'p> Interp<'p> {
     pub fn set(&self, target: &V, key: &str, value: V) -> R<()> {
         let V::Obj(o) = target else {
             if target.is_nullish() {
-                return self.type_error(format!("Cannot set properties of {} (setting '{key}')", self.describe(target)));
+                return self.type_error(format!(
+                    "Cannot set properties of {} (setting '{key}')",
+                    self.describe(target)
+                ));
             }
             return Ok(());
         };
@@ -1735,7 +1973,10 @@ impl<'p> Interp<'p> {
                 match &d.kind {
                     Kind::Array(items) => Ok(items.clone()),
                     Kind::Set(items) => Ok(items.clone()),
-                    Kind::Map(m) => Ok(m.iter().map(|(k, v)| V::Obj(O::new(Kind::Array(vec![k.clone(), v.clone()]), None))).collect()),
+                    Kind::Map(m) => Ok(m
+                        .iter()
+                        .map(|(k, v)| V::Obj(O::new(Kind::Array(vec![k.clone(), v.clone()]), None)))
+                        .collect()),
                     _ => {
                         drop(d);
                         let it = self.get_str(v, "@@Symbol.iterator")?;
@@ -1772,7 +2013,13 @@ impl<'p> Interp<'p> {
     }
 
     pub fn new_data() -> Data {
-        Data { kind: Kind::Plain, props: Default::default(), proto: None, frozen: false, mark: Cell::new(0) }
+        Data {
+            kind: Kind::Plain,
+            props: Default::default(),
+            proto: None,
+            frozen: false,
+            mark: Cell::new(0),
+        }
     }
 }
 
@@ -1825,8 +2072,13 @@ impl<'p> Interp<'p> {
         let o = O::new(Kind::Plain, None);
         if let Some(exports) = self.prog.modules.get(id) {
             for name in exports.keys() {
-                let getter = V::Obj(O::new(Kind::Native("ns.export", Some(super::promise::ns_key(id, name))), None));
-                o.0.borrow_mut().props.insert(Rc::from(name.as_str()), super::promise::ns_slot(getter));
+                let getter = V::Obj(O::new(
+                    Kind::Native("ns.export", Some(super::promise::ns_key(id, name))),
+                    None,
+                ));
+                o.0.borrow_mut()
+                    .props
+                    .insert(Rc::from(name.as_str()), super::promise::ns_slot(getter));
             }
         }
         o.set_own("@@Symbol.toStringTag", V::str("Module"));
@@ -1839,8 +2091,15 @@ impl<'p> Interp<'p> {
     pub fn namespace_export(&self, key: &V) -> R<V> {
         let k = self.to_str(key)?;
         let (module, name) = k.split_once('\u{0}').unwrap_or((&k, ""));
-        let Some(e) = self.prog.modules.get(module).and_then(|m| m.get(name)) else { return Ok(V::Undef) };
-        let cx = Cx { scope: self.root.clone(), this: V::Undef, home: None, class: None };
+        let Some(e) = self.prog.modules.get(module).and_then(|m| m.get(name)) else {
+            return Ok(V::Undef);
+        };
+        let cx = Cx {
+            scope: self.root.clone(),
+            this: V::Undef,
+            home: None,
+            class: None,
+        };
         self.eval(e, &cx)
     }
 }
@@ -1850,8 +2109,15 @@ impl<'p> Interp<'p> {
     /// statements run, in source order.
     /// Runs the top-level statements of the modules an entry imports, once each, as evaluating them would.
     pub fn boot(&self, entry: &str) -> R<()> {
-        let Some(order) = self.prog.boot.get(entry) else { return Ok(()) };
-        let cx = Cx { scope: self.root.clone(), this: V::Undef, home: None, class: None };
+        let Some(order) = self.prog.boot.get(entry) else {
+            return Ok(());
+        };
+        let cx = Cx {
+            scope: self.root.clone(),
+            this: V::Undef,
+            home: None,
+            class: None,
+        };
         for id in order {
             if !self.evaluated.borrow_mut().insert(id.to_string()) {
                 continue;
@@ -1867,8 +2133,15 @@ impl<'p> Interp<'p> {
         if !self.evaluated.borrow_mut().insert(id.to_string()) {
             return Ok(());
         }
-        let Some(list) = self.prog.inits.get(id) else { return Ok(()) };
-        let cx = Cx { scope: self.root.clone(), this: V::Undef, home: None, class: None };
+        let Some(list) = self.prog.inits.get(id) else {
+            return Ok(());
+        };
+        let cx = Cx {
+            scope: self.root.clone(),
+            this: V::Undef,
+            home: None,
+            class: None,
+        };
         for e in list {
             self.eval(e, &cx)?;
         }

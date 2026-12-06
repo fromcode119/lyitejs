@@ -12,7 +12,10 @@ use super::ir::{Cls, Func, Lay, Pat, Program, TplPart, E, S};
 use super::value::{Layout, Resolved};
 
 pub fn program(p: &Program) {
-    let mut r = Resolver { stack: Vec::new(), prog: p };
+    let mut r = Resolver {
+        stack: Vec::new(),
+        prog: p,
+    };
     for g in p.globals.values() {
         if let Some(e) = &g.init {
             r.expr(e);
@@ -87,7 +90,9 @@ fn body_names(body: &[S], out: &mut Vec<Rc<str>>) {
 impl Resolver<'_> {
     /// Lays out a scope and walks what runs in it.
     fn scope(&mut self, lay: &Lay, names: Vec<Rc<str>>, walk: impl FnOnce(&mut Self)) {
-        let layout = Rc::new(Layout { names: names.into_boxed_slice() });
+        let layout = Rc::new(Layout {
+            names: names.into_boxed_slice(),
+        });
         let _ = lay.set(layout.clone());
         let pushed = !layout.names.is_empty();
         if pushed {
@@ -108,7 +113,11 @@ impl Resolver<'_> {
     fn resolve(&self, n: &str, cell: &std::cell::OnceCell<Resolved>) {
         for (hops, layout) in self.stack.iter().rev().enumerate() {
             if let Some(slot) = layout.slot_of(n) {
-                let _ = cell.set(Resolved { hops: hops as u32, slot: slot as u32, layout: layout.clone() });
+                let _ = cell.set(Resolved {
+                    hops: hops as u32,
+                    slot: slot as u32,
+                    layout: layout.clone(),
+                });
                 return;
             }
         }
@@ -160,7 +169,12 @@ impl Resolver<'_> {
         for f in c.methods.values().chain(c.getters.values()).chain(c.setters.values()) {
             self.func(f);
         }
-        for f in c.statics.values().chain(c.static_getters.values()).chain(c.static_setters.values()) {
+        for f in c
+            .statics
+            .values()
+            .chain(c.static_getters.values())
+            .chain(c.static_setters.values())
+        {
             self.func(f);
         }
     }
@@ -217,7 +231,14 @@ impl Resolver<'_> {
                     r.stmts(body);
                 });
             }
-            S::For { init, c, step, body, lo, lb } => {
+            S::For {
+                init,
+                c,
+                step,
+                body,
+                lo,
+                lb,
+            } => {
                 let mut names = Vec::new();
                 body_names(init, &mut names);
                 self.scope(lo, names, |r| {
@@ -232,7 +253,15 @@ impl Resolver<'_> {
                 self.block(body, l);
             }
             S::Break { .. } | S::Continue { .. } => {}
-            S::Try { body, param, handler, fin, lb, lc, lf } => {
+            S::Try {
+                body,
+                param,
+                handler,
+                fin,
+                lb,
+                lc,
+                lf,
+            } => {
                 self.block(body, lb);
                 let mut names = Vec::new();
                 if let Some(p) = param {
@@ -280,7 +309,15 @@ impl Resolver<'_> {
 
     fn expr(&mut self, e: &E) {
         match e {
-            E::Lit { .. } | E::Undef | E::This | E::Super | E::Global { .. } | E::Host { .. } | E::React { .. } | E::Regex { .. } | E::Ns { .. } => {}
+            E::Lit { .. }
+            | E::Undef
+            | E::This
+            | E::Super
+            | E::Global { .. }
+            | E::Host { .. }
+            | E::React { .. }
+            | E::Regex { .. }
+            | E::Ns { .. } => {}
             E::Var { n, r } => self.resolve(n, r),
             E::Ref { id, g } => {
                 if let Some(&i) = self.prog.global_index.get(id) {

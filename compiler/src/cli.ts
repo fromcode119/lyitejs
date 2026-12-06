@@ -1,3 +1,4 @@
+// lyite-compile build <build.json> [--allow-problems]
 // lyite-compile compile <host module> <data.json> <out dir> [--check <lyite binary>]
 // lyite-compile publish <host module> --pages <dir> --lyite <binary> --token-file <path> [--server http://host:port] [--port n]
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -8,14 +9,29 @@ import { Session } from './session.ts';
 import { Compiler } from './compile.ts';
 import { Referee } from './referee.ts';
 import { Publisher } from './publish.ts';
+import { build, readBuildFile } from './build.ts';
 
 const USAGE = `usage:
+  lyite-compile build <build.json> [--allow-problems]
   lyite-compile compile <host module> <data.json> <out dir> [--check <lyite binary>]
   lyite-compile publish <host module> --pages <dir> --lyite <binary> --token-file <path> [--server http://host:port] [--port n]`;
 
 function flag(args: string[], name: string): string | undefined {
   const i = args.indexOf(name);
   return i >= 0 ? args[i + 1] : undefined;
+}
+
+/** Translates the app a build file describes; code that cannot be translated fails it unless allowed. */
+function buildCommand(args: string[]): number {
+  const [file] = args;
+  if (!file || file.startsWith('--')) { console.error(USAGE); return 2; }
+  const { program, out, ms } = build(readBuildFile(file));
+  const entries = Object.keys(program.entries).join(', ');
+  console.log(`${out}: ${Object.keys(program.globals).length} declarations, ${Object.keys(program.modules).length} modules, entries ${entries}; ${ms.toFixed(0)} ms`);
+  if (!program.problems.length) return 0;
+  console.log(`${program.problems.length} part(s) could not be translated:`);
+  for (const p of program.problems) console.log('  ' + p);
+  return args.includes('--allow-problems') ? 0 : 1;
 }
 
 async function compile(args: string[]): Promise<number> {
@@ -67,5 +83,5 @@ async function publish(args: string[]): Promise<number> {
 }
 
 const [command, ...rest] = process.argv.slice(2);
-const run = command === 'compile' ? compile(rest) : command === 'publish' ? publish(rest) : Promise.resolve((console.error(USAGE), 2));
+const run = command === 'build' ? Promise.resolve().then(() => buildCommand(rest)) : command === 'compile' ? compile(rest) : command === 'publish' ? publish(rest) : Promise.resolve((console.error(USAGE), 2));
 run.then((code) => process.exit(code), (e) => { console.error(e?.stack ?? e); process.exit(1); });

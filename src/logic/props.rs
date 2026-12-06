@@ -17,6 +17,8 @@ const SMALL: usize = 8;
 #[derive(Clone, Default)]
 pub struct Props {
     entries: Vec<(Rc<str>, Slot)>,
+    // Boxed so an object without an index (nearly all of them) carries one pointer, not a whole map.
+    #[allow(clippy::box_collection)]
     index: Option<Box<HashMap<Rc<str>, u32, RandomState>>>,
 }
 
@@ -37,7 +39,8 @@ impl Props {
     }
 
     fn build_index(&mut self) {
-        let mut index: HashMap<Rc<str>, u32, RandomState> = HashMap::with_capacity_and_hasher(self.entries.len() * 2, RandomState::default());
+        let mut index: HashMap<Rc<str>, u32, RandomState> =
+            HashMap::with_capacity_and_hasher(self.entries.len() * 2, RandomState::default());
         for (i, (k, _)) in self.entries.iter().enumerate() {
             index.insert(k.clone(), i as u32);
         }
