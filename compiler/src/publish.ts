@@ -235,10 +235,11 @@ export class Publisher {
   listen(port: number, host = '127.0.0.1'): http.Server {
     const server = http.createServer((req, res) => {
       const route = /^\/(publish|compute)\/([^?]*)/.exec(req.url ?? '');
-      if (req.method !== 'POST' || !route) { res.writeHead(404).end('not found'); return; }
-      const name = decodeURIComponent(route[2]);
+      if (req.method !== 'POST' || !route) { res.writeHead(404).end('not found'); req.resume(); return; }
       const refused = this.allowed(req);
       if (refused) { res.writeHead(401).end(refused); req.resume(); return; }
+      let name: string;
+      try { name = decodeURIComponent(route[2]); } catch { res.writeHead(400).end('the page name is not a valid URL path'); req.resume(); return; }
       const chunks: Buffer[] = [];
       req.on('data', (c) => chunks.push(c));
       req.on('end', async () => {
