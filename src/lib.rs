@@ -309,9 +309,14 @@ impl RendererBuilder {
         // A case these templates do not handle: the render stops as if a template were missing, so the
         // caller renders the page another way instead of printing something different.
         env.add_function("fallback", |reason: String| -> Result<Value, Error> {
-            Err(Error::new(ErrorKind::TemplateNotFound, format!("not handled by templates: {reason}")))
+            Err(Error::new(
+                ErrorKind::TemplateNotFound,
+                format!("not handled by templates: {reason}"),
+            ))
         });
-        env.add_filter("js_split", |value: String, pattern: String| text::js_split(&value, &pattern));
+        env.add_filter("js_split", |value: String, pattern: String| {
+            text::js_split(&value, &pattern)
+        });
         env.add_filter("js_replace", |value: String, pattern: String, replacement: String| {
             text::js_replace(&value, &pattern, &replacement)
         });

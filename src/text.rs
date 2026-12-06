@@ -98,7 +98,10 @@ fn js_replacement(replacement: &str) -> String {
         } else if next == '<' {
             match chars[i + 2..].iter().position(|&c| c == '>') {
                 Some(len) => {
-                    out.push_str(&format!("${{{}}}", chars[i + 2..i + 2 + len].iter().collect::<String>()));
+                    out.push_str(&format!(
+                        "${{{}}}",
+                        chars[i + 2..i + 2 + len].iter().collect::<String>()
+                    ));
                     i += 3 + len;
                 }
                 None => {

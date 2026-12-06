@@ -55,13 +55,25 @@ fn renders_over_http_and_rejects_bad_requests() {
     // A missing include is "not converted yet" (404); text that merely says so is just text (200).
     let missing = post(&socket, r#"{"template":"inc.html","data":{"k":"z"}}"#);
     assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
-    let words = post(&socket, r#"{"template":"inc.html","data":{"k":"a","v":"template not found"}}"#);
-    assert!(words.starts_with("HTTP/1.1 200") && words.ends_with("<p>template not found</p>"), "{words}");
+    let words = post(
+        &socket,
+        r#"{"template":"inc.html","data":{"k":"a","v":"template not found"}}"#,
+    );
+    assert!(
+        words.starts_with("HTTP/1.1 200") && words.ends_with("<p>template not found</p>"),
+        "{words}"
+    );
     // Two includes deep, a missing template is still "not converted yet", and the answer names it.
     let nested = post(&socket, r#"{"template":"deep.html","data":{"k":"z"}}"#);
-    assert!(nested.starts_with("HTTP/1.1 404") && nested.contains("b-z.html"), "{nested}");
+    assert!(
+        nested.starts_with("HTTP/1.1 404") && nested.contains("b-z.html"),
+        "{nested}"
+    );
     let declined = post(&socket, r#"{"template":"no.html","data":{}}"#);
-    assert!(declined.starts_with("HTTP/1.1 404") && declined.contains("not handled by templates: odd"), "{declined}");
+    assert!(
+        declined.starts_with("HTTP/1.1 404") && declined.contains("not handled by templates: odd"),
+        "{declined}"
+    );
     let ok = post(&socket, r#"{"template":"hello.html","data":{"name":"<Ann>"}}"#);
     assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
     assert!(ok.contains("Server-Timing: render;dur="), "{ok}");
