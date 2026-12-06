@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "React-compatible server rendering in Rust. Templates produce the same HTML as React's renderToString, so React hydrates it, with no JavaScript on the server."
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/fromcode119/lyitejs"
 readme = "README.md"
 keywords = ["ssr", "react", "hydration", "templates", "html"]
 categories = ["template-engine", "web-programming"]
