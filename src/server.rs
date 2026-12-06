@@ -27,6 +27,10 @@ pub struct ServeOptions {
     pub watch: bool,
     /// The largest request body accepted, in bytes.
     pub max_body: usize,
+    /// The permission bits of a unix socket, set once it exists (e.g. `0o666`). `None` keeps what the
+    /// process umask gives it. The socket's directory is what decides who can reach it, so a server run as
+    /// one user and called by another sets this.
+    pub socket_mode: Option<u32>,
 }
 
 impl Default for ServeOptions {
@@ -39,6 +43,7 @@ impl Default for ServeOptions {
             request_timeout: Duration::from_secs(10),
             watch: false,
             max_body: 8 << 20,
+            socket_mode: None,
         }
     }
 }
@@ -362,7 +367,7 @@ enum Listener {
 }
 
 impl Listener {
-    fn bind(address: &str) -> Result<Self, String> {
+    fn bind(address: &str, socket_mode: Option<u32>) -> Result<Self, String> {
         let failed = |e: std::io::Error| format!("cannot listen on {address}: {e}");
         if let Some(socket) = address.strip_prefix("unix:") {
             #[cfg(unix)]
@@ -371,9 +376,13 @@ impl Listener {
                 if std::fs::symlink_metadata(socket).is_ok_and(|m| m.file_type().is_socket()) {
                     let _ = std::fs::remove_file(socket);
                 }
-                return std::os::unix::net::UnixListener::bind(socket)
-                    .map(Listener::Unix)
-                    .map_err(failed);
+                let listener = std::os::unix::net::UnixListener::bind(socket).map_err(failed)?;
+                if let Some(mode) = socket_mode {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(mode))
+                        .map_err(|e| format!("cannot set the mode of {socket}: {e}"))?;
+                }
+                return Ok(Listener::Unix(listener));
             }
             #[cfg(not(unix))]
             return Err(format!("unix sockets are not available here: {socket}"));
@@ -397,7 +406,7 @@ impl Listener {
 /// Serves until the process is stopped.
 pub fn serve(options: ServeOptions) -> Result<(), String> {
     let state = Arc::new(RwLock::new(load(&options)?));
-    let listener = Listener::bind(&options.listen)?;
+    let listener = Listener::bind(&options.listen, options.socket_mode)?;
     let options = Arc::new(options);
     let open = Arc::new(AtomicUsize::new(0));
     eprintln!(
