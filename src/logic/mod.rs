@@ -7,6 +7,7 @@ mod gc;
 pub mod interp;
 pub mod ir;
 mod promise;
+mod props;
 mod regexp;
 mod resolve;
 mod render;

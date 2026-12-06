@@ -16,6 +16,16 @@ pub enum Ctl {
 }
 pub type R<T> = Result<T, Ctl>;
 
+thread_local! {
+    /// What `typeof` answers, made once: the answer is compared far more often than it changes.
+    static TYPE_NAMES: [Rc<str>; 8] = ["undefined", "object", "boolean", "number", "string", "function", "symbol", "bigint"].map(Rc::from);
+}
+
+/// The shared string for a `typeof` answer.
+fn type_name(t: &str) -> Rc<str> {
+    TYPE_NAMES.with(|names| names.iter().find(|n| &***n == t).cloned().unwrap_or_else(|| Rc::from(t)))
+}
+
 /// An operator on two numbers, as JavaScript computes it; `None` for one that is not simple arithmetic or comparison.
 #[inline]
 fn num_binary(op: &[u8], x: f64, y: f64) -> Option<V> {
@@ -831,6 +841,36 @@ impl<'p> Interp<'p> {
                 Ok(value)
             }
             E::Get { .. } | E::Call { .. } => Ok(self.eval_chain(e, cx)?.unwrap_or(V::Undef)),
+            E::Logic { op, a, b } => {
+                let left = self.eval(a, cx)?;
+                let use_left = match op.as_bytes() {
+                    b"&&" => !left.truthy(),
+                    b"||" => left.truthy(),
+                    _ => !left.is_nullish(),
+                };
+                if use_left {
+                    Ok(left)
+                } else {
+                    self.eval(b, cx)
+                }
+            }
+            E::Cond { c, t, e } => {
+                if self.eval(c, cx)?.truthy() {
+                    self.eval(t, cx)
+                } else {
+                    self.eval(e, cx)
+                }
+            }
+            E::Un { op, a } if op == "!" => Ok(V::Bool(!self.eval(a, cx)?.truthy())),
+            E::Un { op, a } if op == "typeof" => {
+                let v = match &**a {
+                    E::Var { n, r } => r.get().map_or_else(|| cx.scope.lookup(n), |r| cx.scope.get_resolved(r, n)),
+                    _ => Some(self.eval(a, cx)?),
+                };
+                Ok(V::Str(type_name(v.as_ref().map_or("undefined", V::type_of))))
+            }
+            E::Global { n } => Ok(self.global_value(n)),
+            E::Undef => Ok(V::Undef),
             _ => self.eval_full(e, cx),
         }
     }

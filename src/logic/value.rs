@@ -1,7 +1,6 @@
 //! JavaScript values and the language's own rules for them: truthiness, `String(x)`, `Number(x)`, equality,
 //! `typeof`, and objects with prototypes, getters and insertion order.
 
-use indexmap::IndexMap;
 use super::regexp::Re;
 use serde_json::Value as J;
 use std::cell::{Cell, RefCell};
@@ -27,7 +26,7 @@ pub struct O(pub Rc<RefCell<Data>>);
 
 pub struct Data {
     pub kind: Kind,
-    pub props: IndexMap<Rc<str>, Slot, foldhash::fast::RandomState>,
+    pub props: super::props::Props,
     pub proto: Option<O>,
     pub frozen: bool,
     /// The last collection that found this object reachable.
@@ -236,7 +235,7 @@ impl Scope {
 
 impl O {
     pub fn new(kind: Kind, proto: Option<O>) -> O {
-        Heap::object(O(Rc::new(RefCell::new(Data { kind, props: IndexMap::default(), proto, frozen: false, mark: Cell::new(0) }))))
+        Heap::object(O(Rc::new(RefCell::new(Data { kind, props: Default::default(), proto, frozen: false, mark: Cell::new(0) }))))
     }
     /// A data property read along a chain of plain objects; `None` for anything else (an accessor, a built-in
     /// kind, the end of the chain), which the full lookup then answers.

@@ -120,6 +120,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         ("logic", [program, entry, call, rest @ ..]) if rest.len() <= 1 => {
+            // This thread runs the renders: it keeps their small blocks for reuse.
+            lyite::alloc::keep_freed_blocks();
             let text = std::fs::read_to_string(program).map_err(|e| format!("{program}: {e}"))?;
             let logic = lyite::logic::Logic::from_json(&text)?;
             let call_text = std::fs::read_to_string(call).map_err(|e| format!("{call}: {e}"))?;
@@ -159,6 +161,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         }
         // Many requests through one world, several times over, each compared with what it must render.
         ("logic-world", [program, entry, passes, pairs @ ..]) if !pairs.is_empty() && pairs.len() % 2 == 0 => {
+            // This thread runs the renders: it keeps their small blocks for reuse.
+            lyite::alloc::keep_freed_blocks();
             let passes: u32 = passes.parse().map_err(|_| "passes must be a number".to_string())?;
             let text = std::fs::read_to_string(program).map_err(|e| format!("{program}: {e}"))?;
             let logic = lyite::logic::Logic::from_json(&text)?;
@@ -285,3 +289,7 @@ fn main() -> ExitCode {
         ExitCode::FAILURE
     })
 }
+
+/// Most of what a render allocates is small and short-lived: the small-block allocator reuses it.
+#[global_allocator]
+static ALLOC: lyite::alloc::Small = lyite::alloc::Small;

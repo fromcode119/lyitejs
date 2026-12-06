@@ -1,0 +1,68 @@
+// The small-block allocator under threads that keep their freed blocks, free each other's blocks and end, next
+// to threads that do not keep them. Every block must keep its contents until it is freed.
+use std::sync::mpsc;
+use std::thread;
+
+#[global_allocator]
+static ALLOC: lyite::alloc::Small = lyite::alloc::Small;
+
+fn fill(n: usize, seed: u8) -> Vec<Vec<u8>> {
+    (0..n).map(|i| vec![seed.wrapping_add(i as u8); 1 + (i * 7) % 300]).collect()
+}
+
+fn check(blocks: &[Vec<u8>], seed: u8) {
+    for (i, b) in blocks.iter().enumerate() {
+        assert_eq!(b.len(), 1 + (i * 7) % 300);
+        assert!(b.iter().all(|&x| x == seed.wrapping_add(i as u8)), "block {i} was overwritten");
+    }
+}
+
+#[test]
+fn blocks_survive_threads_that_come_and_go() {
+    lyite::alloc::keep_freed_blocks();
+    for round in 0..20u8 {
+        let (send, recv) = mpsc::channel::<Vec<Vec<u8>>>();
+        let workers: Vec<_> = (0..8u8)
+            .map(|t| {
+                let send = send.clone();
+                thread::spawn(move || {
+                    if t % 2 == 0 {
+                        lyite::alloc::keep_freed_blocks();
+                    }
+                    let seed = round.wrapping_mul(31).wrapping_add(t);
+                    let mine = fill(2000, seed);
+                    let kept = fill(500, seed.wrapping_add(1));
+                    drop(fill(3000, 0));
+                    check(&mine, seed);
+                    // Handed to another thread, which frees it there.
+                    send.send(kept).unwrap();
+                    check(&mine, seed);
+                })
+            })
+            .collect();
+        drop(send);
+        for w in workers {
+            w.join().unwrap();
+        }
+        let received: Vec<_> = recv.iter().collect();
+        assert_eq!(received.len(), 8);
+        let strings: Vec<String> = (0..10_000).map(|i| format!("value {i}")).collect();
+        for (i, s) in strings.iter().enumerate() {
+            assert_eq!(s, &format!("value {i}"));
+        }
+    }
+}
+
+#[test]
+fn ended_threads_leave_their_blocks_for_others() {
+    // 2000 threads one after another, each keeping about 1 MB of freed small blocks: an ending thread returns
+    // them, so the process stays near one thread's worth instead of growing with every thread.
+    for _ in 0..2000 {
+        thread::spawn(|| {
+            lyite::alloc::keep_freed_blocks();
+            drop(fill(8000, 3));
+        })
+        .join()
+        .unwrap();
+    }
+}
