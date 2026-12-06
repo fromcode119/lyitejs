@@ -5,6 +5,8 @@
 mod builtins;
 pub mod interp;
 pub mod ir;
+mod promise;
+mod regexp;
 mod render;
 mod url;
 pub mod value;
@@ -45,7 +47,14 @@ impl Logic {
             let f = interp.global(id)?;
             let args = args.iter().map(V::from_json).collect();
             let node = interp.call(&f, V::Undef, args)?;
-            interp.render_to_string(&node)
+            interp.run_jobs(None)?;
+            let node = interp.await_value(node)?;
+            // What the entry returns: an element is rendered, a string is the answer, anything else is written as JSON.
+            match &node {
+                V::Str(s) => Ok(s.to_string()),
+                V::Obj(o) if !matches!(o.0.borrow().kind, value::Kind::Element) && !o.is_array() => interp.json_text(&node),
+                _ => interp.render_to_string(&node),
+            }
         };
         run().map_err(|e| match e {
             Ctl::Throw(v) => {

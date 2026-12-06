@@ -2,7 +2,7 @@
 //! `Math`, `JSON`, regular expressions, `Map`/`Set`, dates in UTC, `Proxy`, `Reflect`, and URI coding.
 //! Anything a render reaches that is not here stops the render with a clear message instead of guessing.
 
-use regex::Regex;
+use super::regexp::{Caps, Re};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -101,18 +101,22 @@ fn make_time(y: f64, mo: f64, d: f64, h: f64, mi: f64, s: f64, ms: f64) -> f64 {
 
 /// `Date.parse` for the ISO forms (`2026-12-06`, `2026-12-06T10:00:00.000Z`, with an offset).
 fn parse_date(s: &str) -> f64 {
-    let re = Regex::new(r"^([+-]?\d{4,6})(?:-(\d{2})(?:-(\d{2}))?)?(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?)?\s*(Z|[+-]\d{2}:?\d{2})?$").unwrap();
+    let re = regex::Regex::new(r"^([+-]?\d{4,6})(?:-(\d{2})(?:-(\d{2}))?)?(?:([T ])(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?)?\s*(Z|[+-]\d{2}(?::?\d{2})?)?$").unwrap();
     let Some(c) = re.captures(s.trim()) else { return f64::NAN };
+    // An hours-only offset (`+00`, as Postgres writes it) is read by the legacy form with a space, not by ISO's `T`.
+    if c.get(4).is_some_and(|t| t.as_str() == "T") && c.get(9).is_some_and(|z| z.as_str().len() == 3) {
+        return f64::NAN;
+    }
     let n = |i: usize, d: f64| c.get(i).map(|m| m.as_str().parse::<f64>().unwrap_or(d)).unwrap_or(d);
-    let ms = c.get(7).map(|m| format!("{:0<3}", &m.as_str()[..m.as_str().len().min(3)]).parse::<f64>().unwrap_or(0.0)).unwrap_or(0.0);
-    let mut t = make_time(n(1, 0.0), n(2, 1.0) - 1.0, n(3, 1.0), n(4, 0.0), n(5, 0.0), n(6, 0.0), ms);
-    if let Some(z) = c.get(8) {
+    let ms = c.get(8).map(|m| format!("{:0<3}", &m.as_str()[..m.as_str().len().min(3)]).parse::<f64>().unwrap_or(0.0)).unwrap_or(0.0);
+    let mut t = make_time(n(1, 0.0), n(2, 1.0) - 1.0, n(3, 1.0), n(5, 0.0), n(6, 0.0), n(7, 0.0), ms);
+    if let Some(z) = c.get(9) {
         let z = z.as_str();
         if z != "Z" {
             let sign = if z.starts_with('-') { -1.0 } else { 1.0 };
             let digits: String = z[1..].chars().filter(|c| c.is_ascii_digit()).collect();
             let hh: f64 = digits[..2].parse().unwrap_or(0.0);
-            let mm: f64 = digits[2..].parse().unwrap_or(0.0);
+            let mm: f64 = digits.get(2..).and_then(|m| m.parse().ok()).unwrap_or(0.0);
             t -= sign * (hh * 3_600_000.0 + mm * 60_000.0);
         }
     }
@@ -136,10 +140,20 @@ pub fn js_regex(src: &str, flags: &str) -> Result<String, String> {
     let chars: Vec<char> = src.chars().collect();
     let mut i = 0;
     let mut in_class = false;
+    // Whether the last item of the current class was a set (`\s`, `\w`, `\d`): a `-` beside one is literal.
+    let mut after_set = false;
+    let is_set = |c: Option<&char>| matches!(c, Some('d' | 'D' | 'w' | 'W' | 's' | 'S'));
     while i < chars.len() {
         let c = chars[i];
+        if in_class && c == '-' && (after_set || (chars.get(i + 1) == Some(&'\\') && is_set(chars.get(i + 2)))) {
+            out.push_str("\\-");
+            after_set = false;
+            i += 1;
+            continue;
+        }
         if c == '\\' && i + 1 < chars.len() {
             let n = chars[i + 1];
+            after_set = in_class && is_set(Some(&n));
             match n {
                 'd' => out.push_str(if in_class { "0-9" } else { "[0-9]" }),
                 'D' => out.push_str(if in_class { "&&[^0-9]" } else { "[^0-9]" }),
@@ -174,6 +188,7 @@ pub fn js_regex(src: &str, flags: &str) -> Result<String, String> {
             continue;
         }
         if in_class {
+            after_set = false;
             if c == ']' {
                 in_class = false;
             }
@@ -236,7 +251,7 @@ pub fn hex_byte(bytes: &[u8], at: usize) -> Option<u8> {
 }
 
 thread_local! {
-    static REGEX_CACHE: RefCell<HashMap<String, Rc<Regex>>> = RefCell::new(HashMap::new());
+    static REGEX_CACHE: RefCell<HashMap<String, Rc<Re>>> = RefCell::new(HashMap::new());
 }
 
 fn utf16_index(s: &str, byte: usize) -> usize {
@@ -355,6 +370,7 @@ impl<'p> Interp<'p> {
     /// The server's environment: no browser objects; `process.env` is what the host gives.
     pub fn host_value(&self, n: &str) -> V {
         match n {
+            "queueMicrotask" => self.native("queueMicrotask"),
             "process" => {
                 let p = O::new(Kind::Plain, None);
                 p.set_own("env", self.env.clone());
@@ -370,14 +386,18 @@ impl<'p> Interp<'p> {
         let re = match cached {
             Some(r) => r,
             None => {
-                let translated = match js_regex(src, flags) {
-                    Ok(t) => t,
-                    Err(e) => return self.unsupported(format!("regular expression: {e}")),
-                };
                 // Patterns can come from data (`new RegExp(text)`): each is bounded in size, and so is the cache.
-                let r = match regex::RegexBuilder::new(&translated).size_limit(1 << 20).dfa_size_limit(1 << 20).build() {
-                    Ok(r) => Rc::new(r),
-                    Err(e) => return self.unsupported(format!("regular expression /{src}/{flags}: {e}")),
+                let r = match js_regex(src, flags) {
+                    Ok(t) => match regex::RegexBuilder::new(&t).size_limit(1 << 20).dfa_size_limit(1 << 20).build() {
+                        Ok(r) => Rc::new(Re::linear(r)),
+                        Err(e) => return self.unsupported(format!("regular expression /{src}/{flags}: {e}")),
+                    },
+                    // Lookaround and back-references: JavaScript's own semantics, on the backtracking engine.
+                    Err(e) if e.starts_with("lookaround") || e.starts_with("back-reference") => match Re::full(src, flags) {
+                        Ok(r) => Rc::new(r),
+                        Err(e) => return Err(Ctl::Throw(self.error("SyntaxError", &format!("Invalid regular expression: /{src}/{flags}: {e}")))),
+                    },
+                    Err(e) => return self.unsupported(format!("regular expression: {e}")),
                 };
                 REGEX_CACHE.with(|c| {
                     let mut c = c.borrow_mut();
@@ -478,7 +498,12 @@ impl<'p> Interp<'p> {
             ("Reflect", "construct") => Some("Reflect.construct"),
             ("console", _) => Some("console.log"),
             ("Promise", "resolve") => Some("Promise.resolve"),
-            ("Promise", "all") => Some("Promise.resolve"),
+            ("Promise", "reject") => Some("Promise.reject"),
+            ("Promise", "all") => Some("Promise.all"),
+            ("Promise", "allSettled") => Some("Promise.allSettled"),
+            ("Promise", "race") => Some("Promise.race"),
+            ("Promise", "any") => Some("Promise.any"),
+            ("Promise", "prototype") => return Ok(Some(V::Obj(self.promise_prototype()))),
             ("Error", "captureStackTrace") => Some("console.log"),
             ("Array.prototype", m) => find(ARRAY, m),
             _ => None,
@@ -587,6 +612,7 @@ impl<'p> Interp<'p> {
             }
             "Proxy" => V::Obj(O::new(Kind::Proxy(a(0), a(1)), None)),
             "URL" | "URLSearchParams" => self.construct_url(n, &args)?,
+            "Promise" => self.construct_promise(&args)?,
             "Symbol" => return self.type_error("Symbol is not a constructor"),
             "String" => V::Str(self.to_str(&a(0))?),
             "Number" => V::Num(self.to_num(&a(0))?),
@@ -610,6 +636,7 @@ impl<'p> Interp<'p> {
             "re" => return self.regex_method(name, &this, &args),
             "React" | "ReactDOM" | "hook" => return self.react_native(name, &this, &args),
             "url" | "usp" => return self.url_method(name, &this, &args),
+            "promise" | "Promise" | "queueMicrotask" => return self.promise_native(name, &this, &args),
             _ => {}
         }
         Ok(match name {
@@ -828,7 +855,7 @@ impl<'p> Interp<'p> {
             "parseFloat" => {
                 let s = self.to_str(&a(0))?;
                 let t = s.trim_start();
-                let re = Regex::new(r"^[+-]?(Infinity|\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)").unwrap();
+                let re = regex::Regex::new(r"^[+-]?(Infinity|\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)").unwrap();
                 V::Num(re.find(t).map(|m| if m.as_str().ends_with("Infinity") { if m.as_str().starts_with('-') { f64::NEG_INFINITY } else { f64::INFINITY } } else { m.as_str().parse::<f64>().unwrap_or(f64::NAN) }).unwrap_or(f64::NAN))
             }
             "parseInt" => {
@@ -966,7 +993,7 @@ impl<'p> Interp<'p> {
                 return self.construct(&a(0), list);
             }
             "console.log" => V::Undef,
-            "Promise.resolve" => return self.unsupported("a Promise while rendering"),
+            "ns.export" => return self.namespace_export(&this),
             "encodeURIComponent" | "encodeURI" => {
                 let s = self.to_str(&a(0))?;
                 let keep: &[u8] = if name == "encodeURI" { b"-_.!~*'();/?:@&=+$,#" } else { b"-_.!~*'()" };
@@ -1007,6 +1034,11 @@ impl<'p> Interp<'p> {
             "Object.prototype" | "Array.prototype" | "Math" | "JSON" | "Reflect" | "Intl" | "console" => return self.type_error(format!("{name} is not a function")),
             _ => return self.unsupported(format!("{name}()")),
         })
+    }
+
+    /// `JSON.stringify(value)`.
+    pub fn json_text(&self, v: &V) -> R<String> {
+        Ok(self.json(v, "", "")?.unwrap_or_else(|| "undefined".into()))
     }
 
     fn json(&self, v: &V, indent: &str, cur: &str) -> R<Option<String>> {
@@ -1354,7 +1386,7 @@ impl<'p> Interp<'p> {
                 match name {
                     "s.search" => V::Num(re.find(&s).map(|m| utf16_index(&s, m.start()) as f64).unwrap_or(-1.0)),
                     "s.match" if global => {
-                        let all: Vec<V> = re.find_iter(&s).map(|m| V::str(m.as_str())).collect();
+                        let all: Vec<V> = re.find_iter(&s).into_iter().map(|m| V::str(m.as_str())).collect();
                         if all.is_empty() { V::Null } else { self.array(all) }
                     }
                     "s.match" => match re.captures(&s) {
@@ -1362,7 +1394,7 @@ impl<'p> Interp<'p> {
                         None => V::Null,
                     },
                     _ => {
-                        let all: Vec<V> = re.captures_iter(&s).map(|c| self.match_array(&re, &c, &s)).collect();
+                        let all: Vec<V> = re.captures_iter(&s).into_iter().map(|c| self.match_array(&re, &c, &s)).collect();
                         self.array(all)
                     }
                 }
@@ -1371,12 +1403,12 @@ impl<'p> Interp<'p> {
         })
     }
 
-    pub fn match_array(&self, re: &Regex, c: &regex::Captures, s: &str) -> V {
+    pub fn match_array(&self, re: &Re, c: &Caps, s: &str) -> V {
         let items: Vec<V> = c.iter().map(|g| g.map(|g| V::str(g.as_str())).unwrap_or(V::Undef)).collect();
         let arr = O::new(Kind::Array(items), None);
         arr.set_own("index", V::Num(utf16_index(s, c.get(0).unwrap().start()) as f64));
         arr.set_own("input", V::str(s));
-        let names: Vec<&str> = re.capture_names().flatten().collect();
+        let names: Vec<&str> = re.capture_names().collect();
         if names.is_empty() {
             arr.set_own("groups", V::Undef);
         } else {
@@ -1389,7 +1421,7 @@ impl<'p> Interp<'p> {
         V::Obj(arr)
     }
 
-    fn replacement(&self, rep: &V, c: &regex::Captures, s: &str) -> R<String> {
+    fn replacement(&self, rep: &V, c: &Caps, s: &str) -> R<String> {
         let m = c.get(0).unwrap();
         if rep.type_of() == "function" {
             let mut args: Vec<V> = c.iter().map(|g| g.map(|g| V::str(g.as_str())).unwrap_or(V::Undef)).collect();
@@ -1995,7 +2027,7 @@ fn js_space(c: char) -> bool {
     c.is_whitespace() || c == '\u{feff}'
 }
 
-pub fn regex_of(o: &O) -> Rc<Regex> {
+pub fn regex_of(o: &O) -> Rc<Re> {
     match &o.0.borrow().kind {
         Kind::Regex(r, ..) => r.clone(),
         _ => unreachable!(),

@@ -2,7 +2,7 @@
 //! `typeof`, and objects with prototypes, getters and insertion order.
 
 use indexmap::IndexMap;
-use regex::Regex;
+use super::regexp::Re;
 use serde_json::Value as J;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -61,7 +61,7 @@ pub enum Kind {
     /// A built-in function, with the value it was read from when it is a method.
     Native(&'static str, Option<V>),
     Bound(V, V, Vec<V>),
-    Regex(Rc<Regex>, Rc<str>, Rc<str>, usize),
+    Regex(Rc<Re>, Rc<str>, Rc<str>, usize),
     Map(Vec<(V, V)>),
     Set(Vec<V>),
     Date(f64),
@@ -70,6 +70,7 @@ pub enum Kind {
     Proxy(V, V),
     Context,
     Error,
+    Promise(super::promise::PState),
 }
 
 pub struct Scope {

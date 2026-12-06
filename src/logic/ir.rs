@@ -17,6 +17,12 @@ pub struct Program {
     pub globals: HashMap<String, Global>,
     #[serde(default)]
     pub problems: Vec<String>,
+    /// Module namespaces (`import * as m`, `import()`), by module: each export and the value it stands for.
+    #[serde(default)]
+    pub modules: HashMap<String, IndexMap<String, E>>,
+    /// What evaluating a module runs, in order, the first time `import()` loads it.
+    #[serde(default)]
+    pub inits: HashMap<String, Vec<E>>,
 }
 
 #[derive(Deserialize)]
@@ -49,8 +55,11 @@ pub struct Param {
 
 #[derive(Deserialize)]
 pub struct Field {
+    #[serde(default)]
     pub n: String,
     pub v: Option<E>,
+    /// A `static { ... }` block, run in order with the static fields.
+    pub block: Option<Vec<S>>,
 }
 
 #[derive(Deserialize)]
@@ -65,6 +74,32 @@ pub struct Cls {
     pub static_getters: IndexMap<String, Rc<Func>>,
     #[serde(rename = "staticFields")]
     pub static_fields: Vec<Field>,
+    #[serde(default)]
+    pub setters: IndexMap<String, Rc<Func>>,
+    #[serde(default, rename = "staticSetters")]
+    pub static_setters: IndexMap<String, Rc<Func>>,
+    /// Fields as TypeScript compiles them without `useDefineForClassFields`: one with an initializer is assigned
+    /// (so a setter on the prototype runs), one without is not created at all.
+    #[serde(default)]
+    pub assign: bool,
+    /// Legacy (`experimentalDecorators`) decorators of the members, applied in this order once the class exists.
+    #[serde(default, rename = "memberDecorators")]
+    pub member_decorators: Vec<MemberDecorators>,
+    /// Legacy decorators of the class itself; one that returns a value replaces the class.
+    #[serde(default)]
+    pub decorators: Vec<E>,
+}
+
+#[derive(Deserialize)]
+pub struct MemberDecorators {
+    pub n: String,
+    #[serde(default, rename = "static")]
+    pub is_static: bool,
+    /// A method or accessor is decorated with its descriptor; a field with `undefined`.
+    #[serde(default)]
+    pub desc: bool,
+    /// In source order; they are applied last to first.
+    pub ds: Vec<E>,
 }
 
 #[derive(Deserialize)]
@@ -76,6 +111,9 @@ pub enum Pat {
     Obj { props: Vec<PatProp>, rest: Option<Rc<str>> },
     #[serde(rename = "arr")]
     Arr { items: Vec<Option<PatItem>>, rest: Option<Rc<str>> },
+    /// In a destructuring assignment, any assignable place: `[a[i], a[j]] = [a[j], a[i]]`.
+    #[serde(rename = "target")]
+    Target { t: Box<E> },
 }
 
 #[derive(Deserialize)]
@@ -239,7 +277,9 @@ pub enum E {
     #[serde(rename = "await")]
     Await { v: Box<E> },
     #[serde(rename = "import")]
-    Import { a: Vec<E> },
+    Import { a: Vec<E>, ns: Option<Box<E>> },
+    #[serde(rename = "ns")]
+    Ns { id: String },
     #[serde(rename = "pattern")]
     Pattern { pat: Pat },
 }

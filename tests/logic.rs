@@ -116,7 +116,7 @@ fn a_cycle_in_json_stringify_is_a_type_error() {
     assert!(err.contains("circular"), "{err}");
     // The same object twice, not a cycle, is fine.
     let twice = json!({ "k": "call", "f": stringify["f"], "a": [{ "k": "arr", "items": [{ "k": "var", "n": "x" }, { "k": "var", "n": "x" }] }] });
-    assert_eq!(run(twice, json!({ "a": 1 })).unwrap(), "[{&quot;a&quot;:1},{&quot;a&quot;:1}]");
+    assert_eq!(run(twice, json!({ "a": 1 })).unwrap(), r#"[{"a":1},{"a":1}]"#);
 }
 
 #[test]

@@ -15,22 +15,37 @@ export type Program = {
   version: 1;
   entries: Record<string, string>;
   globals: Record<string, { init?: Expr; fn?: Fn; cls?: Cls }>;
+  /** Module namespaces (`import * as m`, `import()`, `import.meta.glob`): each export and the value it stands for. */
+  modules: Record<string, Record<string, Expr>>;
+  /** What evaluating a module runs, in source order, the first time `import()` loads it. */
+  inits: Record<string, Expr[]>;
   problems: string[];
 };
 type Fn = { params: Param[]; body: Stmt[]; arrow?: boolean; name?: string };
 type Param = { pat: Pattern; def?: Expr; rest?: boolean };
-type Pattern = { k: 'id'; n: string } | { k: 'obj'; props: { key: string; pat: Pattern; def?: Expr }[]; rest?: string } | { k: 'arr'; items: ({ pat: Pattern; def?: Expr } | null)[]; rest?: string };
-type Cls = { ext?: Expr; ctor?: Fn; fields: { n: string; v?: Expr }[]; methods: Record<string, Fn>; getters: Record<string, Fn>; statics: Record<string, Fn>; staticGetters: Record<string, Fn>; staticFields: { n: string; v?: Expr }[] };
+type Pattern = { k: 'id'; n: string } | { k: 'target'; t: Expr } | { k: 'obj'; props: { key: string; pat: Pattern; def?: Expr }[]; rest?: string } | { k: 'arr'; items: ({ pat: Pattern; def?: Expr } | null)[]; rest?: string };
+type Cls = { ext?: Expr; ctor?: Fn; fields: { n: string; v?: Expr }[]; methods: Record<string, Fn>; getters: Record<string, Fn>; statics: Record<string, Fn>; staticGetters: Record<string, Fn>; staticFields: { n: string; v?: Expr; block?: Stmt[] }[]; setters?: Record<string, Fn>; staticSetters?: Record<string, Fn>; assign?: boolean; memberDecorators?: { n: string; static: boolean; desc: boolean; ds: Expr[] }[]; decorators?: Expr[] };
 
-const REACT_MODULES = new Set(['react', 'react/jsx-runtime', 'react-dom', 'react-dom/server']);
+const REACT_MODULES = new Set(['react', 'react/jsx-runtime', 'react-dom', 'react-dom/server', 'react-dom/client']);
 // Browser objects are absent on the server; `process` carries the environment the host gives the render.
 const HOST = new Set(['window', 'document', 'navigator', 'location', 'localStorage', 'sessionStorage', 'history', 'process', 'self', 'requestAnimationFrame', 'cancelAnimationFrame', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask', 'fetch', 'performance', 'crypto', 'matchMedia', 'getComputedStyle', 'HTMLElement', 'Element', 'Node', 'Event', 'CustomEvent', 'IntersectionObserver', 'ResizeObserver', 'MutationObserver', 'structuredClone', 'atob', 'btoa', 'TextEncoder', 'TextDecoder', 'Buffer', 'require', 'module', 'exports', '__dirname', '__filename']);
-const GLOBALS = new Set(['Proxy', 'Array', 'Object', 'String', 'Number', 'Boolean', 'Math', 'JSON', 'Date', 'RegExp', 'Map', 'Set', 'Symbol', 'Error', 'TypeError', 'RangeError', 'Promise', 'Reflect', 'Intl', 'URL', 'URLSearchParams', 'encodeURIComponent', 'decodeURIComponent', 'encodeURI', 'decodeURI', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'undefined', 'NaN', 'Infinity', 'globalThis', 'console', 'WeakMap', 'WeakSet']);
+const NODE_BUILTINS = new Set(['fs', 'path', 'url', 'module', 'crypto', 'os', 'util', 'stream', 'events', 'http', 'https', 'zlib', 'child_process', 'worker_threads', 'buffer', 'assert', 'net', 'tls', 'vm', 'perf_hooks', 'async_hooks', 'process', 'readline', 'querystring', 'string_decoder', 'timers', 'dns']);
+const GLOBALS = new Set(['Proxy', 'Array', 'Object', 'String', 'Number', 'Boolean', 'Math', 'JSON', 'Date', 'RegExp', 'Map', 'Set', 'Symbol', 'Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError', 'Promise', 'Reflect', 'Intl', 'URL', 'URLSearchParams', 'encodeURIComponent', 'decodeURIComponent', 'encodeURI', 'decodeURI', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'undefined', 'NaN', 'Infinity', 'globalThis', 'console', 'WeakMap', 'WeakSet']);
 
-export function translate(options: { tsconfig: string; entries: { file: string; name: string }[] }): Program {
-  const config = ts.getParsedCommandLineOfConfigFile(options.tsconfig, {}, { ...ts.sys, onUnRecoverableConfigFileDiagnostic: (d) => { throw new Error(ts.flattenDiagnosticMessageText(d.messageText, '\n')); } })!;
-  const rootNames = [...new Set([...config.fileNames, ...options.entries.map((e) => path.resolve(e.file))])];
-  const program = ts.createProgram({ rootNames, options: { ...config.options, noEmit: true, allowJs: true } });
+/**
+ * `tsconfig` governs the whole program. An app made of several packages, each with its own path aliases (two
+ * packages may both say `@lib/*`), lists them in `projects`: a file inside a project's directory resolves its
+ * imports with that project's options, as the package's own build would.
+ */
+export function translate(options: { tsconfig: string; projects?: { dir: string; tsconfig: string }[]; root?: string; entries: { file: string; name: string }[] }): Program {
+  const parse = (file: string) => ts.getParsedCommandLineOfConfigFile(file, {}, { ...ts.sys, onUnRecoverableConfigFileDiagnostic: (d) => { throw new Error(ts.flattenDiagnosticMessageText(d.messageText, '\n')); } })!;
+  const config = parse(options.tsconfig);
+  const projects = (options.projects ?? []).map((p) => ({ dir: path.resolve(p.dir) + path.sep, config: parse(p.tsconfig) })).sort((a, b) => b.dir.length - a.dir.length);
+  const optionsFor = (file: string): ts.CompilerOptions => (projects.find((p) => file.startsWith(p.dir))?.config ?? config).options;
+  const rootNames = [...new Set([...config.fileNames, ...projects.flatMap((p) => p.config.fileNames), ...options.entries.map((e) => path.resolve(e.file))])];
+  const host = ts.createCompilerHost({ ...config.options, noEmit: true, allowJs: true });
+  host.resolveModuleNames = (names, containingFile) => names.map((name) => ts.resolveModuleName(name, containingFile, { ...optionsFor(containingFile), allowJs: true, resolveJsonModule: true }, ts.sys).resolvedModule);
+  const program = ts.createProgram({ rootNames, options: { ...config.options, noEmit: true, allowJs: true, resolveJsonModule: true }, host });
   const checkers = new Map<string, ts.TypeChecker>();
   const programs: ts.Program[] = [program];
   const chk = (n: ts.Node): ts.TypeChecker => {
@@ -44,8 +59,9 @@ export function translate(options: { tsconfig: string; entries: { file: string; 
   // package.json exports for `import`, resolved for the specifier the app imported it by.
   const libraryPrograms = new Map<string, ts.SourceFile>();
   const libraryEntry = (specifier: string, fromFile: string): ts.SourceFile | null => {
-    const resolved = ts.resolveModuleName(specifier, fromFile, { ...config.options, moduleResolution: ts.ModuleResolutionKind.Bundler, allowJs: true }, ts.sys).resolvedModule;
+    const resolved = ts.resolveModuleName(specifier, fromFile, { ...optionsFor(fromFile), moduleResolution: ts.ModuleResolutionKind.Bundler, allowJs: true }, ts.sys).resolvedModule;
     if (!resolved) return null;
+    if (specifier.startsWith('.')) return libraryFile(resolved.resolvedFileName);
     let dir = path.dirname(resolved.resolvedFileName);
     while (dir !== path.dirname(dir) && !fs.existsSync(path.join(dir, 'package.json'))) dir = path.dirname(dir);
     const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
@@ -53,7 +69,9 @@ export function translate(options: { tsconfig: string; entries: { file: string; 
     const pick = (e: any): string | undefined => typeof e === 'string' ? e : e && (pick(e.import) ?? pick(e.default) ?? pick(e.require) ?? pick(e.node));
     const exp = pkg.exports ? pick(typeof pkg.exports === 'string' || !Object.keys(pkg.exports).some((k) => k.startsWith('.')) ? (sub === '.' ? pkg.exports : undefined) : pkg.exports[sub]) : (sub === '.' ? (pkg.module ?? pkg.main) : sub);
     if (!exp) return null;
-    const file = path.resolve(dir, exp);
+    return libraryFile(path.resolve(dir, exp));
+  };
+  const libraryFile = (file: string): ts.SourceFile => {
     if (!libraryPrograms.has(file)) {
       const p = ts.createProgram({ rootNames: [file], options: { allowJs: true, noEmit: true, noResolve: true, target: ts.ScriptTarget.Latest } });
       programs.push(p);
@@ -61,10 +79,42 @@ export function translate(options: { tsconfig: string; entries: { file: string; 
     }
     return libraryPrograms.get(file)!;
   };
-  const out: Program = { version: 1, entries: {}, globals: {}, problems: [] };
+  // One export of a library file, followed through `export { x } from`, `import x; export { x }` and
+  // `export * from` to the declaration that makes it.
+  const libraryExport = (specifier: string, fromFile: string, name: string, at: ts.Node, depth = 0): Expr => {
+    const lib = libraryEntry(specifier, fromFile);
+    if (!lib || depth > 32) return problem(at, `library ${specifier} has no runtime export ${name}`);
+    const c = chk(lib);
+    const libSym = c.getSymbolAtLocation(lib);
+    const exp = libSym && c.getExportsOfModule(libSym).find((x) => x.name === name);
+    const d = exp?.declarations?.[0];
+    if (d && ts.isExportSpecifier(d)) {
+      const from = d.parent.parent.moduleSpecifier;
+      if (from && ts.isStringLiteral(from)) return libraryExport(from.text, lib.fileName, (d.propertyName ?? d.name).text, at, depth + 1);
+      const local = c.getExportSpecifierLocalTargetSymbol(d)?.declarations?.[0];
+      if (local && (ts.isImportSpecifier(local) || ts.isImportClause(local))) {
+        const imp = ts.isImportSpecifier(local) ? local.parent.parent.parent : local.parent;
+        return libraryExport((imp.moduleSpecifier as ts.StringLiteral).text, lib.fileName, ts.isImportSpecifier(local) ? (local.propertyName ?? local.name).text : 'default', at, depth + 1);
+      }
+      if (local) return declRef(local, at);
+    }
+    if (d) return declRef(exp!.valueDeclaration ?? d, at);
+    // `export * from './x.js'`: the first module that has the name.
+    for (const st of lib.statements) {
+      if (ts.isExportDeclaration(st) && !st.exportClause && st.moduleSpecifier && ts.isStringLiteral(st.moduleSpecifier) && name !== 'default') {
+        const before = out.problems.length;
+        const r = libraryExport(st.moduleSpecifier.text, lib.fileName, name, at, depth + 1);
+        if (out.problems.length === before) return r;
+        out.problems.length = before;
+      }
+    }
+    return problem(at, `library ${specifier} has no runtime export ${name}`);
+  };
+  const isNodeBuiltin = (m: string) => m.startsWith('node:') || NODE_BUILTINS.has(m.split('/')[0]);
+  const out: Program = { version: 1, entries: {}, globals: {}, modules: {}, inits: {}, problems: [] };
   const queue: { id: string; decl: ts.Node }[] = [];
   const queued = new Set<string>();
-  const root = path.dirname(path.resolve(options.tsconfig));
+  const root = path.resolve(options.root ?? path.dirname(path.resolve(options.tsconfig)));
 
   const where = (n: ts.Node) => { const sf = n.getSourceFile(); const p = sf.getLineAndCharacterOfPosition(n.getStart(sf)); return `${path.relative(root, sf.fileName)}:${p.line + 1}`; };
   const problem = (n: ts.Node, what: string): Expr => { out.problems.push(`${where(n)} ${what}: ${n.getText().slice(0, 80).replace(/\s+/g, ' ')}`); return { k: 'undef' }; };
@@ -87,11 +137,17 @@ export function translate(options: { tsconfig: string; entries: { file: string; 
 
   // What an identifier refers to: a local of the function being translated, a module-level declaration, React,
   // or a JavaScript global.
-  const resolveIdent = (node: ts.Identifier, locals: Set<string>[]): Expr => {
+  const resolveIdent = (node: ts.Identifier, locals: Set<string>[], symbol?: ts.Symbol): Expr => {
     const name = node.text;
     if (locals.some((s) => s.has(name))) return { k: 'var', n: name };
-    let sym = chk(node).getSymbolAtLocation(node);
-    if (!sym) return GLOBALS.has(name) ? { k: 'global', n: name } : HOST.has(name) ? { k: 'host', n: name } : problem(node, 'unknown name');
+    let sym = symbol ?? chk(node).getSymbolAtLocation(node);
+    if (!sym) {
+      if (GLOBALS.has(name)) return { k: 'global', n: name };
+      if (HOST.has(name)) return { k: 'host', n: name };
+      // A name declared nowhere: `typeof` of it is "undefined", and reading it throws, as in JavaScript.
+      if (ts.isTypeOfExpression(node.parent)) return { k: 'host', n: name };
+      return { k: 'call', f: { k: 'fn', fn: { params: [], body: [{ k: 'throw', v: { k: 'new', f: { k: 'global', n: 'ReferenceError' }, a: [{ k: 'lit', v: `${name} is not defined` }] } }], arrow: true } }, a: [] };
+    }
     const importDecl = sym.declarations?.[0];
     if (importDecl && (ts.isImportSpecifier(importDecl) || ts.isImportClause(importDecl) || ts.isNamespaceImport(importDecl))) {
       const mod = moduleOf(importDecl);
@@ -100,21 +156,26 @@ export function translate(options: { tsconfig: string; entries: { file: string; 
         return { k: 'react', n: imported };
       }
     }
+    if (importDecl && ts.isNamespaceImport(importDecl)) {
+      const spec = (importDecl.parent.parent.moduleSpecifier as ts.StringLiteral).text;
+      const file = moduleFile(spec, node.getSourceFile().fileName);
+      if (file) return nsOf(file, node);
+      return problem(node, `namespace import of ${spec}, which ships only type declarations`);
+    }
     if (importDecl && (ts.isImportSpecifier(importDecl) || ts.isImportClause(importDecl))) {
       const real = (sym.flags & ts.SymbolFlags.Alias) ? chk(node).getAliasedSymbol(sym) : sym;
       const realDecl = real.valueDeclaration ?? real.declarations?.[0];
       const imp = importDecl.parent.parent.parent ?? importDecl.parent.parent;
       const mod = moduleOf(importDecl);
-      if ((!realDecl || realDecl.getSourceFile().isDeclarationFile) && mod && !REACT_MODULES.has(mod)) {
-        const lib = libraryEntry(mod, node.getSourceFile().fileName);
-        const name = ts.isImportSpecifier(importDecl) ? (importDecl.propertyName ?? importDecl.name).text : 'default';
-        const libSym = lib && chk(lib).getSymbolAtLocation(lib);
-        let exp = libSym && chk(lib!).getExportsOfModule(libSym).find((x) => x.name === name);
-        if (exp && exp.flags & ts.SymbolFlags.Alias) exp = chk(lib!).getAliasedSymbol(exp);
-        const d = exp?.valueDeclaration ?? exp?.declarations?.[0];
-        if (d) return declRef(d, node);
-        return problem(node, `library ${mod} has no runtime export ${name}`);
+      const name = ts.isImportSpecifier(importDecl) ? (importDecl.propertyName ?? importDecl.name).text : 'default';
+      // The server's own modules (`node:fs`, `path`) are not there: like a browser global, the name is absent.
+      if (mod && isNodeBuiltin(mod)) return { k: 'host', n: `${mod}#${name}` };
+      // A stylesheet imported for its text (`import css from './x.css'`, Vite's `?raw`).
+      if (mod && name === 'default' && /\.css(\?raw)?$/.test(mod)) {
+        const file = moduleFile(mod.replace(/\?raw$/, ''), node.getSourceFile().fileName);
+        if (file) return { k: 'lit', v: fs.readFileSync(file, 'utf8') };
       }
+      if ((!realDecl || realDecl.getSourceFile().isDeclarationFile) && mod && !REACT_MODULES.has(mod)) return libraryExport(mod, node.getSourceFile().fileName, name, node);
       void imp;
     }
     if (sym.flags & ts.SymbolFlags.Alias) sym = chk(node).getAliasedSymbol(sym);
@@ -124,21 +185,121 @@ export function translate(options: { tsconfig: string; entries: { file: string; 
       const mod = decl.getSourceFile().fileName;
       if (GLOBALS.has(name) && /typescript\/lib\/lib\./.test(mod)) return { k: 'global', n: name };
       if (HOST.has(name) && /(typescript\/lib\/lib\.|@types\/node\/)/.test(mod)) return { k: 'host', n: name };
+      if (/typescript\/lib\/lib\.(dom|webworker|scripthost)/.test(mod)) return { k: 'host', n: name };
+      if (/typescript\/lib\/lib\./.test(mod)) return { k: 'global', n: name };
       if (/\/(react|react-dom|@types\/react)\//.test(mod)) return { k: 'react', n: name };
       return problem(node, `only a type declaration is available (${path.relative(root, mod)}); the library must ship its source`);
     }
     return declRef(decl, node);
   };
   const declRef = (decl: ts.Node, node: ts.Node): Expr => {
-    if (ts.isFunctionDeclaration(decl) || ts.isClassDeclaration(decl) || (ts.isVariableDeclaration(decl) && ts.isVariableStatement(decl.parent.parent) && ts.isSourceFile(decl.parent.parent.parent)) || ts.isEnumDeclaration(decl))
+    if (ts.isFunctionDeclaration(decl) || ts.isClassDeclaration(decl) || (ts.isVariableDeclaration(decl) && ts.isVariableStatement(decl.parent.parent) && ts.isSourceFile(decl.parent.parent.parent)) || ts.isEnumDeclaration(decl) || ts.isExportAssignment(decl))
       return { k: 'ref', id: idOf(decl) };
-    if (ts.isNamespaceImport(decl) || ts.isSourceFile(decl)) return problem(node, 'namespace import');
+    // A JSON module imported by its default export is its value.
+    if (ts.isSourceFile(decl) && decl.fileName.endsWith('.json')) return { k: 'lit', v: JSON.parse(fs.readFileSync(decl.fileName, 'utf8')) };
+    if (ts.isSourceFile(decl)) return nsOf(decl.fileName, node);
+    if (ts.isNamespaceImport(decl)) return problem(node, 'namespace import');
     return problem(node, `unsupported reference to ${ts.SyntaxKind[decl.kind]}`);
+  };
+
+  // ---- modules -----------------------------------------------------------------------------------------------
+  // A module's namespace: every export, each standing for the declaration it resolves to (through re-exports).
+  const nsOf = (file: string, at: ts.Node): Expr => {
+    const id = path.relative(root, file);
+    if (out.modules[id]) return { k: 'ns', id };
+    out.modules[id] = {};
+    if (file.endsWith('.json')) {
+      const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+      out.modules[id] = { default: { k: 'lit', v: value } };
+      return { k: 'ns', id };
+    }
+    // Stylesheets and other assets: imported for their effect on the page, with nothing to read on the server.
+    if (!/\.(m|c)?[jt]sx?$/.test(file)) return { k: 'ns', id };
+    const sf = programs.map((p) => p.getSourceFile(file)).find(Boolean);
+    if (!sf) return problem(at, `module ${id} is not in the TypeScript program`);
+    const c = chk(sf);
+    const sym = c.getSymbolAtLocation(sf);
+    const exports: Record<string, Expr> = {};
+    for (const e of sym ? c.getExportsOfModule(sym) : []) {
+      let s = e;
+      if (s.flags & ts.SymbolFlags.Alias) s = c.getAliasedSymbol(s);
+      const d = s.valueDeclaration ?? s.declarations?.[0];
+      if (!d) continue;
+      // Types have no value at run time.
+      if (ts.isInterfaceDeclaration(d) || ts.isTypeAliasDeclaration(d)) continue;
+      if (d.getSourceFile().isDeclarationFile) continue;
+      exports[e.name] = ts.isSourceFile(d) ? nsOf(d.fileName, at) : ts.isExportSpecifier(d) || ts.isNamespaceImport(d) || ts.isNamespaceExport(d) ? problem(d, 'export of a namespace') : declRef(d, d);
+    }
+    out.modules[id] = exports;
+    return { k: 'ns', id };
+  };
+  // Evaluating a module: its classes and variables are created, and its top-level statements run, in order.
+  const initOf = (file: string, at: ts.Node): void => {
+    const id = path.relative(root, file);
+    if (out.inits[id] || !/\.(m|c)?[jt]sx?$/.test(file)) return;
+    out.inits[id] = [];
+    const sf = programs.map((p) => p.getSourceFile(file)).find(Boolean);
+    if (!sf) return;
+    const list: Expr[] = [];
+    for (const st of sf.statements) {
+      if (ts.isClassDeclaration(st) && st.name) list.push({ k: 'ref', id: idOf(st) });
+      else if (ts.isEnumDeclaration(st)) list.push({ k: 'ref', id: idOf(st) });
+      else if (ts.isVariableStatement(st) && !st.modifiers?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword)) for (const d of st.declarationList.declarations) { if (ts.isIdentifier(d.name)) list.push({ k: 'ref', id: idOf(d) }); else problem(d, 'destructured module variable'); }
+      else if (ts.isExpressionStatement(st)) list.push(expr(st.expression, []));
+      else if (ts.isExportAssignment(st)) list.push({ k: 'ref', id: idOf(st) });
+    }
+    out.inits[id] = list;
+    void at;
+  };
+  const moduleFile = (specifier: string, fromFile: string): string | null => {
+    const r = ts.resolveModuleName(specifier, fromFile, { ...optionsFor(fromFile), allowJs: true, resolveJsonModule: true }, ts.sys).resolvedModule;
+    if (r && !/\.d\.[mc]?ts$/.test(r.resolvedFileName)) return r.resolvedFileName;
+    // Assets (styles, images): TypeScript resolves only code, so the importer's path aliases are applied here.
+    if (specifier.startsWith('.')) { const f = path.resolve(path.dirname(fromFile), specifier); return fs.existsSync(f) ? f : null; }
+    const o = optionsFor(fromFile);
+    const base = o.baseUrl ?? (o as any).pathsBasePath ?? path.dirname(fromFile);
+    for (const [pat, targets] of Object.entries(o.paths ?? {})) {
+      const star = pat.indexOf('*');
+      const rest = star < 0 ? (specifier === pat ? '' : null) : specifier.startsWith(pat.slice(0, star)) && specifier.endsWith(pat.slice(star + 1)) ? specifier.slice(star, specifier.length - (pat.length - star - 1)) : null;
+      if (rest === null) continue;
+      for (const t of targets) { const f = path.resolve(base, t.replace('*', rest)); if (fs.existsSync(f) && fs.statSync(f).isFile()) return f; }
+    }
+    return null;
+  };
+  // `import.meta.glob(patterns, { eager })`, expanded here as a bundler does: an object from each matching file's
+  // path, relative to the importer, to its namespace (eager) or to a function that imports it.
+  const glob = (n: ts.CallExpression): Expr => {
+    const [pat, opts] = n.arguments;
+    const list = ts.isArrayLiteralExpression(pat) ? pat.elements.map((e) => (e as ts.StringLiteral).text) : ts.isStringLiteral(pat) ? [pat.text] : null;
+    if (!list || list.some((x) => typeof x !== 'string')) return problem(n, 'import.meta.glob with patterns that are not literals');
+    let eager = false;
+    if (opts) {
+      if (!ts.isObjectLiteralExpression(opts)) return problem(n, 'import.meta.glob options that are not a literal');
+      for (const p of opts.properties) {
+        const key = p.name?.getText();
+        if (key === 'eager' && ts.isPropertyAssignment(p)) eager = p.initializer.kind === ts.SyntaxKind.TrueKeyword;
+        else if (key !== 'eager') return problem(p, `import.meta.glob option ${key}`);
+      }
+    }
+    const dir = path.dirname(n.getSourceFile().fileName);
+    const expand = (p: string): string[] => { const m = /\{([^{}]*)\}/.exec(p); return m ? m[1].split(',').flatMap((alt) => expand(p.slice(0, m.index) + alt + p.slice(m.index + m[0].length))) : [p]; };
+    const include = new Set<string>();
+    for (const p of list.filter((x) => !x.startsWith('!')).flatMap(expand)) for (const f of fs.globSync(p, { cwd: dir })) include.add(path.resolve(dir, f));
+    for (const p of list.filter((x) => x.startsWith('!')).flatMap((x) => expand(x.slice(1)))) for (const f of fs.globSync(p, { cwd: dir })) include.delete(path.resolve(dir, f));
+    const files = [...include].sort();
+    return { k: 'obj', props: files.map((f) => {
+      let key = path.relative(dir, f).split(path.sep).join('/');
+      if (!key.startsWith('.')) key = './' + key;
+      initOf(f, n);
+      const ns = nsOf(f, n);
+      const v: Expr = eager ? ns : { k: 'fn', fn: { params: [], body: [{ k: 'ret', v: { k: 'import', a: [], ns } }], arrow: true } };
+      return { k: 'prop', key: { k: 'lit', v: key }, v };
+    }) };
   };
 
   // ---- expressions -------------------------------------------------------------------------------------------
   const expr = (n: ts.Expression, L: Set<string>[]): Expr => {
-    if (ts.isParenthesizedExpression(n) || ts.isAsExpression(n) || ts.isNonNullExpression(n) || ts.isTypeAssertionExpression(n) || ts.isSatisfiesExpression(n)) return expr((n as any).expression, L);
+    if (ts.isParenthesizedExpression(n) || ts.isAsExpression(n) || ts.isNonNullExpression(n) || ts.isTypeAssertionExpression(n) || ts.isSatisfiesExpression(n) || ts.isExpressionWithTypeArguments(n)) return expr((n as any).expression, L);
     if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) return { k: 'lit', v: n.text };
     if (ts.isNumericLiteral(n)) return { k: 'lit', v: Number(n.text) };
     if (n.kind === ts.SyntaxKind.TrueKeyword) return { k: 'lit', v: true };
@@ -154,7 +315,15 @@ export function translate(options: { tsconfig: string; entries: { file: string; 
       return { k: 'get', o: expr(n.expression, L), p: { k: 'lit', v: n.name.text }, opt: !!n.questionDotToken, chain: isOptionalChain(n) };
     }
     if (ts.isElementAccessExpression(n)) return { k: 'get', o: expr(n.expression, L), p: expr(n.argumentExpression, L), opt: !!n.questionDotToken, chain: isOptionalChain(n) };
-    if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword) return { k: 'import', a: args(n.arguments, L) };
+    if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword) {
+      const spec = n.arguments[0];
+      if (spec && (ts.isStringLiteral(spec) || ts.isNoSubstitutionTemplateLiteral(spec))) {
+        const file = moduleFile(spec.text, n.getSourceFile().fileName);
+        if (file) { initOf(file, n); return { k: 'import', a: [], ns: nsOf(file, n) }; }
+      }
+      return { k: 'import', a: args(n.arguments, L) };
+    }
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && ts.isMetaProperty(n.expression.expression) && n.expression.name.text === 'glob') return glob(n);
     if (ts.isCallExpression(n)) {
       if (n.expression.kind === ts.SyntaxKind.SuperKeyword) return { k: 'super-call', a: args(n.arguments, L) };
       return { k: 'call', f: expr(n.expression, L), a: args(n.arguments, L), opt: !!n.questionDotToken, chain: isOptionalChain(n) };
@@ -196,8 +365,35 @@ export function translate(options: { tsconfig: string; entries: { file: string; 
     if (ts.isParenthesizedExpression(n) || ts.isNonNullExpression(n) || ts.isAsExpression(n)) return target((n as any).expression, L);
     if (ts.isIdentifier(n)) return L.some((s) => s.has(n.text)) ? { k: 'var', n: n.text } : resolveIdent(n, L);
     if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) return expr(n, L);
-    if (ts.isArrayLiteralExpression(n) || ts.isObjectLiteralExpression(n)) return { k: 'pattern', pat: pattern(n as any, L, null) };
+    if (ts.isArrayLiteralExpression(n) || ts.isObjectLiteralExpression(n)) return { k: 'pattern', pat: assignPattern(n, L) };
     return problem(n, 'unsupported assignment target');
+  };
+  // The left side of a destructuring assignment: each leaf is any assignable place, not a new name.
+  const assignPattern = (n: ts.Expression, L: Set<string>[]): Pattern => {
+    if (ts.isParenthesizedExpression(n)) return assignPattern(n.expression, L);
+    const withDefault = (e: ts.Expression) => ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.EqualsToken ? { pat: assignPattern(e.left, L), def: expr(e.right, L) } : { pat: assignPattern(e, L) };
+    const restName = (e: ts.Expression): string | undefined => { if (ts.isIdentifier(e) && L.some((s) => s.has(e.text))) return e.text; problem(e, 'rest element that is not a local name'); return undefined; };
+    if (ts.isArrayLiteralExpression(n)) {
+      const items: ({ pat: Pattern; def?: Expr } | null)[] = []; let rest: string | undefined;
+      for (const e of n.elements) {
+        if (ts.isOmittedExpression(e)) items.push(null);
+        else if (ts.isSpreadElement(e)) rest = restName(e.expression);
+        else items.push(withDefault(e));
+      }
+      return { k: 'arr', items, rest };
+    }
+    if (ts.isObjectLiteralExpression(n)) {
+      const props: { key: string; pat: Pattern; def?: Expr }[] = []; let rest: string | undefined;
+      for (const p of n.properties) {
+        if (ts.isSpreadAssignment(p)) rest = restName(p.expression);
+        else if (ts.isShorthandPropertyAssignment(p)) props.push({ key: p.name.text, pat: assignPattern(p.name, L), def: p.objectAssignmentInitializer ? expr(p.objectAssignmentInitializer, L) : undefined });
+        else if (ts.isPropertyAssignment(p) && !ts.isComputedPropertyName(p.name)) props.push({ key: (p.name as ts.Identifier).text, ...withDefault(p.initializer) });
+        else problem(p, 'destructuring member');
+      }
+      return { k: 'obj', props, rest };
+    }
+    if (ts.isIdentifier(n) && L.some((s) => s.has(n.text))) return { k: 'id', n: n.text };
+    return { k: 'target', t: target(n, L) };
   };
   const propName = (name: ts.PropertyName, L: Set<string>[]): Expr => {
     if (ts.isIdentifier(name) || ts.isPrivateIdentifier(name)) return { k: 'lit', v: name.text };
@@ -215,9 +411,8 @@ export function translate(options: { tsconfig: string; entries: { file: string; 
   };
   const resolveOrLocal = (id: ts.Identifier, L: Set<string>[]): Expr => {
     if (L.some((s) => s.has(id.text))) return { k: 'var', n: id.text };
-    const sym = chk(id).getShorthandAssignmentValueSymbol(id.parent);
-    if (sym?.valueDeclaration) return resolveIdent(id, L);
-    return resolveIdent(id, L);
+    // `{ name }`: the checker's symbol at `name` is the property; the value is the symbol it refers to.
+    return resolveIdent(id, L, chk(id).getShorthandAssignmentValueSymbol(id.parent));
   };
 
   // ---- JSX ---------------------------------------------------------------------------------------------------
@@ -342,10 +537,26 @@ export function translate(options: { tsconfig: string; entries: { file: string; 
     const c: Cls = { fields: [], methods: {}, getters: {}, statics: {}, staticGetters: {}, staticFields: [] };
     const heritage = n.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword);
     if (heritage) c.ext = expr(heritage.types[0].expression, L);
+    // TypeScript source compiled without `useDefineForClassFields` assigns its fields; JavaScript defines them.
+    const file = n.getSourceFile().fileName;
+    const o = optionsFor(file);
+    const legacy = /\.(m|c)?tsx?$/.test(file) && !/\.d\.[mc]?ts$/.test(file) && !(o.useDefineForClassFields ?? ((o.target ?? ts.ScriptTarget.ES5) >= ts.ScriptTarget.ES2022));
+    if (legacy) c.assign = true;
+    const decorated = { instance: [] as NonNullable<Cls['memberDecorators']>, static: [] as NonNullable<Cls['memberDecorators']> };
+    const classDecorators = ts.canHaveDecorators(n) ? ts.getDecorators(n) ?? [] : [];
+    if (classDecorators.length) {
+      if (!o.experimentalDecorators) problem(n, 'standard (non-experimental) decorator');
+      else c.decorators = classDecorators.map((d) => expr(d.expression, L));
+    }
     for (const m of n.members) {
-      if (ts.canHaveDecorators(m) && ts.getDecorators(m)?.length) problem(m, 'decorator');
       const isStatic = !!ts.getCombinedModifierFlags(m as ts.Declaration) && (ts.getCombinedModifierFlags(m as ts.Declaration) & ts.ModifierFlags.Static) !== 0;
       const name = m.name ? (ts.isIdentifier(m.name) || ts.isPrivateIdentifier(m.name) || ts.isStringLiteral(m.name) ? (m.name as any).text : m.name.getText()) : '';
+      const ds = ts.canHaveDecorators(m) ? ts.getDecorators(m) ?? [] : [];
+      if (ds.length) {
+        if (!o.experimentalDecorators) problem(m, 'standard (non-experimental) decorator');
+        else if (m.name && ts.isComputedPropertyName(m.name)) problem(m, 'decorator on a computed member name');
+        else decorated[isStatic ? 'static' : 'instance'].push({ n: name, static: isStatic, desc: !ts.isPropertyDeclaration(m), ds: ds.map((d) => expr(d.expression, L)) });
+      }
       if (ts.isConstructorDeclaration(m)) {
         const f = fn(m, L, false);
         // Parameter properties: `constructor(private readonly x: T)`.
@@ -362,12 +573,16 @@ export function translate(options: { tsconfig: string; entries: { file: string; 
         (isStatic ? c.statics : c.methods)[name] = fn(m, L, false);
       } else if (ts.isGetAccessorDeclaration(m)) {
         (isStatic ? c.staticGetters : c.getters)[name] = fn(m, L, false);
-      } else if (ts.isSetAccessorDeclaration(m) || ts.isIndexSignatureDeclaration(m) || ts.isSemicolonClassElement(m)) {
-        // Setters never run while rendering; index signatures are types.
+      } else if (ts.isSetAccessorDeclaration(m)) {
+        if (m.body) (isStatic ? (c.staticSetters ??= {}) : (c.setters ??= {}))[name] = fn(m, L, false);
+      } else if (ts.isIndexSignatureDeclaration(m) || ts.isSemicolonClassElement(m)) {
+        // Index signatures are types.
       } else if (ts.isClassStaticBlockDeclaration(m)) {
-        problem(m, 'static block');
+        c.staticFields.push({ n: '', block: block(m.body.statements, L) });
       }
     }
+    // As `__decorate` is emitted: instance members, then static members, each in source order.
+    if (decorated.instance.length || decorated.static.length) c.memberDecorators = [...decorated.instance, ...decorated.static];
     return c;
   };
 
@@ -378,6 +593,8 @@ export function translate(options: { tsconfig: string; entries: { file: string; 
     else if (ts.isVariableDeclaration(decl)) {
       if (!ts.isIdentifier(decl.name)) { problem(decl, 'destructured module variable'); out.globals[id] = {}; return; }
       out.globals[id] = { init: decl.initializer ? expr(decl.initializer, []) : { k: 'undef' } };
+    } else if (ts.isExportAssignment(decl)) {
+      out.globals[id] = { init: expr(decl.expression, []) };
     } else if (ts.isEnumDeclaration(decl)) {
       let next = 0;
       out.globals[id] = { init: { k: 'obj', props: decl.members.map((m) => {
@@ -420,13 +637,23 @@ function decodeEntities(s: string): string {
 }
 
 if (import.meta.main) {
-  const [tsconfig, outFile, ...specs] = process.argv.slice(2);
+  const argv = process.argv.slice(2);
+  const projects: { dir: string; tsconfig: string }[] = [];
+  let root: string | undefined;
+  while (argv[0]?.startsWith('--')) {
+    const flag = argv.shift()!;
+    const value = argv.shift() ?? '';
+    if (flag === '--project') { const at = value.lastIndexOf('='); projects.push({ dir: value.slice(0, at), tsconfig: value.slice(at + 1) }); }
+    else if (flag === '--root') root = value;
+    else { console.error(`unknown flag ${flag}`); process.exit(2); }
+  }
+  const [tsconfig, outFile, ...specs] = argv;
   if (!tsconfig || !outFile || !specs.length) {
-    console.error('usage: translate.ts <tsconfig.json> <out.json> <file>#<ExportName>...');
+    console.error('usage: translate.ts [--project <dir>=<tsconfig.json>]... [--root <dir>] <tsconfig.json> <out.json> <file>#<ExportName>...');
     process.exit(2);
   }
   const t0 = performance.now();
-  const program = translate({ tsconfig, entries: specs.map((s) => { const [file, name] = s.split('#'); return { file, name }; }) });
+  const program = translate({ tsconfig, projects, root, entries: specs.map((s) => { const at = s.lastIndexOf('#'); return { file: s.slice(0, at), name: s.slice(at + 1) }; }) });
   fs.writeFileSync(outFile, JSON.stringify(program));
   console.log(`${Object.keys(program.globals).length} declarations, ${program.problems.length} problems, ${(performance.now() - t0).toFixed(0)} ms`);
   for (const p of program.problems) console.log('  ' + p);

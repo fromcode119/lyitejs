@@ -43,6 +43,9 @@ pub struct Interp<'p> {
     depth: Cell<usize>,
     /// Objects `JSON.stringify` is inside of, to refuse a cycle as JavaScript does.
     pub visiting: RefCell<Vec<O>>,
+    pub jobs: super::promise::Jobs,
+    namespaces: RefCell<HashMap<String, V>>,
+    evaluated: RefCell<HashSet<String>>,
     /// Where the native stack stood when this render began, to measure how much of it the render uses.
     stack_base: Cell<usize>,
     pub react: super::render::ReactState,
@@ -63,6 +66,9 @@ impl<'p> Interp<'p> {
             allocated: Cell::new(0),
             depth: Cell::new(0),
             visiting: RefCell::new(Vec::new()),
+            jobs: Default::default(),
+            namespaces: RefCell::new(HashMap::new()),
+            evaluated: RefCell::new(HashSet::new()),
             stack_base: Cell::new(0),
             react: Default::default(),
         }
@@ -191,18 +197,59 @@ impl<'p> Interp<'p> {
             let clo = Closure { func: f.clone(), env: cx.scope.clone(), this: None, home: Some(class_obj.clone()) };
             class_obj.0.borrow_mut().props.insert(Rc::from(g.as_str()), Slot::Accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None));
         }
+        // A setter joins the getter of the same name, if there is one.
+        for (setters, home) in [(&c.setters, &prototype), (&c.static_setters, &class_obj)] {
+            for (n, f) in setters {
+                let clo = Closure { func: f.clone(), env: cx.scope.clone(), this: None, home: Some(home.clone()) };
+                let set = V::Obj(O::new(Kind::Func(Rc::new(clo)), None));
+                let get = match home.own(n) { Some(Slot::Accessor(g, _)) => g, _ => None };
+                home.0.borrow_mut().props.insert(Rc::from(n.as_str()), Slot::Accessor(get, Some(set)));
+            }
+        }
         if let Some(id) = register {
             self.globals.borrow_mut().insert(id.to_string(), class_v.clone());
         }
         let scx = Cx { scope: cx.scope.clone(), this: class_v.clone(), home: Some(class_obj.clone()), class: None };
         for f in &c.static_fields {
+            if let Some(block) = &f.block {
+                let bcx = Cx { scope: Scope::child(&scx.scope), ..scx.clone() };
+                self.exec_body(block, &bcx)?;
+                continue;
+            }
             let v = match &f.v {
                 Some(e) => self.eval(e, &scx)?,
+                None if c.assign => continue,
                 None => V::Undef,
             };
-            class_obj.set_own(&f.n, v);
+            if c.assign { self.set(&class_v, &f.n, v)?; } else { class_obj.set_own(&f.n, v); }
         }
-        Ok(class_v)
+        if c.member_decorators.is_empty() && c.decorators.is_empty() {
+            return Ok(class_v);
+        }
+        // `__decorate` as TypeScript emits it for `experimentalDecorators`.
+        let describe = self.native("Object.getOwnPropertyDescriptor");
+        let define = self.native("Object.defineProperty");
+        for m in &c.member_decorators {
+            let target = if m.is_static { class_v.clone() } else { V::Obj(prototype.clone()) };
+            let key = V::str(&m.n);
+            let mut desc = if m.desc { self.call(&describe, V::Undef, vec![target.clone(), key.clone()])? } else { V::Undef };
+            let ds = m.ds.iter().map(|d| self.eval(d, cx)).collect::<R<Vec<_>>>()?;
+            for d in ds.iter().rev() {
+                let r = self.call(d, V::Undef, vec![target.clone(), key.clone(), desc.clone()])?;
+                if r.truthy() { desc = r; }
+            }
+            if desc.truthy() { self.call(&define, V::Undef, vec![target, key, desc])?; }
+        }
+        let mut result = class_v;
+        let ds = c.decorators.iter().map(|d| self.eval(d, cx)).collect::<R<Vec<_>>>()?;
+        for d in ds.iter().rev() {
+            let r = self.call(d, V::Undef, vec![result.clone()])?;
+            if r.truthy() { result = r; }
+        }
+        if let Some(id) = register {
+            self.globals.borrow_mut().insert(id.to_string(), result.clone());
+        }
+        Ok(result)
     }
 
     pub fn construct(&self, f: &V, args: Vec<V>) -> R<V> {
@@ -278,9 +325,10 @@ impl<'p> Interp<'p> {
         for f in &data.cls.fields {
             let v = match &f.v {
                 Some(e) => self.eval(e, &cx)?,
+                None if data.cls.assign => continue,
                 None => V::Undef,
             };
-            self.define(inst, &f.n, v);
+            if data.cls.assign { self.set(inst, &f.n, v)?; } else { self.define(inst, &f.n, v); }
         }
         Ok(())
     }
@@ -333,14 +381,14 @@ impl<'p> Interp<'p> {
         }
         self.bind_params(&clo.func.params, args, &cx)?;
         let result = match self.exec_body(&clo.func.body, &cx) {
-            Ok(()) => V::Undef,
-            Err(Ctl::Ret(v)) => v,
-            Err(e) => return Err(e),
+            Ok(()) => Ok(V::Undef),
+            Err(Ctl::Ret(v)) => Ok(v),
+            Err(e) => Err(e),
         };
         if clo.func.is_async {
-            return self.unsupported("an async function was called while rendering");
+            return self.async_result(result);
         }
-        Ok(result)
+        result
     }
 
     fn bind_params(&self, params: &[super::ir::Param], args: Vec<V>, cx: &Cx) -> R<()> {
@@ -365,6 +413,7 @@ impl<'p> Interp<'p> {
     /// Destructuring: declares (or assigns) every name a pattern binds.
     pub fn bind(&self, pat: &Pat, v: V, cx: &Cx, declare: bool) -> R<()> {
         match pat {
+            Pat::Target { t } => self.assign_to(t, v, cx)?,
             Pat::Id { n } => {
                 if declare {
                     cx.scope.declare(n, v);
@@ -593,7 +642,8 @@ impl<'p> Interp<'p> {
 
     pub fn is_unsupported(&self, v: &V) -> bool {
         match v {
-            V::Obj(o) => matches!(o.own("name"), Some(Slot::Data(V::Str(s))) if &*s == "LyiteUnsupported"),
+            // Neither a gap in translation nor a suspended render is the application's error to catch.
+            V::Obj(o) => matches!(o.own("name"), Some(Slot::Data(V::Str(s))) if &*s == "LyiteUnsupported" || &*s == "LyiteSuspended"),
             _ => false,
         }
     }
@@ -776,8 +826,19 @@ impl<'p> Interp<'p> {
                 self.string_size(out.len())?;
                 Ok(V::Str(Rc::from(out)))
             }
-            E::Await { .. } => self.unsupported("await while rendering"),
-            E::Import { .. } => self.unsupported("import() while rendering"),
+            E::Await { v } => {
+                let value = self.eval(v, cx)?;
+                self.await_value(value)
+            }
+            E::Import { ns: Some(ns), .. } => {
+                if let E::Ns { id } = &**ns {
+                    self.evaluate_module(id)?;
+                }
+                let value = self.eval(ns, cx)?;
+                self.resolved(value)
+            }
+            E::Import { .. } => self.unsupported("import() of a module named at run time"),
+            E::Ns { id } => Ok(self.namespace(id)),
             E::Prop { .. } | E::Getter { .. } | E::Spread { .. } | E::Pattern { .. } => self.unsupported("misplaced expression"),
         }
     }
@@ -857,8 +918,11 @@ impl<'p> Interp<'p> {
                     if *opt && func.is_nullish() {
                         return Ok(None);
                     }
+                    if !matches!(func, V::Obj(_)) {
+                        return self.type_error(format!("{}.{key} is not a function", self.describe(&base)));
+                    }
                     let args = self.args(a, cx)?;
-                    return Ok(Some(self.call(&func, this, args).map_err(|e| self.annotate(e, &key))?));
+                    return Ok(Some(self.call(&func, this, args)?));
                 }
                 let func = if *chain && matches!(**f, E::Get { .. } | E::Call { .. }) {
                     match self.eval_chain(f, cx)? {
@@ -871,15 +935,15 @@ impl<'p> Interp<'p> {
                 if *opt && func.is_nullish() {
                     return Ok(None);
                 }
+                if !matches!(func, V::Obj(_)) {
+                    let what = match &**f { E::Var { n } => n.to_string(), E::Ref { id } => id.clone(), E::Global { n } | E::Host { n } => n.to_string(), _ => self.describe(&func) };
+                    return self.type_error(format!("{what} is not a function"));
+                }
                 let args = self.args(a, cx)?;
                 Ok(Some(self.call(&func, V::Undef, args)?))
             }
             _ => Ok(Some(self.eval(e, cx)?)),
         }
-    }
-
-    fn annotate(&self, e: Ctl, _key: &str) -> Ctl {
-        e
     }
 
     fn assign_to(&self, t: &E, value: V, cx: &Cx) -> R<()> {
@@ -896,7 +960,12 @@ impl<'p> Interp<'p> {
                 self.set(&obj, &key, value)
             }
             E::Pattern { pat } => self.bind(pat, value, cx, false),
-            E::Ref { .. } => self.unsupported("assignment to a module value"),
+            // A module-level `let`: initialised first, as the module would be before any function runs.
+            E::Ref { id } => {
+                self.global(id)?;
+                self.globals.borrow_mut().insert(id.to_string(), value);
+                Ok(())
+            }
             _ => self.unsupported("assignment target"),
         }
     }
@@ -989,6 +1058,7 @@ impl<'p> Interp<'p> {
                     "Error" | "TypeError" | "RangeError" => matches!(d.kind, Kind::Error),
                     "Object" => true,
                     "URL" => d.props.contains_key("@@href"),
+                    "Promise" => matches!(d.kind, Kind::Promise(_)),
                     "URLSearchParams" => d.props.contains_key("@@list"),
                     "Function" => matches!(d.kind, Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..)),
                     _ => false,
@@ -1204,7 +1274,8 @@ impl<'p> Interp<'p> {
                                 if let Some(v) = self.native_static(n, key)? {
                                     return Ok(v);
                                 }
-                                return Ok(V::Undef);
+                                // What every function has: `call`, `apply`, `bind`.
+                                return Ok(super::builtins::method_for(target, key).map(|m| V::Obj(O::new(Kind::Native(m, Some(receiver.clone())), None))).unwrap_or(V::Undef));
                             }
                         }
                         _ => {}
@@ -1411,4 +1482,49 @@ pub fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 pub fn utf16_at(s: &str, i: usize) -> Option<String> {
     let units: Vec<u16> = s.encode_utf16().collect();
     units.get(i).map(|u| String::from_utf16_lossy(&[*u]))
+}
+
+impl<'p> Interp<'p> {
+    /// A module's namespace object: one getter per export, read when it is used, as live bindings are.
+    pub fn namespace(&self, id: &str) -> V {
+        if let Some(v) = self.namespaces.borrow().get(id) {
+            return v.clone();
+        }
+        let o = O::new(Kind::Plain, None);
+        if let Some(exports) = self.prog.modules.get(id) {
+            for name in exports.keys() {
+                let getter = V::Obj(O::new(Kind::Native("ns.export", Some(super::promise::ns_key(id, name))), None));
+                o.0.borrow_mut().props.insert(Rc::from(name.as_str()), super::promise::ns_slot(getter));
+            }
+        }
+        o.set_own("@@Symbol.toStringTag", V::str("Module"));
+        o.0.borrow_mut().frozen = true;
+        let v = V::Obj(o);
+        self.namespaces.borrow_mut().insert(id.to_string(), v.clone());
+        v
+    }
+
+    pub fn namespace_export(&self, key: &V) -> R<V> {
+        let k = self.to_str(key)?;
+        let (module, name) = k.split_once('\u{0}').unwrap_or((&k, ""));
+        let Some(e) = self.prog.modules.get(module).and_then(|m| m.get(name)) else { return Ok(V::Undef) };
+        let cx = Cx { scope: self.root.clone(), this: V::Undef, home: None, class: None };
+        self.eval(e, &cx)
+    }
+}
+
+impl<'p> Interp<'p> {
+    /// Runs a module's top level once: its classes (static blocks included) and variables are created and its
+    /// statements run, in source order.
+    pub fn evaluate_module(&self, id: &str) -> R<()> {
+        if !self.evaluated.borrow_mut().insert(id.to_string()) {
+            return Ok(());
+        }
+        let Some(list) = self.prog.inits.get(id) else { return Ok(()) };
+        let cx = Cx { scope: self.root.clone(), this: V::Undef, home: None, class: None };
+        for e in list {
+            self.eval(e, &cx)?;
+        }
+        Ok(())
+    }
 }
