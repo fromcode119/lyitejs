@@ -84,3 +84,74 @@ fn one_render_cannot_build_a_huge_string() {
     assert!(run(doubled, json!("a".repeat(20 << 20))).unwrap_err().contains("MB"));
     assert_eq!(run(method_call("repeat", json!({ "k": "lit", "v": 3 })), json!("ab")).unwrap(), "ababab");
 }
+
+/// `function f(x) { return f(x); }`, called on a thread with a small native stack, as a server thread has.
+#[test]
+fn endless_recursion_is_a_range_error_not_a_crashed_process() {
+    let p = json!({
+        "version": 1,
+        "entries": { "f": "m#f@0" },
+        "globals": { "m#f@0": { "fn": {
+            "params": [{ "pat": { "k": "id", "n": "x" } }],
+            "body": [{ "k": "ret", "v": { "k": "call", "f": { "k": "ref", "id": "m#f@0" }, "a": [{ "k": "var", "n": "x" }] } }]
+        } } }
+    });
+    let text = p.to_string();
+    let err = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || Logic::from_json(&text).unwrap().render("f", &[json!(1)], &Host { env: json!({}), now: 0.0 }))
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap_err();
+    assert!(err.contains("Maximum call stack size exceeded"), "{err}");
+}
+
+#[test]
+fn a_cycle_in_json_stringify_is_a_type_error() {
+    // x.self = x; return JSON.stringify(x)
+    let set_self = json!({ "k": "assign", "op": "=", "t": { "k": "get", "o": { "k": "var", "n": "x" }, "p": { "k": "lit", "v": "self" } }, "v": { "k": "var", "n": "x" } });
+    let stringify = json!({ "k": "call", "f": { "k": "get", "o": { "k": "global", "n": "JSON" }, "p": { "k": "lit", "v": "stringify" } }, "a": [{ "k": "var", "n": "x" }] });
+    let err = run(json!({ "k": "seq", "items": [set_self, stringify] }), json!({})).unwrap_err();
+    assert!(err.contains("circular"), "{err}");
+    // The same object twice, not a cycle, is fine.
+    let twice = json!({ "k": "call", "f": stringify["f"], "a": [{ "k": "arr", "items": [{ "k": "var", "n": "x" }, { "k": "var", "n": "x" }] }] });
+    assert_eq!(run(twice, json!({ "a": 1 })).unwrap(), "[{&quot;a&quot;:1},{&quot;a&quot;:1}]");
+}
+
+#[test]
+fn joining_many_copies_of_a_big_string_stops_before_building_it() {
+    // new Array(64).fill(x).join("")  with x of 1 MB: 64 MB, past the 32 MB limit.
+    let filled = json!({ "k": "call", "f": { "k": "get", "o": { "k": "new", "f": { "k": "global", "n": "Array" }, "a": [{ "k": "lit", "v": 64 }] }, "p": { "k": "lit", "v": "fill" } }, "a": [{ "k": "var", "n": "x" }] });
+    let joined = json!({ "k": "call", "f": { "k": "get", "o": filled, "p": { "k": "lit", "v": "join" } }, "a": [{ "k": "lit", "v": "" }] });
+    assert!(run(joined, json!("a".repeat(1 << 20))).unwrap_err().contains("MB"));
+}
+
+/// `function f(n) { return n > 0 ? f(n - 1) : "deep"; }`: ordinary deep code still runs on a 2 MB thread.
+#[test]
+fn deep_but_finite_recursion_still_runs() {
+    let n = json!({ "k": "var", "n": "x" });
+    let p = json!({
+        "version": 1,
+        "entries": { "f": "m#f@0" },
+        "globals": { "m#f@0": { "fn": {
+            "params": [{ "pat": { "k": "id", "n": "x" } }],
+            "body": [{ "k": "ret", "v": { "k": "cond",
+                "c": { "k": "bin", "op": ">", "a": n, "b": { "k": "lit", "v": 0 } },
+                "t": { "k": "call", "f": { "k": "ref", "id": "m#f@0" }, "a": [{ "k": "bin", "op": "-", "a": n, "b": { "k": "lit", "v": 1 } }] },
+                "e": { "k": "lit", "v": "deep" } } }]
+        } } }
+    });
+    let text = p.to_string();
+    let depth = |d: u32| {
+        let text = text.clone();
+        std::thread::Builder::new().stack_size(2 << 20)
+            .spawn(move || Logic::from_json(&text).unwrap().render("f", &[json!(d)], &Host { env: json!({}), now: 0.0 }))
+            .unwrap().join().unwrap()
+    };
+    let mut ok = 0;
+    while ok < 5000 && depth(ok + 10).is_ok() {
+        ok += 10;
+    }
+    assert!(ok >= 200, "only {ok} nested calls fit");
+}

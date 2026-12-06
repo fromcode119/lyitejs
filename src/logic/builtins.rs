@@ -1010,25 +1010,8 @@ impl<'p> Interp<'p> {
     }
 
     fn json(&self, v: &V, indent: &str, cur: &str) -> R<Option<String>> {
-        let quote = |s: &str| {
-            let mut out = String::with_capacity(s.len() + 2);
-            out.push('"');
-            for c in s.chars() {
-                match c {
-                    '"' => out.push_str("\\\""),
-                    '\\' => out.push_str("\\\\"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    '\u{8}' => out.push_str("\\b"),
-                    '\u{c}' => out.push_str("\\f"),
-                    c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-                    c => out.push(c),
-                }
-            }
-            out.push('"');
-            out
-        };
+        let _depth = self.enter()?;
+        let quote = json_quote;
         Ok(match v {
             V::Undef => None,
             V::Null => Some("null".into()),
@@ -1044,6 +1027,22 @@ impl<'p> Interp<'p> {
                 if v.type_of() == "function" || matches!(o.0.borrow().kind, Kind::Symbol(_)) {
                     return Ok(None);
                 }
+                if self.visiting.borrow().iter().any(|x| x.ptr_eq(o)) {
+                    return self.type_error("Converting circular structure to JSON");
+                }
+                self.visiting.borrow_mut().push(o.clone());
+                let out = self.json_object(v, o, indent, cur);
+                self.visiting.borrow_mut().pop();
+                return out;
+            }
+        })
+    }
+
+    fn json_object(&self, v: &V, o: &O, indent: &str, cur: &str) -> R<Option<String>> {
+        let quote = json_quote;
+        let mut total = 0usize;
+        Ok({
+            {
                 let inner = format!("{cur}{indent}");
                 let (open, close, sep) = if indent.is_empty() { (String::new(), String::new(), ",".to_string()) } else { (format!("\n{inner}"), format!("\n{cur}"), format!(",\n{inner}")) };
                 let items = match &o.0.borrow().kind {
@@ -1056,7 +1055,10 @@ impl<'p> Interp<'p> {
                     }
                     let mut parts = Vec::new();
                     for i in &items {
-                        parts.push(self.json(i, indent, &inner)?.unwrap_or_else(|| "null".into()));
+                        let part = self.json(i, indent, &inner)?.unwrap_or_else(|| "null".into());
+                        total += part.len() + sep.len();
+                        self.string_size(total)?;
+                        parts.push(part);
                     }
                     Some(format!("[{open}{}{close}]", parts.join(&sep)))
                 } else {
@@ -1067,7 +1069,10 @@ impl<'p> Interp<'p> {
                         }
                         let val = self.get_str(v, &k)?;
                         if let Some(j) = self.json(&val, indent, &inner)? {
-                            parts.push(format!("{}:{}{j}", quote(&k), if indent.is_empty() { "" } else { " " }));
+                            let part = format!("{}:{}{j}", quote(&k), if indent.is_empty() { "" } else { " " });
+                            total += part.len() + sep.len();
+                            self.string_size(total)?;
+                            parts.push(part);
                         }
                     }
                     if parts.is_empty() {
@@ -1666,12 +1671,16 @@ impl<'p> Interp<'p> {
                     s if name == "a.join" => self.to_str(&s)?,
                     _ => Rc::from(","),
                 };
+                let _depth = self.enter()?;
                 let mut parts = Vec::with_capacity(items.len());
+                let mut total = 0usize;
                 for i in &items {
-                    parts.push(if i.is_nullish() { Rc::from("") } else { self.to_str(i)? });
+                    let part: Rc<str> = if i.is_nullish() { Rc::from("") } else { self.to_str(i)? };
+                    total = total.saturating_add(part.len() + sep.len());
+                    self.string_size(total)?;
+                    parts.push(part);
                 }
                 let joined = parts.join(&sep);
-                self.string_size(joined.len())?;
                 V::Str(Rc::from(joined))
             }
             "a.slice" => {
@@ -2033,5 +2042,26 @@ fn expand_simple(rep: &str, matched: &str, before: &str, after: &str) -> String 
             out.push(c);
         }
     }
+    out
+}
+
+/// A JSON string literal, as `JSON.stringify` writes one.
+fn json_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
     out
 }

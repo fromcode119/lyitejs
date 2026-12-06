@@ -444,6 +444,7 @@ impl<'p> Interp<'p> {
     }
 
     fn render_node(&self, node: &V, out: &mut String) -> R<()> {
+        let _depth = self.enter()?;
         match node {
             V::Undef | V::Null | V::Bool(_) => Ok(()),
             V::Str(s) => {

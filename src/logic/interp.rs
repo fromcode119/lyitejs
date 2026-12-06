@@ -39,6 +39,12 @@ pub struct Interp<'p> {
     pub symbols: RefCell<usize>,
     /// Bytes of strings and array slots this render has built, against [`RENDER_BUDGET`].
     allocated: Cell<usize>,
+    /// How deep calls, conversions and rendering are nested, against [`MAX_DEPTH`].
+    depth: Cell<usize>,
+    /// Objects `JSON.stringify` is inside of, to refuse a cycle as JavaScript does.
+    pub visiting: RefCell<Vec<O>>,
+    /// Where the native stack stood when this render began, to measure how much of it the render uses.
+    stack_base: Cell<usize>,
     pub react: super::render::ReactState,
 }
 
@@ -55,6 +61,9 @@ impl<'p> Interp<'p> {
             global_this: O::new(Kind::Plain, None),
             symbols: RefCell::new(0),
             allocated: Cell::new(0),
+            depth: Cell::new(0),
+            visiting: RefCell::new(Vec::new()),
+            stack_base: Cell::new(0),
             react: Default::default(),
         }
     }
@@ -68,6 +77,20 @@ impl<'p> Interp<'p> {
             return self.unsupported(format!("a render that builds more than {} MB of strings and arrays", RENDER_BUDGET >> 20));
         }
         Ok(())
+    }
+
+    /// One level deeper; past [`MAX_DEPTH`] this throws what JavaScript throws, before the native stack runs out.
+    pub fn enter(&self) -> R<Depth<'_>> {
+        let d = self.depth.get() + 1;
+        let here = std::hint::black_box(&d) as *const usize as usize;
+        if self.stack_base.get() == 0 {
+            self.stack_base.set(here);
+        }
+        if d > MAX_DEPTH || self.stack_base.get().abs_diff(here) > STACK_BUDGET {
+            return Err(Ctl::Throw(self.error("RangeError", "Maximum call stack size exceeded")));
+        }
+        self.depth.set(d);
+        Ok(Depth(&self.depth))
     }
 
     /// One string may not pass [`MAX_RENDER_STRING`] bytes: past it the render stops.
@@ -298,6 +321,7 @@ impl<'p> Interp<'p> {
     }
 
     pub fn run_closure(&self, clo: &Closure, this: V, args: Vec<V>) -> R<V> {
+        let _depth = self.enter()?;
         if clo.func.gen {
             return self.unsupported("a generator function was called while rendering");
         }
@@ -745,6 +769,7 @@ impl<'p> Interp<'p> {
                         TplPart::Expr(e) => {
                             let v = self.eval(e, cx)?;
                             out.push_str(&self.to_str(&v)?);
+                            self.string_size(out.len())?;
                         }
                     }
                 }
@@ -883,9 +908,11 @@ impl<'p> Interp<'p> {
                 let lp = self.to_primitive(&l)?;
                 let rp = self.to_primitive(&r)?;
                 if matches!(lp, V::Str(_)) || matches!(rp, V::Str(_)) {
-                    let mut s = self.to_str(&lp)?.to_string();
-                    s.push_str(&self.to_str(&rp)?);
-                    self.string_size(s.len())?;
+                    let (a, b) = (self.to_str(&lp)?, self.to_str(&rp)?);
+                    self.string_size(a.len() + b.len())?;
+                    let mut s = String::with_capacity(a.len() + b.len());
+                    s.push_str(&a);
+                    s.push_str(&b);
                     V::Str(Rc::from(s))
                 } else {
                     V::Num(lp.num() + rp.num())
@@ -1043,9 +1070,14 @@ impl<'p> Interp<'p> {
                 };
                 match kind_text {
                     Err(items) => {
+                        let _depth = self.enter()?;
+                        let mut total = 0usize;
                         let mut parts = Vec::with_capacity(items.len());
                         for i in items {
-                            parts.push(if i.is_nullish() { Rc::from("") } else { self.to_str(&i)? });
+                            let part: Rc<str> = if i.is_nullish() { Rc::from("") } else { self.to_str(&i)? };
+                            total = total.saturating_add(part.len() + 1);
+                            self.string_size(total)?;
+                            parts.push(part);
                         }
                         Rc::from(parts.join(","))
                     }
@@ -1349,6 +1381,17 @@ const SPARSE_GAP: usize = 1 << 20;
 pub const RENDER_BUDGET: usize = 256 << 20;
 /// The longest single string a render may build, in bytes.
 pub const MAX_RENDER_STRING: usize = 32 << 20;
+/// Nested calls, conversions and elements a render may go through.
+pub const MAX_DEPTH: usize = 800;
+/// Native stack a render may use, in bytes: well inside the 2 MB a spawned thread gets.
+pub const STACK_BUDGET: usize = 1 << 20;
+
+pub struct Depth<'a>(&'a Cell<usize>);
+impl Drop for Depth<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
 
 pub fn to_i32(n: f64) -> i32 {
     if !n.is_finite() {
