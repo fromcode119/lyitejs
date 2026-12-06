@@ -5,7 +5,7 @@ use indexmap::IndexMap;
 use super::regexp::Re;
 use serde_json::Value as J;
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use super::ir::{Cls, Func};
 use crate::js_number;
@@ -25,7 +25,7 @@ pub struct O(pub Rc<RefCell<Data>>);
 
 pub struct Data {
     pub kind: Kind,
-    pub props: IndexMap<Rc<str>, Slot>,
+    pub props: IndexMap<Rc<str>, Slot, foldhash::fast::RandomState>,
     pub proto: Option<O>,
     pub frozen: bool,
 }
@@ -80,10 +80,10 @@ pub struct Scope {
 
 impl Scope {
     pub fn root() -> Rc<Scope> {
-        Rc::new(Scope { vars: RefCell::new(Vec::new()), parent: None })
+        Heap::scope(Rc::new(Scope { vars: RefCell::new(Vec::new()), parent: None }))
     }
     pub fn child(parent: &Rc<Scope>) -> Rc<Scope> {
-        Rc::new(Scope { vars: RefCell::new(Vec::new()), parent: Some(parent.clone()) })
+        Heap::scope(Rc::new(Scope { vars: RefCell::new(Vec::new()), parent: Some(parent.clone()) }))
     }
     pub fn declare(&self, name: &Rc<str>, value: V) {
         let mut vars = self.vars.borrow_mut();
@@ -119,7 +119,7 @@ impl Scope {
 
 impl O {
     pub fn new(kind: Kind, proto: Option<O>) -> O {
-        O(Rc::new(RefCell::new(Data { kind, props: IndexMap::new(), proto, frozen: false })))
+        Heap::object(O(Rc::new(RefCell::new(Data { kind, props: IndexMap::default(), proto, frozen: false }))))
     }
     pub fn ptr_eq(&self, other: &O) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
@@ -276,5 +276,57 @@ pub fn same_value_zero(a: &V, b: &V) -> bool {
     match (a, b) {
         (V::Num(x), V::Num(y)) if x.is_nan() && y.is_nan() => true,
         _ => strict_eq(a, b),
+    }
+}
+
+/// Every object and scope a long-lived world allocates, so what a render leaves behind can be freed even when it
+/// refers to itself in a cycle (a closure and the scope it closes over), which reference counting alone never frees.
+#[derive(Default)]
+pub struct Heap {
+    pub objects: RefCell<Vec<Weak<RefCell<Data>>>>,
+    pub scopes: RefCell<Vec<Weak<Scope>>>,
+}
+
+thread_local! {
+    /// The heap of the world rendering on this thread, if any; a one-off render registers nothing.
+    static CURRENT: RefCell<Option<Rc<Heap>>> = const { RefCell::new(None) };
+}
+
+impl Heap {
+    /// Makes `heap` the one new objects and scopes on this thread belong to, until the returned guard drops.
+    pub fn enter(heap: &Rc<Heap>) -> HeapGuard {
+        let previous = CURRENT.with(|c| c.replace(Some(heap.clone())));
+        HeapGuard(previous)
+    }
+
+    fn object(o: O) -> O {
+        CURRENT.with(|c| {
+            if let Some(h) = &*c.borrow() {
+                h.objects.borrow_mut().push(Rc::downgrade(&o.0));
+            }
+        });
+        o
+    }
+
+    fn scope(s: Rc<Scope>) -> Rc<Scope> {
+        CURRENT.with(|c| {
+            if let Some(h) = &*c.borrow() {
+                h.scopes.borrow_mut().push(Rc::downgrade(&s));
+            }
+        });
+        s
+    }
+
+    pub fn len(&self) -> usize {
+        self.objects.borrow().len() + self.scopes.borrow().len()
+    }
+}
+
+pub struct HeapGuard(Option<Rc<Heap>>);
+
+impl Drop for HeapGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        CURRENT.with(|c| *c.borrow_mut() = previous);
     }
 }

@@ -173,3 +173,31 @@ fn racing_no_promises_ends_the_render_instead_of_spinning() {
     // A promise that never settles: the render reports it rather than waiting forever.
     assert!(run(race, json!(null)).is_err());
 }
+
+#[test]
+fn a_world_keeps_module_state_and_frees_what_each_render_leaves_behind() {
+    // let n = 0; function f() { n = n + 1; const a = {}; a.self = a; const g = () => g; return `${n}`; }
+    let n = json!({ "k": "ref", "id": "m#n@0" });
+    let p = json!({
+        "version": 1,
+        "entries": { "f": "m#f@1" },
+        "globals": {
+            "m#n@0": { "init": { "k": "lit", "v": 0 } },
+            "m#f@1": { "fn": { "params": [], "body": [
+                { "k": "expr", "v": { "k": "assign", "op": "=", "t": n, "v": { "k": "bin", "op": "+", "a": n, "b": { "k": "lit", "v": 1 } } } },
+                { "k": "let", "pat": { "k": "id", "n": "a" }, "v": { "k": "obj", "props": [] } },
+                { "k": "expr", "v": { "k": "assign", "op": "=", "t": { "k": "get", "o": { "k": "var", "n": "a" }, "p": { "k": "lit", "v": "self" } }, "v": { "k": "var", "n": "a" } } },
+                { "k": "let", "pat": { "k": "id", "n": "g" }, "v": { "k": "fn", "fn": { "params": [], "body": [{ "k": "ret", "v": { "k": "var", "n": "g" } }], "arrow": true } } },
+                { "k": "ret", "v": { "k": "tpl", "parts": ["", n, ""] } }
+            ] } }
+        }
+    });
+    let logic = Logic::from_json(&p.to_string()).unwrap();
+    let world = logic.world(&json!({}));
+    for i in 1..=50 {
+        assert_eq!(world.render("f", &[], 0.0).unwrap(), i.to_string());
+    }
+    world.collect();
+    // The root scope and global object stay; fifty renders' cycles do not.
+    assert!(world.heap_size() < 10, "{} objects and scopes left", world.heap_size());
+}

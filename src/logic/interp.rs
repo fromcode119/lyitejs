@@ -27,14 +27,14 @@ pub struct Cx {
 
 pub struct Interp<'p> {
     pub prog: &'p Program,
-    globals: RefCell<HashMap<String, V>>,
-    busy: RefCell<HashSet<String>>,
-    natives: RefCell<HashMap<&'static str, V>>,
+    globals: RefCell<HashMap<String, V, foldhash::fast::RandomState>>,
+    busy: RefCell<HashSet<String, foldhash::fast::RandomState>>,
+    natives: RefCell<HashMap<&'static str, V, foldhash::fast::RandomState>>,
     pub root: Rc<Scope>,
     /// `process.env` as the host gives it.
     pub env: V,
     /// The clock the host fixes for this render (`Date.now()`, `new Date()`).
-    pub now: f64,
+    pub now: Cell<f64>,
     pub global_this: O,
     pub symbols: RefCell<usize>,
     /// Bytes of strings and array slots this render has built, against [`RENDER_BUDGET`].
@@ -44,34 +44,67 @@ pub struct Interp<'p> {
     /// Objects `JSON.stringify` is inside of, to refuse a cycle as JavaScript does.
     pub visiting: RefCell<Vec<O>>,
     pub jobs: super::promise::Jobs,
-    namespaces: RefCell<HashMap<String, V>>,
-    evaluated: RefCell<HashSet<String>>,
+    namespaces: RefCell<HashMap<String, V, foldhash::fast::RandomState>>,
+    evaluated: RefCell<HashSet<String, foldhash::fast::RandomState>>,
     /// Where the native stack stood when this render began, to measure how much of it the render uses.
     stack_base: Cell<usize>,
     pub react: super::render::ReactState,
+    /// Object and array literals, made once per world as a module would hold them (see `E::Lit`).
+    lits: RefCell<HashMap<usize, V, foldhash::fast::RandomState>>,
 }
 
 impl<'p> Interp<'p> {
     pub fn new(prog: &'p Program, env: V, now: f64) -> Self {
         Interp {
             prog,
-            globals: RefCell::new(HashMap::new()),
-            busy: RefCell::new(HashSet::new()),
-            natives: RefCell::new(HashMap::new()),
+            globals: RefCell::new(HashMap::default()),
+            busy: RefCell::new(HashSet::default()),
+            natives: RefCell::new(HashMap::default()),
             root: Scope::root(),
             env,
-            now,
+            now: Cell::new(now),
             global_this: O::new(Kind::Plain, None),
             symbols: RefCell::new(0),
             allocated: Cell::new(0),
             depth: Cell::new(0),
             visiting: RefCell::new(Vec::new()),
             jobs: Default::default(),
-            namespaces: RefCell::new(HashMap::new()),
-            evaluated: RefCell::new(HashSet::new()),
+            namespaces: RefCell::new(HashMap::default()),
+            evaluated: RefCell::new(HashSet::default()),
             stack_base: Cell::new(0),
             react: Default::default(),
+            lits: RefCell::new(HashMap::default()),
         }
+    }
+
+    /// Everything a world holds between renders: what the collector must keep.
+    pub fn roots(&self, out: &mut Vec<V>) {
+        out.extend(self.globals.borrow().values().cloned());
+        out.extend(self.natives.borrow().values().cloned());
+        out.extend(self.namespaces.borrow().values().cloned());
+        out.extend(self.lits.borrow().values().cloned());
+        out.extend(self.visiting.borrow().iter().map(|o| V::Obj(o.clone())));
+        out.push(self.env.clone());
+        out.push(V::Obj(self.global_this.clone()));
+        self.jobs.trace(out);
+        self.react.trace(out);
+    }
+
+    /// Clears what a render may leave half done when it fails: queued jobs, open providers, an interrupted
+    /// module evaluation (which runs again next time, as a failed dynamic import does).
+    pub fn end_render(&self) {
+        self.jobs.0.borrow_mut().clear();
+        self.visiting.borrow_mut().clear();
+        self.busy.borrow_mut().clear();
+        self.react.reset();
+    }
+
+    /// Readies a long-lived world for its next render: the clock, and the per-render limits.
+    pub fn begin_render(&self, now: f64) {
+        self.now.set(now);
+        self.allocated.set(0);
+        self.depth.set(0);
+        self.stack_base.set(0);
     }
 
     /// Counts memory a render builds from data (strings, array slots) and stops the render past the budget,
@@ -651,7 +684,21 @@ impl<'p> Interp<'p> {
     // ---- expressions -----------------------------------------------------------------------------------------
     pub fn eval(&self, e: &E, cx: &Cx) -> R<V> {
         match e {
-            E::Lit { v, cache } => Ok(cache.get_or_init(|| V::from_json(v)).clone()),
+            // A primitive is shared by every world; an object belongs to this one, so no other world can change it.
+            E::Lit { v, j, cache } if j.is_some() || v.is_object() || v.is_array() => {
+                let key = e as *const E as usize;
+                if let Some(o) = self.lits.borrow().get(&key) {
+                    return Ok(o.clone());
+                }
+                let o = match j {
+                    Some(text) => V::from_json(&serde_json::from_str(text).map_err(|e| Ctl::Throw(self.error("SyntaxError", &format!("data in the program: {e}"))))?),
+                    None => V::from_json(v),
+                };
+                self.lits.borrow_mut().insert(key, o.clone());
+                let _ = cache;
+                Ok(o)
+            }
+            E::Lit { v, cache, .. } => Ok(cache.get_or_init(|| V::from_json(v)).clone()),
             E::Undef => Ok(V::Undef),
             E::Var { n } => match cx.scope.lookup(n) {
                 Some(v) => Ok(v),

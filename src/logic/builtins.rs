@@ -101,7 +101,9 @@ fn make_time(y: f64, mo: f64, d: f64, h: f64, mi: f64, s: f64, ms: f64) -> f64 {
 
 /// `Date.parse` for the ISO forms (`2026-12-06`, `2026-12-06T10:00:00.000Z`, with an offset).
 fn parse_date(s: &str) -> f64 {
-    let re = regex::Regex::new(r"^([+-]?\d{4,6})(?:-(\d{2})(?:-(\d{2}))?)?(?:([T ])(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?)?\s*(Z|[+-]\d{2}(?::?\d{2})?)?$").unwrap();
+    // Compiled once: a page may parse a date for every item of a list.
+    static DATE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = DATE.get_or_init(|| regex::Regex::new(r"^([+-]?\d{4,6})(?:-(\d{2})(?:-(\d{2}))?)?(?:([T ])(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?)?\s*(Z|[+-]\d{2}(?::?\d{2})?)?$").unwrap());
     let Some(c) = re.captures(s.trim()) else { return f64::NAN };
     // An hours-only offset (`+00`, as Postgres writes it) is read by the legacy form with a space, not by ISO's `T`.
     if c.get(4).is_some_and(|t| t.as_str() == "T") && c.get(9).is_some_and(|z| z.as_str().len() == 3) {
@@ -581,7 +583,7 @@ impl<'p> Interp<'p> {
             }
             "Date" => {
                 let t = match args.as_slice() {
-                    [] => self.now,
+                    [] => self.now.get(),
                     [V::Num(x)] => *x,
                     [V::Str(s)] => parse_date(s),
                     [V::Obj(o)] if matches!(o.0.borrow().kind, Kind::Date(_)) => o.0.borrow().kind_date(),
@@ -862,7 +864,8 @@ impl<'p> Interp<'p> {
             "parseFloat" => {
                 let s = self.to_str(&a(0))?;
                 let t = s.trim_start();
-                let re = regex::Regex::new(r"^[+-]?(Infinity|\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)").unwrap();
+                static FLOAT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+                let re = FLOAT.get_or_init(|| regex::Regex::new(r"^[+-]?(Infinity|\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)").unwrap());
                 V::Num(re.find(t).map(|m| if m.as_str().ends_with("Infinity") { if m.as_str().starts_with('-') { f64::NEG_INFINITY } else { f64::INFINITY } } else { m.as_str().parse::<f64>().unwrap_or(f64::NAN) }).unwrap_or(f64::NAN))
             }
             "parseInt" => {
@@ -968,8 +971,8 @@ impl<'p> Interp<'p> {
                     Err(e) => return Err(Ctl::Throw(self.error("SyntaxError", &format!("Unexpected token in JSON: {e}")))),
                 }
             }
-            "Date" => V::str(&date_to_string(self.now)),
-            "Date.now" => V::Num(self.now),
+            "Date" => V::str(&date_to_string(self.now.get())),
+            "Date.now" => V::Num(self.now.get()),
             "Date.parse" => V::Num(parse_date(&self.to_str(&a(0))?)),
             "Date.UTC" => {
                 let n: Vec<f64> = args.iter().map(|v| v.num()).collect();

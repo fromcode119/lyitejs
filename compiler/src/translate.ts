@@ -26,6 +26,8 @@ type Param = { pat: Pattern; def?: Expr; rest?: boolean };
 type Pattern = { k: 'id'; n: string } | { k: 'target'; t: Expr } | { k: 'obj'; props: { key: string; pat: Pattern; def?: Expr }[]; rest?: string } | { k: 'arr'; items: ({ pat: Pattern; def?: Expr } | null)[]; rest?: string };
 type Cls = { ext?: Expr; ctor?: Fn; fields: { n: string; v?: Expr }[]; methods: Record<string, Fn>; getters: Record<string, Fn>; statics: Record<string, Fn>; staticGetters: Record<string, Fn>; staticFields: { n: string; v?: Expr; block?: Stmt[] }[]; setters?: Record<string, Fn>; staticSetters?: Record<string, Fn>; assign?: boolean; memberDecorators?: { n: string; static: boolean; desc: boolean; ds: Expr[] }[]; decorators?: Expr[] };
 
+// A JSON module's value: its text, which the server parses only if a render reads it.
+const data = (text: string): Expr => { const v = JSON.parse(text); return v !== null && typeof v === 'object' ? { k: 'lit', j: JSON.stringify(v) } : { k: 'lit', v }; };
 const REACT_MODULES = new Set(['react', 'react/jsx-runtime', 'react-dom', 'react-dom/server', 'react-dom/client']);
 // Browser objects are absent on the server; `process` carries the environment the host gives the render.
 const HOST = new Set(['window', 'document', 'navigator', 'location', 'localStorage', 'sessionStorage', 'history', 'process', 'self', 'requestAnimationFrame', 'cancelAnimationFrame', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask', 'fetch', 'performance', 'crypto', 'matchMedia', 'getComputedStyle', 'HTMLElement', 'Element', 'Node', 'Event', 'CustomEvent', 'IntersectionObserver', 'ResizeObserver', 'MutationObserver', 'structuredClone', 'atob', 'btoa', 'TextEncoder', 'TextDecoder', 'Buffer', 'require', 'module', 'exports', '__dirname', '__filename']);
@@ -196,7 +198,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     if (ts.isFunctionDeclaration(decl) || ts.isClassDeclaration(decl) || (ts.isVariableDeclaration(decl) && ts.isVariableStatement(decl.parent.parent) && ts.isSourceFile(decl.parent.parent.parent)) || ts.isEnumDeclaration(decl) || ts.isExportAssignment(decl))
       return { k: 'ref', id: idOf(decl) };
     // A JSON module imported by its default export is its value.
-    if (ts.isSourceFile(decl) && decl.fileName.endsWith('.json')) return { k: 'lit', v: JSON.parse(fs.readFileSync(decl.fileName, 'utf8')) };
+    if (ts.isSourceFile(decl) && decl.fileName.endsWith('.json')) return data(fs.readFileSync(decl.fileName, 'utf8'));
     if (ts.isSourceFile(decl)) return nsOf(decl.fileName, node);
     if (ts.isNamespaceImport(decl)) return problem(node, 'namespace import');
     return problem(node, `unsupported reference to ${ts.SyntaxKind[decl.kind]}`);
@@ -209,8 +211,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     if (out.modules[id]) return { k: 'ns', id };
     out.modules[id] = {};
     if (file.endsWith('.json')) {
-      const value = JSON.parse(fs.readFileSync(file, 'utf8'));
-      out.modules[id] = { default: { k: 'lit', v: value } };
+      out.modules[id] = { default: data(fs.readFileSync(file, 'utf8')) };
       return { k: 'ns', id };
     }
     // Stylesheets and other assets: imported for their effect on the page, with nothing to read on the server.

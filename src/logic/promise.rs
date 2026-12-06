@@ -18,7 +18,37 @@ pub enum PState {
     Rejected(V),
 }
 
+impl Jobs {
+    pub fn trace(&self, out: &mut Vec<V>) {
+        for j in self.0.borrow().iter() {
+            match j {
+                Job::Reaction(r, _, v) => {
+                    r.trace(out);
+                    out.push(v.clone());
+                }
+                Job::Adopt(o, a, b) => out.extend([V::Obj(o.clone()), a.clone(), b.clone()]),
+                Job::Call(v) => out.push(v.clone()),
+            }
+        }
+    }
+}
+
+impl Reaction {
+    fn trace(&self, out: &mut Vec<V>) {
+        out.push(self.on_fulfilled.clone());
+        out.push(self.on_rejected.clone());
+        out.extend(self.derived.iter().map(|o| V::Obj(o.clone())));
+    }
+}
+
 impl PState {
+    pub fn trace(&self, out: &mut Vec<V>) {
+        match self {
+            PState::Pending(reactions) => reactions.iter().for_each(|r| r.trace(out)),
+            PState::Fulfilled(v) | PState::Rejected(v) => out.push(v.clone()),
+        }
+    }
+
     /// The outcome, once there is one.
     pub fn settled(&self) -> Option<Result<V, V>> {
         match self {

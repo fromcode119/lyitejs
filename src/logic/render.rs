@@ -28,8 +28,8 @@ const VOID: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "inpu
 
 #[derive(Default)]
 pub struct ReactState {
-    symbols: RefCell<HashMap<String, V>>,
-    protos: RefCell<HashMap<&'static str, O>>,
+    symbols: RefCell<HashMap<String, V, foldhash::fast::RandomState>>,
+    protos: RefCell<HashMap<&'static str, O, foldhash::fast::RandomState>>,
     /// Providers above the component being rendered: the context and its value.
     providers: RefCell<Vec<(O, V)>>,
     /// The value of the `<select>` being rendered, for its options.
@@ -57,6 +57,26 @@ pub struct Hoisted {
     promotable: HashMap<String, usize>,
     seen_images: std::collections::HashSet<String>,
     hoistable: String,
+}
+
+impl ReactState {
+    pub fn reset(&self) {
+        self.providers.borrow_mut().clear();
+        self.select.borrow_mut().clear();
+        self.last_text.set(false);
+        self.in_svg.set(0);
+        self.in_picture.set(0);
+        self.in_noscript.set(0);
+    }
+
+    pub fn trace(&self, out: &mut Vec<V>) {
+        out.extend(self.symbols.borrow().values().cloned());
+        out.extend(self.protos.borrow().values().map(|o| V::Obj(o.clone())));
+        for (o, v) in self.providers.borrow().iter() {
+            out.push(V::Obj(o.clone()));
+            out.push(v.clone());
+        }
+    }
 }
 
 impl Hoisted {

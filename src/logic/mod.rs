@@ -3,6 +3,7 @@
 //! interpreter gives them JavaScript's meaning, as far as rendering code uses it.
 
 mod builtins;
+mod gc;
 pub mod interp;
 pub mod ir;
 mod promise;
@@ -11,8 +12,11 @@ mod render;
 mod url;
 pub mod value;
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use interp::{Ctl, Interp};
-use value::V;
+use value::{Heap, V};
 
 /// A translated program, loaded once and rendered many times.
 pub struct Logic {
@@ -39,10 +43,63 @@ impl Logic {
         self.program.entries.keys().map(String::as_str)
     }
 
-    /// Calls an exported function with JSON arguments and writes what it returns as React would.
+    /// Calls an exported function with JSON arguments and writes what it returns as React would, in a world of
+    /// its own that ends with the call.
     pub fn render(&self, entry: &str, args: &[serde_json::Value], host: &Host) -> Result<String, String> {
-        let id = self.program.entries.get(entry).ok_or_else(|| format!("{entry} is not an entry of this program"))?;
         let interp = Interp::new(&self.program, V::from_json(&host.env), host.now);
+        call(&interp, entry, args)
+    }
+
+    /// A world that stays: modules are evaluated once and keep their state from one render to the next, as in a
+    /// Node process, and what each render leaves behind is freed.
+    pub fn world(&self, env: &serde_json::Value) -> World<'_> {
+        let heap = Rc::new(Heap::default());
+        let interp = {
+            let _current = Heap::enter(&heap);
+            Interp::new(&self.program, V::from_json(env), 0.0)
+        };
+        World { interp, heap, live: Cell::new(0) }
+    }
+}
+
+/// A program kept running across renders. See [`Logic::world`].
+pub struct World<'p> {
+    interp: Interp<'p>,
+    heap: Rc<Heap>,
+    /// Objects and scopes alive after the last collection: the next one runs once the heap has doubled.
+    live: Cell<usize>,
+}
+
+impl World<'_> {
+    pub fn render(&self, entry: &str, args: &[serde_json::Value], now: f64) -> Result<String, String> {
+        let result = {
+            let _current = Heap::enter(&self.heap);
+            self.interp.begin_render(now);
+            let r = call(&self.interp, entry, args);
+            self.interp.end_render();
+            r
+        };
+        if self.heap.len() > 2 * self.live.get() + 20_000 {
+            self.collect();
+        }
+        result
+    }
+
+    /// Frees everything no longer reachable from the world. Returns how many objects and scopes went.
+    pub fn collect(&self) -> usize {
+        let freed = self.interp.collect(&self.heap);
+        self.live.set(self.heap.len());
+        freed
+    }
+
+    /// Objects and scopes the world currently tracks.
+    pub fn heap_size(&self) -> usize {
+        self.heap.len()
+    }
+}
+
+fn call(interp: &Interp, entry: &str, args: &[serde_json::Value]) -> Result<String, String> {
+        let id = interp.prog.entries.get(entry).ok_or_else(|| format!("{entry} is not an entry of this program"))?;
         let run = || -> Result<String, Ctl> {
             let f = interp.global(id)?;
             let args = args.iter().map(V::from_json).collect();
@@ -67,5 +124,4 @@ impl Logic {
             }
             Ctl::Ret(_) | Ctl::Brk(_) | Ctl::Cont(_) => "control flow escaped a function".into(),
         })
-    }
 }

@@ -3,7 +3,6 @@
 
 use indexmap::IndexMap;
 use serde::Deserialize;
-use serde_json::Value as J;
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -184,7 +183,12 @@ pub enum S {
 pub enum E {
     #[serde(rename = "lit")]
     Lit {
-        v: J,
+        #[serde(default)]
+        v: serde_json::Value,
+        /// Data (an object or array) kept as its JSON text and parsed when first read: a program may carry
+        /// large data, every language of a dictionary, that a render never touches.
+        #[serde(default)]
+        j: Option<String>,
         #[serde(skip)]
         cache: OnceCell<V>,
     },
