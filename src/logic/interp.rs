@@ -1221,11 +1221,20 @@ impl<'p> Interp<'p> {
             }
             if let Kind::Array(items) = &mut d.kind {
                 if key == "length" {
-                    let n = value.num() as usize;
-                    items.resize(n, V::Undef);
+                    let n = value.num();
+                    if !(0.0..=super::builtins::MAX_ARRAY as f64).contains(&n) || n.fract() != 0.0 {
+                        return Err(Ctl::Throw(self.error("RangeError", "Invalid array length")));
+                    }
+                    if n as usize > items.len() + SPARSE_GAP {
+                        return self.unsupported("growing an array by more than a million empty slots");
+                    }
+                    items.resize(n as usize, V::Undef);
                     return Ok(());
                 }
                 if let Ok(i) = key.parse::<usize>() {
+                    if i > items.len() + SPARSE_GAP {
+                        return self.unsupported("writing far past the end of an array (a sparse array)");
+                    }
                     if i >= items.len() {
                         items.resize(i + 1, V::Undef);
                     }
@@ -1305,6 +1314,10 @@ impl<'p> Interp<'p> {
         Data { kind: Kind::Plain, props: Default::default(), proto: None, frozen: false }
     }
 }
+
+/// Arrays are stored densely: a write that would add more empty slots than this is refused instead of
+/// allocating them.
+const SPARSE_GAP: usize = 1 << 20;
 
 pub fn to_i32(n: f64) -> i32 {
     if !n.is_finite() {

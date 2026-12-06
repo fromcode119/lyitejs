@@ -656,6 +656,12 @@ impl<'p> Interp<'p> {
     }
 
     fn render_host(&self, tag: &str, props: &V, out: &mut String) -> R<()> {
+        // React's own check: a tag name from data can never break out of the tag.
+        let mut chars = tag.chars();
+        let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '.' | '-'));
+        if !valid {
+            return Err(Ctl::Throw(self.error("Error", &format!("Invalid tag: {tag}"))));
+        }
         let attrs = self.attr_props(props)?;
         let children = self.get_str(props, "children")?;
         self.react.last_text.set(false);

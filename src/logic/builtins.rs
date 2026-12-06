@@ -221,6 +221,20 @@ pub fn js_regex(src: &str, flags: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// JavaScript's own limits on string and array length (V8's string limit), so data cannot make a render
+/// allocate without bound.
+pub const MAX_STRING: usize = (1 << 29) - 24;
+pub const MAX_ARRAY: usize = u32::MAX as usize;
+const REGEX_CACHE_LIMIT: usize = 512;
+
+/// The byte two hex digits at `at` stand for, if they are there.
+pub fn hex_byte(bytes: &[u8], at: usize) -> Option<u8> {
+    let digit = |b: u8| (b as char).to_digit(16);
+    let hi = digit(*bytes.get(at)?)?;
+    let lo = digit(*bytes.get(at + 1)?)?;
+    Some((hi * 16 + lo) as u8)
+}
+
 thread_local! {
     static REGEX_CACHE: RefCell<HashMap<String, Rc<Regex>>> = RefCell::new(HashMap::new());
 }
@@ -360,11 +374,18 @@ impl<'p> Interp<'p> {
                     Ok(t) => t,
                     Err(e) => return self.unsupported(format!("regular expression: {e}")),
                 };
-                let r = match Regex::new(&translated) {
+                // Patterns can come from data (`new RegExp(text)`): each is bounded in size, and so is the cache.
+                let r = match regex::RegexBuilder::new(&translated).size_limit(1 << 20).dfa_size_limit(1 << 20).build() {
                     Ok(r) => Rc::new(r),
                     Err(e) => return self.unsupported(format!("regular expression /{src}/{flags}: {e}")),
                 };
-                REGEX_CACHE.with(|c| c.borrow_mut().insert(key, r.clone()));
+                REGEX_CACHE.with(|c| {
+                    let mut c = c.borrow_mut();
+                    if c.len() >= REGEX_CACHE_LIMIT {
+                        c.clear();
+                    }
+                    c.insert(key, r.clone());
+                });
                 r
             }
         };
@@ -489,7 +510,15 @@ impl<'p> Interp<'p> {
         Ok(match n {
             "Object" => V::Obj(O::new(Kind::Plain, None)),
             "Array" => match args.as_slice() {
-                [V::Num(len)] => self.array(vec![V::Undef; *len as usize]),
+                [V::Num(len)] => {
+                    if *len < 0.0 || len.fract() != 0.0 || *len > MAX_ARRAY as f64 {
+                        return Err(Ctl::Throw(self.error("RangeError", "Invalid array length")));
+                    }
+                    if *len > (1u32 << 20) as f64 {
+                        return self.unsupported("new Array() with more than a million empty slots");
+                    }
+                    self.array(vec![V::Undef; *len as usize])
+                }
                 _ => self.array(args),
             },
             "Map" | "WeakMap" => {
@@ -953,14 +982,14 @@ impl<'p> Interp<'p> {
                 let mut out = Vec::with_capacity(bytes.len());
                 let mut i = 0;
                 while i < bytes.len() {
-                    if bytes[i] == b'%' && i + 2 < bytes.len() + 0 && i + 2 <= bytes.len() - 1 {
-                        match u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                            Ok(b) => {
+                    if bytes[i] == b'%' {
+                        match hex_byte(bytes, i + 1) {
+                            Some(b) => {
                                 out.push(b);
                                 i += 3;
                                 continue;
                             }
-                            Err(_) => return Err(Ctl::Throw(self.error("URIError", "URI malformed"))),
+                            None => return Err(Ctl::Throw(self.error("URIError", "URI malformed"))),
                         }
                     }
                     out.push(bytes[i]);
@@ -1123,7 +1152,7 @@ impl<'p> Interp<'p> {
                 let all = u();
                 let start = clamp(int(&a(0), 0.0)?, all.len());
                 let len = int(&a(1), all.len() as f64)?.max(0.0) as usize;
-                from_units(&all[start..(start + len).min(all.len())])
+                from_units(&all[start..start.saturating_add(len).min(all.len())])
             }
             "s.charAt" | "s.at" => {
                 let all = u();
@@ -1160,6 +1189,9 @@ impl<'p> Interp<'p> {
                 if target <= all.len() || fill.is_empty() {
                     return Ok(V::Str(s));
                 }
+                if target > MAX_STRING {
+                    return Err(Ctl::Throw(self.error("RangeError", "Invalid string length")));
+                }
                 let need = target - all.len();
                 let pad: Vec<u16> = fill.iter().copied().cycle().take(need).collect();
                 let out: Vec<u16> = if name == "s.padStart" { pad.into_iter().chain(all).collect() } else { all.into_iter().chain(pad).collect() };
@@ -1169,6 +1201,9 @@ impl<'p> Interp<'p> {
                 let n = int(&a(0), 0.0)?;
                 if n < 0.0 || n.is_infinite() {
                     return Err(Ctl::Throw(self.error("RangeError", "Invalid count value")));
+                }
+                if n * s.encode_utf16().count() as f64 > MAX_STRING as f64 {
+                    return Err(Ctl::Throw(self.error("RangeError", "Invalid string length")));
                 }
                 V::Str(Rc::from(s.repeat(n as usize)))
             }
