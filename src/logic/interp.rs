@@ -25,6 +25,12 @@ pub struct Cx {
     pub class: Option<V>,
 }
 
+//// What a method call calls: a value, or a built-in method by name.
+enum Callee {
+    Value(V),
+    Native(&'static str),
+}
+
 pub struct Interp<'p> {
     pub prog: &'p Program,
     globals: RefCell<HashMap<String, V, foldhash::fast::RandomState>>,
@@ -408,7 +414,7 @@ impl<'p> Interp<'p> {
         }
         let scope = Scope::child(&clo.env);
         let cx = Cx { scope, this: clo.this.clone().unwrap_or(this), home: clo.home.clone(), class: None };
-        if !clo.func.arrow {
+        if clo.func.args {
             let list = V::Obj(O::new(Kind::Array(args.clone()), None));
             cx.scope.declare(&Rc::from("arguments"), list);
         }
@@ -481,6 +487,29 @@ impl<'p> Interp<'p> {
                 }
             }
             Pat::Arr { items, rest } => {
+                // A short array, as `[key, value]` of `Object.entries`, is read in place.
+                if rest.is_none() {
+                    let direct = match &v {
+                        V::Obj(o) => match &o.0.borrow().kind {
+                            Kind::Array(list) => Some((0..items.len()).map(|i| list.get(i).cloned().unwrap_or(V::Undef)).collect::<Vec<V>>()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(values) = direct {
+                        for (item, mut x) in items.iter().zip(values) {
+                            if let Some(item) = item {
+                                if matches!(x, V::Undef) {
+                                    if let Some(d) = &item.def {
+                                        x = self.eval(d, cx)?;
+                                    }
+                                }
+                                self.bind(&item.pat, x, cx, declare)?;
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
                 let list = self.iterate(&v)?;
                 let mut it = list.into_iter();
                 for item in items {
@@ -893,10 +922,32 @@ impl<'p> Interp<'p> {
     pub fn copy_props(&self, src: &V, into: &O) -> R<()> {
         match src {
             V::Obj(s) => {
+                // Into a new object from a plain one holding only data and no index keys: the same table, copied
+                // whole, in the same order the key-by-key copy below would give.
+                {
+                    let from = s.0.borrow();
+                    let simple = matches!(from.kind, Kind::Plain)
+                        && from.props.iter().all(|(k, v)| matches!(v, Slot::Data(_)) && !k.as_bytes().first().is_some_and(u8::is_ascii_digit) && !k.starts_with("@@"));
+                    if simple && !s.ptr_eq(into) {
+                        let mut to = into.0.borrow_mut();
+                        if to.props.is_empty() {
+                            to.props = from.props.clone();
+                            return Ok(());
+                        }
+                    }
+                }
                 let keys = s.keys();
                 for k in keys {
-                    let v = self.get_str(src, &k)?;
-                    into.set_own(&k, v);
+                    // An own data property is copied as it is; anything else (a getter, an array item, a proxy) is read.
+                    let own = match s.0.borrow().props.get(&*k) {
+                        Some(Slot::Data(v)) => Some(v.clone()),
+                        _ => None,
+                    };
+                    let v = match own {
+                        Some(v) if !matches!(s.0.borrow().kind, Kind::Proxy(..)) => v,
+                        _ => self.get_str(src, &k)?,
+                    };
+                    into.set_own_rc(&k, v);
                 }
             }
             V::Str(s) => {
@@ -961,7 +1012,18 @@ impl<'p> Interp<'p> {
                     let key = self.key(&self.eval(p, cx)?)?;
                     let is_super = matches!(**o, E::Super);
                     let this = if is_super { cx.this.clone() } else { base.clone() };
-                    let func = if is_super { self.get_from(&base, &key, &cx.this)? } else { self.method(&base, &key)? };
+                    let func = if is_super {
+                        self.get_from(&base, &key, &cx.this)?
+                    } else {
+                        match self.method(&base, &key)? {
+                            Callee::Value(v) => v,
+                            // A built-in method is called as it is, without a function object made for it.
+                            Callee::Native(n) => {
+                                let args = self.args(a, cx)?;
+                                return Ok(Some(self.call_native(n, this, args)?));
+                            }
+                        }
+                    };
                     if *opt && func.is_nullish() {
                         return Ok(None);
                     }
@@ -1344,7 +1406,7 @@ impl<'p> Interp<'p> {
                             return Ok(V::Obj(O::new(Kind::Native(n, Some(receiver.clone())), None)));
                         }
                         if matches!(c.0.borrow().kind, Kind::Class(_)) {
-                            if let Some(n) = super::builtins::method_for(&V::Obj(O::new(Kind::Native("Function", None), None)), key) {
+                            if let Some(n) = super::builtins::function_method(key) {
                                 return Ok(V::Obj(O::new(Kind::Native(n, Some(receiver.clone())), None)));
                             }
                         }
@@ -1356,9 +1418,47 @@ impl<'p> Interp<'p> {
         }
     }
 
-    /// The function a method call uses, without making a bound copy for a built-in method.
-    fn method(&self, base: &V, key: &str) -> R<V> {
-        self.get_str(base, key)
+    /// The function a method call uses, without making a bound copy for a built-in method: what `base[key]` reads,
+    /// or the name of the built-in method it would read.
+    fn method(&self, base: &V, key: &str) -> R<Callee> {
+        // What `get_from` answers before the prototype chain (lengths, items, a proxy's trap, a function's
+        // `prototype`, a built-in's statics) is left to it.
+        let special = key.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            || matches!(key, "length" | "size" | "prototype" | "name" | "source" | "flags" | "global" | "lastIndex");
+        match base {
+            V::Str(_) | V::Num(_) | V::Bool(_) if !special => {
+                Ok(super::builtins::method_for(base, key).map_or(Callee::Value(V::Undef), Callee::Native))
+            }
+            V::Obj(o) if !special && !matches!(o.0.borrow().kind, Kind::Proxy(..) | Kind::Native(..)) => {
+                let mut cur = o.clone();
+                loop {
+                    let slot = cur.0.borrow().props.get(key).cloned();
+                    match slot {
+                        Some(Slot::Data(v)) => return Ok(Callee::Value(v)),
+                        Some(Slot::Accessor(Some(g), _)) => return Ok(Callee::Value(self.call(&g, base.clone(), vec![])?)),
+                        Some(Slot::Accessor(None, _)) => return Ok(Callee::Value(V::Undef)),
+                        None => {}
+                    }
+                    let next = cur.0.borrow().proto.clone();
+                    match next {
+                        Some(p) => cur = p,
+                        None => {
+                            // The end of the chain: what every object, function or array inherits.
+                            if let Some(n) = super::builtins::method_for(&V::Obj(cur.clone()), key) {
+                                return Ok(Callee::Native(n));
+                            }
+                            if matches!(cur.0.borrow().kind, Kind::Class(_)) {
+                                if let Some(n) = super::builtins::function_method(key) {
+                                    return Ok(Callee::Native(n));
+                                }
+                            }
+                            return Ok(Callee::Value(V::Undef));
+                        }
+                    }
+                }
+            }
+            _ => Ok(Callee::Value(self.get_str(base, key)?)),
+        }
     }
 
     pub fn has(&self, target: &V, key: &str) -> bool {
@@ -1421,8 +1521,8 @@ impl<'p> Interp<'p> {
             if let Kind::Proxy(..) = &d.kind {
                 return self.unsupported("writing through a Proxy");
             }
-            if let Some(Slot::Data(_)) = d.props.get(key) {
-                d.props.insert(Rc::from(key), Slot::Data(value));
+            if let Some(slot @ Slot::Data(_)) = d.props.get_mut(key) {
+                *slot = Slot::Data(value);
                 return Ok(());
             }
         }
@@ -1487,7 +1587,7 @@ impl<'p> Interp<'p> {
     }
 
     pub fn new_data() -> Data {
-        Data { kind: Kind::Plain, props: Default::default(), proto: None, frozen: false }
+        Data { kind: Kind::Plain, props: Default::default(), proto: None, frozen: false, mark: Cell::new(0) }
     }
 }
 

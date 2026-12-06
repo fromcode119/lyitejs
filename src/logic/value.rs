@@ -4,7 +4,9 @@
 use indexmap::IndexMap;
 use super::regexp::Re;
 use serde_json::Value as J;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+
+use smallvec::SmallVec;
 use std::rc::{Rc, Weak};
 
 use super::ir::{Cls, Func};
@@ -28,6 +30,8 @@ pub struct Data {
     pub props: IndexMap<Rc<str>, Slot, foldhash::fast::RandomState>,
     pub proto: Option<O>,
     pub frozen: bool,
+    /// The last collection that found this object reachable.
+    pub mark: Cell<u32>,
 }
 
 #[derive(Clone)]
@@ -74,16 +78,19 @@ pub enum Kind {
 }
 
 pub struct Scope {
-    pub vars: RefCell<Vec<(Rc<str>, V)>>,
+    /// A few variables live in the scope itself, so most scopes are one allocation.
+    pub vars: RefCell<SmallVec<[(Rc<str>, V); 4]>>,
     pub parent: Option<Rc<Scope>>,
+    /// The last collection that found this scope reachable.
+    pub mark: Cell<u32>,
 }
 
 impl Scope {
     pub fn root() -> Rc<Scope> {
-        Heap::scope(Rc::new(Scope { vars: RefCell::new(Vec::new()), parent: None }))
+        Heap::scope(Rc::new(Scope { vars: RefCell::new(SmallVec::new()), parent: None, mark: Cell::new(0) }))
     }
     pub fn child(parent: &Rc<Scope>) -> Rc<Scope> {
-        Heap::scope(Rc::new(Scope { vars: RefCell::new(Vec::new()), parent: Some(parent.clone()) }))
+        Heap::scope(Rc::new(Scope { vars: RefCell::new(SmallVec::new()), parent: Some(parent.clone()), mark: Cell::new(0) }))
     }
     pub fn declare(&self, name: &Rc<str>, value: V) {
         let mut vars = self.vars.borrow_mut();
@@ -119,10 +126,19 @@ impl Scope {
 
 impl O {
     pub fn new(kind: Kind, proto: Option<O>) -> O {
-        Heap::object(O(Rc::new(RefCell::new(Data { kind, props: IndexMap::default(), proto, frozen: false }))))
+        Heap::object(O(Rc::new(RefCell::new(Data { kind, props: IndexMap::default(), proto, frozen: false, mark: Cell::new(0) }))))
     }
     pub fn ptr_eq(&self, other: &O) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
+    }
+    /// `set_own` with a key the caller already holds, so a new one is not allocated.
+    pub fn set_own_rc(&self, key: &Rc<str>, value: V) {
+        let mut d = self.0.borrow_mut();
+        if let Some(slot) = d.props.get_mut(&**key) {
+            *slot = Slot::Data(value);
+        } else {
+            d.props.insert(key.clone(), Slot::Data(value));
+        }
     }
     pub fn set_own(&self, key: &str, value: V) {
         let mut d = self.0.borrow_mut();
@@ -152,6 +168,10 @@ impl O {
             }
         }
         for k in d.props.keys() {
+            if !k.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                rest.push(k.clone());
+                continue;
+            }
             match k.parse::<u64>() {
                 Ok(n) if n.to_string() == **k => ints.push((n, k.clone())),
                 _ => rest.push(k.clone()),
@@ -224,9 +244,8 @@ impl V {
             J::Array(items) => V::Obj(O::new(Kind::Array(items.iter().map(V::from_json).collect()), None)),
             J::Object(map) => {
                 let o = O::new(Kind::Plain, None);
-                for (k, v) in map {
-                    o.set_own(k, V::from_json(v));
-                }
+                let props: Vec<(Rc<str>, Slot)> = map.iter().map(|(k, v)| (Rc::from(k.as_str()), Slot::Data(V::from_json(v)))).collect();
+                o.0.borrow_mut().props.extend(props);
                 V::Obj(o)
             }
         }
@@ -285,6 +304,8 @@ pub fn same_value_zero(a: &V, b: &V) -> bool {
 pub struct Heap {
     pub objects: RefCell<Vec<Weak<RefCell<Data>>>>,
     pub scopes: RefCell<Vec<Weak<Scope>>>,
+    /// The number of the current collection; what carries it in `mark` was reached by it.
+    pub epoch: Cell<u32>,
 }
 
 thread_local! {

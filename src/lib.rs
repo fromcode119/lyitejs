@@ -63,16 +63,22 @@ pub fn is_missing_template(error: &Error) -> bool {
 /// Escapes text exactly as React does for text content and attribute values.
 pub fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len() + 16);
-    for ch in text.chars() {
-        match ch {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&#x27;"),
-            _ => escaped.push(ch),
-        }
+    // Copy the runs between the five special bytes whole; all five are ASCII, so every cut is a char boundary.
+    let mut from = 0;
+    for (i, b) in text.bytes().enumerate() {
+        let entity = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#x27;",
+            _ => continue,
+        };
+        escaped.push_str(&text[from..i]);
+        escaped.push_str(entity);
+        from = i + 1;
     }
+    escaped.push_str(&text[from..]);
     escaped
 }
 

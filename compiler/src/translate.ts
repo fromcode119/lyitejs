@@ -21,7 +21,7 @@ export type Program = {
   inits: Record<string, Expr[]>;
   problems: string[];
 };
-type Fn = { params: Param[]; body: Stmt[]; arrow?: boolean; name?: string };
+type Fn = { params: Param[]; body: Stmt[]; arrow?: boolean; name?: string; args?: boolean };
 type Param = { pat: Pattern; def?: Expr; rest?: boolean };
 type Pattern = { k: 'id'; n: string } | { k: 'target'; t: Expr } | { k: 'obj'; props: { key: string; pat: Pattern; def?: Expr }[]; rest?: string } | { k: 'arr'; items: ({ pat: Pattern; def?: Expr } | null)[]; rest?: string };
 type Cls = { ext?: Expr; ctor?: Fn; fields: { n: string; v?: Expr }[]; methods: Record<string, Fn>; getters: Record<string, Fn>; statics: Record<string, Fn>; staticGetters: Record<string, Fn>; staticFields: { n: string; v?: Expr; block?: Stmt[] }[]; setters?: Record<string, Fn>; staticSetters?: Record<string, Fn>; assign?: boolean; memberDecorators?: { n: string; static: boolean; desc: boolean; ds: Expr[] }[]; decorators?: Expr[] };
@@ -31,6 +31,17 @@ const data = (text: string): Expr => { const v = JSON.parse(text); return v !== 
 const REACT_MODULES = new Set(['react', 'react/jsx-runtime', 'react-dom', 'react-dom/server', 'react-dom/client']);
 // Browser objects are absent on the server; `process` carries the environment the host gives the render.
 const HOST = new Set(['window', 'document', 'navigator', 'location', 'localStorage', 'sessionStorage', 'history', 'process', 'self', 'requestAnimationFrame', 'cancelAnimationFrame', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask', 'fetch', 'performance', 'crypto', 'matchMedia', 'getComputedStyle', 'HTMLElement', 'Element', 'Node', 'Event', 'CustomEvent', 'IntersectionObserver', 'ResizeObserver', 'MutationObserver', 'structuredClone', 'atob', 'btoa', 'TextEncoder', 'TextDecoder', 'Buffer', 'require', 'module', 'exports', '__dirname', '__filename']);
+/** Whether a function reads its own `arguments`: in its parameters or body, or an arrow inside it, not a nested function. */
+function readsArguments(f: ts.FunctionLikeDeclaration): boolean {
+  const visit = (n: ts.Node): boolean => {
+    if (ts.isIdentifier(n) && n.text === 'arguments') return true;
+    if (n !== f && (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isMethodDeclaration(n) || ts.isAccessor(n) || ts.isConstructorDeclaration(n) || ts.isClassStaticBlockDeclaration(n))) return false;
+    if (ts.isPropertyAccessExpression(n)) return visit(n.expression);
+    return !!ts.forEachChild(n, (c) => (visit(c) ? true : undefined));
+  };
+  return visit(f);
+}
+
 const NODE_BUILTINS = new Set(['fs', 'path', 'url', 'module', 'crypto', 'os', 'util', 'stream', 'events', 'http', 'https', 'zlib', 'child_process', 'worker_threads', 'buffer', 'assert', 'net', 'tls', 'vm', 'perf_hooks', 'async_hooks', 'process', 'readline', 'querystring', 'string_decoder', 'timers', 'dns']);
 const GLOBALS = new Set(['Proxy', 'Array', 'Object', 'String', 'Number', 'Boolean', 'Math', 'JSON', 'Date', 'RegExp', 'Map', 'Set', 'Symbol', 'Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError', 'Promise', 'Reflect', 'Intl', 'URL', 'URLSearchParams', 'encodeURIComponent', 'decodeURIComponent', 'encodeURI', 'decodeURI', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'undefined', 'NaN', 'Infinity', 'globalThis', 'console', 'WeakMap', 'WeakSet']);
 
@@ -474,8 +485,10 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
       return { ...f, ...(isAsync ? { async: true } : {}), ...(n.asteriskToken ? { gen: true } : {}) } as Fn;
     }
     if (!n.body) return { params, body: [] };
-    if (ts.isBlock(n.body)) return { params, body: block(n.body.statements, L, scope), arrow };
-    return { params, body: [{ k: 'ret', v: expr(n.body, L) }], arrow };
+    // Only a function that reads `arguments` gets them: making the list costs every other call.
+    const args = !arrow && readsArguments(n) ? { args: true } : {};
+    if (ts.isBlock(n.body)) return { params, body: block(n.body.statements, L, scope), arrow, ...args };
+    return { params, body: [{ k: 'ret', v: expr(n.body, L) }], arrow, ...args };
   };
   const hoist = (list: ts.NodeArray<ts.Statement>, scope: Set<string>) => {
     for (const s of list) {

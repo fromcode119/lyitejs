@@ -42,6 +42,9 @@ pub struct Func {
     pub is_async: bool,
     #[serde(default)]
     pub gen: bool,
+    /// Whether the function reads `arguments`, so the list is made only for one that does.
+    #[serde(default)]
+    pub args: bool,
 }
 
 #[derive(Deserialize)]

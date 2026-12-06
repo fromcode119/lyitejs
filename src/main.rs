@@ -174,10 +174,10 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let started = Instant::now();
             for pass in 0..passes {
                 for (name, call, expected) in &calls {
-                    let args = call.get("args").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+                    let args = call.get("args").and_then(|a| a.as_array()).map_or(&[][..], |a| a.as_slice());
                     let now = call.get("now").and_then(|n| n.as_f64()).unwrap_or(0.0);
                     renders += 1;
-                    match world.render(entry, &args, now) {
+                    match world.render(entry, args, now) {
                         Ok(html) => match first_difference(&html, expected) {
                             None => same += 1,
                             Some(report) => { different += 1; println!("pass {pass} {name}: {report}"); }

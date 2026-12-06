@@ -53,6 +53,15 @@ class Card extends Counted<{ title: string; items: string[] }> {
   }
 }
 
+// `arguments` is made only for a function that reads it, an arrow inside included; a spread keeps key order and
+// runs getters.
+function counted(..._items: unknown[]): string {
+  const read = () => arguments.length;
+  return `${read()}`;
+}
+const spreadKeys = (o: object) => Object.keys({ ...o }).join(',');
+const withGetter = { get lazy() { return 'got'; }, b: 1, 2: 'two', a: 2 };
+
 const Pending = React.lazy(() => new Promise<{ default: React.ComponentType }>(() => {}));
 const BOLD = /\*\*(?=\S)(.+?)(?<=\S)\*\*/g;
 
@@ -71,6 +80,7 @@ function App({ data }: { data: { title: string; image: string; items: string[]; 
       <Chip text={shared.label} />
       <p>{data.body.replace(BOLD, '[$1]')}</p>
       <time dateTime={when.toISOString()}>{when.getUTCDate()}</time>
+      <p>{counted(...data.items)} {spreadKeys(withGetter)} {({ ...withGetter }).lazy} {[...Object.entries(withGetter)].map(([k, v]) => `${k}=${v}`).join(';')}</p>
       <React.Suspense fallback={<i>loading</i>}><Pending /></React.Suspense>
       <React.Suspense fallback={null}><b>ready</b></React.Suspense>
     </main>

@@ -21,7 +21,13 @@ const REGEX: &[&str] = &["re.test", "re.exec", "re.toString"];
 const DATE: &[&str] = &["d.getTime", "d.valueOf", "d.getFullYear", "d.getMonth", "d.getDate", "d.getDay", "d.getHours", "d.getMinutes", "d.getSeconds", "d.getMilliseconds", "d.getUTCFullYear", "d.getUTCMonth", "d.getUTCDate", "d.getUTCDay", "d.getUTCHours", "d.getUTCMinutes", "d.getUTCSeconds", "d.getTimezoneOffset", "d.toISOString", "d.toJSON", "d.toString", "d.setDate", "d.setHours", "d.setMonth", "d.setFullYear", "d.setTime", "d.setMinutes", "d.setSeconds", "d.setMilliseconds"];
 
 fn find(list: &'static [&'static str], key: &str) -> Option<&'static str> {
-    list.iter().copied().find(|n| n.split_once('.').map(|(_, m)| m) == Some(key))
+    // Every entry is `<prefix>.<method>`: match the method part without searching each name for the dot.
+    list.iter().copied().find(|n| n.len() > key.len() && n.ends_with(key) && n.as_bytes()[n.len() - key.len() - 1] == b'.' && !n[..n.len() - key.len() - 1].contains('.'))
+}
+
+/// The built-in method every function has under `key` (`call`, `apply`, `bind`, …), when it has one.
+pub fn function_method(key: &str) -> Option<&'static str> {
+    find(FUNCTION, key)
 }
 
 /// The built-in method a value has under `key`, when it has one.
@@ -763,7 +769,18 @@ impl<'p> Interp<'p> {
                 };
                 let mut out = Vec::with_capacity(keys.len());
                 for k in keys.into_iter().filter(|k| !k.starts_with("@@")) {
-                    let v = self.get_str(&src, &k)?;
+                    // An own data property is taken as it is; a getter, an item or a proxy is read.
+                    let own = match &src {
+                        V::Obj(o) if !matches!(o.0.borrow().kind, Kind::Proxy(..)) => match o.0.borrow().props.get(&*k) {
+                            Some(Slot::Data(v)) => Some(v.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let v = match own {
+                        Some(v) => v,
+                        None => self.get_str(&src, &k)?,
+                    };
                     out.push(if name == "Object.values" { v } else { self.array(vec![V::Str(k), v]) });
                 }
                 self.array(out)
@@ -2091,6 +2108,11 @@ fn expand_simple(rep: &str, matched: &str, before: &str, after: &str) -> String 
 fn json_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
+    if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+        out.push_str(s);
+        out.push('"');
+        return out;
+    }
     for c in s.chars() {
         match c {
             '"' => out.push_str("\\\""),

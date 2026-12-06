@@ -5,7 +5,6 @@
 //! (module values, natives, the root scope, React's caches) is marked; every other registered object and scope is
 //! emptied, which breaks its cycles so reference counting frees it. Nothing runs during a render.
 
-use std::collections::HashSet;
 use std::rc::Rc;
 
 use super::interp::Interp;
@@ -18,15 +17,16 @@ impl Interp<'_> {
         let mut scopes: Vec<Rc<Scope>> = vec![self.root.clone()];
         self.roots(&mut values);
 
-        let mut seen_objects: HashSet<usize> = HashSet::new();
-        let mut seen_scopes: HashSet<usize> = HashSet::new();
+        // A new number for this collection: whatever carries it in `mark` has been reached.
+        let epoch = heap.epoch.get().wrapping_add(1).max(1);
+        heap.epoch.set(epoch);
         loop {
             if let Some(v) = values.pop() {
                 let V::Obj(o) = v else { continue };
-                if !seen_objects.insert(Rc::as_ptr(&o.0) as usize) {
+                let d = o.0.borrow();
+                if d.mark.replace(epoch) == epoch {
                     continue;
                 }
-                let d = o.0.borrow();
                 for slot in d.props.values() {
                     match slot {
                         Slot::Data(v) => values.push(v.clone()),
@@ -65,7 +65,7 @@ impl Interp<'_> {
                 continue;
             }
             if let Some(s) = scopes.pop() {
-                if !seen_scopes.insert(Rc::as_ptr(&s) as usize) {
+                if s.mark.replace(epoch) == epoch {
                     continue;
                 }
                 values.extend(s.vars.borrow().iter().map(|(_, v)| v.clone()));
@@ -80,17 +80,17 @@ impl Interp<'_> {
         let mut freed = 0;
         for w in heap.objects.borrow().iter() {
             let Some(o) = w.upgrade() else { continue };
-            if seen_objects.contains(&(Rc::as_ptr(&o) as usize)) {
+            let mut d = o.borrow_mut();
+            if d.mark.get() == epoch {
                 continue;
             }
-            let mut d = o.borrow_mut();
             garbage.push((std::mem::replace(&mut d.kind, Kind::Plain), std::mem::take(&mut d.props), d.proto.take()));
             freed += 1;
         }
         let mut scope_garbage = Vec::new();
         for w in heap.scopes.borrow().iter() {
             let Some(s) = w.upgrade() else { continue };
-            if seen_scopes.contains(&(Rc::as_ptr(&s) as usize)) {
+            if s.mark.get() == epoch {
                 continue;
             }
             scope_garbage.push(std::mem::take(&mut *s.vars.borrow_mut()));
