@@ -82,11 +82,16 @@ test('publishing keeps the program when only shown texts change, compiles when t
     assert.equal(res.status, 409);
     const missing = (await res.json()).missing;
     assert.equal(missing.page, 'notes');
-    // The caller computes it (here: by publishing that data) and asks again.
-    await publisher.publish('notes', unseen);
+    // The publisher computes what is missing and stores it in the server; the page itself stays as published.
+    assert.deepEqual(await publisher.compute('notes', unseen), { stored: 1 });
     res = await fetch(`${base}/page/notes`, { method: 'POST', body: JSON.stringify(unseen) });
     assert.equal(res.status, 200);
     assert.equal(await res.text(), await referee.render(unseen));
+    assert.equal(await (await fetch(`${base}/page/notes`)).text(), await referee.render(longer));
+    // Data that changes what the page holds fixed is a publish, not a computation.
+    const reshaped = copy(longer); reshaped.posts.pop();
+    await assert.rejects(publisher.compute('notes', reshaped), /publish it instead/);
+    await publisher.publish('notes', unseen);
 
     // Changing a page needs the token.
     assert.equal((await fetch(`${base}/page/notes/reload`, { method: 'POST' })).status, 401);
@@ -107,6 +112,17 @@ test('publishing keeps the program when only shown texts change, compiles when t
       assert.equal(ok.status, 200, await ok.clone().text());
       assert.equal((await ok.json()).compiled, false);
     } finally { listener.close(); }
+
+    // A badge that goes with the clock: stored as of the publish, and the page is published again when it goes.
+    const fresh = copy(unseen);
+    fresh.posts[1].date = new Date(Date.now() - 7 * 24 * 3600 * 1000 + 1500).toISOString();
+    const four = await publisher.publish('notes', fresh);
+    assert.equal(four.compiled, true);
+    assert.match(await (await fetch(`${base}/page/notes`)).text(), /<em class="new">New<\/em>/);
+    await new Promise((r) => setTimeout(r, 2500));
+    const after = await (await fetch(`${base}/page/notes`)).text();
+    assert.doesNotMatch(after, /class="new"/);
+    assert.equal(after, await referee.render(fresh));
 
     // Only the newest versions are kept.
     assert.ok(fs.readdirSync(path.join(pages, '.versions', 'notes')).length <= 3);

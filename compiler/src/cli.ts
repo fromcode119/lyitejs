@@ -31,7 +31,7 @@ async function compile(args: string[]): Promise<number> {
   const other = lyite ? compiler.variant(data) : null;
   if (other) { compiler = new Compiler(session); c = await compiler.compile(data, out, [other]); }
   console.log(`compiled in ${c.ms.toFixed(0)} ms: ${c.slots} data slots, ${c.computed.length} computed part(s), ${c.assumptions} values held fixed`);
-  for (const p of c.computed) console.log(`  computed: ${p.name} (${p.why}); reads ${p.reads} data path(s)${p.pure ? '' : '; not pure, so not stored'}`);
+  for (const p of c.computed) console.log(`  computed: ${p.name} (${p.why}); reads ${p.reads} data path(s)${p.pure ? '' : '; reads the clock'}`);
   for (const i of c.impure) console.log(`  impure call: ${i}`);
   if (!lyite || !other) return 0;
   // Proof: the executor's HTML against React's, for the real data and for data the compiler never saw.

@@ -80,7 +80,13 @@ curl http://127.0.0.1:7070/page/notes
 ```
 
 `/publish` answers only a request with the token, a JSON body and no `Origin` header (a browser always sends
-one), so a web page cannot publish through a visitor's browser.
+one), so a web page cannot publish through a visitor's browser. `/compute/<name>` takes the same request and,
+instead of publishing, computes the outputs the current version is missing for that data and stores them in the
+server: the answer to a 409 from `/page/<name>` when the data comes with the request.
+
+A page that reads the clock (a sale that ends, a "new" badge) is served as of its publish when the host says
+until when that holds (`validUntil`); the publisher publishes it again at that moment. Without `validUntil`,
+those parts are not stored and the server answers 409 for them.
 
 ## React helpers
 

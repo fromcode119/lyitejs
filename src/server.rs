@@ -263,6 +263,11 @@ fn route_page(request: &Request, rest: &str, pages: &Pages, options: &ServeOptio
         let (Some(key), Some(tree)) = (input.get("key").and_then(|k| k.as_str()), input.get("tree")) else {
             return Response::text(400, "\"key\" and \"tree\" are required");
         };
+        // The key is the values' JSON; written again here, so any client's spelling of it matches the page's own.
+        let Ok(key) = serde_json::from_str::<serde_json::Value>(key).map(|v| v.to_string()) else {
+            return Response::text(400, "\"key\" is the JSON of the values");
+        };
+        let key = key.as_str();
         return match page.write() {
             Ok(mut page) if part < page.computed_parts() => {
                 if page.store(part, key.to_string(), tree) {

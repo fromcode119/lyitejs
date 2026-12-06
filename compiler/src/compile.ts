@@ -388,7 +388,7 @@ export class Compiler {
       name: res.info.name,
       deps: res.deps,
       pure: res.pure,
-      entries: (res.pure ? [this.real, ...extra] : []).map((x) => ({ values: res.deps.map((p) => lookup(x, p)), tree: this.renderPart(res, x) })),
+      entries: (res.pure || this.session.host.validUntil ? [this.real, ...extra] : []).map((x) => ({ values: res.deps.map((p) => lookup(x, p)), tree: this.renderPart(res, x) })),
     }));
     fs.writeFileSync(path.join(dir, 'computed.json'), JSON.stringify(computed));
     fs.writeFileSync(path.join(dir, 'data.json'), JSON.stringify(this.real));

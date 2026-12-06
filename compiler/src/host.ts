@@ -21,6 +21,11 @@ export interface Host<D = any> {
   /** Texts of the data that stay as they are instead of becoming slots, beyond identifiers and URLs: the key and
    *  the path where the text sits. Return true for keys that choose which code runs (a block's type, say). */
   keep?(key: string, at: (string | number)[]): boolean;
+  /** For a page that reads the clock (a sale that ends, a "new" badge): the moment its output next changes for
+   *  this data, or null when it does not. With it, the parts that read the clock are stored as of the publish and
+   *  the publisher publishes the page again at that moment. Without it they are not stored, and the server
+   *  answers 409 for them. */
+  validUntil?(data: D): Date | number | null;
 }
 
 /** A module that exports a function making the host: `export default () => host`. */

@@ -5,6 +5,8 @@ const React = require('react');
 const { renderToString } = require('react-dom/server');
 const h = React.createElement;
 
+const WEEK = 7 * 24 * 3600 * 1000;
+
 const Site = React.createContext({ name: '', links: [] as any[] });
 
 function Header() {
@@ -21,6 +23,8 @@ class Card extends React.Component<{ post: any }> {
     return h('article', { className: `card card-${post.kind}` },
       h('img', { src: post.image, alt: post.title, width: 320, height: 180 }),
       h('h2', null, post.title),
+      // Reads the clock: shown for a week after the post's date.
+      Date.now() < Date.parse(post.date) + WEEK ? h('em', { className: 'new' }, 'New') : null,
       h('p', null, post.summary),
       h('span', { className: 'meta' }, post.minutes, ' min read'),
       // Counts the summary it also shows: the count is computed from the text, so this card is a computed part.

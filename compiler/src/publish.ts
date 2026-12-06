@@ -46,6 +46,8 @@ function firstDifference(a: string, b: string): string {
 
 export class Publisher {
   private queue: Promise<unknown> = Promise.resolve();
+  /** Pages to publish again when what they show changes with the clock. */
+  private readonly timers = new Map<string, NodeJS.Timeout>();
 
   readonly options: PublisherOptions;
   private readonly session: Session;
@@ -63,7 +65,11 @@ export class Publisher {
     return new Publisher(options, session, new Referee(options.host));
   }
 
-  close(): void { this.referee.close(); }
+  close(): void {
+    for (const t of this.timers.values()) clearTimeout(t);
+    this.timers.clear();
+    this.referee.close();
+  }
 
   /** Publishes one page; publishes run one at a time. */
   publish(name: string, data: any): Promise<Published> {
@@ -85,7 +91,12 @@ export class Publisher {
   /** Every computed part of the program in `dir` has an output stored for this data. */
   private computedCovered(dir: string, data: any): boolean {
     const computed: { deps: (string | number)[][]; entries: { values: any[] }[] }[] = JSON.parse(fs.readFileSync(path.join(dir, 'computed.json'), 'utf8'));
-    return computed.every((c) => {
+    // A part that reads the clock holds until the moment the host gave when it was published.
+    const clock = path.join(dir, 'clock.json');
+    const until: number | null = fs.existsSync(clock) ? JSON.parse(fs.readFileSync(clock, 'utf8')).until : null;
+    const clockHolds = fs.existsSync(clock) && (until === null || until > Date.now());
+    return computed.every((c: any) => {
+      if (c.pure === false && !clockHolds) return false;
       const key = JSON.stringify(c.deps.map((p) => lookup(data, p) ?? null));
       return c.entries.some((e) => JSON.stringify(e.values) === key);
     });
@@ -131,7 +142,68 @@ export class Publisher {
     fs.renameSync(tmp, link);
     if (this.options.server) await this.reload(name);
     this.prune(name, version);
+    this.schedule(name, data, dir);
     return { name, version, compiled, ms: Math.round(performance.now() - t0), bytes: Buffer.byteLength(html) };
+  }
+
+  /** Computes the outputs the current version of a page is missing for this data and stores them in the Lyite
+   *  server, so the page can be served for it without publishing it. Data that changes what the page holds fixed
+   *  needs a publish instead. */
+  compute(name: string, data: any): Promise<{ stored: number }> {
+    const run = this.queue.then(() => this.computeNow(name, data));
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async computeNow(name: string, data: any): Promise<{ stored: number }> {
+    if (!NAME.test(name)) throw new Refused('a page name is letters, digits, "-", "_" and "."');
+    const now = this.current(name);
+    if (!now) throw new Refused(`no page ${name}`);
+    if (!keepsAssumptions(now, data)) throw new Refused('this data changes what the page holds fixed; publish it instead');
+    if (!this.options.server) throw new Refused('there is no Lyite server to store the outputs in');
+    const published = JSON.parse(fs.readFileSync(path.join(now, 'data.json'), 'utf8'));
+    const tmp = fs.mkdtempSync(path.join(this.versions(name), '.compute-'));
+    try {
+      await new Compiler(this.session).compile(published, tmp, [data]);
+      if (fs.readFileSync(path.join(tmp, 'program.json'), 'utf8') !== fs.readFileSync(path.join(now, 'program.json'), 'utf8')) {
+        throw new Refused('the page has changed since it was published; publish it again');
+      }
+      const computed: { deps: (string | number)[][]; entries: { values: any[]; tree: any }[] }[] = JSON.parse(fs.readFileSync(path.join(tmp, 'computed.json'), 'utf8'));
+      let stored = 0;
+      for (const [part, c] of computed.entries()) {
+        const key = JSON.stringify(c.deps.map((p) => lookup(data, p) ?? null));
+        const entry = c.entries.find((e) => JSON.stringify(e.values) === key);
+        if (!entry) continue;
+        const res = await fetch(`${this.options.server}/page/${encodeURIComponent(name)}/computed/${part}`, {
+          method: 'PUT',
+          headers: { authorization: `Bearer ${this.options.token}` },
+          body: JSON.stringify({ key, tree: entry.tree }),
+        });
+        if (res.status === 204) stored++;
+        else if (res.status !== 409) throw new Error(`the Lyite server did not store part ${part}: ${res.status} ${await res.text()}`);
+      }
+      return { stored };
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  }
+
+  /** Publishes the page again when the host says its output changes with the clock. */
+  private schedule(name: string, data: any, dir: string): void {
+    clearTimeout(this.timers.get(name));
+    this.timers.delete(name);
+    if (!this.session.host.validUntil) return;
+    const until = this.session.host.validUntil(data);
+    fs.writeFileSync(path.join(dir, 'clock.json'), JSON.stringify({ until: until == null ? null : Number(until) }));
+    if (until == null) return;
+    const wait = Math.max(0, Number(until) - Date.now());
+    // A timer holds at most about 24 days; a later moment is reached in steps.
+    const step = Math.min(wait, 2 ** 31 - 1);
+    const timer = setTimeout(() => {
+      this.timers.delete(name);
+      if (step < wait) { this.schedule(name, data, dir); return; }
+      this.publish(name, data).catch((e) => console.error(`publishing ${name} again at ${new Date().toISOString()}: ${e?.message ?? e}`));
+    }, step);
+    timer.unref();
+    this.timers.set(name, timer);
   }
 
   private async reload(name: string): Promise<void> {
@@ -158,11 +230,13 @@ export class Publisher {
   }
 
   /** `POST /publish/<name>` with the page's data as the body and the token: 200 with what was published, 409 when
-   *  refused. */
+   *  refused. `POST /compute/<name>` the same way computes the outputs a page is missing for that data (see
+   *  `compute`). */
   listen(port: number, host = '127.0.0.1'): http.Server {
     const server = http.createServer((req, res) => {
-      const name = decodeURIComponent((req.url ?? '').replace(/^\/publish\//, '').split('?')[0]);
-      if (req.method !== 'POST' || !(req.url ?? '').startsWith('/publish/')) { res.writeHead(404).end('not found'); return; }
+      const route = /^\/(publish|compute)\/([^?]*)/.exec(req.url ?? '');
+      if (req.method !== 'POST' || !route) { res.writeHead(404).end('not found'); return; }
+      const name = decodeURIComponent(route[2]);
       const refused = this.allowed(req);
       if (refused) { res.writeHead(401).end(refused); req.resume(); return; }
       const chunks: Buffer[] = [];
@@ -171,7 +245,7 @@ export class Publisher {
         let data: any;
         try { data = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch (e: any) { res.writeHead(400).end(`body is not JSON: ${e.message}`); return; }
         try {
-          const done = await this.publish(name, data);
+          const done = route[1] === 'publish' ? await this.publish(name, data) : await this.compute(name, data);
           res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(done));
         } catch (e: any) {
           res.writeHead(e instanceof Refused ? 409 : 500, { 'content-type': 'text/plain; charset=utf-8' }).end(String(e?.message ?? e));
