@@ -214,24 +214,40 @@ impl Renderer {
     /// Renders `template` and reports which templates it used and which paths it read under each key
     /// named in `track`. `data` must be a JSON object.
     pub fn render_report(&self, template: &str, data: serde_json::Value, track: &[String]) -> Result<Report, Error> {
+        self.render_report_with(template, data, Vec::new(), track)
+    }
+
+    /// As [`Renderer::render_report`], with values kept between renders (`shared`) placed under their
+    /// keys beside `data`, so a large value that rarely changes is not sent and parsed with every render.
+    /// A shared key replaces a key of the same name in `data`.
+    pub fn render_report_with(
+        &self,
+        template: &str,
+        data: serde_json::Value,
+        shared: Vec<(String, Arc<serde_json::Value>)>,
+        track: &[String],
+    ) -> Result<Report, Error> {
         let serde_json::Value::Object(map) = data else {
             return Err(Error::new(ErrorKind::InvalidOperation, "render data must be an object"));
         };
         let mut logs: BTreeMap<String, Arc<Mutex<BTreeSet<String>>>> = BTreeMap::new();
-        let context: Vec<(String, Value)> = map
+        let mut entry = |key: String, value: Arc<serde_json::Value>| -> (String, Value) {
+            if track.contains(&key) {
+                let log = Arc::new(Mutex::new(BTreeSet::new()));
+                logs.insert(key.clone(), log.clone());
+                (key, Value::from_object(report::Tracked::new(value, log)))
+            } else {
+                let value = Value::from_serialize(&*value);
+                (key, value)
+            }
+        };
+        let shared_keys: BTreeSet<String> = shared.iter().map(|(key, _)| key.clone()).collect();
+        let mut context: Vec<(String, Value)> = map
             .into_iter()
-            .map(|(key, value)| {
-                if track.contains(&key) {
-                    let log = Arc::new(Mutex::new(BTreeSet::new()));
-                    logs.insert(key.clone(), log.clone());
-                    let tracked = report::Tracked::new(Arc::new(value), log);
-                    (key, Value::from_object(tracked))
-                } else {
-                    let value = Value::from_serialize(&value);
-                    (key, value)
-                }
-            })
+            .filter(|(key, _)| !shared_keys.contains(key))
+            .map(|(key, value)| entry(key, Arc::new(value)))
             .collect();
+        context.extend(shared.into_iter().map(|(key, value)| entry(key, value)));
         let context = Value::from_iter(context);
         let compiled = self.env.get_template(template)?;
         text::begin_render();
