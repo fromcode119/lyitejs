@@ -1,7 +1,7 @@
 //! lyite render <templates> <template> <data.json>
 //! lyite parity <templates> <template> <data.json> <expected.html>
 //! lyite bench  <templates> <template> <data.json> <runs>
-//! lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes]
+//! lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal]
 
 use lyite::server::{serve, ServeOptions};
 use std::process::ExitCode;
@@ -11,7 +11,7 @@ const USAGE: &str = "usage:
   lyite render <templates> <template> <data.json>
   lyite parity <templates> <template> <data.json> <expected.html>
   lyite bench  <templates> <template> <data.json> <runs>
-  lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes]";
+  lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal]";
 
 fn render(dir: &str, template: &str, data_path: &str) -> Result<(lyite::Renderer, serde_json::Value, String), String> {
     let renderer = lyite::Renderer::builder()
@@ -108,6 +108,15 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     }
                     "--max-body" => options.max_body = value()?.parse().map_err(|_| "--max-body must be a number")?,
                     "--watch" => options.watch = true,
+                    "--socket-mode" => {
+                        let mode = value()?;
+                        options.socket_mode = Some(
+                            u32::from_str_radix(mode.trim_start_matches("0o"), 8)
+                                .ok()
+                                .filter(|m| *m <= 0o777)
+                                .ok_or("--socket-mode takes octal permission bits, like 666")?,
+                        )
+                    }
                     "--mount" => {
                         let mount = value()?;
                         let (prefix, dir) = mount.split_once('=').ok_or("--mount takes prefix=dir")?;

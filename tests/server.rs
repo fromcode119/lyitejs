@@ -45,6 +45,7 @@ fn renders_over_http_and_rejects_bad_requests() {
         request_timeout: Duration::from_millis(800),
         watch: true,
         max_body: 120,
+        socket_mode: None,
     };
     std::thread::spawn(move || serve(options).unwrap());
 
@@ -121,5 +122,27 @@ fn renders_over_http_and_rejects_bad_requests() {
         "POST /render HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
     );
     assert!(chunked.starts_with("HTTP/1.1 411"), "{chunked}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sets_the_socket_mode_it_is_given() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("lyite-mode-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.html"), "<p></p>").unwrap();
+    let socket = dir.join("m.sock").to_string_lossy().to_string();
+    let options = ServeOptions {
+        templates: dir.clone(),
+        listen: format!("unix:{socket}"),
+        socket_mode: Some(0o666),
+        ..ServeOptions::default()
+    };
+    std::thread::spawn(move || serve(options).unwrap());
+
+    let health = call(&socket, "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+    let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o666);
     let _ = std::fs::remove_dir_all(&dir);
 }
