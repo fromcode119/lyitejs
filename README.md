@@ -12,6 +12,14 @@ small native process instead of a JavaScript runtime.
 | Render of a typical page | milliseconds | microseconds |
 | JavaScript on the server | yes | none |
 
+## Install
+
+```bash
+cargo add lyitejs
+```
+
+The package is `lyitejs`; the library is used as `lyite` and the command line tool is `lyite`.
+
 ## How it works
 
 You keep your React components for the browser. For each component that renders on the server you write a
