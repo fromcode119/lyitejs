@@ -626,7 +626,13 @@ impl<'p> Interp<'p> {
             Pat::Target { t } => self.assign_to(t, v, cx)?,
             Pat::Id { n, r } => {
                 if declare {
-                    cx.scope.declare(n, v);
+                    // The loader found the slot in this very scope: write it without searching the names.
+                    match r.get() {
+                        Some(r) if r.hops == 0 && Rc::ptr_eq(&cx.scope.layout, &r.layout) => {
+                            cx.scope.slots.borrow_mut()[r.slot as usize] = Some(v);
+                        }
+                        _ => cx.scope.declare(n, v),
+                    }
                 } else if !match r.get() {
                     Some(r) => cx.scope.set_resolved(r, n, v),
                     None => cx.scope.assign(n, v),
