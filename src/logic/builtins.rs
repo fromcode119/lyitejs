@@ -517,6 +517,7 @@ impl<'p> Interp<'p> {
                     if *len > (1u32 << 20) as f64 {
                         return self.unsupported("new Array() with more than a million empty slots");
                     }
+                    self.charge(*len as usize * 16)?;
                     self.array(vec![V::Undef; *len as usize])
                 }
                 _ => self.array(args),
@@ -919,7 +920,10 @@ impl<'p> Interp<'p> {
                     return self.unsupported("JSON.stringify with a replacer");
                 }
                 match self.json(&a(0), &indent, "")? {
-                    Some(s) => V::Str(Rc::from(s)),
+                    Some(s) => {
+                        self.string_size(s.len())?;
+                        V::Str(Rc::from(s))
+                    }
                     None => V::Undef,
                 }
             }
@@ -1193,6 +1197,8 @@ impl<'p> Interp<'p> {
                     return Err(Ctl::Throw(self.error("RangeError", "Invalid string length")));
                 }
                 let need = target - all.len();
+                self.string_size(target.saturating_mul(3))?;
+                self.charge(target.saturating_mul(2))?;
                 let pad: Vec<u16> = fill.iter().copied().cycle().take(need).collect();
                 let out: Vec<u16> = if name == "s.padStart" { pad.into_iter().chain(all).collect() } else { all.into_iter().chain(pad).collect() };
                 from_units(&out)
@@ -1205,6 +1211,8 @@ impl<'p> Interp<'p> {
                 if n * s.encode_utf16().count() as f64 > MAX_STRING as f64 {
                     return Err(Ctl::Throw(self.error("RangeError", "Invalid string length")));
                 }
+                self.string_size(s.len().saturating_mul(n as usize))?;
+                self.charge(s.len().saturating_mul(n as usize))?;
                 V::Str(Rc::from(s.repeat(n as usize)))
             }
             "s.concat" => {
@@ -1662,7 +1670,9 @@ impl<'p> Interp<'p> {
                 for i in &items {
                     parts.push(if i.is_nullish() { Rc::from("") } else { self.to_str(i)? });
                 }
-                V::Str(Rc::from(parts.join(&sep)))
+                let joined = parts.join(&sep);
+                self.string_size(joined.len())?;
+                V::Str(Rc::from(joined))
             }
             "a.slice" => {
                 let start = rel(&a(0), items.len(), 0.0)?;
@@ -1690,10 +1700,13 @@ impl<'p> Interp<'p> {
                 let out = items.iter().enumerate().map(|(i, v)| self.array(vec![V::Num(i as f64), v.clone()])).collect();
                 self.array(out)
             }
-            "a.push" => V::Num(self.with_items(&o, |v| {
+            "a.push" => V::Num({
+                self.charge(args.len() * 16)?;
+                self.with_items(&o, |v| {
                 v.extend(args.iter().cloned());
                 v.len()
-            })? as f64),
+            })? as f64
+            }),
             "a.unshift" => V::Num(self.with_items(&o, |v| {
                 for (i, x) in args.iter().enumerate() {
                     v.insert(i, x.clone());

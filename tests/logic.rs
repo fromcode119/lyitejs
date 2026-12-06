@@ -74,3 +74,13 @@ fn regular_expressions_built_from_data_are_bounded() {
     let err = run(new_re, json!("(a{1000}){1000}")).unwrap_err();
     assert!(err.contains("not translatable yet"), "{err}");
 }
+
+#[test]
+fn one_render_cannot_build_a_huge_string() {
+    // 40 MB is legal JavaScript, but past what a server render may build.
+    let err = run(method_call("repeat", json!({ "k": "lit", "v": 20e6 })), json!("ab")).unwrap_err();
+    assert!(err.contains("not translatable yet") && err.contains("MB"), "{err}");
+    let doubled = json!({ "k": "bin", "op": "+", "a": { "k": "var", "n": "x" }, "b": { "k": "var", "n": "x" } });
+    assert!(run(doubled, json!("a".repeat(20 << 20))).unwrap_err().contains("MB"));
+    assert_eq!(run(method_call("repeat", json!({ "k": "lit", "v": 3 })), json!("ab")).unwrap(), "ababab");
+}

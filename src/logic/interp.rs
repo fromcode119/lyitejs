@@ -1,7 +1,7 @@
 //! Runs the translated program with JavaScript's rules: scopes and closures, `this` and `super`, classes with
 //! fields, getters and static members, exceptions, optional chaining, destructuring and spreading.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -37,6 +37,8 @@ pub struct Interp<'p> {
     pub now: f64,
     pub global_this: O,
     pub symbols: RefCell<usize>,
+    /// Bytes of strings and array slots this render has built, against [`RENDER_BUDGET`].
+    allocated: Cell<usize>,
     pub react: super::render::ReactState,
 }
 
@@ -52,8 +54,28 @@ impl<'p> Interp<'p> {
             now,
             global_this: O::new(Kind::Plain, None),
             symbols: RefCell::new(0),
+            allocated: Cell::new(0),
             react: Default::default(),
         }
+    }
+
+    /// Counts memory a render builds from data (strings, array slots) and stops the render past the budget,
+    /// so a page cannot make the server allocate without bound.
+    pub fn charge(&self, bytes: usize) -> R<()> {
+        let total = self.allocated.get().saturating_add(bytes);
+        self.allocated.set(total);
+        if total > RENDER_BUDGET {
+            return self.unsupported(format!("a render that builds more than {} MB of strings and arrays", RENDER_BUDGET >> 20));
+        }
+        Ok(())
+    }
+
+    /// One string may not pass [`MAX_RENDER_STRING`] bytes: past it the render stops.
+    pub fn string_size(&self, bytes: usize) -> R<()> {
+        if bytes > MAX_RENDER_STRING {
+            return self.unsupported(format!("a string longer than {} MB", MAX_RENDER_STRING >> 20));
+        }
+        Ok(())
     }
 
     // ---- errors ----------------------------------------------------------------------------------------------
@@ -726,6 +748,7 @@ impl<'p> Interp<'p> {
                         }
                     }
                 }
+                self.string_size(out.len())?;
                 Ok(V::Str(Rc::from(out)))
             }
             E::Await { .. } => self.unsupported("await while rendering"),
@@ -862,6 +885,7 @@ impl<'p> Interp<'p> {
                 if matches!(lp, V::Str(_)) || matches!(rp, V::Str(_)) {
                     let mut s = self.to_str(&lp)?.to_string();
                     s.push_str(&self.to_str(&rp)?);
+                    self.string_size(s.len())?;
                     V::Str(Rc::from(s))
                 } else {
                     V::Num(lp.num() + rp.num())
@@ -1228,6 +1252,7 @@ impl<'p> Interp<'p> {
                     if n as usize > items.len() + SPARSE_GAP {
                         return self.unsupported("growing an array by more than a million empty slots");
                     }
+                    self.charge((n as usize).saturating_sub(items.len()) * 16)?;
                     items.resize(n as usize, V::Undef);
                     return Ok(());
                 }
@@ -1236,6 +1261,7 @@ impl<'p> Interp<'p> {
                         return self.unsupported("writing far past the end of an array (a sparse array)");
                     }
                     if i >= items.len() {
+                        self.charge((i + 1 - items.len()) * 16)?;
                         items.resize(i + 1, V::Undef);
                     }
                     items[i] = value;
@@ -1318,6 +1344,11 @@ impl<'p> Interp<'p> {
 /// Arrays are stored densely: a write that would add more empty slots than this is refused instead of
 /// allocating them.
 const SPARSE_GAP: usize = 1 << 20;
+
+/// What one render may build in strings and array slots, in bytes.
+pub const RENDER_BUDGET: usize = 256 << 20;
+/// The longest single string a render may build, in bytes.
+pub const MAX_RENDER_STRING: usize = 32 << 20;
 
 pub fn to_i32(n: f64) -> i32 {
     if !n.is_finite() {
