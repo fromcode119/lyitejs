@@ -8,7 +8,6 @@ repository = "https://github.com/fromcode119/lyitejs"
 readme = "README.md"
 keywords = ["ssr", "react", "hydration", "templates", "html"]
 categories = ["template-engine", "web-programming"]
-publish = false
 
 [lib]
 name = "lyite"
