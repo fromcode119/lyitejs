@@ -108,6 +108,8 @@ test('publishing keeps the program when only shown texts change, compiles when t
       assert.equal((await fetch(at, { method: 'POST', headers: { 'content-type': 'application/json' }, body })).status, 401);
       assert.equal((await fetch(at, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, origin: 'http://example.test' }, body })).status, 401);
       assert.equal((await fetch(at, { method: 'POST', headers: { 'content-type': 'text/plain', authorization: `Bearer ${token}` }, body })).status, 401);
+      // A malformed escape in the name is a bad request, not a stopped publisher.
+      assert.equal((await fetch(`http://127.0.0.1:${port + 1}/publish/%E0%A4%A`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body })).status, 400);
       const ok = await fetch(at, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body });
       assert.equal(ok.status, 200, await ok.clone().text());
       assert.equal((await ok.json()).compiled, false);
