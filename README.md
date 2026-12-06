@@ -15,10 +15,10 @@ small native process instead of a JavaScript runtime.
 ## Install
 
 ```bash
-cargo add lyitejs
+cargo add lyite
 ```
 
-The package is `lyitejs`; the library is used as `lyite` and the command line tool is `lyite`.
+One name, like Next.js: the package, the library (`use lyite::Renderer`) and the command line tool are all `lyite`.
 
 ## How it works
 
