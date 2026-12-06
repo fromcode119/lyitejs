@@ -5,7 +5,9 @@
   "description": "Compiles a React app's pages at publish time into programs the Lyite server runs without JavaScript.",
   "license": "MIT OR Apache-2.0",
   "type": "module",
-  "engines": { "node": ">=22.18" },
+  "engines": {
+    "node": ">=22.18"
+  },
   "scripts": {
     "test": "node --test test/*.test.ts"
   },
@@ -16,5 +18,8 @@
   "devDependencies": {
     "react": "19.0.0",
     "react-dom": "19.0.0"
+  },
+  "dependencies": {
+    "typescript": "^5.9.3"
   }
 }

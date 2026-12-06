@@ -17,6 +17,7 @@ const USAGE: &str = "usage:
   lyite page        <page dir> [data.json]
   lyite page-parity <page dir> <data.json> <expected.html>
   lyite page-bench  <page dir> <runs>
+  lyite logic  <program.json> <entry> <call.json> [expected.html]
   lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--write-token-file path]";
 
 fn render(dir: &str, template: &str, data_path: &str) -> Result<(lyite::Renderer, serde_json::Value, String), String> {
@@ -117,6 +118,39 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 per.as_secs_f64() * 1e3
             );
             Ok(ExitCode::SUCCESS)
+        }
+        ("logic", [program, entry, call, rest @ ..]) if rest.len() <= 1 => {
+            let text = std::fs::read_to_string(program).map_err(|e| format!("{program}: {e}"))?;
+            let logic = lyite::logic::Logic::from_json(&text)?;
+            let call_text = std::fs::read_to_string(call).map_err(|e| format!("{call}: {e}"))?;
+            let call: serde_json::Value = serde_json::from_str(&call_text).map_err(|e| format!("{call}: {e}"))?;
+            let args = call.get("args").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+            let host = lyite::logic::Host {
+                env: call.get("env").cloned().unwrap_or_else(|| serde_json::json!({})),
+                now: call.get("now").and_then(|n| n.as_f64()).unwrap_or(0.0),
+            };
+            let html = logic.render(entry, &args, &host)?;
+            let Some(expected) = rest.first() else {
+                print!("{html}");
+                return Ok(ExitCode::SUCCESS);
+            };
+            let expected = std::fs::read_to_string(expected).map_err(|e| format!("{expected}: {e}"))?;
+            match first_difference(&html, &expected) {
+                None => {
+                    let runs = 200u32;
+                    let started = Instant::now();
+                    for _ in 0..runs {
+                        std::hint::black_box(logic.render(entry, &args, &host)?);
+                    }
+                    let per = started.elapsed() / runs;
+                    println!("identical: {} bytes, {:.3} ms per render", html.len(), per.as_secs_f64() * 1e3);
+                    Ok(ExitCode::SUCCESS)
+                }
+                Some(report) => {
+                    println!("{report}");
+                    Ok(ExitCode::FAILURE)
+                }
+            }
         }
         ("render", [dir, template, data]) => {
             print!("{}", render(dir, template, data)?.2);

@@ -1,0 +1,433 @@
+// Translates React components written in TypeScript into a logic program the Lyite server runs in Rust.
+//
+// The program keeps the components' own logic — conditions, loops, helper functions, classes — as a small tree
+// that Rust evaluates with JavaScript's rules, so ANY data renders without JavaScript on the server. Everything
+// reachable from the entry components is translated: their render methods, the helpers and classes they call, the
+// libraries they import, followed through the TypeScript program so path aliases and packages resolve exactly as
+// the app's own build resolves them. What cannot be translated is reported with its file and line.
+import fs from 'node:fs';
+import path from 'node:path';
+import ts from 'typescript';
+
+export type Expr = Record<string, unknown> & { k: string };
+export type Stmt = Record<string, unknown> & { k: string };
+export type Program = {
+  version: 1;
+  entries: Record<string, string>;
+  globals: Record<string, { init?: Expr; fn?: Fn; cls?: Cls }>;
+  problems: string[];
+};
+type Fn = { params: Param[]; body: Stmt[]; arrow?: boolean; name?: string };
+type Param = { pat: Pattern; def?: Expr; rest?: boolean };
+type Pattern = { k: 'id'; n: string } | { k: 'obj'; props: { key: string; pat: Pattern; def?: Expr }[]; rest?: string } | { k: 'arr'; items: ({ pat: Pattern; def?: Expr } | null)[]; rest?: string };
+type Cls = { ext?: Expr; ctor?: Fn; fields: { n: string; v?: Expr }[]; methods: Record<string, Fn>; getters: Record<string, Fn>; statics: Record<string, Fn>; staticGetters: Record<string, Fn>; staticFields: { n: string; v?: Expr }[] };
+
+const REACT_MODULES = new Set(['react', 'react/jsx-runtime', 'react-dom', 'react-dom/server']);
+// Browser objects are absent on the server; `process` carries the environment the host gives the render.
+const HOST = new Set(['window', 'document', 'navigator', 'location', 'localStorage', 'sessionStorage', 'history', 'process', 'self', 'requestAnimationFrame', 'cancelAnimationFrame', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask', 'fetch', 'performance', 'crypto', 'matchMedia', 'getComputedStyle', 'HTMLElement', 'Element', 'Node', 'Event', 'CustomEvent', 'IntersectionObserver', 'ResizeObserver', 'MutationObserver', 'structuredClone', 'atob', 'btoa', 'TextEncoder', 'TextDecoder', 'Buffer', 'require', 'module', 'exports', '__dirname', '__filename']);
+const GLOBALS = new Set(['Proxy', 'Array', 'Object', 'String', 'Number', 'Boolean', 'Math', 'JSON', 'Date', 'RegExp', 'Map', 'Set', 'Symbol', 'Error', 'TypeError', 'RangeError', 'Promise', 'Reflect', 'Intl', 'URL', 'URLSearchParams', 'encodeURIComponent', 'decodeURIComponent', 'encodeURI', 'decodeURI', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'undefined', 'NaN', 'Infinity', 'globalThis', 'console', 'WeakMap', 'WeakSet']);
+
+export function translate(options: { tsconfig: string; entries: { file: string; name: string }[] }): Program {
+  const config = ts.getParsedCommandLineOfConfigFile(options.tsconfig, {}, { ...ts.sys, onUnRecoverableConfigFileDiagnostic: (d) => { throw new Error(ts.flattenDiagnosticMessageText(d.messageText, '\n')); } })!;
+  const rootNames = [...new Set([...config.fileNames, ...options.entries.map((e) => path.resolve(e.file))])];
+  const program = ts.createProgram({ rootNames, options: { ...config.options, noEmit: true, allowJs: true } });
+  const checkers = new Map<string, ts.TypeChecker>();
+  const programs: ts.Program[] = [program];
+  const chk = (n: ts.Node): ts.TypeChecker => {
+    const f = n.getSourceFile().fileName;
+    let c = checkers.get(f);
+    if (!c) { const p = programs.find((x) => x.getSourceFile(f) === n.getSourceFile())!; c = p.getTypeChecker(); checkers.set(f, c); }
+    return c;
+  };
+  const checker = program.getTypeChecker();
+  // A library that ships only type declarations is translated from the JavaScript it actually runs: the file its
+  // package.json exports for `import`, resolved for the specifier the app imported it by.
+  const libraryPrograms = new Map<string, ts.SourceFile>();
+  const libraryEntry = (specifier: string, fromFile: string): ts.SourceFile | null => {
+    const resolved = ts.resolveModuleName(specifier, fromFile, { ...config.options, moduleResolution: ts.ModuleResolutionKind.Bundler, allowJs: true }, ts.sys).resolvedModule;
+    if (!resolved) return null;
+    let dir = path.dirname(resolved.resolvedFileName);
+    while (dir !== path.dirname(dir) && !fs.existsSync(path.join(dir, 'package.json'))) dir = path.dirname(dir);
+    const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+    const sub = '.' + (specifier.startsWith('@') ? specifier.split('/').slice(2) : specifier.split('/').slice(1)).map((x) => '/' + x).join('');
+    const pick = (e: any): string | undefined => typeof e === 'string' ? e : e && (pick(e.import) ?? pick(e.default) ?? pick(e.require) ?? pick(e.node));
+    const exp = pkg.exports ? pick(typeof pkg.exports === 'string' || !Object.keys(pkg.exports).some((k) => k.startsWith('.')) ? (sub === '.' ? pkg.exports : undefined) : pkg.exports[sub]) : (sub === '.' ? (pkg.module ?? pkg.main) : sub);
+    if (!exp) return null;
+    const file = path.resolve(dir, exp);
+    if (!libraryPrograms.has(file)) {
+      const p = ts.createProgram({ rootNames: [file], options: { allowJs: true, noEmit: true, noResolve: true, target: ts.ScriptTarget.Latest } });
+      programs.push(p);
+      libraryPrograms.set(file, p.getSourceFile(file)!);
+    }
+    return libraryPrograms.get(file)!;
+  };
+  const out: Program = { version: 1, entries: {}, globals: {}, problems: [] };
+  const queue: { id: string; decl: ts.Node }[] = [];
+  const queued = new Set<string>();
+  const root = path.dirname(path.resolve(options.tsconfig));
+
+  const where = (n: ts.Node) => { const sf = n.getSourceFile(); const p = sf.getLineAndCharacterOfPosition(n.getStart(sf)); return `${path.relative(root, sf.fileName)}:${p.line + 1}`; };
+  const problem = (n: ts.Node, what: string): Expr => { out.problems.push(`${where(n)} ${what}: ${n.getText().slice(0, 80).replace(/\s+/g, ' ')}`); return { k: 'undef' }; };
+
+  // A declaration's global id, queued for translation the first time it is referenced.
+  const idOf = (decl: ts.Node): string => {
+    const sf = decl.getSourceFile();
+    const name = (decl as any).name?.getText?.() ?? 'default';
+    const id = `${path.relative(root, sf.fileName)}#${name}@${decl.getStart(sf)}`;
+    if (!queued.has(id)) { queued.add(id); queue.push({ id, decl }); }
+    return id;
+  };
+
+  const moduleOf = (decl: ts.Node): string | null => {
+    // Where an imported name comes from, when it is one of React's own modules.
+    let n: ts.Node | undefined = decl;
+    while (n && !ts.isImportDeclaration(n)) n = n.parent;
+    return n && ts.isImportDeclaration(n) ? (n.moduleSpecifier as ts.StringLiteral).text : null;
+  };
+
+  // What an identifier refers to: a local of the function being translated, a module-level declaration, React,
+  // or a JavaScript global.
+  const resolveIdent = (node: ts.Identifier, locals: Set<string>[]): Expr => {
+    const name = node.text;
+    if (locals.some((s) => s.has(name))) return { k: 'var', n: name };
+    let sym = chk(node).getSymbolAtLocation(node);
+    if (!sym) return GLOBALS.has(name) ? { k: 'global', n: name } : HOST.has(name) ? { k: 'host', n: name } : problem(node, 'unknown name');
+    const importDecl = sym.declarations?.[0];
+    if (importDecl && (ts.isImportSpecifier(importDecl) || ts.isImportClause(importDecl) || ts.isNamespaceImport(importDecl))) {
+      const mod = moduleOf(importDecl);
+      if (mod && REACT_MODULES.has(mod)) {
+        const imported = ts.isImportSpecifier(importDecl) ? (importDecl.propertyName ?? importDecl.name).text : ts.isNamespaceImport(importDecl) ? '*' : 'default';
+        return { k: 'react', n: imported };
+      }
+    }
+    if (importDecl && (ts.isImportSpecifier(importDecl) || ts.isImportClause(importDecl))) {
+      const real = (sym.flags & ts.SymbolFlags.Alias) ? chk(node).getAliasedSymbol(sym) : sym;
+      const realDecl = real.valueDeclaration ?? real.declarations?.[0];
+      const imp = importDecl.parent.parent.parent ?? importDecl.parent.parent;
+      const mod = moduleOf(importDecl);
+      if ((!realDecl || realDecl.getSourceFile().isDeclarationFile) && mod && !REACT_MODULES.has(mod)) {
+        const lib = libraryEntry(mod, node.getSourceFile().fileName);
+        const name = ts.isImportSpecifier(importDecl) ? (importDecl.propertyName ?? importDecl.name).text : 'default';
+        const libSym = lib && chk(lib).getSymbolAtLocation(lib);
+        let exp = libSym && chk(lib!).getExportsOfModule(libSym).find((x) => x.name === name);
+        if (exp && exp.flags & ts.SymbolFlags.Alias) exp = chk(lib!).getAliasedSymbol(exp);
+        const d = exp?.valueDeclaration ?? exp?.declarations?.[0];
+        if (d) return declRef(d, node);
+        return problem(node, `library ${mod} has no runtime export ${name}`);
+      }
+      void imp;
+    }
+    if (sym.flags & ts.SymbolFlags.Alias) sym = chk(node).getAliasedSymbol(sym);
+    const decl = sym.valueDeclaration ?? sym.declarations?.[0];
+    if (!decl) return GLOBALS.has(name) ? { k: 'global', n: name } : problem(node, 'no declaration');
+    if (decl.getSourceFile().isDeclarationFile) {
+      const mod = decl.getSourceFile().fileName;
+      if (GLOBALS.has(name) && /typescript\/lib\/lib\./.test(mod)) return { k: 'global', n: name };
+      if (HOST.has(name) && /(typescript\/lib\/lib\.|@types\/node\/)/.test(mod)) return { k: 'host', n: name };
+      if (/\/(react|react-dom|@types\/react)\//.test(mod)) return { k: 'react', n: name };
+      return problem(node, `only a type declaration is available (${path.relative(root, mod)}); the library must ship its source`);
+    }
+    return declRef(decl, node);
+  };
+  const declRef = (decl: ts.Node, node: ts.Node): Expr => {
+    if (ts.isFunctionDeclaration(decl) || ts.isClassDeclaration(decl) || (ts.isVariableDeclaration(decl) && ts.isVariableStatement(decl.parent.parent) && ts.isSourceFile(decl.parent.parent.parent)) || ts.isEnumDeclaration(decl))
+      return { k: 'ref', id: idOf(decl) };
+    if (ts.isNamespaceImport(decl) || ts.isSourceFile(decl)) return problem(node, 'namespace import');
+    return problem(node, `unsupported reference to ${ts.SyntaxKind[decl.kind]}`);
+  };
+
+  // ---- expressions -------------------------------------------------------------------------------------------
+  const expr = (n: ts.Expression, L: Set<string>[]): Expr => {
+    if (ts.isParenthesizedExpression(n) || ts.isAsExpression(n) || ts.isNonNullExpression(n) || ts.isTypeAssertionExpression(n) || ts.isSatisfiesExpression(n)) return expr((n as any).expression, L);
+    if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) return { k: 'lit', v: n.text };
+    if (ts.isNumericLiteral(n)) return { k: 'lit', v: Number(n.text) };
+    if (n.kind === ts.SyntaxKind.TrueKeyword) return { k: 'lit', v: true };
+    if (n.kind === ts.SyntaxKind.FalseKeyword) return { k: 'lit', v: false };
+    if (n.kind === ts.SyntaxKind.NullKeyword) return { k: 'lit', v: null };
+    if (n.kind === ts.SyntaxKind.ThisKeyword) return { k: 'this' };
+    if (n.kind === ts.SyntaxKind.SuperKeyword) return { k: 'super' };
+    if (ts.isIdentifier(n)) return n.text === 'undefined' ? { k: 'undef' } : resolveIdent(n, L);
+    if (ts.isRegularExpressionLiteral(n)) { const m = /^\/(.*)\/([a-z]*)$/s.exec(n.text)!; return { k: 'regex', src: m[1], flags: m[2] }; }
+    if (ts.isTemplateExpression(n)) return { k: 'tpl', parts: [n.head.text, ...n.templateSpans.flatMap((s) => [expr(s.expression, L), s.literal.text])] };
+    if (ts.isPropertyAccessExpression(n)) {
+      if (ts.isPrivateIdentifier(n.name)) return { k: 'get', o: expr(n.expression, L), p: { k: 'lit', v: n.name.text }, opt: false };
+      return { k: 'get', o: expr(n.expression, L), p: { k: 'lit', v: n.name.text }, opt: !!n.questionDotToken, chain: isOptionalChain(n) };
+    }
+    if (ts.isElementAccessExpression(n)) return { k: 'get', o: expr(n.expression, L), p: expr(n.argumentExpression, L), opt: !!n.questionDotToken, chain: isOptionalChain(n) };
+    if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword) return { k: 'import', a: args(n.arguments, L) };
+    if (ts.isCallExpression(n)) {
+      if (n.expression.kind === ts.SyntaxKind.SuperKeyword) return { k: 'super-call', a: args(n.arguments, L) };
+      return { k: 'call', f: expr(n.expression, L), a: args(n.arguments, L), opt: !!n.questionDotToken, chain: isOptionalChain(n) };
+    }
+    if (ts.isNewExpression(n)) return { k: 'new', f: expr(n.expression, L), a: args(n.arguments ?? ts.factory.createNodeArray(), L) };
+    if (ts.isConditionalExpression(n)) return { k: 'cond', c: expr(n.condition, L), t: expr(n.whenTrue, L), e: expr(n.whenFalse, L) };
+    if (ts.isPrefixUnaryExpression(n)) {
+      const op = ts.tokenToString(n.operator)!;
+      if (op === '++' || op === '--') return { k: 'update', op, prefix: true, t: target(n.operand, L) };
+      return { k: 'un', op, a: expr(n.operand, L) };
+    }
+    if (ts.isPostfixUnaryExpression(n)) return { k: 'update', op: ts.tokenToString(n.operator)!, prefix: false, t: target(n.operand, L) };
+    if (ts.isTypeOfExpression(n)) return { k: 'un', op: 'typeof', a: expr(n.expression, L) };
+    if (ts.isVoidExpression(n)) return { k: 'seq', items: [expr(n.expression, L), { k: 'undef' }] };
+    if (ts.isDeleteExpression(n)) return { k: 'delete', t: target(n.expression, L) };
+    if (ts.isBinaryExpression(n)) {
+      const op = n.operatorToken.kind;
+      if (op === ts.SyntaxKind.EqualsToken) return { k: 'assign', op: '=', t: target(n.left, L), v: expr(n.right, L) };
+      const text = ts.tokenToString(op)!;
+      if (/^(\+|-|\*|\/|%|\*\*|&&|\|\||\?\?|<<|>>|>>>|&|\||\^)=$/.test(text)) return { k: 'assign', op: text, t: target(n.left, L), v: expr(n.right, L) };
+      if (op === ts.SyntaxKind.CommaToken) return { k: 'seq', items: [expr(n.left, L), expr(n.right, L)] };
+      if (text === '&&' || text === '||' || text === '??') return { k: 'logic', op: text, a: expr(n.left, L), b: expr(n.right, L) };
+      return { k: 'bin', op: text, a: expr(n.left, L), b: expr(n.right, L) };
+    }
+    if (ts.isArrayLiteralExpression(n)) return { k: 'arr', items: n.elements.map((e) => ts.isSpreadElement(e) ? { k: 'spread', v: expr(e.expression, L) } : ts.isOmittedExpression(e) ? { k: 'undef' } : expr(e, L)) };
+    if (ts.isObjectLiteralExpression(n)) return { k: 'obj', props: n.properties.map((p) => objProp(p, L)) };
+    if (ts.isArrowFunction(n) || ts.isFunctionExpression(n)) return { k: 'fn', fn: fn(n, L, ts.isArrowFunction(n)) };
+    if (ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n) || ts.isJsxFragment(n)) return jsx(n, L);
+    if (ts.isSpreadElement(n)) return { k: 'spread', v: expr(n.expression, L) };
+    if (ts.isClassExpression(n)) return { k: 'class', cls: cls(n, L) };
+    // Asynchronous code is translated as it is; the server refuses it only if a render actually reaches it.
+    if (ts.isAwaitExpression(n)) return { k: 'await', v: expr(n.expression, L) };
+    if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword) return { k: 'import', a: args(n.arguments, L) };
+    return problem(n, `unsupported expression ${ts.SyntaxKind[n.kind]}`);
+  };
+  const isOptionalChain = (n: ts.Node) => !!(n.flags & ts.NodeFlags.OptionalChain);
+  const args = (list: ts.NodeArray<ts.Expression>, L: Set<string>[]) => list.map((a) => ts.isSpreadElement(a) ? { k: 'spread', v: expr(a.expression, L) } : expr(a, L));
+  const target = (n: ts.Expression, L: Set<string>[]): Expr => {
+    if (ts.isParenthesizedExpression(n) || ts.isNonNullExpression(n) || ts.isAsExpression(n)) return target((n as any).expression, L);
+    if (ts.isIdentifier(n)) return L.some((s) => s.has(n.text)) ? { k: 'var', n: n.text } : resolveIdent(n, L);
+    if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) return expr(n, L);
+    if (ts.isArrayLiteralExpression(n) || ts.isObjectLiteralExpression(n)) return { k: 'pattern', pat: pattern(n as any, L, null) };
+    return problem(n, 'unsupported assignment target');
+  };
+  const propName = (name: ts.PropertyName, L: Set<string>[]): Expr => {
+    if (ts.isIdentifier(name) || ts.isPrivateIdentifier(name)) return { k: 'lit', v: name.text };
+    if (ts.isStringLiteral(name) || ts.isNumericLiteral(name)) return { k: 'lit', v: name.text };
+    if (ts.isComputedPropertyName(name)) return expr(name.expression, L);
+    return problem(name, 'property name');
+  };
+  const objProp = (p: ts.ObjectLiteralElementLike, L: Set<string>[]): Expr => {
+    if (ts.isPropertyAssignment(p)) return { k: 'prop', key: propName(p.name, L), v: expr(p.initializer, L) };
+    if (ts.isShorthandPropertyAssignment(p)) return { k: 'prop', key: { k: 'lit', v: p.name.text }, v: resolveOrLocal(p.name, L) };
+    if (ts.isSpreadAssignment(p)) return { k: 'spread', v: expr(p.expression, L) };
+    if (ts.isMethodDeclaration(p)) return { k: 'prop', key: propName(p.name, L), v: { k: 'fn', fn: fn(p, L, false) } };
+    if (ts.isGetAccessorDeclaration(p)) return { k: 'getter', key: propName(p.name, L), fn: fn(p, L, false) };
+    return problem(p, 'object member');
+  };
+  const resolveOrLocal = (id: ts.Identifier, L: Set<string>[]): Expr => {
+    if (L.some((s) => s.has(id.text))) return { k: 'var', n: id.text };
+    const sym = chk(id).getShorthandAssignmentValueSymbol(id.parent);
+    if (sym?.valueDeclaration) return resolveIdent(id, L);
+    return resolveIdent(id, L);
+  };
+
+  // ---- JSX ---------------------------------------------------------------------------------------------------
+  const jsx = (n: ts.JsxElement | ts.JsxSelfClosingElement | ts.JsxFragment, L: Set<string>[]): Expr => {
+    if (ts.isJsxFragment(n)) return { k: 'el', type: { k: 'react', n: 'Fragment' }, props: [], children: children(n.children, L) };
+    const open = ts.isJsxElement(n) ? n.openingElement : n;
+    const tagText = open.tagName.getText();
+    const type: Expr = /^[a-z]/.test(tagText) && !tagText.includes('.') ? { k: 'lit', v: tagText } : expr(open.tagName as ts.Expression, L);
+    const props: Expr[] = open.attributes.properties.map((a) => {
+      if (ts.isJsxSpreadAttribute(a)) return { k: 'spread', v: expr(a.expression, L) };
+      const name = a.name.getText();
+      const v: Expr = !a.initializer ? { k: 'lit', v: true } : ts.isStringLiteral(a.initializer) ? { k: 'lit', v: decodeEntities(a.initializer.text) } : ts.isJsxExpression(a.initializer) ? (a.initializer.expression ? expr(a.initializer.expression, L) : { k: 'undef' }) : expr(a.initializer as any, L);
+      return { k: 'prop', key: { k: 'lit', v: name }, v };
+    });
+    return { k: 'el', type, props, children: ts.isJsxElement(n) ? children(n.children, L) : [] };
+  };
+  const children = (list: ts.NodeArray<ts.JsxChild>, L: Set<string>[]): Expr[] => {
+    const out: Expr[] = [];
+    for (const c of list) {
+      if (ts.isJsxText(c)) { const t = jsxText(c.text); if (t) out.push({ k: 'lit', v: t }); }
+      else if (ts.isJsxExpression(c)) { if (c.expression) out.push(c.dotDotDotToken ? { k: 'spread', v: expr(c.expression, L) } : expr(c.expression, L)); }
+      else out.push(jsx(c as any, L));
+    }
+    return out;
+  };
+
+  // ---- statements and functions ------------------------------------------------------------------------------
+  const pattern = (n: ts.BindingName | ts.ObjectLiteralExpression | ts.ArrayLiteralExpression, L: Set<string>[], declare: Set<string> | null): Pattern => {
+    if (ts.isIdentifier(n)) { declare?.add(n.text); return { k: 'id', n: n.text }; }
+    if (ts.isObjectBindingPattern(n)) {
+      const props: { key: string; pat: Pattern; def?: Expr }[] = []; let rest: string | undefined;
+      for (const e of n.elements) {
+        if (e.dotDotDotToken) { rest = (e.name as ts.Identifier).text; declare?.add(rest); continue; }
+        const key = e.propertyName ? (e.propertyName as any).text : (e.name as ts.Identifier).text;
+        props.push({ key, pat: pattern(e.name, L, declare), def: e.initializer ? expr(e.initializer, L) : undefined });
+      }
+      return { k: 'obj', props, rest };
+    }
+    if (ts.isArrayBindingPattern(n)) {
+      const items: ({ pat: Pattern; def?: Expr } | null)[] = []; let rest: string | undefined;
+      for (const e of n.elements) {
+        if (ts.isOmittedExpression(e)) { items.push(null); continue; }
+        if (e.dotDotDotToken) { rest = (e.name as ts.Identifier).text; declare?.add(rest); continue; }
+        items.push({ pat: pattern(e.name, L, declare), def: e.initializer ? expr(e.initializer, L) : undefined });
+      }
+      return { k: 'arr', items, rest };
+    }
+    problem(n, 'assignment pattern');
+    return { k: 'id', n: '_' };
+  };
+  const fn = (n: ts.FunctionLikeDeclaration, outer: Set<string>[], arrow: boolean): Fn => {
+    const scope = new Set<string>(['arguments']);
+    const L = [...outer, scope];
+    const params: Param[] = n.parameters.filter((p) => !(ts.isIdentifier(p.name) && p.name.text === 'this')).map((p) => ({ pat: pattern(p.name, L, scope), def: p.initializer ? expr(p.initializer, L) : undefined, rest: !!p.dotDotDotToken }));
+    const isAsync = !!n.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
+    if (isAsync || n.asteriskToken) {
+      const f = fn({ ...n, modifiers: undefined } as any, outer, arrow);
+      return { ...f, ...(isAsync ? { async: true } : {}), ...(n.asteriskToken ? { gen: true } : {}) } as Fn;
+    }
+    if (!n.body) return { params, body: [] };
+    if (ts.isBlock(n.body)) return { params, body: block(n.body.statements, L, scope), arrow };
+    return { params, body: [{ k: 'ret', v: expr(n.body, L) }], arrow };
+  };
+  const hoist = (list: ts.NodeArray<ts.Statement>, scope: Set<string>) => {
+    for (const s of list) {
+      if (ts.isFunctionDeclaration(s) && s.name) scope.add(s.name.text);
+      if (ts.isClassDeclaration(s) && s.name) scope.add(s.name.text);
+    }
+  };
+  const block = (list: ts.NodeArray<ts.Statement>, L: Set<string>[], scope?: Set<string>): Stmt[] => {
+    const own = scope ?? new Set<string>();
+    const inner = scope ? L : [...L, own];
+    hoist(list, own);
+    return list.flatMap((s) => stmt(s, inner, own));
+  };
+  const stmt = (s: ts.Statement, L: Set<string>[], scope: Set<string>): Stmt[] => {
+    if (ts.isVariableStatement(s)) return decls(s.declarationList, L, scope);
+    if (ts.isReturnStatement(s)) return [{ k: 'ret', v: s.expression ? expr(s.expression, L) : { k: 'undef' } }];
+    if (ts.isExpressionStatement(s)) return [{ k: 'expr', v: expr(s.expression, L) }];
+    if (ts.isIfStatement(s)) return [{ k: 'if', c: expr(s.expression, L), t: sub(s.thenStatement, L), e: s.elseStatement ? sub(s.elseStatement, L) : [] }];
+    if (ts.isBlock(s)) return [{ k: 'block', body: block(s.statements, L) }];
+    if (ts.isForOfStatement(s) || ts.isForInStatement(s)) {
+      const scope2 = new Set<string>(); const L2 = [...L, scope2];
+      const init = s.initializer;
+      const pat: Pattern = ts.isVariableDeclarationList(init) ? pattern(init.declarations[0].name, L2, scope2) : { k: 'id', n: (init as ts.Identifier).getText() };
+      return [{ k: ts.isForOfStatement(s) ? 'for-of' : 'for-in', pat, of: expr(s.expression, L), body: sub(s.statement, L2) }];
+    }
+    if (ts.isForStatement(s)) {
+      const scope2 = new Set<string>(); const L2 = [...L, scope2];
+      const init: Stmt[] = !s.initializer ? [] : ts.isVariableDeclarationList(s.initializer) ? decls(s.initializer, L2, scope2) : [{ k: 'expr', v: expr(s.initializer, L2) }];
+      return [{ k: 'for', init, c: s.condition ? expr(s.condition, L2) : { k: 'lit', v: true }, step: s.incrementor ? expr(s.incrementor, L2) : { k: 'undef' }, body: sub(s.statement, L2) }];
+    }
+    if (ts.isWhileStatement(s)) return [{ k: 'while', c: expr(s.expression, L), body: sub(s.statement, L) }];
+    if (ts.isDoStatement(s)) return [{ k: 'do', c: expr(s.expression, L), body: sub(s.statement, L) }];
+    if (ts.isBreakStatement(s)) return [{ k: 'break', label: s.label?.text }];
+    if (ts.isContinueStatement(s)) return [{ k: 'continue', label: s.label?.text }];
+    if (ts.isThrowStatement(s)) return [{ k: 'throw', v: expr(s.expression!, L) }];
+    if (ts.isTryStatement(s)) {
+      const scope2 = new Set<string>(); const L2 = [...L, scope2];
+      const param = s.catchClause?.variableDeclaration ? pattern(s.catchClause.variableDeclaration.name, L2, scope2) : undefined;
+      return [{ k: 'try', body: block(s.tryBlock.statements, L), param, handler: s.catchClause ? block(s.catchClause.block.statements, L2) : undefined, fin: s.finallyBlock ? block(s.finallyBlock.statements, L) : undefined }];
+    }
+    if (ts.isSwitchStatement(s)) {
+      const scope2 = new Set<string>(); const L2 = [...L, scope2];
+      return [{ k: 'switch', v: expr(s.expression, L), cases: s.caseBlock.clauses.map((c) => ({ test: ts.isCaseClause(c) ? expr(c.expression, L2) : null, body: c.statements.flatMap((x) => stmt(x, L2, scope2)) })) }];
+    }
+    if (ts.isLabeledStatement(s)) return [{ k: 'label', label: s.label.text, body: stmt(s.statement, L, scope) }];
+    if (ts.isFunctionDeclaration(s) && s.name) return [{ k: 'let', pat: { k: 'id', n: s.name.text }, v: { k: 'fn', fn: fn(s, L, false) } }];
+    if (ts.isClassDeclaration(s) && s.name) return [{ k: 'let', pat: { k: 'id', n: s.name.text }, v: { k: 'class', cls: cls(s, L) } }];
+    if (ts.isEmptyStatement(s) || ts.isTypeAliasDeclaration(s) || ts.isInterfaceDeclaration(s)) return [];
+    problem(s, `unsupported statement ${ts.SyntaxKind[s.kind]}`);
+    return [];
+  };
+  const sub = (s: ts.Statement, L: Set<string>[]) => ts.isBlock(s) ? block(s.statements, L) : stmt(s, [...L, new Set()], new Set());
+  const decls = (list: ts.VariableDeclarationList, L: Set<string>[], scope: Set<string>): Stmt[] => list.declarations.map((d) => {
+    const pat = pattern(d.name, L, scope);
+    return { k: 'let', pat, v: d.initializer ? expr(d.initializer, L) : { k: 'undef' } };
+  });
+
+  // ---- classes -----------------------------------------------------------------------------------------------
+  const cls = (n: ts.ClassLikeDeclaration, L: Set<string>[]): Cls => {
+    const c: Cls = { fields: [], methods: {}, getters: {}, statics: {}, staticGetters: {}, staticFields: [] };
+    const heritage = n.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword);
+    if (heritage) c.ext = expr(heritage.types[0].expression, L);
+    for (const m of n.members) {
+      if (ts.canHaveDecorators(m) && ts.getDecorators(m)?.length) problem(m, 'decorator');
+      const isStatic = !!ts.getCombinedModifierFlags(m as ts.Declaration) && (ts.getCombinedModifierFlags(m as ts.Declaration) & ts.ModifierFlags.Static) !== 0;
+      const name = m.name ? (ts.isIdentifier(m.name) || ts.isPrivateIdentifier(m.name) || ts.isStringLiteral(m.name) ? (m.name as any).text : m.name.getText()) : '';
+      if (ts.isConstructorDeclaration(m)) {
+        const f = fn(m, L, false);
+        // Parameter properties: `constructor(private readonly x: T)`.
+        const assigns: Stmt[] = m.parameters.filter((p) => ts.getCombinedModifierFlags(p) & (ts.ModifierFlags.Public | ts.ModifierFlags.Private | ts.ModifierFlags.Protected | ts.ModifierFlags.Readonly)).map((p) => ({ k: 'expr', v: { k: 'assign', op: '=', t: { k: 'get', o: { k: 'this' }, p: { k: 'lit', v: (p.name as ts.Identifier).text } }, v: { k: 'var', n: (p.name as ts.Identifier).text } } }));
+        const superAt = f.body.findIndex((s) => s.k === 'expr' && (s.v as Expr).k === 'super-call');
+        f.body.splice(superAt + 1, 0, ...assigns);
+        c.ctor = f;
+      } else if (ts.isPropertyDeclaration(m)) {
+        if (m.modifiers?.some((x) => x.kind === ts.SyntaxKind.DeclareKeyword)) continue;
+        const v = m.initializer ? expr(m.initializer, L) : undefined;
+        (isStatic ? c.staticFields : c.fields).push({ n: name, v });
+      } else if (ts.isMethodDeclaration(m)) {
+        if (!m.body) continue;
+        (isStatic ? c.statics : c.methods)[name] = fn(m, L, false);
+      } else if (ts.isGetAccessorDeclaration(m)) {
+        (isStatic ? c.staticGetters : c.getters)[name] = fn(m, L, false);
+      } else if (ts.isSetAccessorDeclaration(m) || ts.isIndexSignatureDeclaration(m) || ts.isSemicolonClassElement(m)) {
+        // Setters never run while rendering; index signatures are types.
+      } else if (ts.isClassStaticBlockDeclaration(m)) {
+        problem(m, 'static block');
+      }
+    }
+    return c;
+  };
+
+  // ---- module-level declarations -----------------------------------------------------------------------------
+  const top = (id: string, decl: ts.Node) => {
+    if (ts.isFunctionDeclaration(decl)) out.globals[id] = { fn: fn(decl, [], false) };
+    else if (ts.isClassDeclaration(decl)) out.globals[id] = { cls: cls(decl, []) };
+    else if (ts.isVariableDeclaration(decl)) {
+      if (!ts.isIdentifier(decl.name)) { problem(decl, 'destructured module variable'); out.globals[id] = {}; return; }
+      out.globals[id] = { init: decl.initializer ? expr(decl.initializer, []) : { k: 'undef' } };
+    } else if (ts.isEnumDeclaration(decl)) {
+      let next = 0;
+      out.globals[id] = { init: { k: 'obj', props: decl.members.map((m) => {
+        let v: Expr;
+        if (m.initializer) { v = expr(m.initializer, []); if (ts.isNumericLiteral(m.initializer)) next = Number(m.initializer.text) + 1; }
+        else v = { k: 'lit', v: next++ };
+        return { k: 'prop', key: { k: 'lit', v: (m.name as any).text }, v };
+      }) } };
+    } else { problem(decl, 'unsupported module declaration'); out.globals[id] = {}; }
+  };
+
+  for (const e of options.entries) {
+    const sf = program.getSourceFile(path.resolve(e.file));
+    if (!sf) throw new Error(`not in the TypeScript program: ${e.file}`);
+    const sym = checker.getSymbolAtLocation(sf);
+    const exp = sym && checker.getExportsOfModule(sym).find((s) => s.name === e.name);
+    if (!exp) throw new Error(`${e.file} does not export ${e.name}`);
+    const target = exp.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(exp) : exp;
+    out.entries[e.name] = idOf(target.valueDeclaration ?? target.declarations![0]);
+  }
+  while (queue.length) { const { id, decl } = queue.shift()!; top(id, decl); }
+  return out;
+}
+
+// JSX text: lines are trimmed and joined with one space, exactly as the JSX transform does.
+function jsxText(raw: string): string {
+  const lines = raw.split(/\r\n|\n|\r/);
+  let out = '';
+  lines.forEach((line, i) => {
+    let t = line.replace(/\t/g, ' ');
+    if (i !== 0) t = t.replace(/^[ ]+/, '');
+    if (i !== lines.length - 1) t = t.replace(/[ ]+$/, '');
+    if (t) out += (out ? ' ' : '') + t;
+  });
+  return decodeEntities(out);
+}
+function decodeEntities(s: string): string {
+  const named: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', mdash: '—', ndash: '–', hellip: '…', copy: '©', middot: '·', rsquo: '’', lsquo: '‘', rdquo: '”', ldquo: '“', times: '×', rarr: '→', larr: '←', bull: '•' };
+  return s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e: string) => e[0] === '#' ? String.fromCodePoint(e[1].toLowerCase() === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10)) : named[e] ?? m);
+}
+
+if (import.meta.main) {
+  const [tsconfig, outFile, ...specs] = process.argv.slice(2);
+  if (!tsconfig || !outFile || !specs.length) {
+    console.error('usage: translate.ts <tsconfig.json> <out.json> <file>#<ExportName>...');
+    process.exit(2);
+  }
+  const t0 = performance.now();
+  const program = translate({ tsconfig, entries: specs.map((s) => { const [file, name] = s.split('#'); return { file, name }; }) });
+  fs.writeFileSync(outFile, JSON.stringify(program));
+  console.log(`${Object.keys(program.globals).length} declarations, ${program.problems.length} problems, ${(performance.now() - t0).toFixed(0)} ms`);
+  for (const p of program.problems) console.log('  ' + p);
+}

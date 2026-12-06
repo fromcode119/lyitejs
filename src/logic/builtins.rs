@@ -1,0 +1,1989 @@
+//! JavaScript's built-in objects, as far as rendering code uses them: strings, numbers, arrays, objects,
+//! `Math`, `JSON`, regular expressions, `Map`/`Set`, dates in UTC, `Proxy`, `Reflect`, and URI coding.
+//! Anything a render reaches that is not here stops the render with a clear message instead of guessing.
+
+use regex::Regex;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use super::interp::{to_i32, utf16_cmp, Ctl, Interp, R};
+use super::value::{num_to_str, same_value_zero, strict_eq, Kind, Slot, O, V};
+
+const STRING: &[&str] = &["s.split", "s.trim", "s.trimStart", "s.trimEnd", "s.toLowerCase", "s.toUpperCase", "s.toLocaleLowerCase", "s.toLocaleUpperCase", "s.replace", "s.replaceAll", "s.startsWith", "s.endsWith", "s.includes", "s.indexOf", "s.lastIndexOf", "s.slice", "s.substring", "s.substr", "s.charAt", "s.charCodeAt", "s.codePointAt", "s.padStart", "s.padEnd", "s.repeat", "s.concat", "s.at", "s.match", "s.matchAll", "s.search", "s.localeCompare", "s.normalize", "s.toString", "s.valueOf"];
+const NUMBER: &[&str] = &["n.toFixed", "n.toString", "n.toLocaleString", "n.toPrecision", "n.valueOf"];
+const ARRAY: &[&str] = &["a.map", "a.filter", "a.forEach", "a.find", "a.findIndex", "a.findLast", "a.findLastIndex", "a.some", "a.every", "a.reduce", "a.reduceRight", "a.flatMap", "a.flat", "a.includes", "a.indexOf", "a.lastIndexOf", "a.join", "a.slice", "a.splice", "a.concat", "a.push", "a.pop", "a.shift", "a.unshift", "a.reverse", "a.sort", "a.keys", "a.values", "a.entries", "a.at", "a.fill", "a.toString", "a.toSorted", "a.toReversed", "a.with"];
+const OBJECT: &[&str] = &["o.hasOwnProperty", "o.toString", "o.valueOf", "o.isPrototypeOf", "o.propertyIsEnumerable", "o.toLocaleString"];
+const FUNCTION: &[&str] = &["f.call", "f.apply", "f.bind", "f.toString"];
+const MAP: &[&str] = &["map.get", "map.set", "map.has", "map.delete", "map.clear", "map.keys", "map.values", "map.entries", "map.forEach"];
+const SET: &[&str] = &["set.add", "set.has", "set.delete", "set.clear", "set.keys", "set.values", "set.entries", "set.forEach"];
+const REGEX: &[&str] = &["re.test", "re.exec", "re.toString"];
+const DATE: &[&str] = &["d.getTime", "d.valueOf", "d.getFullYear", "d.getMonth", "d.getDate", "d.getDay", "d.getHours", "d.getMinutes", "d.getSeconds", "d.getMilliseconds", "d.getUTCFullYear", "d.getUTCMonth", "d.getUTCDate", "d.getUTCDay", "d.getUTCHours", "d.getUTCMinutes", "d.getUTCSeconds", "d.getTimezoneOffset", "d.toISOString", "d.toJSON", "d.toString", "d.setDate", "d.setHours", "d.setMonth", "d.setFullYear", "d.setTime", "d.setMinutes", "d.setSeconds", "d.setMilliseconds"];
+
+fn find(list: &'static [&'static str], key: &str) -> Option<&'static str> {
+    list.iter().copied().find(|n| n.split_once('.').map(|(_, m)| m) == Some(key))
+}
+
+/// The built-in method a value has under `key`, when it has one.
+pub fn method_for(v: &V, key: &str) -> Option<&'static str> {
+    match v {
+        V::Str(_) => find(STRING, key),
+        V::Num(_) => find(NUMBER, key),
+        V::Bool(_) => if key == "toString" || key == "valueOf" { Some("b.toString") } else { None },
+        V::Obj(o) => {
+            let d = o.0.borrow();
+            let own = match &d.kind {
+                Kind::Array(_) => find(ARRAY, key),
+                Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..) => find(FUNCTION, key),
+                Kind::Map(_) => find(MAP, key),
+                Kind::Set(_) => find(SET, key),
+                Kind::Regex(..) => find(REGEX, key),
+                Kind::Date(_) => find(DATE, key),
+                _ => None,
+            };
+            own.or_else(|| find(OBJECT, key))
+        }
+        _ => None,
+    }
+}
+
+pub fn date_to_string(t: f64) -> String {
+    if t.is_nan() {
+        return "Invalid Date".into();
+    }
+    let (y, mo, d, h, mi, s, _) = civil(t);
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let wd = weekday(t);
+    format!("{} {} {:02} {:04} {:02}:{:02}:{:02} GMT+0000 (Coordinated Universal Time)", DAYS[wd], MONTHS[mo as usize], d, y, h, mi, s)
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// UTC calendar fields of a time value: year, month (0-11), day, hours, minutes, seconds, milliseconds.
+fn civil(t: f64) -> (i64, i64, i64, i64, i64, i64, i64) {
+    let ms = t as i64;
+    let days = ms.div_euclid(86_400_000);
+    let rem = ms.rem_euclid(86_400_000);
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    (y, m - 1, d, rem / 3_600_000, rem / 60_000 % 60, rem / 1000 % 60, rem % 1000)
+}
+
+fn weekday(t: f64) -> usize {
+    ((t as i64).div_euclid(86_400_000) + 4).rem_euclid(7) as usize
+}
+
+fn make_time(y: f64, mo: f64, d: f64, h: f64, mi: f64, s: f64, ms: f64) -> f64 {
+    if [y, mo, d, h, mi, s, ms].iter().any(|x| !x.is_finite()) {
+        return f64::NAN;
+    }
+    let ym = y + (mo / 12.0).floor();
+    let mn = mo.rem_euclid(12.0);
+    let days = days_from_civil(ym as i64, mn as i64 + 1, 1) as f64 + d - 1.0;
+    days * 86_400_000.0 + h * 3_600_000.0 + mi * 60_000.0 + s * 1000.0 + ms
+}
+
+/// `Date.parse` for the ISO forms (`2026-12-06`, `2026-12-06T10:00:00.000Z`, with an offset).
+fn parse_date(s: &str) -> f64 {
+    let re = Regex::new(r"^([+-]?\d{4,6})(?:-(\d{2})(?:-(\d{2}))?)?(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?)?\s*(Z|[+-]\d{2}:?\d{2})?$").unwrap();
+    let Some(c) = re.captures(s.trim()) else { return f64::NAN };
+    let n = |i: usize, d: f64| c.get(i).map(|m| m.as_str().parse::<f64>().unwrap_or(d)).unwrap_or(d);
+    let ms = c.get(7).map(|m| format!("{:0<3}", &m.as_str()[..m.as_str().len().min(3)]).parse::<f64>().unwrap_or(0.0)).unwrap_or(0.0);
+    let mut t = make_time(n(1, 0.0), n(2, 1.0) - 1.0, n(3, 1.0), n(4, 0.0), n(5, 0.0), n(6, 0.0), ms);
+    if let Some(z) = c.get(8) {
+        let z = z.as_str();
+        if z != "Z" {
+            let sign = if z.starts_with('-') { -1.0 } else { 1.0 };
+            let digits: String = z[1..].chars().filter(|c| c.is_ascii_digit()).collect();
+            let hh: f64 = digits[..2].parse().unwrap_or(0.0);
+            let mm: f64 = digits[2..].parse().unwrap_or(0.0);
+            t -= sign * (hh * 3_600_000.0 + mm * 60_000.0);
+        }
+    }
+    t
+}
+
+fn iso(t: f64) -> String {
+    let (y, mo, d, h, mi, s, ms) = civil(t);
+    let year = if (0..=9999).contains(&y) { format!("{y:04}") } else if y < 0 { format!("-{:06}", -y) } else { format!("+{y:06}") };
+    format!("{year}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", mo + 1, d, h, mi, s, ms)
+}
+
+/// A JavaScript pattern in the syntax of Rust's `regex`: flags as inline groups, `\d`/`\w`/`\b` kept to
+/// ASCII as JavaScript has them. Lookaround and back-references do not exist there: such a pattern is refused.
+pub fn js_regex(src: &str, flags: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(src.len() + 8);
+    let inline: String = flags.chars().filter(|c| matches!(c, 'i' | 'm' | 's')).collect();
+    if !inline.is_empty() {
+        out.push_str(&format!("(?{inline})"));
+    }
+    let chars: Vec<char> = src.chars().collect();
+    let mut i = 0;
+    let mut in_class = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() {
+            let n = chars[i + 1];
+            match n {
+                'd' => out.push_str(if in_class { "0-9" } else { "[0-9]" }),
+                'D' => out.push_str(if in_class { "&&[^0-9]" } else { "[^0-9]" }),
+                'w' => out.push_str(if in_class { "A-Za-z0-9_" } else { "[A-Za-z0-9_]" }),
+                'W' => out.push_str("[^A-Za-z0-9_]"),
+                'b' if !in_class => out.push_str("(?-u:\\b)"),
+                'B' if !in_class => out.push_str("(?-u:\\B)"),
+                '/' => out.push('/'),
+                '1'..='9' if !in_class => return Err(format!("back-reference in /{src}/")),
+                'u' if chars.get(i + 2) == Some(&'{') => {
+                    let end = chars[i..].iter().position(|&c| c == '}').map(|p| p + i).ok_or("bad \\u{}")?;
+                    out.push_str("\\x{");
+                    out.extend(&chars[i + 3..end]);
+                    out.push('}');
+                    i = end + 1;
+                    continue;
+                }
+                'u' => {
+                    out.push_str("\\x{");
+                    out.extend(chars.iter().skip(i + 2).take(4));
+                    out.push('}');
+                    i += 6;
+                    continue;
+                }
+                'c' => return Err(format!("control escape in /{src}/")),
+                _ => {
+                    out.push('\\');
+                    out.push(n);
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if c == ']' {
+                in_class = false;
+            }
+            if c == '[' {
+                out.push_str("\\[");
+                i += 1;
+                continue;
+            }
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        match c {
+            '[' => {
+                in_class = true;
+                out.push('[');
+                if chars.get(i + 1) == Some(&']') {
+                    // `[]` matches nothing; `[^]` matches anything.
+                    out.pop();
+                    out.push_str("[^\\x{0}-\\x{10FFFF}]");
+                    in_class = false;
+                    i += 2;
+                    continue;
+                }
+                if chars.get(i + 1) == Some(&'^') && chars.get(i + 2) == Some(&']') {
+                    out.pop();
+                    out.push_str("(?s:.)");
+                    in_class = false;
+                    i += 3;
+                    continue;
+                }
+            }
+            '(' if chars.get(i + 1) == Some(&'?') => {
+                let look: String = chars.iter().skip(i + 2).take(2).collect();
+                if look.starts_with('=') || look.starts_with('!') || look == "<=" || look == "<!" {
+                    return Err(format!("lookaround in /{src}/"));
+                }
+                out.push(c);
+            }
+            '$' if !flags.contains('m') => out.push_str("\\z"),
+            _ => out.push(c),
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+thread_local! {
+    static REGEX_CACHE: RefCell<HashMap<String, Rc<Regex>>> = RefCell::new(HashMap::new());
+}
+
+fn utf16_index(s: &str, byte: usize) -> usize {
+    s[..byte].encode_utf16().count()
+}
+fn byte_index(s: &str, unit: usize) -> usize {
+    let mut count = 0;
+    for (b, c) in s.char_indices() {
+        if count >= unit {
+            return b;
+        }
+        count += c.len_utf16();
+    }
+    s.len()
+}
+fn units(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+fn from_units(u: &[u16]) -> V {
+    V::Str(Rc::from(String::from_utf16_lossy(u)))
+}
+
+/// JavaScript's `Number.prototype.toFixed`: the exact decimal expansion rounded half up.
+pub fn to_fixed(x: f64, digits: usize) -> String {
+    if !x.is_finite() {
+        return num_to_str(x);
+    }
+    if x.abs() >= 1e21 {
+        return num_to_str(x);
+    }
+    let long = format!("{:.*}", digits + 30, x.abs());
+    let (int, frac) = long.split_once('.').unwrap_or((&long, ""));
+    let mut digits_v: Vec<u8> = int.bytes().chain(frac.bytes().take(digits)).map(|b| b - b'0').collect();
+    let next = frac.as_bytes().get(digits).map(|b| b - b'0').unwrap_or(0);
+    if next >= 5 {
+        let mut i = digits_v.len();
+        loop {
+            if i == 0 {
+                digits_v.insert(0, 1);
+                break;
+            }
+            i -= 1;
+            if digits_v[i] == 9 {
+                digits_v[i] = 0;
+            } else {
+                digits_v[i] += 1;
+                break;
+            }
+        }
+    }
+    let s: String = digits_v.iter().map(|d| (d + b'0') as char).collect();
+    let split = s.len() - digits;
+    let body = if digits == 0 { s } else { format!("{}.{}", &s[..split], &s[split..]) };
+    let zero = body.chars().all(|c| c == '0' || c == '.');
+    if x < 0.0 && !zero {
+        format!("-{body}")
+    } else {
+        body
+    }
+}
+
+fn group(int: &str, sep: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            out.push_str(sep);
+        }
+        out.push(c);
+    }
+    out
+}
+
+impl<'p> Interp<'p> {
+    pub fn global_value(&self, n: &str) -> V {
+        match n {
+            "undefined" => V::Undef,
+            "NaN" => V::Num(f64::NAN),
+            "Infinity" => V::Num(f64::INFINITY),
+            "globalThis" => V::Obj(self.global_this.clone()),
+            "Array" => self.native("Array"),
+            "Object" => self.native("Object"),
+            "String" => self.native("String"),
+            "Number" => self.native("Number"),
+            "Boolean" => self.native("Boolean"),
+            "Math" => self.native("Math"),
+            "JSON" => self.native("JSON"),
+            "Date" => self.native("Date"),
+            "RegExp" => self.native("RegExp"),
+            "Map" => self.native("Map"),
+            "Set" => self.native("Set"),
+            "WeakMap" => self.native("WeakMap"),
+            "WeakSet" => self.native("WeakSet"),
+            "Symbol" => self.native("Symbol"),
+            "Error" => self.native("Error"),
+            "TypeError" => self.native("TypeError"),
+            "RangeError" => self.native("RangeError"),
+            "Promise" => self.native("Promise"),
+            "Reflect" => self.native("Reflect"),
+            "Proxy" => self.native("Proxy"),
+            "Intl" => self.native("Intl"),
+            "URL" => self.native("URL"),
+            "URLSearchParams" => self.native("URLSearchParams"),
+            "console" => self.native("console"),
+            "encodeURIComponent" => self.native("encodeURIComponent"),
+            "decodeURIComponent" => self.native("decodeURIComponent"),
+            "encodeURI" => self.native("encodeURI"),
+            "decodeURI" => self.native("decodeURI"),
+            "parseInt" => self.native("parseInt"),
+            "parseFloat" => self.native("parseFloat"),
+            "isNaN" => self.native("isNaN"),
+            "isFinite" => self.native("isFinite"),
+            _ => V::Undef,
+        }
+    }
+
+    /// The server's environment: no browser objects; `process.env` is what the host gives.
+    pub fn host_value(&self, n: &str) -> V {
+        match n {
+            "process" => {
+                let p = O::new(Kind::Plain, None);
+                p.set_own("env", self.env.clone());
+                V::Obj(p)
+            }
+            _ => V::Undef,
+        }
+    }
+
+    pub fn regex(&self, src: &str, flags: &str) -> R<V> {
+        let key = format!("{flags}/{src}");
+        let cached = REGEX_CACHE.with(|c| c.borrow().get(&key).cloned());
+        let re = match cached {
+            Some(r) => r,
+            None => {
+                let translated = match js_regex(src, flags) {
+                    Ok(t) => t,
+                    Err(e) => return self.unsupported(format!("regular expression: {e}")),
+                };
+                let r = match Regex::new(&translated) {
+                    Ok(r) => Rc::new(r),
+                    Err(e) => return self.unsupported(format!("regular expression /{src}/{flags}: {e}")),
+                };
+                REGEX_CACHE.with(|c| c.borrow_mut().insert(key, r.clone()));
+                r
+            }
+        };
+        Ok(V::Obj(O::new(Kind::Regex(re, Rc::from(src), Rc::from(flags), 0), None)))
+    }
+
+    pub fn native_static(&self, n: &'static str, key: &str) -> R<Option<V>> {
+        use std::f64::consts as c;
+        if n.starts_with("React") {
+            return self.react_static(n, key);
+        }
+        let constant = match (n, key) {
+            ("Math", "PI") => Some(c::PI),
+            ("Math", "E") => Some(c::E),
+            ("Math", "LN2") => Some(c::LN_2),
+            ("Math", "LN10") => Some(c::LN_10),
+            ("Math", "SQRT2") => Some(c::SQRT_2),
+            ("Number", "MAX_SAFE_INTEGER") => Some(9007199254740991.0),
+            ("Number", "MIN_SAFE_INTEGER") => Some(-9007199254740991.0),
+            ("Number", "EPSILON") => Some(f64::EPSILON),
+            ("Number", "MAX_VALUE") => Some(f64::MAX),
+            ("Number", "MIN_VALUE") => Some(5e-324),
+            ("Number", "POSITIVE_INFINITY") => Some(f64::INFINITY),
+            ("Number", "NEGATIVE_INFINITY") => Some(f64::NEG_INFINITY),
+            ("Number", "NaN") => Some(f64::NAN),
+            _ => None,
+        };
+        if let Some(x) = constant {
+            return Ok(Some(V::Num(x)));
+        }
+        if n == "Symbol" {
+            if matches!(key, "iterator" | "asyncIterator" | "toPrimitive" | "toStringTag" | "hasInstance") {
+                return Ok(Some(V::Obj(O::new(Kind::Symbol(Rc::from(format!("Symbol.{key}"))), None))));
+            }
+        }
+        let full: Option<&'static str> = match (n, key) {
+            ("Array", "isArray") => Some("Array.isArray"),
+            ("Array", "from") => Some("Array.from"),
+            ("Array", "of") => Some("Array.of"),
+            ("Array", "prototype") => Some("Array.prototype"),
+            ("Object", "keys") => Some("Object.keys"),
+            ("Object", "values") => Some("Object.values"),
+            ("Object", "entries") => Some("Object.entries"),
+            ("Object", "assign") => Some("Object.assign"),
+            ("Object", "fromEntries") => Some("Object.fromEntries"),
+            ("Object", "freeze") => Some("Object.freeze"),
+            ("Object", "seal") => Some("Object.freeze"),
+            ("Object", "isFrozen") => Some("Object.isFrozen"),
+            ("Object", "create") => Some("Object.create"),
+            ("Object", "getPrototypeOf") => Some("Object.getPrototypeOf"),
+            ("Object", "setPrototypeOf") => Some("Object.setPrototypeOf"),
+            ("Object", "defineProperty") => Some("Object.defineProperty"),
+            ("Object", "getOwnPropertyNames") => Some("Object.keys"),
+            ("Object", "getOwnPropertyDescriptor") => Some("Object.getOwnPropertyDescriptor"),
+            ("Object", "is") => Some("Object.is"),
+            ("Object", "prototype") => Some("Object.prototype"),
+            ("Object.prototype", "hasOwnProperty") => Some("o.hasOwnProperty"),
+            ("Object.prototype", "toString") => Some("o.toString"),
+            ("Object.prototype", "propertyIsEnumerable") => Some("o.propertyIsEnumerable"),
+            ("Object.prototype", "isPrototypeOf") => Some("o.isPrototypeOf"),
+            ("Number", "isFinite") => Some("Number.isFinite"),
+            ("Number", "isNaN") => Some("Number.isNaN"),
+            ("Number", "isInteger") => Some("Number.isInteger"),
+            ("Number", "isSafeInteger") => Some("Number.isInteger"),
+            ("Number", "parseFloat") => Some("parseFloat"),
+            ("Number", "parseInt") => Some("parseInt"),
+            ("String", "fromCharCode") => Some("String.fromCharCode"),
+            ("String", "fromCodePoint") => Some("String.fromCodePoint"),
+            ("Math", m) => match m {
+                "max" => Some("Math.max"), "min" => Some("Math.min"), "round" => Some("Math.round"), "floor" => Some("Math.floor"),
+                "ceil" => Some("Math.ceil"), "abs" => Some("Math.abs"), "pow" => Some("Math.pow"), "sqrt" => Some("Math.sqrt"),
+                "sign" => Some("Math.sign"), "trunc" => Some("Math.trunc"), "log" => Some("Math.log"), "log10" => Some("Math.log10"),
+                "log2" => Some("Math.log2"), "exp" => Some("Math.exp"), "sin" => Some("Math.sin"), "cos" => Some("Math.cos"),
+                "tan" => Some("Math.tan"), "atan" => Some("Math.atan"), "atan2" => Some("Math.atan2"), "hypot" => Some("Math.hypot"),
+                "cbrt" => Some("Math.cbrt"), "asin" => Some("Math.asin"), "acos" => Some("Math.acos"), "random" => Some("Math.random"),
+                _ => None,
+            },
+            ("JSON", "stringify") => Some("JSON.stringify"),
+            ("JSON", "parse") => Some("JSON.parse"),
+            ("Date", "now") => Some("Date.now"),
+            ("URL", "canParse") => Some("URL.canParse"),
+            ("Date", "parse") => Some("Date.parse"),
+            ("Date", "UTC") => Some("Date.UTC"),
+            ("Symbol", "for") => Some("Symbol.for"),
+            ("Reflect", "get") => Some("Reflect.get"),
+            ("Reflect", "has") => Some("Reflect.has"),
+            ("Reflect", "ownKeys") => Some("Object.keys"),
+            ("Reflect", "apply") => Some("Reflect.apply"),
+            ("Reflect", "getPrototypeOf") => Some("Object.getPrototypeOf"),
+            ("Reflect", "construct") => Some("Reflect.construct"),
+            ("console", _) => Some("console.log"),
+            ("Promise", "resolve") => Some("Promise.resolve"),
+            ("Promise", "all") => Some("Promise.resolve"),
+            ("Error", "captureStackTrace") => Some("console.log"),
+            ("Array.prototype", m) => find(ARRAY, m),
+            _ => None,
+        };
+        Ok(full.map(|f| self.native(f)))
+    }
+
+    pub fn init_native_instance(&self, n: &'static str, inst: &V, args: &[V]) -> R<()> {
+        match n {
+            "Error" | "TypeError" | "RangeError" => {
+                let msg = match args.first() {
+                    Some(m) if !matches!(m, V::Undef) => V::Str(self.to_str(m)?),
+                    _ => V::str(""),
+                };
+                self.define(inst, "message", msg);
+                if !self.has(inst, "name") {
+                    self.define(inst, "name", V::str(n));
+                }
+                self.define(inst, "stack", V::str(""));
+                Ok(())
+            }
+            "Object" => Ok(()),
+            _ => self.init_react_instance(n, inst, args),
+        }
+    }
+
+    pub fn construct_native(&self, n: &'static str, args: Vec<V>, _new_target: Option<V>) -> R<V> {
+        let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
+        Ok(match n {
+            "Object" => V::Obj(O::new(Kind::Plain, None)),
+            "Array" => match args.as_slice() {
+                [V::Num(len)] => self.array(vec![V::Undef; *len as usize]),
+                _ => self.array(args),
+            },
+            "Map" | "WeakMap" => {
+                let mut m: Vec<(V, V)> = Vec::new();
+                if !a(0).is_nullish() {
+                    for e in self.iterate(&a(0))? {
+                        let k = self.get_str(&e, "0")?;
+                        let v = self.get_str(&e, "1")?;
+                        if let Some(slot) = m.iter_mut().find(|(x, _)| same_value_zero(x, &k)) {
+                            slot.1 = v;
+                        } else {
+                            m.push((k, v));
+                        }
+                    }
+                }
+                V::Obj(O::new(Kind::Map(m), None))
+            }
+            "Set" | "WeakSet" => {
+                let mut s: Vec<V> = Vec::new();
+                if !a(0).is_nullish() {
+                    for v in self.iterate(&a(0))? {
+                        if !Interp::includes(&s, &v) {
+                            s.push(v);
+                        }
+                    }
+                }
+                V::Obj(O::new(Kind::Set(s), None))
+            }
+            "Date" => {
+                let t = match args.as_slice() {
+                    [] => self.now,
+                    [V::Num(x)] => *x,
+                    [V::Str(s)] => parse_date(s),
+                    [V::Obj(o)] if matches!(o.0.borrow().kind, Kind::Date(_)) => o.0.borrow().kind_date(),
+                    [single] => self.to_num(single)?,
+                    many => {
+                        let n: Vec<f64> = many.iter().map(|v| v.num()).collect();
+                        let g = |i: usize, d: f64| n.get(i).copied().unwrap_or(d);
+                        make_time(g(0, 0.0), g(1, 0.0), g(2, 1.0), g(3, 0.0), g(4, 0.0), g(5, 0.0), g(6, 0.0))
+                    }
+                };
+                V::Obj(O::new(Kind::Date(t), None))
+            }
+            "RegExp" => {
+                let (src, flags) = match a(0) {
+                    V::Obj(o) if matches!(o.0.borrow().kind, Kind::Regex(..)) => {
+                        let d = o.0.borrow();
+                        let Kind::Regex(_, s, f, _) = &d.kind else { unreachable!() };
+                        (s.to_string(), f.to_string())
+                    }
+                    v => (self.to_str(&v)?.to_string(), String::new()),
+                };
+                let flags = match a(1) {
+                    V::Undef => flags,
+                    f => self.to_str(&f)?.to_string(),
+                };
+                self.regex(&src, &flags)?
+            }
+            "Error" | "TypeError" | "RangeError" => {
+                let msg = match a(0) {
+                    V::Undef => String::new(),
+                    m => self.to_str(&m)?.to_string(),
+                };
+                self.error(n, &msg)
+            }
+            "Proxy" => V::Obj(O::new(Kind::Proxy(a(0), a(1)), None)),
+            "URL" | "URLSearchParams" => self.construct_url(n, &args)?,
+            "Symbol" => return self.type_error("Symbol is not a constructor"),
+            "String" => V::Str(self.to_str(&a(0))?),
+            "Number" => V::Num(self.to_num(&a(0))?),
+            "Boolean" => V::Bool(a(0).truthy()),
+            _ => match self.construct_react_native(n, &args)? {
+                Some(v) => v,
+                None => return self.unsupported(format!("new {n}()")),
+            },
+        })
+    }
+
+    pub fn call_native(&self, name: &'static str, this: V, args: Vec<V>) -> R<V> {
+        let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
+        let prefix = name.split('.').next().unwrap_or("");
+        match prefix {
+            "s" => return self.string_method(name, &this, &args),
+            "n" => return self.number_method(name, &this, &args),
+            "a" => return self.array_method(name, &this, &args),
+            "map" | "set" => return self.collection_method(name, &this, &args),
+            "d" => return self.date_method(name, &this, &args),
+            "re" => return self.regex_method(name, &this, &args),
+            "React" | "ReactDOM" | "hook" => return self.react_native(name, &this, &args),
+            "url" | "usp" => return self.url_method(name, &this, &args),
+            _ => {}
+        }
+        Ok(match name {
+            "b.toString" => V::str(if this.truthy() { "true" } else { "false" }),
+            "o.hasOwnProperty" => {
+                let k = self.key(&a(0))?;
+                V::Bool(match &this {
+                    V::Obj(o) => {
+                        let d = o.0.borrow();
+                        d.props.contains_key(&*k) || matches!(&d.kind, Kind::Array(items) if k.parse::<usize>().map(|i| i < items.len()).unwrap_or(false))
+                    }
+                    _ => false,
+                })
+            }
+            "o.propertyIsEnumerable" => V::Bool(this.obj().map(|o| o.0.borrow().props.contains_key(&*self.key(&a(0)).unwrap_or_else(|_| Rc::from("")))).unwrap_or(false)),
+            "o.isPrototypeOf" => {
+                let target = this.obj().cloned();
+                let mut cur = a(0).obj().and_then(|o| o.0.borrow().proto.clone());
+                let mut found = false;
+                while let (Some(c), Some(t)) = (cur.clone(), target.clone()) {
+                    if c.ptr_eq(&t) {
+                        found = true;
+                        break;
+                    }
+                    cur = c.0.borrow().proto.clone();
+                }
+                V::Bool(found)
+            }
+            "o.toString" => V::str(match &this {
+                V::Undef => "[object Undefined]",
+                V::Null => "[object Null]",
+                V::Obj(o) => match &o.0.borrow().kind {
+                    Kind::Array(_) => "[object Array]",
+                    Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..) => "[object Function]",
+                    Kind::Date(_) => "[object Date]",
+                    Kind::Regex(..) => "[object RegExp]",
+                    Kind::Error => "[object Error]",
+                    Kind::Map(_) => "[object Map]",
+                    Kind::Set(_) => "[object Set]",
+                    _ => "[object Object]",
+                },
+                V::Str(_) => "[object String]",
+                V::Num(_) => "[object Number]",
+                V::Bool(_) => "[object Boolean]",
+            }),
+            "o.valueOf" => this,
+            "o.toLocaleString" => V::Str(self.to_str(&this)?),
+            "f.call" => {
+                let mut rest = args.clone();
+                let t = if rest.is_empty() { V::Undef } else { rest.remove(0) };
+                return self.call(&this, t, rest);
+            }
+            "f.apply" => {
+                let list = if a(1).is_nullish() { vec![] } else { self.iterate(&a(1))? };
+                return self.call(&this, a(0), list);
+            }
+            "f.bind" => {
+                let mut rest = args.clone();
+                let t = if rest.is_empty() { V::Undef } else { rest.remove(0) };
+                V::Obj(O::new(Kind::Bound(this, t, rest), None))
+            }
+            "f.toString" => V::str("function () { [native code] }"),
+            "Array" => self.construct_native("Array", args, None)?,
+            "Array.isArray" => V::Bool(a(0).obj().map(|o| o.is_array()).unwrap_or(false)),
+            "Array.of" => self.array(args),
+            "Array.from" => {
+                let src = a(0);
+                let mut items = match &src {
+                    V::Obj(o) if !matches!(o.0.borrow().kind, Kind::Array(_) | Kind::Map(_) | Kind::Set(_)) && !self.has(&src, "@@Symbol.iterator") => {
+                        let len = self.to_num(&self.get_str(&src, "length")?)?;
+                        let len = if len.is_nan() { 0 } else { len as usize };
+                        let mut v = Vec::with_capacity(len);
+                        for i in 0..len {
+                            v.push(self.get_str(&src, &i.to_string())?);
+                        }
+                        v
+                    }
+                    V::Undef | V::Null => return self.type_error("Array.from of undefined"),
+                    _ => self.iterate(&src)?,
+                };
+                if !a(1).is_nullish() {
+                    let f = a(1);
+                    for (i, item) in items.iter_mut().enumerate() {
+                        *item = self.call(&f, V::Undef, vec![item.clone(), V::Num(i as f64)])?;
+                    }
+                }
+                self.array(items)
+            }
+            "Object" => match a(0) {
+                V::Obj(_) => a(0),
+                _ => V::Obj(O::new(Kind::Plain, None)),
+            },
+            "Object.keys" => {
+                let keys = match &a(0) {
+                    V::Obj(o) => {
+                        if let Kind::Proxy(..) = &o.0.borrow().kind {
+                            return self.unsupported("Object.keys of a Proxy");
+                        }
+                        o.keys()
+                    }
+                    V::Str(s) => (0..s.encode_utf16().count()).map(|i| Rc::from(i.to_string())).collect(),
+                    V::Undef | V::Null => return self.type_error("Cannot convert undefined or null to object"),
+                    _ => vec![],
+                };
+                self.array(keys.into_iter().filter(|k| !k.starts_with("@@")).map(V::Str).collect())
+            }
+            "Object.values" | "Object.entries" => {
+                let src = a(0);
+                if src.is_nullish() {
+                    return self.type_error("Cannot convert undefined or null to object");
+                }
+                let keys = match &src {
+                    V::Obj(o) => o.keys(),
+                    _ => vec![],
+                };
+                let mut out = Vec::with_capacity(keys.len());
+                for k in keys.into_iter().filter(|k| !k.starts_with("@@")) {
+                    let v = self.get_str(&src, &k)?;
+                    out.push(if name == "Object.values" { v } else { self.array(vec![V::Str(k), v]) });
+                }
+                self.array(out)
+            }
+            "Object.assign" => {
+                let target = a(0);
+                let Some(t) = target.obj().cloned() else { return self.type_error("Object.assign target") };
+                for src in args.iter().skip(1) {
+                    if !src.is_nullish() {
+                        if let V::Obj(s) = src {
+                            for k in s.keys() {
+                                let v = self.get_str(src, &k)?;
+                                self.set(&target, &k, v)?;
+                            }
+                        } else {
+                            self.copy_props(src, &t)?;
+                        }
+                    }
+                }
+                target
+            }
+            "Object.fromEntries" => {
+                let o = O::new(Kind::Plain, None);
+                for e in self.iterate(&a(0))? {
+                    let k = self.key(&self.get_str(&e, "0")?)?;
+                    o.set_own(&k, self.get_str(&e, "1")?);
+                }
+                V::Obj(o)
+            }
+            "Object.freeze" => {
+                if let V::Obj(o) = &a(0) {
+                    o.0.borrow_mut().frozen = true;
+                }
+                a(0)
+            }
+            "Object.isFrozen" => V::Bool(a(0).obj().map(|o| o.0.borrow().frozen).unwrap_or(true)),
+            "Object.create" => V::Obj(O::new(Kind::Plain, a(0).obj().cloned())),
+            "Object.getPrototypeOf" => a(0).obj().and_then(|o| o.0.borrow().proto.clone()).map(V::Obj).unwrap_or(V::Null),
+            "Object.setPrototypeOf" => {
+                if let V::Obj(o) = &a(0) {
+                    o.0.borrow_mut().proto = a(1).obj().cloned();
+                }
+                a(0)
+            }
+            "Object.defineProperty" => {
+                let (Some(o), desc) = (a(0).obj().cloned(), a(2)) else { return self.type_error("defineProperty on a primitive") };
+                let k = self.key(&a(1))?;
+                let get = self.get_str(&desc, "get")?;
+                let set = self.get_str(&desc, "set")?;
+                if !get.is_nullish() || !set.is_nullish() {
+                    o.0.borrow_mut().props.insert(k, Slot::Accessor((!get.is_nullish()).then_some(get), (!set.is_nullish()).then_some(set)));
+                } else {
+                    o.set_own(&k, self.get_str(&desc, "value")?);
+                }
+                a(0)
+            }
+            "Object.getOwnPropertyDescriptor" => {
+                let k = self.key(&a(1))?;
+                match a(0).obj().and_then(|o| o.own(&k)) {
+                    Some(Slot::Data(v)) => {
+                        let d = O::new(Kind::Plain, None);
+                        d.set_own("value", v);
+                        d.set_own("writable", V::Bool(true));
+                        d.set_own("enumerable", V::Bool(true));
+                        d.set_own("configurable", V::Bool(true));
+                        V::Obj(d)
+                    }
+                    Some(Slot::Accessor(g, s)) => {
+                        let d = O::new(Kind::Plain, None);
+                        d.set_own("get", g.unwrap_or(V::Undef));
+                        d.set_own("set", s.unwrap_or(V::Undef));
+                        V::Obj(d)
+                    }
+                    None => V::Undef,
+                }
+            }
+            "Object.is" => V::Bool(match (&a(0), &a(1)) {
+                (V::Num(x), V::Num(y)) => (x.is_nan() && y.is_nan()) || (x == y && x.is_sign_negative() == y.is_sign_negative()),
+                (x, y) => strict_eq(x, y),
+            }),
+            "String" => match a(0) {
+                V::Obj(o) if matches!(o.0.borrow().kind, Kind::Symbol(_)) => V::Str(self.to_str(&a(0))?),
+                v if args.is_empty() => { let _ = v; V::str("") }
+                v => V::Str(self.to_str(&v)?),
+            },
+            "String.fromCharCode" => {
+                let u: Vec<u16> = args.iter().map(|v| v.num() as u32 as u16).collect();
+                from_units(&u)
+            }
+            "String.fromCodePoint" => V::Str(Rc::from(args.iter().filter_map(|v| char::from_u32(v.num() as u32)).collect::<String>())),
+            "Number" => V::Num(if args.is_empty() { 0.0 } else { self.to_num(&a(0))? }),
+            "Number.isFinite" => V::Bool(matches!(a(0), V::Num(n) if n.is_finite())),
+            "Number.isNaN" => V::Bool(matches!(a(0), V::Num(n) if n.is_nan())),
+            "Number.isInteger" => V::Bool(matches!(a(0), V::Num(n) if n.is_finite() && n.fract() == 0.0)),
+            "Boolean" => V::Bool(a(0).truthy()),
+            "isNaN" => V::Bool(self.to_num(&a(0))?.is_nan()),
+            "isFinite" => V::Bool(self.to_num(&a(0))?.is_finite()),
+            "parseFloat" => {
+                let s = self.to_str(&a(0))?;
+                let t = s.trim_start();
+                let re = Regex::new(r"^[+-]?(Infinity|\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)").unwrap();
+                V::Num(re.find(t).map(|m| if m.as_str().ends_with("Infinity") { if m.as_str().starts_with('-') { f64::NEG_INFINITY } else { f64::INFINITY } } else { m.as_str().parse::<f64>().unwrap_or(f64::NAN) }).unwrap_or(f64::NAN))
+            }
+            "parseInt" => {
+                let s = self.to_str(&a(0))?;
+                let mut t = s.trim();
+                let neg = t.starts_with('-');
+                if t.starts_with('-') || t.starts_with('+') {
+                    t = &t[1..];
+                }
+                let mut radix = match a(1) {
+                    V::Undef => 0,
+                    r => to_i32(self.to_num(&r)?) as u32,
+                };
+                if (radix == 0 || radix == 16) && (t.starts_with("0x") || t.starts_with("0X")) {
+                    t = &t[2..];
+                    radix = 16;
+                }
+                if radix == 0 {
+                    radix = 10;
+                }
+                if !(2..=36).contains(&radix) {
+                    return Ok(V::Num(f64::NAN));
+                }
+                let digits: String = t.chars().take_while(|c| c.is_digit(radix)).collect();
+                if digits.is_empty() {
+                    V::Num(f64::NAN)
+                } else {
+                    let mut n = 0f64;
+                    for c in digits.chars() {
+                        n = n * radix as f64 + c.to_digit(radix).unwrap() as f64;
+                    }
+                    V::Num(if neg { -n } else { n })
+                }
+            }
+            "Math.max" | "Math.min" => {
+                let mut r = if name == "Math.max" { f64::NEG_INFINITY } else { f64::INFINITY };
+                for v in &args {
+                    let n = self.to_num(v)?;
+                    if n.is_nan() {
+                        return Ok(V::Num(f64::NAN));
+                    }
+                    r = if name == "Math.max" { r.max(n) } else { r.min(n) };
+                }
+                V::Num(r)
+            }
+            "Math.round" => V::Num((self.to_num(&a(0))? + 0.5).floor()),
+            "Math.random" => return self.unsupported("Math.random while rendering (the output would differ every time)"),
+            n if n.starts_with("Math.") => {
+                let x = self.to_num(&a(0))?;
+                let y = self.to_num(&a(1))?;
+                V::Num(match n {
+                    "Math.floor" => x.floor(),
+                    "Math.ceil" => x.ceil(),
+                    "Math.abs" => x.abs(),
+                    "Math.pow" => x.powf(y),
+                    "Math.sqrt" => x.sqrt(),
+                    "Math.sign" => if x.is_nan() { f64::NAN } else if x == 0.0 { x } else { x.signum() },
+                    "Math.trunc" => x.trunc(),
+                    "Math.log" => x.ln(),
+                    "Math.log10" => x.log10(),
+                    "Math.log2" => x.log2(),
+                    "Math.exp" => x.exp(),
+                    "Math.sin" => x.sin(),
+                    "Math.cos" => x.cos(),
+                    "Math.tan" => x.tan(),
+                    "Math.asin" => x.asin(),
+                    "Math.acos" => x.acos(),
+                    "Math.atan" => x.atan(),
+                    "Math.atan2" => x.atan2(y),
+                    "Math.cbrt" => x.cbrt(),
+                    "Math.hypot" => {
+                        let mut s = 0.0;
+                        for v in &args {
+                            let n = self.to_num(v)?;
+                            s += n * n;
+                        }
+                        s.sqrt()
+                    }
+                    _ => return self.unsupported(n),
+                })
+            }
+            "JSON.stringify" => {
+                let indent = match a(2) {
+                    V::Num(n) => " ".repeat(n.clamp(0.0, 10.0) as usize),
+                    V::Str(s) => s.chars().take(10).collect(),
+                    _ => String::new(),
+                };
+                if !a(1).is_nullish() {
+                    return self.unsupported("JSON.stringify with a replacer");
+                }
+                match self.json(&a(0), &indent, "")? {
+                    Some(s) => V::Str(Rc::from(s)),
+                    None => V::Undef,
+                }
+            }
+            "JSON.parse" => {
+                let s = self.to_str(&a(0))?;
+                match serde_json::from_str::<serde_json::Value>(&s) {
+                    Ok(j) => V::from_json(&j),
+                    Err(e) => return Err(Ctl::Throw(self.error("SyntaxError", &format!("Unexpected token in JSON: {e}")))),
+                }
+            }
+            "Date" => V::str(&date_to_string(self.now)),
+            "Date.now" => V::Num(self.now),
+            "Date.parse" => V::Num(parse_date(&self.to_str(&a(0))?)),
+            "Date.UTC" => {
+                let n: Vec<f64> = args.iter().map(|v| v.num()).collect();
+                let g = |i: usize, d: f64| n.get(i).copied().unwrap_or(d);
+                V::Num(make_time(g(0, 0.0), g(1, 0.0), g(2, 1.0), g(3, 0.0), g(4, 0.0), g(5, 0.0), g(6, 0.0)))
+            }
+            "Symbol" => {
+                let mut c = self.symbols.borrow_mut();
+                *c += 1;
+                let desc = match a(0) {
+                    V::Undef => String::new(),
+                    d => self.to_str(&d)?.to_string(),
+                };
+                V::Obj(O::new(Kind::Symbol(Rc::from(format!("{desc}#{}", *c))), None))
+            }
+            "URL.canParse" => return self.url_can_parse(&args),
+            "Symbol.for" => self.registered_symbol(&self.to_str(&a(0))?),
+            "RegExp" => self.construct_native("RegExp", args, None)?,
+            "Error" | "TypeError" | "RangeError" => self.construct_native(name, args, None)?,
+            "Reflect.get" => self.get(&a(0), &a(1))?,
+            "Reflect.has" => V::Bool(self.has(&a(0), &self.key(&a(1))?)),
+            "Reflect.apply" => {
+                let list = self.iterate(&a(2))?;
+                return self.call(&a(0), a(1), list);
+            }
+            "Reflect.construct" => {
+                let list = self.iterate(&a(1))?;
+                return self.construct(&a(0), list);
+            }
+            "console.log" => V::Undef,
+            "Promise.resolve" => return self.unsupported("a Promise while rendering"),
+            "encodeURIComponent" | "encodeURI" => {
+                let s = self.to_str(&a(0))?;
+                let keep: &[u8] = if name == "encodeURI" { b"-_.!~*'();/?:@&=+$,#" } else { b"-_.!~*'()" };
+                let mut out = String::new();
+                for b in s.as_bytes() {
+                    if b.is_ascii_alphanumeric() || keep.contains(b) {
+                        out.push(*b as char);
+                    } else {
+                        out.push_str(&format!("%{b:02X}"));
+                    }
+                }
+                V::Str(Rc::from(out))
+            }
+            "decodeURIComponent" | "decodeURI" => {
+                let s = self.to_str(&a(0))?;
+                let bytes = s.as_bytes();
+                let mut out = Vec::with_capacity(bytes.len());
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i] == b'%' && i + 2 < bytes.len() + 0 && i + 2 <= bytes.len() - 1 {
+                        match u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                            Ok(b) => {
+                                out.push(b);
+                                i += 3;
+                                continue;
+                            }
+                            Err(_) => return Err(Ctl::Throw(self.error("URIError", "URI malformed"))),
+                        }
+                    }
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+                match String::from_utf8(out) {
+                    Ok(t) => V::Str(Rc::from(t)),
+                    Err(_) => return Err(Ctl::Throw(self.error("URIError", "URI malformed"))),
+                }
+            }
+            "Object.prototype" | "Array.prototype" | "Math" | "JSON" | "Reflect" | "Intl" | "console" => return self.type_error(format!("{name} is not a function")),
+            _ => return self.unsupported(format!("{name}()")),
+        })
+    }
+
+    fn json(&self, v: &V, indent: &str, cur: &str) -> R<Option<String>> {
+        let quote = |s: &str| {
+            let mut out = String::with_capacity(s.len() + 2);
+            out.push('"');
+            for c in s.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    '\u{8}' => out.push_str("\\b"),
+                    '\u{c}' => out.push_str("\\f"),
+                    c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        };
+        Ok(match v {
+            V::Undef => None,
+            V::Null => Some("null".into()),
+            V::Bool(b) => Some(b.to_string()),
+            V::Num(n) => Some(if n.is_finite() { num_to_str(*n) } else { "null".into() }),
+            V::Str(s) => Some(quote(s)),
+            V::Obj(o) => {
+                let to_json = self.get_str(v, "toJSON")?;
+                if to_json.type_of() == "function" {
+                    let r = self.call(&to_json, v.clone(), vec![])?;
+                    return self.json(&r, indent, cur);
+                }
+                if v.type_of() == "function" || matches!(o.0.borrow().kind, Kind::Symbol(_)) {
+                    return Ok(None);
+                }
+                let inner = format!("{cur}{indent}");
+                let (open, close, sep) = if indent.is_empty() { (String::new(), String::new(), ",".to_string()) } else { (format!("\n{inner}"), format!("\n{cur}"), format!(",\n{inner}")) };
+                let items = match &o.0.borrow().kind {
+                    Kind::Array(items) => Some(items.clone()),
+                    _ => None,
+                };
+                if let Some(items) = items {
+                    if items.is_empty() {
+                        return Ok(Some("[]".into()));
+                    }
+                    let mut parts = Vec::new();
+                    for i in &items {
+                        parts.push(self.json(i, indent, &inner)?.unwrap_or_else(|| "null".into()));
+                    }
+                    Some(format!("[{open}{}{close}]", parts.join(&sep)))
+                } else {
+                    let mut parts = Vec::new();
+                    for k in o.keys() {
+                        if k.starts_with("@@") {
+                            continue;
+                        }
+                        let val = self.get_str(v, &k)?;
+                        if let Some(j) = self.json(&val, indent, &inner)? {
+                            parts.push(format!("{}:{}{j}", quote(&k), if indent.is_empty() { "" } else { " " }));
+                        }
+                    }
+                    if parts.is_empty() {
+                        Some("{}".into())
+                    } else {
+                        Some(format!("{{{open}{}{close}}}", parts.join(&sep)))
+                    }
+                }
+            }
+        })
+    }
+
+    fn this_str(&self, this: &V) -> R<Rc<str>> {
+        if this.is_nullish() {
+            return self.type_error("String method called on null or undefined");
+        }
+        self.to_str(this)
+    }
+
+    fn string_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
+        let s = self.this_str(this)?;
+        let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
+        let u = || units(&s);
+        let int = |v: &V, d: f64| -> R<f64> {
+            if matches!(v, V::Undef) {
+                return Ok(d);
+            }
+            let n = self.to_num(v)?;
+            Ok(if n.is_nan() { 0.0 } else { n.trunc() })
+        };
+        let clamp = |n: f64, len: usize| -> usize {
+            if n < 0.0 {
+                ((len as f64) + n).max(0.0) as usize
+            } else {
+                n.min(len as f64) as usize
+            }
+        };
+        Ok(match name {
+            "s.toString" | "s.valueOf" => V::Str(s),
+            "s.trim" => V::str(s.trim_matches(js_space)),
+            "s.trimStart" => V::str(s.trim_start_matches(js_space)),
+            "s.trimEnd" => V::str(s.trim_end_matches(js_space)),
+            "s.toLowerCase" | "s.toLocaleLowerCase" => V::Str(Rc::from(s.to_lowercase())),
+            "s.toUpperCase" | "s.toLocaleUpperCase" => V::Str(Rc::from(s.to_uppercase())),
+            "s.startsWith" => {
+                let p = self.to_str(&a(0))?;
+                let all = u();
+                let at = clamp(int(&a(1), 0.0)?.max(0.0), all.len());
+                V::Bool(all[at..].starts_with(&units(&p)))
+            }
+            "s.endsWith" => {
+                let p = self.to_str(&a(0))?;
+                let all = u();
+                let end = clamp(int(&a(1), all.len() as f64)?.max(0.0), all.len());
+                V::Bool(all[..end].ends_with(&units(&p)))
+            }
+            "s.includes" => {
+                let p = self.to_str(&a(0))?;
+                V::Bool(s.contains(&*p))
+            }
+            "s.indexOf" | "s.lastIndexOf" => {
+                let p = units(&self.to_str(&a(0))?);
+                let all = u();
+                let found = if name == "s.indexOf" {
+                    let from = clamp(int(&a(1), 0.0)?.max(0.0), all.len());
+                    (from..=all.len().saturating_sub(p.len())).find(|&i| all.len() >= p.len() && all[i..].starts_with(&p))
+                } else {
+                    (0..=all.len().saturating_sub(p.len())).rev().find(|&i| all.len() >= p.len() && all[i..].starts_with(&p))
+                };
+                V::Num(found.map(|i| i as f64).unwrap_or(-1.0))
+            }
+            "s.slice" => {
+                let all = u();
+                let start = clamp(int(&a(0), 0.0)?, all.len());
+                let end = clamp(int(&a(1), all.len() as f64)?, all.len());
+                if start >= end { V::str("") } else { from_units(&all[start..end]) }
+            }
+            "s.substring" => {
+                let all = u();
+                let st = int(&a(0), 0.0)?.max(0.0).min(all.len() as f64) as usize;
+                let en = int(&a(1), all.len() as f64)?.max(0.0).min(all.len() as f64) as usize;
+                let (x, y) = if st <= en { (st, en) } else { (en, st) };
+                from_units(&all[x..y])
+            }
+            "s.substr" => {
+                let all = u();
+                let start = clamp(int(&a(0), 0.0)?, all.len());
+                let len = int(&a(1), all.len() as f64)?.max(0.0) as usize;
+                from_units(&all[start..(start + len).min(all.len())])
+            }
+            "s.charAt" | "s.at" => {
+                let all = u();
+                let mut i = int(&a(0), 0.0)?;
+                if name == "s.at" && i < 0.0 {
+                    i += all.len() as f64;
+                }
+                match all.get(i as usize).filter(|_| i >= 0.0) {
+                    Some(c) => from_units(&[*c]),
+                    None => if name == "s.at" { V::Undef } else { V::str("") },
+                }
+            }
+            "s.charCodeAt" => {
+                let all = u();
+                let i = int(&a(0), 0.0)?;
+                V::Num(all.get(i as usize).filter(|_| i >= 0.0).map(|c| *c as f64).unwrap_or(f64::NAN))
+            }
+            "s.codePointAt" => {
+                let all = u();
+                let i = int(&a(0), 0.0)? as usize;
+                match char::decode_utf16(all[i.min(all.len())..].iter().copied()).next() {
+                    Some(Ok(c)) => V::Num(c as u32 as f64),
+                    Some(Err(e)) => V::Num(e.unpaired_surrogate() as f64),
+                    None => V::Undef,
+                }
+            }
+            "s.padStart" | "s.padEnd" => {
+                let target = int(&a(0), 0.0)?.max(0.0) as usize;
+                let fill: Vec<u16> = match a(1) {
+                    V::Undef => vec![b' ' as u16],
+                    f => units(&self.to_str(&f)?),
+                };
+                let all = u();
+                if target <= all.len() || fill.is_empty() {
+                    return Ok(V::Str(s));
+                }
+                let need = target - all.len();
+                let pad: Vec<u16> = fill.iter().copied().cycle().take(need).collect();
+                let out: Vec<u16> = if name == "s.padStart" { pad.into_iter().chain(all).collect() } else { all.into_iter().chain(pad).collect() };
+                from_units(&out)
+            }
+            "s.repeat" => {
+                let n = int(&a(0), 0.0)?;
+                if n < 0.0 || n.is_infinite() {
+                    return Err(Ctl::Throw(self.error("RangeError", "Invalid count value")));
+                }
+                V::Str(Rc::from(s.repeat(n as usize)))
+            }
+            "s.concat" => {
+                let mut out = s.to_string();
+                for v in args {
+                    out.push_str(&self.to_str(v)?);
+                }
+                V::Str(Rc::from(out))
+            }
+            "s.localeCompare" => {
+                let other = self.to_str(&a(0))?;
+                V::Num(match s.to_lowercase().cmp(&other.to_lowercase()).then(utf16_cmp(&s, &other)) {
+                    std::cmp::Ordering::Less => -1.0,
+                    std::cmp::Ordering::Equal => 0.0,
+                    std::cmp::Ordering::Greater => 1.0,
+                })
+            }
+            "s.normalize" => V::Str(s),
+            "s.split" => {
+                let limit = match a(1) {
+                    V::Undef => usize::MAX,
+                    l => self.to_num(&l)? as u32 as usize,
+                };
+                let sep = a(0);
+                let mut parts: Vec<V> = match &sep {
+                    V::Undef => vec![V::Str(s.clone())],
+                    V::Obj(o) if matches!(o.0.borrow().kind, Kind::Regex(..)) => {
+                        let re = regex_of(o);
+                        let mut out = Vec::new();
+                        let mut last = 0;
+                        if s.is_empty() {
+                            if re.is_match("") { vec![] } else { vec![V::str("")] }
+                        } else {
+                            for c in re.captures_iter(&s) {
+                                let m = c.get(0).unwrap();
+                                if m.start() == m.end() && (m.start() == last || m.start() == s.len()) {
+                                    continue;
+                                }
+                                if m.end() == 0 {
+                                    continue;
+                                }
+                                out.push(V::str(&s[last..m.start()]));
+                                for g in c.iter().skip(1) {
+                                    out.push(g.map(|g| V::str(g.as_str())).unwrap_or(V::Undef));
+                                }
+                                last = m.end();
+                            }
+                            out.push(V::str(&s[last..]));
+                            out
+                        }
+                    }
+                    other => {
+                        let sep = self.to_str(other)?;
+                        if sep.is_empty() {
+                            u().iter().map(|c| from_units(&[*c])).collect()
+                        } else {
+                            s.split(&*sep).map(V::str).collect()
+                        }
+                    }
+                };
+                parts.truncate(limit);
+                self.array(parts)
+            }
+            "s.replace" | "s.replaceAll" => {
+                let pat = a(0);
+                let rep = a(1);
+                if let V::Obj(o) = &pat {
+                    if matches!(o.0.borrow().kind, Kind::Regex(..)) {
+                        let re = regex_of(o);
+                        let global = regex_flags(o).contains('g');
+                        if name == "s.replaceAll" && !global {
+                            return self.type_error("replaceAll must be called with a global RegExp");
+                        }
+                        let mut out = String::new();
+                        let mut last = 0;
+                        for c in re.captures_iter(&s) {
+                            let m = c.get(0).unwrap();
+                            out.push_str(&s[last..m.start()]);
+                            out.push_str(&self.replacement(&rep, &c, &s)?);
+                            last = m.end();
+                            if !global {
+                                break;
+                            }
+                        }
+                        out.push_str(&s[last..]);
+                        return Ok(V::Str(Rc::from(out)));
+                    }
+                }
+                let needle = self.to_str(&pat)?;
+                let mut out = String::new();
+                let mut rest: &str = &s;
+                let mut offset = 0;
+                loop {
+                    let Some(at) = rest.find(&*needle) else { break };
+                    out.push_str(&rest[..at]);
+                    let matched = &rest[at..at + needle.len()];
+                    if rep.type_of() == "function" {
+                        let r = self.call(&rep, V::Undef, vec![V::str(matched), V::Num(utf16_index(&s, offset + at) as f64), V::Str(s.clone())])?;
+                        out.push_str(&self.to_str(&r)?);
+                    } else {
+                        let r = self.to_str(&rep)?;
+                        out.push_str(&expand_simple(&r, matched, &s[..offset + at], &s[offset + at + needle.len()..]));
+                    }
+                    let step = at + needle.len().max(if needle.is_empty() { 1 } else { 0 });
+                    if needle.is_empty() {
+                        if at < rest.len() {
+                            let ch = rest[at..].chars().next().unwrap();
+                            out.push(ch);
+                            offset += at + ch.len_utf8();
+                            rest = &rest[at + ch.len_utf8()..];
+                        } else {
+                            rest = "";
+                        }
+                    } else {
+                        offset += step;
+                        rest = &rest[step..];
+                    }
+                    if name == "s.replace" {
+                        break;
+                    }
+                }
+                out.push_str(rest);
+                V::Str(Rc::from(out))
+            }
+            "s.match" | "s.matchAll" | "s.search" => {
+                let pat = match a(0) {
+                    V::Obj(o) if matches!(o.0.borrow().kind, Kind::Regex(..)) => V::Obj(o),
+                    V::Undef => self.regex("(?:)", "")?,
+                    other => self.regex(&regex_escape_src(&self.to_str(&other)?), if name == "s.matchAll" { "g" } else { "" })?,
+                };
+                let o = pat.obj().unwrap().clone();
+                let re = regex_of(&o);
+                let global = regex_flags(&o).contains('g');
+                match name {
+                    "s.search" => V::Num(re.find(&s).map(|m| utf16_index(&s, m.start()) as f64).unwrap_or(-1.0)),
+                    "s.match" if global => {
+                        let all: Vec<V> = re.find_iter(&s).map(|m| V::str(m.as_str())).collect();
+                        if all.is_empty() { V::Null } else { self.array(all) }
+                    }
+                    "s.match" => match re.captures(&s) {
+                        Some(c) => self.match_array(&re, &c, &s),
+                        None => V::Null,
+                    },
+                    _ => {
+                        let all: Vec<V> = re.captures_iter(&s).map(|c| self.match_array(&re, &c, &s)).collect();
+                        self.array(all)
+                    }
+                }
+            }
+            _ => return self.unsupported(format!("String.prototype.{}", &name[2..])),
+        })
+    }
+
+    pub fn match_array(&self, re: &Regex, c: &regex::Captures, s: &str) -> V {
+        let items: Vec<V> = c.iter().map(|g| g.map(|g| V::str(g.as_str())).unwrap_or(V::Undef)).collect();
+        let arr = O::new(Kind::Array(items), None);
+        arr.set_own("index", V::Num(utf16_index(s, c.get(0).unwrap().start()) as f64));
+        arr.set_own("input", V::str(s));
+        let names: Vec<&str> = re.capture_names().flatten().collect();
+        if names.is_empty() {
+            arr.set_own("groups", V::Undef);
+        } else {
+            let g = O::new(Kind::Plain, None);
+            for n in names {
+                g.set_own(n, c.name(n).map(|m| V::str(m.as_str())).unwrap_or(V::Undef));
+            }
+            arr.set_own("groups", V::Obj(g));
+        }
+        V::Obj(arr)
+    }
+
+    fn replacement(&self, rep: &V, c: &regex::Captures, s: &str) -> R<String> {
+        let m = c.get(0).unwrap();
+        if rep.type_of() == "function" {
+            let mut args: Vec<V> = c.iter().map(|g| g.map(|g| V::str(g.as_str())).unwrap_or(V::Undef)).collect();
+            args.push(V::Num(utf16_index(s, m.start()) as f64));
+            args.push(V::str(s));
+            let r = self.call(rep, V::Undef, args)?;
+            return Ok(self.to_str(&r)?.to_string());
+        }
+        let template = self.to_str(rep)?;
+        let chars: Vec<char> = template.chars().collect();
+        let mut out = String::new();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '$' && i + 1 < chars.len() {
+                let n = chars[i + 1];
+                match n {
+                    '$' => { out.push('$'); i += 2; continue; }
+                    '&' => { out.push_str(m.as_str()); i += 2; continue; }
+                    '`' => { out.push_str(&s[..m.start()]); i += 2; continue; }
+                    '\'' => { out.push_str(&s[m.end()..]); i += 2; continue; }
+                    d if d.is_ascii_digit() => {
+                        let two: Option<usize> = chars.get(i + 2).filter(|c| c.is_ascii_digit()).map(|c2| format!("{d}{c2}").parse().unwrap());
+                        if let Some(g) = two.filter(|g| *g > 0 && *g < c.len()) {
+                            out.push_str(c.get(g).map(|x| x.as_str()).unwrap_or(""));
+                            i += 3;
+                            continue;
+                        }
+                        let g = d.to_digit(10).unwrap() as usize;
+                        if g > 0 && g < c.len() {
+                            out.push_str(c.get(g).map(|x| x.as_str()).unwrap_or(""));
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    '<' => {
+                        if let Some(end) = chars[i + 2..].iter().position(|&x| x == '>') {
+                            let gname: String = chars[i + 2..i + 2 + end].iter().collect();
+                            out.push_str(c.name(&gname).map(|x| x.as_str()).unwrap_or(""));
+                            i += 3 + end;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.push(chars[i]);
+            i += 1;
+        }
+        Ok(out)
+    }
+
+    fn number_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
+        let x = this.num();
+        let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
+        Ok(match name {
+            "n.valueOf" => V::Num(x),
+            "n.toFixed" => {
+                let d = match a(0) {
+                    V::Undef => 0.0,
+                    v => self.to_num(&v)?.trunc(),
+                };
+                if !(0.0..=100.0).contains(&d) {
+                    return Err(Ctl::Throw(self.error("RangeError", "toFixed() digits argument must be between 0 and 100")));
+                }
+                V::Str(Rc::from(to_fixed(x, d as usize)))
+            }
+            "n.toString" => match a(0) {
+                V::Undef => V::Str(Rc::from(num_to_str(x))),
+                r => {
+                    let radix = self.to_num(&r)? as u32;
+                    if radix == 10 {
+                        V::Str(Rc::from(num_to_str(x)))
+                    } else if x.fract() == 0.0 && x.is_finite() && (2..=36).contains(&radix) {
+                        let mut n = x.abs() as u64;
+                        let mut digits = Vec::new();
+                        loop {
+                            digits.push(std::char::from_digit((n % radix as u64) as u32, radix).unwrap());
+                            n /= radix as u64;
+                            if n == 0 {
+                                break;
+                            }
+                        }
+                        let s: String = digits.iter().rev().collect();
+                        V::Str(Rc::from(if x < 0.0 { format!("-{s}") } else { s }))
+                    } else {
+                        return self.unsupported("Number.prototype.toString with a fractional value and radix");
+                    }
+                }
+            },
+            "n.toPrecision" => match a(0) {
+                V::Undef => V::Str(Rc::from(num_to_str(x))),
+                p => {
+                    let p = self.to_num(&p)? as usize;
+                    if x == 0.0 || !x.is_finite() {
+                        return Ok(V::Str(Rc::from(if x == 0.0 { to_fixed(0.0, p.saturating_sub(1)) } else { num_to_str(x) })));
+                    }
+                    let e = x.abs().log10().floor() as i32;
+                    if e < -6 || e >= p as i32 {
+                        return self.unsupported("toPrecision in exponent form");
+                    }
+                    V::Str(Rc::from(to_fixed(x, (p as i32 - 1 - e).max(0) as usize)))
+                }
+            },
+            "n.toLocaleString" => {
+                let locale = match a(0) {
+                    V::Undef => "en-US".to_string(),
+                    l => self.to_str(&l)?.to_string(),
+                };
+                if !a(1).is_nullish() {
+                    return self.unsupported("Number.prototype.toLocaleString with options");
+                }
+                let (group_sep, dec_sep) = match locale.as_str() {
+                    "en" | "en-US" | "en-GB" => (",", "."),
+                    _ => return self.unsupported(format!("number formatting for locale {locale}")),
+                };
+                let fixed = to_fixed(x, 3);
+                let (int, frac) = fixed.split_once('.').unwrap_or((&fixed, ""));
+                let frac = frac.trim_end_matches('0');
+                let neg = int.starts_with('-');
+                let digits = int.trim_start_matches('-');
+                let mut s = format!("{}{}", if neg { "-" } else { "" }, group(digits, group_sep));
+                if !frac.is_empty() {
+                    s.push_str(dec_sep);
+                    s.push_str(frac);
+                }
+                V::Str(Rc::from(s))
+            }
+            _ => return self.unsupported(format!("Number.prototype.{}", &name[2..])),
+        })
+    }
+
+    fn array_items(&self, this: &V) -> R<(O, Vec<V>)> {
+        match this {
+            V::Obj(o) => {
+                if let Kind::Array(items) = &o.0.borrow().kind {
+                    return Ok((o.clone(), items.clone()));
+                }
+                // Array methods borrowed for an array-like (`arguments`, a NodeList).
+                let len = self.to_num(&self.get_str(this, "length")?)?;
+                let len = if len.is_nan() { 0 } else { len as usize };
+                let mut v = Vec::with_capacity(len);
+                for i in 0..len {
+                    v.push(self.get_str(this, &i.to_string())?);
+                }
+                Ok((o.clone(), v))
+            }
+            V::Str(s) => Ok((O::new(Kind::Plain, None), s.chars().map(|c| V::str(&c.to_string())).collect())),
+            _ => self.type_error("Array method called on a value that is not an array"),
+        }
+    }
+
+    fn with_items<T>(&self, o: &O, f: impl FnOnce(&mut Vec<V>) -> T) -> R<T> {
+        let mut d = o.0.borrow_mut();
+        match &mut d.kind {
+            Kind::Array(items) => Ok(f(items)),
+            _ => self.unsupported("mutating an array-like object"),
+        }
+    }
+
+    fn array_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
+        let (o, items) = self.array_items(this)?;
+        let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
+        let cb = a(0);
+        let cb_this = a(1);
+        let each = |i: usize, item: &V| -> R<V> { self.call(&cb, cb_this.clone(), vec![item.clone(), V::Num(i as f64), this.clone()]) };
+        let rel = |v: &V, len: usize, d: f64| -> R<usize> {
+            let n = if matches!(v, V::Undef) { d } else { let n = self.to_num(v)?; if n.is_nan() { 0.0 } else { n.trunc() } };
+            Ok(if n < 0.0 { ((len as f64) + n).max(0.0) as usize } else { n.min(len as f64) as usize })
+        };
+        Ok(match name {
+            "a.map" => {
+                let mut out = Vec::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    out.push(each(i, item)?);
+                }
+                self.array(out)
+            }
+            "a.filter" => {
+                let mut out = Vec::new();
+                for (i, item) in items.iter().enumerate() {
+                    if each(i, item)?.truthy() {
+                        out.push(item.clone());
+                    }
+                }
+                self.array(out)
+            }
+            "a.forEach" => {
+                for (i, item) in items.iter().enumerate() {
+                    each(i, item)?;
+                }
+                V::Undef
+            }
+            "a.find" | "a.findIndex" => {
+                for (i, item) in items.iter().enumerate() {
+                    if each(i, item)?.truthy() {
+                        return Ok(if name == "a.find" { item.clone() } else { V::Num(i as f64) });
+                    }
+                }
+                if name == "a.find" { V::Undef } else { V::Num(-1.0) }
+            }
+            "a.findLast" | "a.findLastIndex" => {
+                for (i, item) in items.iter().enumerate().rev() {
+                    if each(i, item)?.truthy() {
+                        return Ok(if name == "a.findLast" { item.clone() } else { V::Num(i as f64) });
+                    }
+                }
+                if name == "a.findLast" { V::Undef } else { V::Num(-1.0) }
+            }
+            "a.some" => {
+                for (i, item) in items.iter().enumerate() {
+                    if each(i, item)?.truthy() {
+                        return Ok(V::Bool(true));
+                    }
+                }
+                V::Bool(false)
+            }
+            "a.every" => {
+                for (i, item) in items.iter().enumerate() {
+                    if !each(i, item)?.truthy() {
+                        return Ok(V::Bool(false));
+                    }
+                }
+                V::Bool(true)
+            }
+            "a.reduce" | "a.reduceRight" => {
+                let order: Vec<usize> = if name == "a.reduce" { (0..items.len()).collect() } else { (0..items.len()).rev().collect() };
+                let mut it = order.into_iter();
+                let mut acc = if args.len() >= 2 {
+                    a(1)
+                } else {
+                    match it.next() {
+                        Some(i) => items[i].clone(),
+                        None => return self.type_error("Reduce of empty array with no initial value"),
+                    }
+                };
+                for i in it {
+                    acc = self.call(&cb, V::Undef, vec![acc, items[i].clone(), V::Num(i as f64), this.clone()])?;
+                }
+                acc
+            }
+            "a.flatMap" => {
+                let mut out = Vec::new();
+                for (i, item) in items.iter().enumerate() {
+                    let r = each(i, item)?;
+                    match &r {
+                        V::Obj(x) if x.is_array() => out.extend(self.iterate(&r)?),
+                        _ => out.push(r),
+                    }
+                }
+                self.array(out)
+            }
+            "a.flat" => {
+                let depth = match a(0) {
+                    V::Undef => 1.0,
+                    d => self.to_num(&d)?,
+                };
+                fn flat(i: &Interp, items: &[V], depth: f64, out: &mut Vec<V>) -> R<()> {
+                    for item in items {
+                        match item {
+                            V::Obj(x) if x.is_array() && depth >= 1.0 => {
+                                let inner = i.iterate(item)?;
+                                flat(i, &inner, depth - 1.0, out)?;
+                            }
+                            _ => out.push(item.clone()),
+                        }
+                    }
+                    Ok(())
+                }
+                let mut out = Vec::new();
+                flat(self, &items, depth, &mut out)?;
+                self.array(out)
+            }
+            "a.includes" => V::Bool(Interp::includes(&items, &a(0))),
+            "a.indexOf" => V::Num(items.iter().position(|x| strict_eq(x, &a(0))).map(|i| i as f64).unwrap_or(-1.0)),
+            "a.lastIndexOf" => V::Num(items.iter().rposition(|x| strict_eq(x, &a(0))).map(|i| i as f64).unwrap_or(-1.0)),
+            "a.join" | "a.toString" => {
+                let sep = match a(0) {
+                    V::Undef => Rc::from(","),
+                    s if name == "a.join" => self.to_str(&s)?,
+                    _ => Rc::from(","),
+                };
+                let mut parts = Vec::with_capacity(items.len());
+                for i in &items {
+                    parts.push(if i.is_nullish() { Rc::from("") } else { self.to_str(i)? });
+                }
+                V::Str(Rc::from(parts.join(&sep)))
+            }
+            "a.slice" => {
+                let start = rel(&a(0), items.len(), 0.0)?;
+                let end = rel(&a(1), items.len(), items.len() as f64)?;
+                self.array(if start < end { items[start..end].to_vec() } else { vec![] })
+            }
+            "a.at" => {
+                let n = self.to_num(&a(0))?.trunc();
+                let i = if n < 0.0 { items.len() as f64 + n } else { n };
+                if i < 0.0 { V::Undef } else { items.get(i as usize).cloned().unwrap_or(V::Undef) }
+            }
+            "a.concat" => {
+                let mut out = items.clone();
+                for v in args {
+                    match v {
+                        V::Obj(x) if x.is_array() => out.extend(self.iterate(v)?),
+                        _ => out.push(v.clone()),
+                    }
+                }
+                self.array(out)
+            }
+            "a.keys" => self.array((0..items.len()).map(|i| V::Num(i as f64)).collect()),
+            "a.values" => self.array(items),
+            "a.entries" => {
+                let out = items.iter().enumerate().map(|(i, v)| self.array(vec![V::Num(i as f64), v.clone()])).collect();
+                self.array(out)
+            }
+            "a.push" => V::Num(self.with_items(&o, |v| {
+                v.extend(args.iter().cloned());
+                v.len()
+            })? as f64),
+            "a.unshift" => V::Num(self.with_items(&o, |v| {
+                for (i, x) in args.iter().enumerate() {
+                    v.insert(i, x.clone());
+                }
+                v.len()
+            })? as f64),
+            "a.pop" => self.with_items(&o, |v| v.pop().unwrap_or(V::Undef))?,
+            "a.shift" => self.with_items(&o, |v| if v.is_empty() { V::Undef } else { v.remove(0) })?,
+            "a.reverse" => {
+                self.with_items(&o, |v| v.reverse())?;
+                this.clone()
+            }
+            "a.toReversed" => {
+                let mut v = items.clone();
+                v.reverse();
+                self.array(v)
+            }
+            "a.fill" => {
+                let len = items.len();
+                let start = rel(&a(1), len, 0.0)?;
+                let end = rel(&a(2), len, len as f64)?;
+                let value = a(0);
+                self.with_items(&o, |v| {
+                    for x in v.iter_mut().take(end).skip(start) {
+                        *x = value.clone();
+                    }
+                })?;
+                this.clone()
+            }
+            "a.splice" => {
+                let len = items.len();
+                let start = rel(&a(0), len, 0.0)?;
+                let count = match args.len() {
+                    0 => 0,
+                    1 => len - start,
+                    _ => (self.to_num(&a(1))?.max(0.0) as usize).min(len - start),
+                };
+                let insert: Vec<V> = args.iter().skip(2).cloned().collect();
+                let removed = self.with_items(&o, |v| v.splice(start..start + count, insert).collect::<Vec<_>>())?;
+                self.array(removed)
+            }
+            "a.sort" | "a.toSorted" => {
+                let mut sorted = items.clone();
+                let failure: RefCell<Option<Ctl>> = RefCell::new(None);
+                let cmp = a(0);
+                sorted.sort_by(|x, y| {
+                    if failure.borrow().is_some() {
+                        return std::cmp::Ordering::Equal;
+                    }
+                    match (x, y) {
+                        (V::Undef, V::Undef) => return std::cmp::Ordering::Equal,
+                        (V::Undef, _) => return std::cmp::Ordering::Greater,
+                        (_, V::Undef) => return std::cmp::Ordering::Less,
+                        _ => {}
+                    }
+                    let r = if cmp.is_nullish() {
+                        match (self.to_str(x), self.to_str(y)) {
+                            (Ok(a), Ok(b)) => Ok(utf16_cmp(&a, &b)),
+                            (Err(e), _) | (_, Err(e)) => Err(e),
+                        }
+                    } else {
+                        self.call(&cmp, V::Undef, vec![x.clone(), y.clone()]).and_then(|r| self.to_num(&r)).map(|n| if n < 0.0 { std::cmp::Ordering::Less } else if n > 0.0 { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal })
+                    };
+                    r.unwrap_or_else(|e| {
+                        *failure.borrow_mut() = Some(e);
+                        std::cmp::Ordering::Equal
+                    })
+                });
+                if let Some(e) = failure.into_inner() {
+                    return Err(e);
+                }
+                if name == "a.toSorted" {
+                    self.array(sorted)
+                } else {
+                    self.with_items(&o, |v| *v = sorted)?;
+                    this.clone()
+                }
+            }
+            "a.with" => {
+                let mut v = items.clone();
+                let i = rel(&a(0), v.len(), 0.0)?;
+                if i < v.len() {
+                    v[i] = a(1);
+                }
+                self.array(v)
+            }
+            _ => return self.unsupported(format!("Array.prototype.{}", &name[2..])),
+        })
+    }
+
+    fn collection_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
+        let Some(o) = this.obj().cloned() else { return self.type_error("not a collection") };
+        let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
+        let is_map = matches!(o.0.borrow().kind, Kind::Map(_));
+        Ok(match name {
+            "map.get" => match &o.0.borrow().kind {
+                Kind::Map(m) => m.iter().find(|(k, _)| same_value_zero(k, &a(0))).map(|(_, v)| v.clone()).unwrap_or(V::Undef),
+                _ => V::Undef,
+            },
+            "map.set" => {
+                if let Kind::Map(m) = &mut o.0.borrow_mut().kind {
+                    if let Some(slot) = m.iter_mut().find(|(k, _)| same_value_zero(k, &a(0))) {
+                        slot.1 = a(1);
+                    } else {
+                        m.push((a(0), a(1)));
+                    }
+                }
+                this.clone()
+            }
+            "set.add" => {
+                if let Kind::Set(s) = &mut o.0.borrow_mut().kind {
+                    if !Interp::includes(s, &a(0)) {
+                        s.push(a(0));
+                    }
+                }
+                this.clone()
+            }
+            "map.has" | "set.has" => V::Bool(match &o.0.borrow().kind {
+                Kind::Map(m) => m.iter().any(|(k, _)| same_value_zero(k, &a(0))),
+                Kind::Set(s) => Interp::includes(s, &a(0)),
+                _ => false,
+            }),
+            "map.delete" | "set.delete" => V::Bool(match &mut o.0.borrow_mut().kind {
+                Kind::Map(m) => {
+                    let before = m.len();
+                    m.retain(|(k, _)| !same_value_zero(k, &a(0)));
+                    before != m.len()
+                }
+                Kind::Set(s) => {
+                    let before = s.len();
+                    s.retain(|k| !same_value_zero(k, &a(0)));
+                    before != s.len()
+                }
+                _ => false,
+            }),
+            "map.clear" | "set.clear" => {
+                match &mut o.0.borrow_mut().kind {
+                    Kind::Map(m) => m.clear(),
+                    Kind::Set(s) => s.clear(),
+                    _ => {}
+                }
+                V::Undef
+            }
+            "map.keys" | "map.values" | "map.entries" | "set.keys" | "set.values" | "set.entries" => {
+                let pairs: Vec<(V, V)> = match &o.0.borrow().kind {
+                    Kind::Map(m) => m.clone(),
+                    Kind::Set(s) => s.iter().map(|v| (v.clone(), v.clone())).collect(),
+                    _ => vec![],
+                };
+                let out = pairs.into_iter().map(|(k, v)| match name.split('.').nth(1).unwrap() {
+                    "keys" => k,
+                    "values" => v,
+                    _ => self.array(vec![k, v]),
+                }).collect();
+                self.array(out)
+            }
+            "map.forEach" | "set.forEach" => {
+                let pairs: Vec<(V, V)> = match &o.0.borrow().kind {
+                    Kind::Map(m) => m.clone(),
+                    Kind::Set(s) => s.iter().map(|v| (v.clone(), v.clone())).collect(),
+                    _ => vec![],
+                };
+                for (k, v) in pairs {
+                    self.call(&a(0), a(1), vec![v, k, this.clone()])?;
+                }
+                let _ = is_map;
+                V::Undef
+            }
+            _ => return self.unsupported(name),
+        })
+    }
+
+    fn regex_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
+        let Some(o) = this.obj().cloned() else { return self.type_error("not a RegExp") };
+        let s = self.to_str(&args.first().cloned().unwrap_or(V::Undef))?;
+        let re = regex_of(&o);
+        let flags = regex_flags(&o);
+        let sticky_or_global = flags.contains('g') || flags.contains('y');
+        let last = match &o.0.borrow().kind {
+            Kind::Regex(_, _, _, l) => *l,
+            _ => 0,
+        };
+        if name == "re.toString" {
+            return Ok(V::Str(self.to_str(this)?));
+        }
+        let start = if sticky_or_global { byte_index(&s, last) } else { 0 };
+        if start > s.len() {
+            set_last(&o, 0);
+            return Ok(if name == "re.test" { V::Bool(false) } else { V::Null });
+        }
+        let found = re.captures_at(&s, start).filter(|c| !flags.contains('y') || c.get(0).unwrap().start() == start);
+        match found {
+            Some(c) => {
+                if sticky_or_global {
+                    let m = c.get(0).unwrap();
+                    let end = if m.start() == m.end() { m.end() + s[m.end()..].chars().next().map(|c| c.len_utf8()).unwrap_or(1) } else { m.end() };
+                    set_last(&o, utf16_index(&s, end.min(s.len())) + usize::from(end > s.len()));
+                }
+                Ok(if name == "re.test" { V::Bool(true) } else { self.match_array(&re, &c, &s) })
+            }
+            None => {
+                if sticky_or_global {
+                    set_last(&o, 0);
+                }
+                Ok(if name == "re.test" { V::Bool(false) } else { V::Null })
+            }
+        }
+    }
+
+    fn date_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
+        let Some(o) = this.obj().cloned() else { return self.type_error("not a Date") };
+        let t = match &o.0.borrow().kind {
+            Kind::Date(t) => *t,
+            _ => return self.type_error("not a Date"),
+        };
+        let field = |i: usize| -> f64 {
+            if t.is_nan() {
+                return f64::NAN;
+            }
+            let c = civil(t);
+            [c.0, c.1, c.2, c.3, c.4, c.5, c.6][i] as f64
+        };
+        let set = |nt: f64| -> V {
+            if let Kind::Date(x) = &mut o.0.borrow_mut().kind {
+                *x = nt;
+            }
+            V::Num(nt)
+        };
+        let n = |i: usize| -> R<f64> { self.to_num(&args.get(i).cloned().unwrap_or(V::Undef)) };
+        Ok(match name {
+            "d.getTime" | "d.valueOf" => V::Num(t),
+            "d.getFullYear" | "d.getUTCFullYear" => V::Num(field(0)),
+            "d.getMonth" | "d.getUTCMonth" => V::Num(field(1)),
+            "d.getDate" | "d.getUTCDate" => V::Num(field(2)),
+            "d.getHours" | "d.getUTCHours" => V::Num(field(3)),
+            "d.getMinutes" | "d.getUTCMinutes" => V::Num(field(4)),
+            "d.getSeconds" | "d.getUTCSeconds" => V::Num(field(5)),
+            "d.getMilliseconds" => V::Num(field(6)),
+            "d.getDay" | "d.getUTCDay" => V::Num(if t.is_nan() { f64::NAN } else { weekday(t) as f64 }),
+            "d.getTimezoneOffset" => V::Num(0.0),
+            "d.toISOString" | "d.toJSON" => {
+                if t.is_nan() {
+                    if name == "d.toJSON" {
+                        return Ok(V::Null);
+                    }
+                    return Err(Ctl::Throw(self.error("RangeError", "Invalid time value")));
+                }
+                V::Str(Rc::from(iso(t)))
+            }
+            "d.toString" => V::Str(Rc::from(date_to_string(t))),
+            "d.setTime" => set(n(0)?),
+            "d.setFullYear" => set(make_time(n(0)?, field(1), field(2), field(3), field(4), field(5), field(6))),
+            "d.setMonth" => set(make_time(field(0), n(0)?, field(2), field(3), field(4), field(5), field(6))),
+            "d.setDate" => set(make_time(field(0), field(1), n(0)?, field(3), field(4), field(5), field(6))),
+            "d.setHours" => set(make_time(field(0), field(1), field(2), n(0)?, if args.len() > 1 { n(1)? } else { field(4) }, if args.len() > 2 { n(2)? } else { field(5) }, if args.len() > 3 { n(3)? } else { field(6) })),
+            "d.setMinutes" => set(make_time(field(0), field(1), field(2), field(3), n(0)?, field(5), field(6))),
+            "d.setSeconds" => set(make_time(field(0), field(1), field(2), field(3), field(4), n(0)?, field(6))),
+            "d.setMilliseconds" => set(make_time(field(0), field(1), field(2), field(3), field(4), field(5), n(0)?)),
+            _ => return self.unsupported(format!("Date.prototype.{}", &name[2..])),
+        })
+    }
+}
+
+trait DateKind {
+    fn kind_date(&self) -> f64;
+}
+impl DateKind for super::value::Data {
+    fn kind_date(&self) -> f64 {
+        match &self.kind {
+            Kind::Date(t) => *t,
+            _ => f64::NAN,
+        }
+    }
+}
+
+fn js_space(c: char) -> bool {
+    c.is_whitespace() || c == '\u{feff}'
+}
+
+pub fn regex_of(o: &O) -> Rc<Regex> {
+    match &o.0.borrow().kind {
+        Kind::Regex(r, ..) => r.clone(),
+        _ => unreachable!(),
+    }
+}
+fn regex_flags(o: &O) -> Rc<str> {
+    match &o.0.borrow().kind {
+        Kind::Regex(_, _, f, _) => f.clone(),
+        _ => Rc::from(""),
+    }
+}
+fn set_last(o: &O, v: usize) {
+    if let Kind::Regex(_, _, _, l) = &mut o.0.borrow_mut().kind {
+        *l = v;
+    }
+}
+fn regex_escape_src(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if "\\^$.|?*+()[]{}/".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+/// A replacement string for a string pattern: `$&`, `` $` ``, `$'` and `$$`.
+fn expand_simple(rep: &str, matched: &str, before: &str, after: &str) -> String {
+    if !rep.contains('$') {
+        return rep.to_string();
+    }
+    let mut out = String::new();
+    let mut chars = rep.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '$' {
+            match chars.peek() {
+                Some('$') => { out.push('$'); chars.next(); }
+                Some('&') => { out.push_str(matched); chars.next(); }
+                Some('`') => { out.push_str(before); chars.next(); }
+                Some('\'') => { out.push_str(after); chars.next(); }
+                _ => out.push('$'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}

@@ -1,0 +1,245 @@
+//! The translated program, as the compiler writes it (`compiler/src/translate.ts`): every function, class
+//! and module value the entry components reach, as trees of expressions and statements.
+
+use indexmap::IndexMap;
+use serde::Deserialize;
+use serde_json::Value as J;
+use std::cell::OnceCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use super::value::V;
+
+#[derive(Deserialize)]
+pub struct Program {
+    pub version: u32,
+    pub entries: HashMap<String, String>,
+    pub globals: HashMap<String, Global>,
+    #[serde(default)]
+    pub problems: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct Global {
+    pub init: Option<E>,
+    #[serde(rename = "fn")]
+    pub func: Option<Rc<Func>>,
+    pub cls: Option<Rc<Cls>>,
+}
+
+#[derive(Deserialize)]
+pub struct Func {
+    pub params: Vec<Param>,
+    pub body: Vec<S>,
+    #[serde(default)]
+    pub arrow: bool,
+    #[serde(default, rename = "async")]
+    pub is_async: bool,
+    #[serde(default)]
+    pub gen: bool,
+}
+
+#[derive(Deserialize)]
+pub struct Param {
+    pub pat: Pat,
+    pub def: Option<E>,
+    #[serde(default)]
+    pub rest: bool,
+}
+
+#[derive(Deserialize)]
+pub struct Field {
+    pub n: String,
+    pub v: Option<E>,
+}
+
+#[derive(Deserialize)]
+pub struct Cls {
+    pub ext: Option<E>,
+    pub ctor: Option<Rc<Func>>,
+    pub fields: Vec<Field>,
+    pub methods: IndexMap<String, Rc<Func>>,
+    pub getters: IndexMap<String, Rc<Func>>,
+    pub statics: IndexMap<String, Rc<Func>>,
+    #[serde(rename = "staticGetters")]
+    pub static_getters: IndexMap<String, Rc<Func>>,
+    #[serde(rename = "staticFields")]
+    pub static_fields: Vec<Field>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "k")]
+pub enum Pat {
+    #[serde(rename = "id")]
+    Id { n: Rc<str> },
+    #[serde(rename = "obj")]
+    Obj { props: Vec<PatProp>, rest: Option<Rc<str>> },
+    #[serde(rename = "arr")]
+    Arr { items: Vec<Option<PatItem>>, rest: Option<Rc<str>> },
+}
+
+#[derive(Deserialize)]
+pub struct PatProp {
+    pub key: Rc<str>,
+    pub pat: Pat,
+    pub def: Option<E>,
+}
+
+#[derive(Deserialize)]
+pub struct PatItem {
+    pub pat: Pat,
+    pub def: Option<E>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum TplPart {
+    Text(String),
+    Expr(E),
+}
+
+#[derive(Deserialize)]
+pub struct Case {
+    pub test: Option<E>,
+    pub body: Vec<S>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "k")]
+pub enum S {
+    #[serde(rename = "let")]
+    Let { pat: Pat, v: E },
+    #[serde(rename = "ret")]
+    Ret { v: E },
+    #[serde(rename = "expr")]
+    Expr { v: E },
+    #[serde(rename = "if")]
+    If { c: E, t: Vec<S>, e: Vec<S> },
+    #[serde(rename = "block")]
+    Block { body: Vec<S> },
+    #[serde(rename = "for-of")]
+    ForOf { pat: Pat, of: E, body: Vec<S> },
+    #[serde(rename = "for-in")]
+    ForIn { pat: Pat, of: E, body: Vec<S> },
+    #[serde(rename = "for")]
+    For { init: Vec<S>, c: E, step: E, body: Vec<S> },
+    #[serde(rename = "while")]
+    While { c: E, body: Vec<S> },
+    #[serde(rename = "do")]
+    Do { c: E, body: Vec<S> },
+    #[serde(rename = "break")]
+    Break { label: Option<String> },
+    #[serde(rename = "continue")]
+    Continue { label: Option<String> },
+    #[serde(rename = "throw")]
+    Throw { v: E },
+    #[serde(rename = "try")]
+    Try { body: Vec<S>, param: Option<Pat>, handler: Option<Vec<S>>, fin: Option<Vec<S>> },
+    #[serde(rename = "switch")]
+    Switch { v: E, cases: Vec<Case> },
+    #[serde(rename = "label")]
+    Label { label: String, body: Vec<S> },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "k")]
+pub enum E {
+    #[serde(rename = "lit")]
+    Lit {
+        v: J,
+        #[serde(skip)]
+        cache: OnceCell<V>,
+    },
+    #[serde(rename = "undef")]
+    Undef,
+    #[serde(rename = "var")]
+    Var { n: Rc<str> },
+    #[serde(rename = "this")]
+    This,
+    #[serde(rename = "super")]
+    Super,
+    #[serde(rename = "global")]
+    Global { n: String },
+    #[serde(rename = "host")]
+    Host { n: String },
+    #[serde(rename = "react")]
+    React { n: String },
+    #[serde(rename = "ref")]
+    Ref { id: String },
+    #[serde(rename = "get")]
+    Get {
+        o: Box<E>,
+        p: Box<E>,
+        #[serde(default)]
+        opt: bool,
+        #[serde(default)]
+        chain: bool,
+    },
+    #[serde(rename = "call")]
+    Call {
+        f: Box<E>,
+        a: Vec<E>,
+        #[serde(default)]
+        opt: bool,
+        #[serde(default)]
+        chain: bool,
+    },
+    #[serde(rename = "super-call")]
+    SuperCall { a: Vec<E> },
+    #[serde(rename = "new")]
+    New { f: Box<E>, a: Vec<E> },
+    #[serde(rename = "cond")]
+    Cond { c: Box<E>, t: Box<E>, e: Box<E> },
+    #[serde(rename = "un")]
+    Un { op: String, a: Box<E> },
+    #[serde(rename = "update")]
+    Update { op: String, prefix: bool, t: Box<E> },
+    #[serde(rename = "seq")]
+    Seq { items: Vec<E> },
+    #[serde(rename = "delete")]
+    Delete { t: Box<E> },
+    #[serde(rename = "assign")]
+    Assign { op: String, t: Box<E>, v: Box<E> },
+    #[serde(rename = "logic")]
+    Logic { op: String, a: Box<E>, b: Box<E> },
+    #[serde(rename = "bin")]
+    Bin { op: String, a: Box<E>, b: Box<E> },
+    #[serde(rename = "arr")]
+    Arr { items: Vec<E> },
+    #[serde(rename = "obj")]
+    Obj { props: Vec<E> },
+    #[serde(rename = "prop")]
+    Prop { key: Box<E>, v: Box<E> },
+    #[serde(rename = "getter")]
+    Getter {
+        key: Box<E>,
+        #[serde(rename = "fn")]
+        func: Rc<Func>,
+    },
+    #[serde(rename = "spread")]
+    Spread { v: Box<E> },
+    #[serde(rename = "fn")]
+    Fn {
+        #[serde(rename = "fn")]
+        func: Rc<Func>,
+    },
+    #[serde(rename = "class")]
+    Class { cls: Rc<Cls> },
+    #[serde(rename = "el")]
+    El {
+        #[serde(rename = "type")]
+        ty: Box<E>,
+        props: Vec<E>,
+        children: Vec<E>,
+    },
+    #[serde(rename = "regex")]
+    Regex { src: String, flags: String },
+    #[serde(rename = "tpl")]
+    Tpl { parts: Vec<TplPart> },
+    #[serde(rename = "await")]
+    Await { v: Box<E> },
+    #[serde(rename = "import")]
+    Import { a: Vec<E> },
+    #[serde(rename = "pattern")]
+    Pattern { pat: Pat },
+}

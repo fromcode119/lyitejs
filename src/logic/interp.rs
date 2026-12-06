@@ -1,0 +1,1327 @@
+//! Runs the translated program with JavaScript's rules: scopes and closures, `this` and `super`, classes with
+//! fields, getters and static members, exceptions, optional chaining, destructuring and spreading.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use super::ir::{Cls, Func, Pat, Program, TplPart, E, S};
+use super::value::{num_to_str, same_value_zero, strict_eq, ClassData, Closure, Data, Kind, Scope, Slot, O, V};
+
+pub enum Ctl {
+    Throw(V),
+    Ret(V),
+    Brk(Option<String>),
+    Cont(Option<String>),
+}
+pub type R<T> = Result<T, Ctl>;
+
+/// What a function body runs with: its scope, `this`, where `super` looks, and the class being constructed.
+#[derive(Clone)]
+pub struct Cx {
+    pub scope: Rc<Scope>,
+    pub this: V,
+    pub home: Option<O>,
+    pub class: Option<V>,
+}
+
+pub struct Interp<'p> {
+    pub prog: &'p Program,
+    globals: RefCell<HashMap<String, V>>,
+    busy: RefCell<HashSet<String>>,
+    natives: RefCell<HashMap<&'static str, V>>,
+    pub root: Rc<Scope>,
+    /// `process.env` as the host gives it.
+    pub env: V,
+    /// The clock the host fixes for this render (`Date.now()`, `new Date()`).
+    pub now: f64,
+    pub global_this: O,
+    pub symbols: RefCell<usize>,
+    pub react: super::render::ReactState,
+}
+
+impl<'p> Interp<'p> {
+    pub fn new(prog: &'p Program, env: V, now: f64) -> Self {
+        Interp {
+            prog,
+            globals: RefCell::new(HashMap::new()),
+            busy: RefCell::new(HashSet::new()),
+            natives: RefCell::new(HashMap::new()),
+            root: Scope::root(),
+            env,
+            now,
+            global_this: O::new(Kind::Plain, None),
+            symbols: RefCell::new(0),
+            react: Default::default(),
+        }
+    }
+
+    // ---- errors ----------------------------------------------------------------------------------------------
+    pub fn error(&self, name: &str, message: &str) -> V {
+        let o = O::new(Kind::Error, None);
+        o.set_own("name", V::str(name));
+        o.set_own("message", V::str(message));
+        o.set_own("stack", V::str(&format!("{name}: {message}")));
+        V::Obj(o)
+    }
+    pub fn type_error<T>(&self, message: impl AsRef<str>) -> R<T> {
+        Err(Ctl::Throw(self.error("TypeError", message.as_ref())))
+    }
+    pub fn unsupported<T>(&self, what: impl AsRef<str>) -> R<T> {
+        Err(Ctl::Throw(self.error("LyiteUnsupported", what.as_ref())))
+    }
+
+    // ---- module values ---------------------------------------------------------------------------------------
+    pub fn global(&self, id: &str) -> R<V> {
+        if let Some(v) = self.globals.borrow().get(id) {
+            return Ok(v.clone());
+        }
+        if !self.busy.borrow_mut().insert(id.to_string()) {
+            return Err(Ctl::Throw(self.error("ReferenceError", &format!("{id} is used before it is initialised"))));
+        }
+        let def = self.prog.globals.get(id).ok_or_else(|| Ctl::Throw(self.error("ReferenceError", &format!("{id} is not in the program"))))?;
+        let cx = Cx { scope: self.root.clone(), this: V::Undef, home: None, class: None };
+        let value = if let Some(f) = &def.func {
+            self.closure(f, &cx)
+        } else if let Some(c) = &def.cls {
+            let name = id.split('#').nth(1).and_then(|s| s.split('@').next()).unwrap_or("");
+            // A class can refer to itself in its own static fields: it is registered before they run.
+            self.class(c, &cx, name, Some(id))?
+        } else if let Some(init) = &def.init {
+            self.eval(init, &cx)?
+        } else {
+            V::Undef
+        };
+        self.globals.borrow_mut().insert(id.to_string(), value.clone());
+        self.busy.borrow_mut().remove(id);
+        Ok(value)
+    }
+
+    pub fn native(&self, name: &'static str) -> V {
+        if let Some(v) = self.natives.borrow().get(name) {
+            return v.clone();
+        }
+        let v = V::Obj(O::new(Kind::Native(name, None), None));
+        self.natives.borrow_mut().insert(name, v.clone());
+        v
+    }
+
+    pub fn closure(&self, func: &Rc<Func>, cx: &Cx) -> V {
+        let this = if func.arrow { Some(cx.this.clone()) } else { None };
+        V::Obj(O::new(Kind::Func(Rc::new(Closure { func: func.clone(), env: cx.scope.clone(), this, home: if func.arrow { cx.home.clone() } else { None } })), None))
+    }
+
+    // ---- classes ---------------------------------------------------------------------------------------------
+    pub fn class(&self, c: &Rc<Cls>, cx: &Cx, name: &str, register: Option<&str>) -> R<V> {
+        let parent = match &c.ext {
+            Some(e) => Some(self.eval(e, cx)?),
+            None => None,
+        };
+        let parent_proto = match &parent {
+            Some(p) => match self.get_str(p, "prototype")? {
+                V::Obj(o) => Some(o),
+                V::Null => None,
+                _ => return self.type_error(format!("class {name} extends a value that is not a class")),
+            },
+            None => None,
+        };
+        let prototype = O::new(Kind::Plain, parent_proto);
+        let data = Rc::new(ClassData { cls: c.clone(), env: cx.scope.clone(), parent: parent.clone(), prototype: prototype.clone(), name: Rc::from(name) });
+        let class_obj = O::new(Kind::Class(data), parent.as_ref().and_then(|p| p.obj().cloned()));
+        let class_v = V::Obj(class_obj.clone());
+        prototype.set_own("constructor", class_v.clone());
+        for (m, f) in &c.methods {
+            let clo = Closure { func: f.clone(), env: cx.scope.clone(), this: None, home: Some(prototype.clone()) };
+            prototype.0.borrow_mut().props.insert(Rc::from(m.as_str()), Slot::Data(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))));
+        }
+        for (g, f) in &c.getters {
+            let clo = Closure { func: f.clone(), env: cx.scope.clone(), this: None, home: Some(prototype.clone()) };
+            prototype.0.borrow_mut().props.insert(Rc::from(g.as_str()), Slot::Accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None));
+        }
+        for (m, f) in &c.statics {
+            let clo = Closure { func: f.clone(), env: cx.scope.clone(), this: None, home: Some(class_obj.clone()) };
+            class_obj.set_own(m, V::Obj(O::new(Kind::Func(Rc::new(clo)), None)));
+        }
+        for (g, f) in &c.static_getters {
+            let clo = Closure { func: f.clone(), env: cx.scope.clone(), this: None, home: Some(class_obj.clone()) };
+            class_obj.0.borrow_mut().props.insert(Rc::from(g.as_str()), Slot::Accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None));
+        }
+        if let Some(id) = register {
+            self.globals.borrow_mut().insert(id.to_string(), class_v.clone());
+        }
+        let scx = Cx { scope: cx.scope.clone(), this: class_v.clone(), home: Some(class_obj.clone()), class: None };
+        for f in &c.static_fields {
+            let v = match &f.v {
+                Some(e) => self.eval(e, &scx)?,
+                None => V::Undef,
+            };
+            class_obj.set_own(&f.n, v);
+        }
+        Ok(class_v)
+    }
+
+    pub fn construct(&self, f: &V, args: Vec<V>) -> R<V> {
+        let Some(o) = f.obj() else { return self.type_error("not a constructor") };
+        let kind_is_class = matches!(o.0.borrow().kind, Kind::Class(_));
+        if kind_is_class {
+            let proto = match self.get_str(f, "prototype")? {
+                V::Obj(p) => Some(p),
+                _ => None,
+            };
+            let inst = V::Obj(O::new(Kind::Plain, proto));
+            return match self.init_instance(f, &inst, args)? {
+                Some(other) => Ok(other),
+                None => Ok(inst),
+            };
+        }
+        let native = match &o.0.borrow().kind {
+            Kind::Native(n, _) => Some(*n),
+            Kind::Func(_) => None,
+            _ => return self.type_error("not a constructor"),
+        };
+        match native {
+            Some(n) => self.construct_native(n, args, None),
+            None => {
+                // A plain function used with `new`.
+                let inst = V::Obj(O::new(Kind::Plain, self.get_str(f, "prototype")?.obj().cloned()));
+                let r = self.call(f, inst.clone(), args)?;
+                Ok(if matches!(r, V::Obj(_)) { r } else { inst })
+            }
+        }
+    }
+
+    /// Runs a class's constructor chain on an instance that already exists. A constructor may return another
+    /// object, which then replaces the instance.
+    fn init_instance(&self, class: &V, inst: &V, args: Vec<V>) -> R<Option<V>> {
+        let data = match &class.obj().unwrap().0.borrow().kind {
+            Kind::Class(d) => d.clone(),
+            Kind::Native(n, _) => {
+                let n = *n;
+                self.init_native_instance(n, inst, &args)?;
+                return Ok(None);
+            }
+            _ => return Ok(None),
+        };
+        match &data.cls.ctor {
+            Some(ctor) => {
+                let scope = Scope::child(&data.env);
+                let cx = Cx { scope, this: inst.clone(), home: Some(data.prototype.clone()), class: Some(class.clone()) };
+                if data.parent.is_none() {
+                    self.init_fields(&data, inst)?;
+                }
+                self.bind_params(&ctor.params, args, &cx)?;
+                match self.exec_body(&ctor.body, &cx) {
+                    Ok(()) => Ok(None),
+                    Err(Ctl::Ret(v)) => Ok(if matches!(v, V::Obj(_)) { Some(v) } else { None }),
+                    Err(e) => Err(e),
+                }
+            }
+            None => {
+                if let Some(parent) = &data.parent {
+                    if let Some(other) = self.init_instance(parent, inst, args)? {
+                        return Ok(Some(other));
+                    }
+                }
+                self.init_fields(&data, inst)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn init_fields(&self, data: &ClassData, inst: &V) -> R<()> {
+        let cx = Cx { scope: Scope::child(&data.env), this: inst.clone(), home: Some(data.prototype.clone()), class: None };
+        for f in &data.cls.fields {
+            let v = match &f.v {
+                Some(e) => self.eval(e, &cx)?,
+                None => V::Undef,
+            };
+            self.define(inst, &f.n, v);
+        }
+        Ok(())
+    }
+
+    pub fn define(&self, target: &V, key: &str, v: V) {
+        if let V::Obj(o) = target {
+            o.set_own(key, v);
+        }
+    }
+
+    // ---- functions -------------------------------------------------------------------------------------------
+    pub fn call(&self, f: &V, this: V, args: Vec<V>) -> R<V> {
+        let Some(o) = f.obj() else { return self.type_error(format!("{} is not a function", self.describe(f))) };
+        let kind = {
+            let d = o.0.borrow();
+            match &d.kind {
+                Kind::Func(c) => Ok(c.clone()),
+                Kind::Native(n, bound) => Err((Some(*n), bound.clone(), None)),
+                Kind::Bound(target, bthis, bargs) => Err((None, Some(bthis.clone()), Some((target.clone(), bargs.clone())))),
+                Kind::Class(_) => return self.type_error("Class constructor cannot be invoked without 'new'"),
+                Kind::Proxy(t, _) => {
+                    let t = t.clone();
+                    drop(d);
+                    return self.call(&t, this, args);
+                }
+                _ => return self.type_error(format!("{} is not a function", self.describe(f))),
+            }
+        };
+        match kind {
+            Ok(clo) => self.run_closure(&clo, this, args),
+            Err((Some(n), bound, _)) => self.call_native(n, bound.unwrap_or(this), args),
+            Err((None, Some(bthis), Some((target, mut bargs)))) => {
+                bargs.extend(args);
+                self.call(&target, bthis, bargs)
+            }
+            _ => self.type_error("not a function"),
+        }
+    }
+
+    pub fn run_closure(&self, clo: &Closure, this: V, args: Vec<V>) -> R<V> {
+        if clo.func.gen {
+            return self.unsupported("a generator function was called while rendering");
+        }
+        let scope = Scope::child(&clo.env);
+        let cx = Cx { scope, this: clo.this.clone().unwrap_or(this), home: clo.home.clone(), class: None };
+        if !clo.func.arrow {
+            let list = V::Obj(O::new(Kind::Array(args.clone()), None));
+            cx.scope.declare(&Rc::from("arguments"), list);
+        }
+        self.bind_params(&clo.func.params, args, &cx)?;
+        let result = match self.exec_body(&clo.func.body, &cx) {
+            Ok(()) => V::Undef,
+            Err(Ctl::Ret(v)) => v,
+            Err(e) => return Err(e),
+        };
+        if clo.func.is_async {
+            return self.unsupported("an async function was called while rendering");
+        }
+        Ok(result)
+    }
+
+    fn bind_params(&self, params: &[super::ir::Param], args: Vec<V>, cx: &Cx) -> R<()> {
+        let mut args = args.into_iter();
+        for p in params {
+            if p.rest {
+                let rest: Vec<V> = args.by_ref().collect();
+                self.bind(&p.pat, V::Obj(O::new(Kind::Array(rest), None)), cx, true)?;
+                break;
+            }
+            let mut v = args.next().unwrap_or(V::Undef);
+            if matches!(v, V::Undef) {
+                if let Some(d) = &p.def {
+                    v = self.eval(d, cx)?;
+                }
+            }
+            self.bind(&p.pat, v, cx, true)?;
+        }
+        Ok(())
+    }
+
+    /// Destructuring: declares (or assigns) every name a pattern binds.
+    pub fn bind(&self, pat: &Pat, v: V, cx: &Cx, declare: bool) -> R<()> {
+        match pat {
+            Pat::Id { n } => {
+                if declare {
+                    cx.scope.declare(n, v);
+                } else if !cx.scope.assign(n, v) {
+                    return Err(Ctl::Throw(self.error("ReferenceError", &format!("{n} is not defined"))));
+                }
+            }
+            Pat::Obj { props, rest } => {
+                if v.is_nullish() {
+                    return self.type_error("Cannot destructure undefined or null");
+                }
+                for p in props {
+                    let mut item = self.get_str(&v, &p.key)?;
+                    if matches!(item, V::Undef) {
+                        if let Some(d) = &p.def {
+                            item = self.eval(d, cx)?;
+                        }
+                    }
+                    self.bind(&p.pat, item, cx, declare)?;
+                }
+                if let Some(r) = rest {
+                    let taken: Vec<&str> = props.iter().map(|p| &*p.key).collect();
+                    let out = O::new(Kind::Plain, None);
+                    if let V::Obj(o) = &v {
+                        for k in o.keys() {
+                            if !taken.contains(&&*k) {
+                                out.set_own(&k, self.get_str(&v, &k)?);
+                            }
+                        }
+                    }
+                    self.bind(&Pat::Id { n: r.clone() }, V::Obj(out), cx, declare)?;
+                }
+            }
+            Pat::Arr { items, rest } => {
+                let list = self.iterate(&v)?;
+                let mut it = list.into_iter();
+                for item in items {
+                    let mut x = it.next().unwrap_or(V::Undef);
+                    if let Some(item) = item {
+                        if matches!(x, V::Undef) {
+                            if let Some(d) = &item.def {
+                                x = self.eval(d, cx)?;
+                            }
+                        }
+                        self.bind(&item.pat, x, cx, declare)?;
+                    }
+                }
+                if let Some(r) = rest {
+                    let rest: Vec<V> = it.collect();
+                    self.bind(&Pat::Id { n: r.clone() }, V::Obj(O::new(Kind::Array(rest), None)), cx, declare)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ---- statements ------------------------------------------------------------------------------------------
+    pub fn exec_body(&self, body: &[S], cx: &Cx) -> R<()> {
+        // Function declarations are usable before the line they are written on.
+        for s in body {
+            if let S::Let { pat: Pat::Id { n }, v: E::Fn { func } } = s {
+                if !func.arrow {
+                    cx.scope.declare(n, self.closure(func, cx));
+                }
+            }
+        }
+        for s in body {
+            self.exec(s, cx)?;
+        }
+        Ok(())
+    }
+
+    fn block(&self, body: &[S], cx: &Cx) -> R<()> {
+        let inner = Cx { scope: Scope::child(&cx.scope), ..cx.clone() };
+        self.exec_body(body, &inner)
+    }
+
+    fn exec(&self, s: &S, cx: &Cx) -> R<()> {
+        match s {
+            S::Let { pat, v } => {
+                if let (Pat::Id { .. }, E::Fn { func }) = (pat, v) {
+                    if !func.arrow {
+                        return Ok(());
+                    }
+                }
+                let value = self.eval(v, cx)?;
+                self.bind(pat, value, cx, true)
+            }
+            S::Ret { v } => Err(Ctl::Ret(self.eval(v, cx)?)),
+            S::Expr { v } => self.eval(v, cx).map(|_| ()),
+            S::If { c, t, e } => {
+                if self.eval(c, cx)?.truthy() {
+                    self.block(t, cx)
+                } else {
+                    self.block(e, cx)
+                }
+            }
+            S::Block { body } => self.block(body, cx),
+            S::ForOf { pat, of, body } => {
+                let items = self.iterate(&self.eval(of, cx)?)?;
+                for item in items {
+                    let inner = Cx { scope: Scope::child(&cx.scope), ..cx.clone() };
+                    self.bind(pat, item, &inner, true)?;
+                    match self.exec_body(body, &inner) {
+                        Err(Ctl::Brk(None)) => break,
+                        Err(Ctl::Cont(None)) => continue,
+                        other => other?,
+                    }
+                }
+                Ok(())
+            }
+            S::ForIn { pat, of, body } => {
+                let target = self.eval(of, cx)?;
+                let keys = match &target {
+                    V::Obj(o) => o.keys(),
+                    V::Str(s) => (0..s.chars().count()).map(|i| Rc::from(i.to_string())).collect(),
+                    _ => vec![],
+                };
+                for k in keys {
+                    let inner = Cx { scope: Scope::child(&cx.scope), ..cx.clone() };
+                    self.bind(pat, V::Str(k), &inner, true)?;
+                    match self.exec_body(body, &inner) {
+                        Err(Ctl::Brk(None)) => break,
+                        Err(Ctl::Cont(None)) => continue,
+                        other => other?,
+                    }
+                }
+                Ok(())
+            }
+            S::For { init, c, step, body } => {
+                let outer = Cx { scope: Scope::child(&cx.scope), ..cx.clone() };
+                for s in init {
+                    self.exec(s, &outer)?;
+                }
+                let mut guard = 0u64;
+                while self.eval(c, &outer)?.truthy() {
+                    guard += 1;
+                    if guard > 50_000_000 {
+                        return self.unsupported("a loop ran more than 50 million times");
+                    }
+                    match self.block(body, &outer) {
+                        Err(Ctl::Brk(None)) => break,
+                        Err(Ctl::Cont(None)) => {}
+                        other => other?,
+                    }
+                    self.eval(step, &outer)?;
+                }
+                Ok(())
+            }
+            S::While { c, body } => {
+                while self.eval(c, cx)?.truthy() {
+                    match self.block(body, cx) {
+                        Err(Ctl::Brk(None)) => break,
+                        Err(Ctl::Cont(None)) => {}
+                        other => other?,
+                    }
+                }
+                Ok(())
+            }
+            S::Do { c, body } => {
+                loop {
+                    match self.block(body, cx) {
+                        Err(Ctl::Brk(None)) => break,
+                        Err(Ctl::Cont(None)) => {}
+                        other => other?,
+                    }
+                    if !self.eval(c, cx)?.truthy() {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            S::Break { label } => Err(Ctl::Brk(label.clone())),
+            S::Continue { label } => Err(Ctl::Cont(label.clone())),
+            S::Throw { v } => Err(Ctl::Throw(self.eval(v, cx)?)),
+            S::Try { body, param, handler, fin } => {
+                let mut result = self.block(body, cx);
+                if let (Err(Ctl::Throw(err)), Some(h)) = (&result, handler) {
+                    if self.is_unsupported(err) {
+                        // Code the translation cannot run is never swallowed by the app's own `catch`.
+                    } else {
+                        let err = err.clone();
+                        let inner = Cx { scope: Scope::child(&cx.scope), ..cx.clone() };
+                        if let Some(p) = param {
+                            self.bind(p, err, &inner, true)?;
+                        }
+                        result = self.exec_body(h, &inner);
+                    }
+                }
+                if let Some(f) = fin {
+                    self.block(f, cx)?;
+                }
+                result
+            }
+            S::Switch { v, cases } => {
+                let value = self.eval(v, cx)?;
+                let inner = Cx { scope: Scope::child(&cx.scope), ..cx.clone() };
+                let mut start = None;
+                for (i, c) in cases.iter().enumerate() {
+                    if let Some(t) = &c.test {
+                        if strict_eq(&self.eval(t, &inner)?, &value) {
+                            start = Some(i);
+                            break;
+                        }
+                    }
+                }
+                if start.is_none() {
+                    start = cases.iter().position(|c| c.test.is_none());
+                }
+                if let Some(start) = start {
+                    for c in &cases[start..] {
+                        match self.exec_body(&c.body, &inner) {
+                            Err(Ctl::Brk(None)) => return Ok(()),
+                            other => other?,
+                        }
+                    }
+                }
+                Ok(())
+            }
+            S::Label { label, body } => match self.exec_body(body, cx) {
+                Err(Ctl::Brk(Some(l))) if &l == label => Ok(()),
+                other => other,
+            },
+        }
+    }
+
+    pub fn is_unsupported(&self, v: &V) -> bool {
+        match v {
+            V::Obj(o) => matches!(o.own("name"), Some(Slot::Data(V::Str(s))) if &*s == "LyiteUnsupported"),
+            _ => false,
+        }
+    }
+
+    // ---- expressions -----------------------------------------------------------------------------------------
+    pub fn eval(&self, e: &E, cx: &Cx) -> R<V> {
+        match e {
+            E::Lit { v, cache } => Ok(cache.get_or_init(|| V::from_json(v)).clone()),
+            E::Undef => Ok(V::Undef),
+            E::Var { n } => match cx.scope.lookup(n) {
+                Some(v) => Ok(v),
+                None => Err(Ctl::Throw(self.error("ReferenceError", &format!("{n} is not defined")))),
+            },
+            E::This => Ok(cx.this.clone()),
+            E::Super => match &cx.home {
+                Some(h) => Ok(h.0.borrow().proto.clone().map(V::Obj).unwrap_or(V::Null)),
+                None => self.type_error("'super' outside a method"),
+            },
+            E::Global { n } => Ok(self.global_value(n)),
+            E::Host { n } => Ok(self.host_value(n)),
+            E::React { n } => Ok(self.react_value(n)),
+            E::Ref { id } => self.global(id),
+            E::Get { .. } | E::Call { .. } => Ok(self.eval_chain(e, cx)?.unwrap_or(V::Undef)),
+            E::SuperCall { a } => {
+                let args = self.args(a, cx)?;
+                let Some(class) = &cx.class else { return self.type_error("super() outside a constructor") };
+                let data = match &class.obj().unwrap().0.borrow().kind {
+                    Kind::Class(d) => d.clone(),
+                    _ => return self.type_error("super() outside a class"),
+                };
+                if let Some(parent) = &data.parent {
+                    self.init_instance(parent, &cx.this, args)?;
+                }
+                self.init_fields(&data, &cx.this)?;
+                Ok(V::Undef)
+            }
+            E::New { f, a } => {
+                let f = self.eval(f, cx)?;
+                let args = self.args(a, cx)?;
+                self.construct(&f, args)
+            }
+            E::Cond { c, t, e } => {
+                if self.eval(c, cx)?.truthy() {
+                    self.eval(t, cx)
+                } else {
+                    self.eval(e, cx)
+                }
+            }
+            E::Un { op, a } => {
+                if op == "typeof" {
+                    if let E::Var { n } = &**a {
+                        return Ok(V::str(cx.scope.lookup(n).map(|v| v.type_of()).unwrap_or("undefined")));
+                    }
+                    return Ok(V::str(self.eval(a, cx)?.type_of()));
+                }
+                let v = self.eval(a, cx)?;
+                Ok(match op.as_str() {
+                    "!" => V::Bool(!v.truthy()),
+                    "-" => V::Num(-self.to_num(&v)?),
+                    "+" => V::Num(self.to_num(&v)?),
+                    "~" => V::Num(!(to_i32(self.to_num(&v)?)) as f64),
+                    _ => return self.unsupported(format!("operator {op}")),
+                })
+            }
+            E::Update { op, prefix, t } => {
+                let old = self.to_num(&self.eval(t, cx)?)?;
+                let new = if op == "++" { old + 1.0 } else { old - 1.0 };
+                self.assign_to(t, V::Num(new), cx)?;
+                Ok(V::Num(if *prefix { new } else { old }))
+            }
+            E::Seq { items } => {
+                let mut last = V::Undef;
+                for i in items {
+                    last = self.eval(i, cx)?;
+                }
+                Ok(last)
+            }
+            E::Delete { t } => {
+                if let E::Get { o, p, .. } = &**t {
+                    let o = self.eval(o, cx)?;
+                    let k = self.key(&self.eval(p, cx)?)?;
+                    if let V::Obj(obj) = o {
+                        obj.0.borrow_mut().props.shift_remove(&*k);
+                    }
+                }
+                Ok(V::Bool(true))
+            }
+            E::Assign { op, t, v } => {
+                let value = match op.as_str() {
+                    "=" => self.eval(v, cx)?,
+                    "&&=" | "||=" | "??=" => {
+                        let cur = self.eval(t, cx)?;
+                        let keep = match op.as_str() {
+                            "&&=" => !cur.truthy(),
+                            "||=" => cur.truthy(),
+                            _ => !cur.is_nullish(),
+                        };
+                        if keep {
+                            return Ok(cur);
+                        }
+                        self.eval(v, cx)?
+                    }
+                    _ => {
+                        let cur = self.eval(t, cx)?;
+                        let rhs = self.eval(v, cx)?;
+                        self.binary(&op[..op.len() - 1], cur, rhs)?
+                    }
+                };
+                self.assign_to(t, value.clone(), cx)?;
+                Ok(value)
+            }
+            E::Logic { op, a, b } => {
+                let left = self.eval(a, cx)?;
+                let use_left = match op.as_str() {
+                    "&&" => !left.truthy(),
+                    "||" => left.truthy(),
+                    _ => !left.is_nullish(),
+                };
+                if use_left {
+                    Ok(left)
+                } else {
+                    self.eval(b, cx)
+                }
+            }
+            E::Bin { op, a, b } => {
+                let l = self.eval(a, cx)?;
+                let r = self.eval(b, cx)?;
+                self.binary(op, l, r)
+            }
+            E::Arr { items } => {
+                let mut out = Vec::with_capacity(items.len());
+                for i in items {
+                    if let E::Spread { v } = i {
+                        out.extend(self.iterate(&self.eval(v, cx)?)?);
+                    } else {
+                        out.push(self.eval(i, cx)?);
+                    }
+                }
+                Ok(V::Obj(O::new(Kind::Array(out), None)))
+            }
+            E::Obj { props } => {
+                let o = O::new(Kind::Plain, None);
+                for p in props {
+                    match p {
+                        E::Prop { key, v } => {
+                            let k = self.key(&self.eval(key, cx)?)?;
+                            let value = self.eval(v, cx)?;
+                            o.set_own(&k, value);
+                        }
+                        E::Getter { key, func } => {
+                            let k = self.key(&self.eval(key, cx)?)?;
+                            let clo = Closure { func: func.clone(), env: cx.scope.clone(), this: None, home: None };
+                            o.0.borrow_mut().props.insert(k, Slot::Accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None));
+                        }
+                        E::Spread { v } => {
+                            let src = self.eval(v, cx)?;
+                            self.copy_props(&src, &o)?;
+                        }
+                        _ => return self.unsupported("object member"),
+                    }
+                }
+                Ok(V::Obj(o))
+            }
+            E::Fn { func } => Ok(self.closure(func, cx)),
+            E::Class { cls } => self.class(cls, cx, "", None),
+            E::El { ty, props, children } => self.element(ty, props, children, cx),
+            E::Regex { src, flags } => self.regex(src, flags),
+            E::Tpl { parts } => {
+                let mut out = String::new();
+                for p in parts {
+                    match p {
+                        TplPart::Text(t) => out.push_str(t),
+                        TplPart::Expr(e) => {
+                            let v = self.eval(e, cx)?;
+                            out.push_str(&self.to_str(&v)?);
+                        }
+                    }
+                }
+                Ok(V::Str(Rc::from(out)))
+            }
+            E::Await { .. } => self.unsupported("await while rendering"),
+            E::Import { .. } => self.unsupported("import() while rendering"),
+            E::Prop { .. } | E::Getter { .. } | E::Spread { .. } | E::Pattern { .. } => self.unsupported("misplaced expression"),
+        }
+    }
+
+    pub fn copy_props(&self, src: &V, into: &O) -> R<()> {
+        match src {
+            V::Obj(s) => {
+                let keys = s.keys();
+                for k in keys {
+                    let v = self.get_str(src, &k)?;
+                    into.set_own(&k, v);
+                }
+            }
+            V::Str(s) => {
+                for (i, c) in s.chars().enumerate() {
+                    into.set_own(&i.to_string(), V::str(&c.to_string()));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn args(&self, list: &[E], cx: &Cx) -> R<Vec<V>> {
+        let mut out = Vec::with_capacity(list.len());
+        for a in list {
+            if let E::Spread { v } = a {
+                out.extend(self.iterate(&self.eval(v, cx)?)?);
+            } else {
+                out.push(self.eval(a, cx)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// A property read or a call that may be part of an optional chain: `None` means the chain stopped at a
+    /// nullish value and the whole expression is `undefined`.
+    fn eval_chain(&self, e: &E, cx: &Cx) -> R<Option<V>> {
+        match e {
+            E::Get { o, p, opt, chain } => {
+                let base = if *chain && matches!(**o, E::Get { .. } | E::Call { .. }) {
+                    match self.eval_chain(o, cx)? {
+                        Some(v) => v,
+                        None => return Ok(None),
+                    }
+                } else {
+                    self.eval(o, cx)?
+                };
+                if *opt && base.is_nullish() {
+                    return Ok(None);
+                }
+                let key = self.eval(p, cx)?;
+                if matches!(**o, E::Super) {
+                    let k = self.key(&key)?;
+                    return Ok(Some(self.get_from(&base, &k, &cx.this)?));
+                }
+                Ok(Some(self.get(&base, &key)?))
+            }
+            E::Call { f, a, opt, chain } => {
+                // A method call keeps the object as `this`.
+                if let E::Get { o, p, opt: gopt, chain: gchain } = &**f {
+                    let base = if *gchain && matches!(**o, E::Get { .. } | E::Call { .. }) {
+                        match self.eval_chain(o, cx)? {
+                            Some(v) => v,
+                            None => return Ok(None),
+                        }
+                    } else {
+                        self.eval(o, cx)?
+                    };
+                    if *gopt && base.is_nullish() {
+                        return Ok(None);
+                    }
+                    let key = self.key(&self.eval(p, cx)?)?;
+                    let is_super = matches!(**o, E::Super);
+                    let this = if is_super { cx.this.clone() } else { base.clone() };
+                    let func = if is_super { self.get_from(&base, &key, &cx.this)? } else { self.method(&base, &key)? };
+                    if *opt && func.is_nullish() {
+                        return Ok(None);
+                    }
+                    let args = self.args(a, cx)?;
+                    return Ok(Some(self.call(&func, this, args).map_err(|e| self.annotate(e, &key))?));
+                }
+                let func = if *chain && matches!(**f, E::Get { .. } | E::Call { .. }) {
+                    match self.eval_chain(f, cx)? {
+                        Some(v) => v,
+                        None => return Ok(None),
+                    }
+                } else {
+                    self.eval(f, cx)?
+                };
+                if *opt && func.is_nullish() {
+                    return Ok(None);
+                }
+                let args = self.args(a, cx)?;
+                Ok(Some(self.call(&func, V::Undef, args)?))
+            }
+            _ => Ok(Some(self.eval(e, cx)?)),
+        }
+    }
+
+    fn annotate(&self, e: Ctl, _key: &str) -> Ctl {
+        e
+    }
+
+    fn assign_to(&self, t: &E, value: V, cx: &Cx) -> R<()> {
+        match t {
+            E::Var { n } => {
+                if !cx.scope.assign(n, value) {
+                    return Err(Ctl::Throw(self.error("ReferenceError", &format!("{n} is not defined"))));
+                }
+                Ok(())
+            }
+            E::Get { o, p, .. } => {
+                let obj = self.eval(o, cx)?;
+                let key = self.key(&self.eval(p, cx)?)?;
+                self.set(&obj, &key, value)
+            }
+            E::Pattern { pat } => self.bind(pat, value, cx, false),
+            E::Ref { .. } => self.unsupported("assignment to a module value"),
+            _ => self.unsupported("assignment target"),
+        }
+    }
+
+    // ---- operators -------------------------------------------------------------------------------------------
+    pub fn binary(&self, op: &str, l: V, r: V) -> R<V> {
+        Ok(match op {
+            "+" => {
+                let lp = self.to_primitive(&l)?;
+                let rp = self.to_primitive(&r)?;
+                if matches!(lp, V::Str(_)) || matches!(rp, V::Str(_)) {
+                    let mut s = self.to_str(&lp)?.to_string();
+                    s.push_str(&self.to_str(&rp)?);
+                    V::Str(Rc::from(s))
+                } else {
+                    V::Num(lp.num() + rp.num())
+                }
+            }
+            "-" => V::Num(self.to_num(&l)? - self.to_num(&r)?),
+            "*" => V::Num(self.to_num(&l)? * self.to_num(&r)?),
+            "/" => V::Num(self.to_num(&l)? / self.to_num(&r)?),
+            "%" => V::Num(self.to_num(&l)? % self.to_num(&r)?),
+            "**" => V::Num(self.to_num(&l)?.powf(self.to_num(&r)?)),
+            "===" => V::Bool(strict_eq(&l, &r)),
+            "!==" => V::Bool(!strict_eq(&l, &r)),
+            "==" => V::Bool(self.loose_eq(&l, &r)?),
+            "!=" => V::Bool(!self.loose_eq(&l, &r)?),
+            "<" | ">" | "<=" | ">=" => {
+                let lp = self.to_primitive(&l)?;
+                let rp = self.to_primitive(&r)?;
+                let ord = if let (V::Str(a), V::Str(b)) = (&lp, &rp) {
+                    Some(utf16_cmp(a, b))
+                } else {
+                    lp.num().partial_cmp(&rp.num())
+                };
+                V::Bool(match (op, ord) {
+                    (_, None) => false,
+                    ("<", Some(o)) => o.is_lt(),
+                    (">", Some(o)) => o.is_gt(),
+                    ("<=", Some(o)) => o.is_le(),
+                    (_, Some(o)) => o.is_ge(),
+                })
+            }
+            "&" => V::Num((to_i32(self.to_num(&l)?) & to_i32(self.to_num(&r)?)) as f64),
+            "|" => V::Num((to_i32(self.to_num(&l)?) | to_i32(self.to_num(&r)?)) as f64),
+            "^" => V::Num((to_i32(self.to_num(&l)?) ^ to_i32(self.to_num(&r)?)) as f64),
+            "<<" => V::Num((to_i32(self.to_num(&l)?).wrapping_shl(to_u32(self.to_num(&r)?) & 31)) as f64),
+            ">>" => V::Num((to_i32(self.to_num(&l)?) >> (to_u32(self.to_num(&r)?) & 31)) as f64),
+            ">>>" => V::Num((to_u32(self.to_num(&l)?) >> (to_u32(self.to_num(&r)?) & 31)) as f64),
+            "in" => {
+                let k = self.key(&l)?;
+                V::Bool(self.has(&r, &k))
+            }
+            "instanceof" => V::Bool(self.instance_of(&l, &r)?),
+            _ => return self.unsupported(format!("operator {op}")),
+        })
+    }
+
+    fn loose_eq(&self, a: &V, b: &V) -> R<bool> {
+        Ok(match (a, b) {
+            (V::Undef | V::Null, V::Undef | V::Null) => true,
+            (V::Undef | V::Null, _) | (_, V::Undef | V::Null) => false,
+            (V::Obj(x), V::Obj(y)) => x.ptr_eq(y),
+            (V::Obj(_), _) => self.loose_eq(&self.to_primitive(a)?, b)?,
+            (_, V::Obj(_)) => self.loose_eq(a, &self.to_primitive(b)?)?,
+            (V::Str(x), V::Str(y)) => x == y,
+            (V::Bool(_), _) | (_, V::Bool(_)) | (V::Num(_), _) | (_, V::Num(_)) => a.num() == b.num(),
+        })
+    }
+
+    pub fn instance_of(&self, v: &V, class: &V) -> R<bool> {
+        let Some(proto) = self.get_str(class, "prototype")?.obj().cloned() else { return Ok(false) };
+        let mut cur = match v {
+            V::Obj(o) => o.0.borrow().proto.clone(),
+            _ => return Ok(false),
+        };
+        // Built-in kinds answer for their own constructors.
+        if let (V::Obj(o), Some(c)) = (v, class.obj()) {
+            if let Kind::Native(n, _) = &c.0.borrow().kind {
+                let d = o.0.borrow();
+                return Ok(match *n {
+                    "Array" => matches!(d.kind, Kind::Array(_)),
+                    "Map" => matches!(d.kind, Kind::Map(_)),
+                    "Set" => matches!(d.kind, Kind::Set(_)),
+                    "Date" => matches!(d.kind, Kind::Date(_)),
+                    "RegExp" => matches!(d.kind, Kind::Regex(..)),
+                    "Error" | "TypeError" | "RangeError" => matches!(d.kind, Kind::Error),
+                    "Object" => true,
+                    "URL" => d.props.contains_key("@@href"),
+                    "URLSearchParams" => d.props.contains_key("@@list"),
+                    "Function" => matches!(d.kind, Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..)),
+                    _ => false,
+                });
+            }
+        }
+        while let Some(p) = cur {
+            if p.ptr_eq(&proto) {
+                return Ok(true);
+            }
+            cur = p.0.borrow().proto.clone();
+        }
+        Ok(false)
+    }
+
+    // ---- conversions -----------------------------------------------------------------------------------------
+    pub fn to_primitive(&self, v: &V) -> R<V> {
+        let V::Obj(o) = v else { return Ok(v.clone()) };
+        let is_date = matches!(o.0.borrow().kind, Kind::Date(_));
+        if is_date {
+            return Ok(V::Str(Rc::from(self.to_str(v)?)));
+        }
+        // A class with its own toString / valueOf.
+        for name in ["valueOf", "toString"] {
+            if let Some(f) = self.user_method(o, name) {
+                let r = self.call(&f, v.clone(), vec![])?;
+                if !matches!(r, V::Obj(_)) {
+                    return Ok(r);
+                }
+            }
+        }
+        Ok(V::Str(Rc::from(self.to_str(v)?)))
+    }
+
+    fn user_method(&self, o: &O, name: &str) -> Option<V> {
+        let mut cur = Some(o.clone());
+        while let Some(c) = cur {
+            if let Some(Slot::Data(f)) = c.own(name) {
+                if f.obj().map(|x| x.is_callable()).unwrap_or(false) {
+                    return Some(f);
+                }
+                return None;
+            }
+            cur = c.0.borrow().proto.clone();
+        }
+        None
+    }
+
+    pub fn to_num(&self, v: &V) -> R<f64> {
+        match v {
+            V::Obj(_) => Ok(self.to_primitive(v)?.num()),
+            _ => Ok(v.num()),
+        }
+    }
+
+    pub fn to_str(&self, v: &V) -> R<Rc<str>> {
+        Ok(match v {
+            V::Undef => Rc::from("undefined"),
+            V::Null => Rc::from("null"),
+            V::Bool(b) => Rc::from(if *b { "true" } else { "false" }),
+            V::Num(n) => Rc::from(num_to_str(*n)),
+            V::Str(s) => s.clone(),
+            V::Obj(o) => {
+                if let Some(f) = self.user_method(o, "toString") {
+                    let r = self.call(&f, v.clone(), vec![])?;
+                    return self.to_str(&r);
+                }
+                let kind_text = {
+                    let d = o.0.borrow();
+                    match &d.kind {
+                        Kind::Array(items) => Err(items.clone()),
+                        Kind::Regex(_, src, flags, _) => Ok(format!("/{src}/{flags}")),
+                        Kind::Date(t) => Ok(super::builtins::date_to_string(*t)),
+                        Kind::Error => Ok(String::new()),
+                        Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..) => Ok("function () { [native code] }".into()),
+                        Kind::Symbol(d) => Ok(format!("Symbol({d})")),
+                        _ => Ok("[object Object]".into()),
+                    }
+                };
+                match kind_text {
+                    Err(items) => {
+                        let mut parts = Vec::with_capacity(items.len());
+                        for i in items {
+                            parts.push(if i.is_nullish() { Rc::from("") } else { self.to_str(&i)? });
+                        }
+                        Rc::from(parts.join(","))
+                    }
+                    Ok(t) if t.is_empty() => {
+                        let name = self.to_str(&self.get_str(v, "name")?)?;
+                        let msg = self.to_str(&self.get_str(v, "message")?)?;
+                        Rc::from(if msg.is_empty() { name.to_string() } else { format!("{name}: {msg}") })
+                    }
+                    Ok(t) => Rc::from(t),
+                }
+            }
+        })
+    }
+
+    pub fn key(&self, v: &V) -> R<Rc<str>> {
+        match v {
+            V::Str(s) => Ok(s.clone()),
+            V::Obj(o) => {
+                if let Kind::Symbol(d) = &o.0.borrow().kind {
+                    return Ok(Rc::from(format!("@@{d}")));
+                }
+                self.to_str(v)
+            }
+            _ => self.to_str(v),
+        }
+    }
+
+    pub fn describe(&self, v: &V) -> String {
+        match v {
+            V::Undef => "undefined".into(),
+            V::Null => "null".into(),
+            V::Str(s) => format!("{s:?}"),
+            V::Num(n) => num_to_str(*n),
+            V::Bool(b) => b.to_string(),
+            V::Obj(_) => format!("[{}]", v.type_of()),
+        }
+    }
+
+    // ---- properties ------------------------------------------------------------------------------------------
+    pub fn get(&self, target: &V, key: &V) -> R<V> {
+        if let (V::Obj(o), V::Num(n)) = (target, key) {
+            if let Kind::Array(items) = &o.0.borrow().kind {
+                let i = *n as usize;
+                if i as f64 == *n {
+                    return Ok(items.get(i).cloned().unwrap_or(V::Undef));
+                }
+            }
+        }
+        let k = self.key(key)?;
+        self.get_str(target, &k)
+    }
+
+    pub fn get_str(&self, target: &V, key: &str) -> R<V> {
+        self.get_from(target, key, target)
+    }
+
+    /// `target[key]` with `receiver` as `this` for getters (what `super.x` needs).
+    pub fn get_from(&self, target: &V, key: &str, receiver: &V) -> R<V> {
+        match target {
+            V::Undef | V::Null => self.type_error(format!("Cannot read properties of {} (reading '{key}')", self.describe(target))),
+            V::Str(s) => {
+                if key == "length" {
+                    return Ok(V::Num(s.encode_utf16().count() as f64));
+                }
+                if let Ok(i) = key.parse::<usize>() {
+                    return Ok(utf16_at(s, i).map(|c| V::Str(Rc::from(c))).unwrap_or(V::Undef));
+                }
+                Ok(super::builtins::method_for(target, key).map(|n| V::Obj(O::new(Kind::Native(n, Some(target.clone())), None))).unwrap_or(V::Undef))
+            }
+            V::Num(_) | V::Bool(_) => Ok(super::builtins::method_for(target, key).map(|n| V::Obj(O::new(Kind::Native(n, Some(target.clone())), None))).unwrap_or(V::Undef)),
+            V::Obj(o) => {
+                // Built-in kinds first: an array's length and items, a proxy's trap, a map's size.
+                {
+                    let d = o.0.borrow();
+                    match &d.kind {
+                        Kind::Array(items) => {
+                            if key == "length" {
+                                return Ok(V::Num(items.len() as f64));
+                            }
+                            if let Ok(i) = key.parse::<usize>() {
+                                return Ok(items.get(i).cloned().unwrap_or(V::Undef));
+                            }
+                        }
+                        Kind::Proxy(t, h) => {
+                            let (t, h) = (t.clone(), h.clone());
+                            drop(d);
+                            let trap = self.get_str(&h, "get")?;
+                            if trap.is_nullish() {
+                                return self.get_str(&t, key);
+                            }
+                            return self.call(&trap, h, vec![t, V::str(key), receiver.clone()]);
+                        }
+                        Kind::Map(m) if key == "size" => return Ok(V::Num(m.len() as f64)),
+                        Kind::Set(s) if key == "size" => return Ok(V::Num(s.len() as f64)),
+                        Kind::Regex(_, src, flags, last) => match key {
+                            "source" => return Ok(V::Str(src.clone())),
+                            "flags" => return Ok(V::Str(flags.clone())),
+                            "global" => return Ok(V::Bool(flags.contains('g'))),
+                            "lastIndex" => return Ok(V::Num(*last as f64)),
+                            _ => {}
+                        },
+                        Kind::Class(c) => {
+                            if key == "prototype" {
+                                return Ok(V::Obj(c.prototype.clone()));
+                            }
+                            if key == "name" && !d.props.contains_key("name") {
+                                return Ok(V::Str(c.name.clone()));
+                            }
+                        }
+                        Kind::Func(_) if key == "prototype" => {
+                            if let Some(Slot::Data(v)) = d.props.get("prototype") {
+                                return Ok(v.clone());
+                            }
+                            drop(d);
+                            let p = O::new(Kind::Plain, None);
+                            p.set_own("constructor", target.clone());
+                            o.set_own("prototype", V::Obj(p.clone()));
+                            return Ok(V::Obj(p));
+                        }
+                        Kind::Native(n, _) => {
+                            let n = *n;
+                            if !d.props.contains_key(key) {
+                                drop(d);
+                                if let Some(v) = self.native_static(n, key)? {
+                                    return Ok(v);
+                                }
+                                return Ok(V::Undef);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut cur = Some(o.clone());
+                while let Some(c) = cur {
+                    let slot = c.own(key);
+                    match slot {
+                        Some(Slot::Data(v)) => return Ok(v),
+                        Some(Slot::Accessor(Some(g), _)) => return self.call(&g, receiver.clone(), vec![]),
+                        Some(Slot::Accessor(None, _)) => return Ok(V::Undef),
+                        None => {}
+                    }
+                    let next = c.0.borrow().proto.clone();
+                    if next.is_none() {
+                        // The end of the chain: what every object, function or array inherits.
+                        if let Some(n) = super::builtins::method_for(&V::Obj(c.clone()), key) {
+                            return Ok(V::Obj(O::new(Kind::Native(n, Some(receiver.clone())), None)));
+                        }
+                        if matches!(c.0.borrow().kind, Kind::Class(_)) {
+                            if let Some(n) = super::builtins::method_for(&V::Obj(O::new(Kind::Native("Function", None), None)), key) {
+                                return Ok(V::Obj(O::new(Kind::Native(n, Some(receiver.clone())), None)));
+                            }
+                        }
+                    }
+                    cur = next;
+                }
+                Ok(V::Undef)
+            }
+        }
+    }
+
+    /// The function a method call uses, without making a bound copy for a built-in method.
+    fn method(&self, base: &V, key: &str) -> R<V> {
+        self.get_str(base, key)
+    }
+
+    pub fn has(&self, target: &V, key: &str) -> bool {
+        let V::Obj(o) = target else { return false };
+        if let Kind::Array(items) = &o.0.borrow().kind {
+            if key == "length" {
+                return true;
+            }
+            if let Ok(i) = key.parse::<usize>() {
+                return i < items.len();
+            }
+        }
+        let mut cur = Some(o.clone());
+        while let Some(c) = cur {
+            if c.0.borrow().props.contains_key(key) {
+                return true;
+            }
+            cur = c.0.borrow().proto.clone();
+        }
+        false
+    }
+
+    pub fn set(&self, target: &V, key: &str, value: V) -> R<()> {
+        let V::Obj(o) = target else {
+            if target.is_nullish() {
+                return self.type_error(format!("Cannot set properties of {} (setting '{key}')", self.describe(target)));
+            }
+            return Ok(());
+        };
+        {
+            let mut d = o.0.borrow_mut();
+            if d.frozen {
+                return Ok(());
+            }
+            if let Kind::Array(items) = &mut d.kind {
+                if key == "length" {
+                    let n = value.num() as usize;
+                    items.resize(n, V::Undef);
+                    return Ok(());
+                }
+                if let Ok(i) = key.parse::<usize>() {
+                    if i >= items.len() {
+                        items.resize(i + 1, V::Undef);
+                    }
+                    items[i] = value;
+                    return Ok(());
+                }
+            }
+            if let Kind::Proxy(..) = &d.kind {
+                return self.unsupported("writing through a Proxy");
+            }
+            if let Some(Slot::Data(_)) = d.props.get(key) {
+                d.props.insert(Rc::from(key), Slot::Data(value));
+                return Ok(());
+            }
+        }
+        // A setter on the prototype chain.
+        let mut cur = Some(o.clone());
+        while let Some(c) = cur {
+            if let Some(Slot::Accessor(_, set)) = c.own(key) {
+                return match set {
+                    Some(s) => self.call(&s, target.clone(), vec![value]).map(|_| ()),
+                    None => Ok(()),
+                };
+            }
+            cur = c.0.borrow().proto.clone();
+        }
+        o.set_own(key, value);
+        Ok(())
+    }
+
+    /// Everything a `for...of`, a spread or `Array.from` walks.
+    pub fn iterate(&self, v: &V) -> R<Vec<V>> {
+        match v {
+            V::Str(s) => Ok(s.chars().map(|c| V::Str(Rc::from(c.to_string()))).collect()),
+            V::Obj(o) => {
+                let d = o.0.borrow();
+                match &d.kind {
+                    Kind::Array(items) => Ok(items.clone()),
+                    Kind::Set(items) => Ok(items.clone()),
+                    Kind::Map(m) => Ok(m.iter().map(|(k, v)| V::Obj(O::new(Kind::Array(vec![k.clone(), v.clone()]), None))).collect()),
+                    _ => {
+                        drop(d);
+                        let it = self.get_str(v, "@@Symbol.iterator")?;
+                        if it.is_nullish() {
+                            return self.type_error(format!("{} is not iterable", self.describe(v)));
+                        }
+                        let iterator = self.call(&it, v.clone(), vec![])?;
+                        let next = self.get_str(&iterator, "next")?;
+                        let mut out = Vec::new();
+                        loop {
+                            let r = self.call(&next, iterator.clone(), vec![])?;
+                            if self.get_str(&r, "done")?.truthy() {
+                                break;
+                            }
+                            out.push(self.get_str(&r, "value")?);
+                            if out.len() > 10_000_000 {
+                                return self.unsupported("an endless iterator");
+                            }
+                        }
+                        Ok(out)
+                    }
+                }
+            }
+            _ => self.type_error(format!("{} is not iterable", self.describe(v))),
+        }
+    }
+
+    pub fn array(&self, items: Vec<V>) -> V {
+        V::Obj(O::new(Kind::Array(items), None))
+    }
+
+    pub fn includes(items: &[V], v: &V) -> bool {
+        items.iter().any(|x| same_value_zero(x, v))
+    }
+
+    pub fn new_data() -> Data {
+        Data { kind: Kind::Plain, props: Default::default(), proto: None, frozen: false }
+    }
+}
+
+pub fn to_i32(n: f64) -> i32 {
+    if !n.is_finite() {
+        return 0;
+    }
+    (n.trunc() as i64 as u64 & 0xffff_ffff) as u32 as i32
+}
+pub fn to_u32(n: f64) -> u32 {
+    to_i32(n) as u32
+}
+
+/// JavaScript compares strings by UTF-16 code units.
+pub fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
+pub fn utf16_at(s: &str, i: usize) -> Option<String> {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    units.get(i).map(|u| String::from_utf16_lossy(&[*u]))
+}
