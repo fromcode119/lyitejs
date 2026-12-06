@@ -1,4 +1,4 @@
-use lyite::Renderer;
+use lyitejs::Renderer;
 use serde_json::json;
 
 fn fixture(name: &str, file: &str) -> String {
@@ -254,7 +254,7 @@ fn javascript_urls_are_blocked_on_every_url_attribute() {
 
 #[test]
 fn directories_mount_under_a_prefix_and_include_each_other() {
-    let base = std::env::temp_dir().join(format!("lyite-mount-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("lyitejs-mount-{}", std::process::id()));
     let (theme, plugin) = (base.join("theme"), base.join("plugin"));
     std::fs::create_dir_all(theme.join("blocks")).unwrap();
     std::fs::create_dir_all(&plugin).unwrap();
@@ -306,7 +306,7 @@ fn a_report_names_the_templates_used_and_the_paths_read() {
 
 #[test]
 fn javascript_split_replace_and_once() {
-    let renderer = lyite::Renderer::builder()
+    let renderer = lyitejs::Renderer::builder()
         .template(
             "t.html",
             r#"{{ a|js_split("\*\*(.+?)\*\*")|join("/") }}|{{ "x,y,,z"|js_split(",")|join("/") }}|{{ "abc"|js_split("")|join("/") }}|{{ "a1b2c"|js_split("(\d)")|join("/") }}|{{ h|lower|js_replace("[^\p{L}\p{N}]+", "-")|js_replace("^-+|-+$", "") }}|{{ "ab12"|js_replace("(\d)", "[$1x]") }}|{{ "ab"|js_replace("b", "$&$&$$") }}|{% for i in [1, 2, 3] %}{% if once("k") %}first{% endif %}{% endfor %}"#,
@@ -322,7 +322,7 @@ fn javascript_split_replace_and_once() {
 
 #[test]
 fn raw_blocks_keep_their_line_breaks() {
-    let renderer = lyite::Renderer::builder()
+    let renderer = lyitejs::Renderer::builder()
         .template(
             "r.html",
             "<div>\n  {% raw %}<style>a {\n  b: c;\n}</style>{% endraw %}\n  <p>{{ x }}</p>\n</div>",

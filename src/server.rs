@@ -477,7 +477,7 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
     let options = Arc::new(options);
     let open = Arc::new(AtomicUsize::new(0));
     eprintln!(
-        "lyite: serving {} templates on {}",
+        "lyitejs: serving {} templates on {}",
         state.read().map(|l| l.renderer.template_count()).unwrap_or(0),
         options.listen
     );

@@ -11,11 +11,11 @@ categories = ["template-engine", "web-programming"]
 publish = false
 
 [lib]
-name = "lyite"
+name = "lyitejs"
 path = "src/lib.rs"
 
 [[bin]]
-name = "lyite"
+name = "lyitejs"
 path = "src/main.rs"
 
 [dependencies]

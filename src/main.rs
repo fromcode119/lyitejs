@@ -1,26 +1,30 @@
-//! lyite render <templates> <template> <data.json>
-//! lyite parity <templates> <template> <data.json> <expected.html>
-//! lyite bench  <templates> <template> <data.json> <runs>
-//! lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal]
+//! lyitejs render <templates> <template> <data.json>
+//! lyitejs parity <templates> <template> <data.json> <expected.html>
+//! lyitejs bench  <templates> <template> <data.json> <runs>
+//! lyitejs serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal]
 
-use lyite::server::{serve, ServeOptions};
+use lyitejs::server::{serve, ServeOptions};
 use std::process::ExitCode;
 use std::time::Instant;
 
 const USAGE: &str = "usage:
-  lyite render <templates> <template> <data.json>
-  lyite parity <templates> <template> <data.json> <expected.html>
-  lyite bench  <templates> <template> <data.json> <runs>
-  lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal]";
+  lyitejs render <templates> <template> <data.json>
+  lyitejs parity <templates> <template> <data.json> <expected.html>
+  lyitejs bench  <templates> <template> <data.json> <runs>
+  lyitejs serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal]";
 
-fn render(dir: &str, template: &str, data_path: &str) -> Result<(lyite::Renderer, serde_json::Value, String), String> {
-    let renderer = lyite::Renderer::builder()
+fn render(
+    dir: &str,
+    template: &str,
+    data_path: &str,
+) -> Result<(lyitejs::Renderer, serde_json::Value, String), String> {
+    let renderer = lyitejs::Renderer::builder()
         .templates_dir(dir)
         .map_err(|e| format!("{e:#}"))?
         .build();
     let text = std::fs::read_to_string(data_path).map_err(|e| format!("{data_path}: {e}"))?;
     let data: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{data_path}: {e}"))?;
-    let html = renderer.render(template, &data).map_err(|e| lyite::describe(&e))?;
+    let html = renderer.render(template, &data).map_err(|e| lyitejs::describe(&e))?;
     Ok((renderer, data, html))
 }
 
@@ -44,7 +48,7 @@ fn first_difference(actual: &str, expected: &str) -> Option<String> {
     };
     let line = expected[..at.min(expected.len())].matches('\n').count() + 1;
     Some(format!(
-        "first difference at byte {at} (line {line})\n  lyite: {}\n  react: {}",
+        "first difference at byte {at} (line {line})\n  lyitejs: {}\n  react: {}",
         around(actual),
         around(expected)
     ))

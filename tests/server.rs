@@ -1,5 +1,5 @@
 #![cfg(unix)]
-use lyite::server::{serve, ServeOptions};
+use lyitejs::server::{serve, ServeOptions};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
@@ -29,7 +29,7 @@ fn post(socket: &str, body: &str) -> String {
 
 #[test]
 fn renders_over_http_and_rejects_bad_requests() {
-    let dir = std::env::temp_dir().join(format!("lyite-server-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("lyitejs-server-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("hello.html"), "<h1>\n  Hi {{ name }}\n</h1>").unwrap();
     std::fs::write(dir.join("inc.html"), r#"{% include "b-" ~ k ~ ".html" %}"#).unwrap();
@@ -129,7 +129,7 @@ fn renders_over_http_and_rejects_bad_requests() {
 #[test]
 fn sets_the_socket_mode_it_is_given() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("lyite-mode-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("lyitejs-mode-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("a.html"), "<p></p>").unwrap();
     let socket = dir.join("m.sock").to_string_lossy().to_string();
@@ -160,7 +160,7 @@ fn put(socket: &str, name: &str, body: &str) -> String {
 
 #[test]
 fn renders_with_a_value_stored_once() {
-    let dir = std::env::temp_dir().join(format!("lyite-shared-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("lyitejs-shared-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("p.html"), "<p>{{ t.nav.home }} {{ name }}</p>").unwrap();
     let socket = dir.join("sh.sock").to_string_lossy().to_string();

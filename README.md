@@ -1,12 +1,12 @@
-# Lyite
+# lyite.js
 
 React-compatible server rendering in Rust. Zero JavaScript on the server.
 
-Lyite renders your pages from templates and writes the same HTML, byte for byte, that React's
+lyite.js renders your pages from templates and writes the same HTML, byte for byte, that React's
 `renderToString` writes. React in the browser hydrates it as if Node had rendered it, but the server is a
 small native process instead of a JavaScript runtime.
 
-| | Node + React `renderToString` | Lyite |
+| | Node + React `renderToString` | lyite.js |
 |---|---|---|
 | Memory per site process | tens of MB | about 3 MB |
 | Render of a typical page | milliseconds | microseconds |
@@ -18,7 +18,7 @@ small native process instead of a JavaScript runtime.
 cargo add lyitejs
 ```
 
-The package is `lyitejs`; the library is used as `lyite` and the command line tool is `lyite`.
+One name everywhere: the package, the library (`use lyitejs::Renderer`) and the command line tool are all `lyitejs`.
 
 ## How it works
 
@@ -27,13 +27,13 @@ template that produces the same markup. A parity test renders both with the same
 identical bytes, so a difference is caught before it reaches a browser.
 
 ```rust
-let renderer = lyite::Renderer::builder()
+let renderer = lyitejs::Renderer::builder()
     .templates_dir("templates")?
     .build();
 let html = renderer.render("page.html", &data)?;
 ```
 
-Lyite matches what React writes, rule for rule from `react-dom/server`:
+lyite.js matches what React writes, rule for rule from `react-dom/server`:
 
 - text and attribute escaping (`&amp; &lt; &gt; &quot; &#x27;`);
 - numbers printed the way JavaScript prints them (`3`, `0.1`, `1e+21`);
@@ -69,7 +69,7 @@ Add your own through `RendererBuilder::environment()`.
 ## Server
 
 ```bash
-lyite serve templates --listen unix:/run/site.sock
+lyitejs serve templates --listen unix:/run/site.sock
 ```
 
 - `POST /render` with `{"template": "page.html", "data": {...}}` returns the HTML, with a `Server-Timing` header.
@@ -93,16 +93,16 @@ Run one process per site under its own user; a process with a small set of templ
   error instead of holding the process.
 - Only files ending in `.html .htm .svg .xml .txt .jinja .j2` are loaded as templates.
 
-Locale-aware `Intl` number and date formatting is not part of Lyite, because the result depends on the
-locale data your browser bundle uses. Add it as your own filter and check it with `lyite parity`.
+Locale-aware `Intl` number and date formatting is not part of lyite.js, because the result depends on the
+locale data your browser bundle uses. Add it as your own filter and check it with `lyitejs parity`.
 
 ## Command line
 
 ```bash
-lyite render <templates> <template> <data.json>
-lyite parity <templates> <template> <data.json> <expected.html>   # exit 1 and the first difference
-lyite bench  <templates> <template> <data.json> <runs>
-lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--watch] [--max-body bytes] [--socket-mode octal]
+lyitejs render <templates> <template> <data.json>
+lyitejs parity <templates> <template> <data.json> <expected.html>   # exit 1 and the first difference
+lyitejs bench  <templates> <template> <data.json> <runs>
+lyitejs serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--watch] [--max-body bytes] [--socket-mode octal]
 ```
 
 ## License

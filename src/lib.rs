@@ -1,8 +1,8 @@
-//! Lyite renders HTML on the server from templates, byte for byte the way React's `renderToString`
+//! lyite.js renders HTML on the server from templates, byte for byte the way React's `renderToString`
 //! writes it, so React can hydrate the page in the browser. No JavaScript runs on the server.
 //!
 //! ```
-//! let renderer = lyite::Renderer::builder()
+//! let renderer = lyitejs::Renderer::builder()
 //!     .template("hello.html", "<h1>\n  Hello, {{ name }}\n</h1>")
 //!     .unwrap()
 //!     .build();
