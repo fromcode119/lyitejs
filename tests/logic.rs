@@ -155,3 +155,21 @@ fn deep_but_finite_recursion_still_runs() {
     }
     assert!(ok >= 200, "only {ok} nested calls fit");
 }
+
+#[test]
+fn a_pattern_from_data_never_reaches_the_backtracking_engine() {
+    let new_re = json!({ "k": "new", "f": { "k": "global", "n": "RegExp" }, "a": [{ "k": "var", "n": "x" }] });
+    let err = run(new_re, json!("(?=(a+)+)b")).unwrap_err();
+    assert!(err.contains("not translatable yet") && err.contains("lookaround"), "{err}");
+    // The same pattern written in the program's code runs, with JavaScript's semantics.
+    let literal = json!({ "k": "call", "f": { "k": "get", "o": { "k": "regex", "src": "a(?=b)", "flags": "" }, "p": { "k": "lit", "v": "test" } }, "a": [{ "k": "var", "n": "x" }] });
+    let text = json!({ "k": "tpl", "parts": ["", literal, ""] });
+    assert_eq!(run(text, json!("ab")).unwrap(), "true");
+}
+
+#[test]
+fn racing_no_promises_ends_the_render_instead_of_spinning() {
+    let race = json!({ "k": "call", "f": { "k": "get", "o": { "k": "global", "n": "Promise" }, "p": { "k": "lit", "v": "race" } }, "a": [{ "k": "arr", "items": [] }] });
+    // A promise that never settles: the render reports it rather than waiting forever.
+    assert!(run(race, json!(null)).is_err());
+}

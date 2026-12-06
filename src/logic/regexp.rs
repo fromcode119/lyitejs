@@ -73,6 +73,11 @@ impl Re {
         Ok(Re { engine: Engine::Full(r), names: group_names(src) })
     }
 
+    /// Whether this pattern runs on the backtracking engine (it was written in the program's code).
+    pub fn is_full(&self) -> bool {
+        matches!(self.engine, Engine::Full(_))
+    }
+
     pub fn capture_names(&self) -> impl Iterator<Item = &str> {
         self.names.iter().map(String::as_str)
     }

@@ -381,7 +381,13 @@ impl<'p> Interp<'p> {
     }
 
     pub fn regex(&self, src: &str, flags: &str) -> R<V> {
-        let key = format!("{flags}/{src}");
+        self.regex_from(src, flags, false)
+    }
+
+    /// `trusted`: the pattern is written in the program's own code. Only such a pattern may run on the
+    /// backtracking engine; a pattern built from data runs in linear time or is refused.
+    pub fn regex_from(&self, src: &str, flags: &str, trusted: bool) -> R<V> {
+        let key = format!("{}{flags}/{src}", if trusted { "t" } else { "d" });
         let cached = REGEX_CACHE.with(|c| c.borrow().get(&key).cloned());
         let re = match cached {
             Some(r) => r,
@@ -393,7 +399,7 @@ impl<'p> Interp<'p> {
                         Err(e) => return self.unsupported(format!("regular expression /{src}/{flags}: {e}")),
                     },
                     // Lookaround and back-references: JavaScript's own semantics, on the backtracking engine.
-                    Err(e) if e.starts_with("lookaround") || e.starts_with("back-reference") => match Re::full(src, flags) {
+                    Err(e) if trusted && (e.starts_with("lookaround") || e.starts_with("back-reference")) => match Re::full(src, flags) {
                         Ok(r) => Rc::new(r),
                         Err(e) => return Err(Ctl::Throw(self.error("SyntaxError", &format!("Invalid regular expression: /{src}/{flags}: {e}")))),
                     },
@@ -589,19 +595,20 @@ impl<'p> Interp<'p> {
                 V::Obj(O::new(Kind::Date(t), None))
             }
             "RegExp" => {
-                let (src, flags) = match a(0) {
+                // Copying an existing RegExp keeps its trust; a string is data.
+                let (src, flags, trusted) = match a(0) {
                     V::Obj(o) if matches!(o.0.borrow().kind, Kind::Regex(..)) => {
                         let d = o.0.borrow();
-                        let Kind::Regex(_, s, f, _) = &d.kind else { unreachable!() };
-                        (s.to_string(), f.to_string())
+                        let Kind::Regex(re, s, f, _) = &d.kind else { unreachable!() };
+                        (s.to_string(), f.to_string(), re.is_full())
                     }
-                    v => (self.to_str(&v)?.to_string(), String::new()),
+                    v => (self.to_str(&v)?.to_string(), String::new(), false),
                 };
                 let flags = match a(1) {
                     V::Undef => flags,
                     f => self.to_str(&f)?.to_string(),
                 };
-                self.regex(&src, &flags)?
+                self.regex_from(&src, &flags, trusted)?
             }
             "Error" | "TypeError" | "RangeError" => {
                 let msg = match a(0) {

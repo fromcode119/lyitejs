@@ -352,7 +352,8 @@ impl<'p> Interp<'p> {
                 return Ok(V::Obj(out));
             }
             pending.retain(|p| matches!(Self::state_of(p), Some(PState::Pending(_))));
-            let Some(first) = pending.first().cloned() else { continue };
+            // Nothing left to wait on and no outcome (`Promise.race([])`): it stays pending, as in JavaScript.
+            let Some(first) = pending.first().cloned() else { return Ok(V::Obj(out)) };
             let before = self.jobs.0.borrow().len();
             self.run_jobs(Some(&first))?;
             if matches!(Self::state_of(&first), Some(PState::Pending(_))) && before == 0 {

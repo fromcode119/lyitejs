@@ -810,7 +810,7 @@ impl<'p> Interp<'p> {
             E::Fn { func } => Ok(self.closure(func, cx)),
             E::Class { cls } => self.class(cls, cx, "", None),
             E::El { ty, props, children } => self.element(ty, props, children, cx),
-            E::Regex { src, flags } => self.regex(src, flags),
+            E::Regex { src, flags } => self.regex_from(src, flags, true),
             E::Tpl { parts } => {
                 let mut out = String::new();
                 for p in parts {
