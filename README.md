@@ -88,6 +88,38 @@ A page that reads the clock (a sale that ends, a "new" badge) is served as of it
 until when that holds (`validUntil`); the publisher publishes it again at that moment. Without `validUntil`,
 those parts are not stored and the server answers 409 for them.
 
+## Translated apps: your components run in Rust
+
+A compiled page stores what it cannot know in advance. A translated app does not have to: `lyite-compile build`
+translates your components, the helpers and classes they call and the libraries they import into a logic program
+that Rust runs with JavaScript's rules, so any data renders with no JavaScript engine on the server. Imports
+resolve exactly as your own build resolves them, path aliases included.
+
+Describe the app in a build file; every path is relative to the file:
+
+```json
+{
+  "tsconfig": "tsconfig.json",
+  "projects": [{ "dir": "packages/ui", "tsconfig": "packages/ui/tsconfig.json" }],
+  "entries": [{ "file": "src/page.tsx", "export": "Page" }],
+  "out": "dist/program.json"
+}
+```
+
+`projects` is for an app made of several packages with path aliases of their own. Each entry is called by its
+export name; `"as"` gives it another one, for two files that export the same name.
+
+```bash
+node compiler/src/cli.ts build lyite.build.json
+#   dist/program.json: 884 declarations, 129 modules, entries Page; 7400 ms
+echo '{"args":[{"title":"Hello"}],"env":{},"now":0}' > call.json
+lyite logic dist/program.json Page call.json                # the HTML React would render
+lyite logic dist/program.json Page call.json expected.html  # or: identical / the first difference
+```
+
+Code that cannot be translated is listed with its file and line, and fails the build (`--allow-problems` writes
+the program anyway).
+
 ## React helpers
 
 | In a template | Writes |
@@ -166,6 +198,7 @@ lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [
 lyite page        <page dir> [data.json]                    # a compiled page's HTML
 lyite page-parity <page dir> <data.json> <expected.html>
 lyite page-bench  <page dir> <runs>
+lyite logic  <program.json> <entry> <call.json> [expected.html]   # a translated app's HTML, or the comparison
 ```
 
 ## License

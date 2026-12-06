@@ -1,0 +1,1240 @@
+//! React on the server, for translated components: elements, components with hooks, class components,
+//! context, and the HTML React's `renderToString` writes for them.
+
+use minijinja::Value as Mj;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use super::interp::{Ctl, Cx, Interp, R};
+use super::ir::E;
+use super::value::{Kind, Slot, O, V};
+use crate::{escape, js_number, react};
+
+const REACT_NAMES: &[&str] = &[
+    "React",
+    "React.Component",
+    "React.PureComponent",
+    "React.createElement",
+    "React.cloneElement",
+    "React.createContext",
+    "React.createRef",
+    "React.forwardRef",
+    "React.memo",
+    "React.isValidElement",
+    "React.startTransition",
+    "React.createPortal",
+    "React.Children",
+    "React.Children.map",
+    "React.Children.forEach",
+    "React.Children.toArray",
+    "React.Children.count",
+    "React.Children.only",
+    "React.useState",
+    "React.useReducer",
+    "React.useMemo",
+    "React.useCallback",
+    "React.useRef",
+    "React.useContext",
+    "React.useEffect",
+    "React.useLayoutEffect",
+    "React.useInsertionEffect",
+    "React.useId",
+    "React.useSyncExternalStore",
+    "React.useTransition",
+    "React.useDeferredValue",
+    "React.useOptimistic",
+    "React.useActionState",
+    "React.useImperativeHandle",
+    "React.useDebugValue",
+    "React.use",
+    "React.lazy",
+    "React.setState",
+    "React.forceUpdate",
+    "React.noop",
+    "React.flushSync",
+    "React.renderToString",
+    "React.renderToStaticMarkup",
+];
+
+const SUSPENDED_OUTSIDE_BOUNDARY: &str = "A component suspended while responding to synchronous input. This will cause the UI to be replaced with a loading indicator. To fix, updates that suspend should be wrapped with startTransition.";
+
+const VOID: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "keygen", "link", "meta", "param", "source", "track",
+    "wbr",
+];
+
+#[derive(Default)]
+pub struct ReactState {
+    symbols: RefCell<HashMap<String, V, foldhash::fast::RandomState>>,
+    protos: RefCell<HashMap<&'static str, O, foldhash::fast::RandomState>>,
+    /// Providers above the component being rendered: the context and its value.
+    providers: RefCell<Vec<(O, V)>>,
+    /// The value of the `<select>` being rendered, for its options.
+    select: RefCell<Vec<Mj>>,
+    last_text: Cell<bool>,
+    id_counter: Cell<u32>,
+    /// What React 19 writes before the rendered tree rather than in place.
+    hoisted: RefCell<Hoisted>,
+    /// Open `<svg>`, `<picture>` and `<noscript>` elements around the one being rendered.
+    in_svg: Cell<u32>,
+    in_picture: Cell<u32>,
+    in_noscript: Cell<u32>,
+}
+
+/// React 19's hoistables and resources, flushed in the order its `writePreamble` uses.
+#[derive(Default)]
+pub struct Hoisted {
+    charset: String,
+    viewport: String,
+    /// Image preloads: the tag of each, and which have been queued as high priority or bulk.
+    images: Vec<String>,
+    high: Vec<usize>,
+    bulk: Vec<usize>,
+    /// Bulk preloads a later image may still promote to high priority, by resource key.
+    promotable: HashMap<String, usize>,
+    seen_images: std::collections::HashSet<String>,
+    hoistable: String,
+}
+
+impl ReactState {
+    pub fn reset(&self) {
+        self.providers.borrow_mut().clear();
+        self.select.borrow_mut().clear();
+        self.last_text.set(false);
+        self.in_svg.set(0);
+        self.in_picture.set(0);
+        self.in_noscript.set(0);
+    }
+
+    pub fn trace(&self, out: &mut Vec<V>) {
+        out.extend(self.symbols.borrow().values().cloned());
+        out.extend(self.protos.borrow().values().map(|o| V::Obj(o.clone())));
+        for (o, v) in self.providers.borrow().iter() {
+            out.push(V::Obj(o.clone()));
+            out.push(v.clone());
+        }
+    }
+}
+
+impl Hoisted {
+    fn preamble(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&self.charset);
+        out.push_str(&self.viewport);
+        let mut written = vec![false; self.images.len()];
+        for &i in self.high.iter().chain(self.bulk.iter()) {
+            if !written[i] {
+                written[i] = true;
+                out.push_str(&self.images[i]);
+            }
+        }
+        out.push_str(&self.hoistable);
+        out
+    }
+}
+
+fn react_name(n: &str) -> Option<&'static str> {
+    REACT_NAMES.iter().copied().find(|x| *x == n)
+}
+
+impl<'p> Interp<'p> {
+    /// `Symbol.for(name)`: the same symbol every time for the same name.
+    pub fn registered_symbol(&self, name: &str) -> V {
+        if let Some(v) = self.react.symbols.borrow().get(name) {
+            return v.clone();
+        }
+        let v = V::Obj(O::new(Kind::Symbol(Rc::from(name)), None));
+        self.react.symbols.borrow_mut().insert(name.to_string(), v.clone());
+        v
+    }
+
+    pub fn react_value(&self, n: &str) -> V {
+        match n {
+            "*" | "default" => self.native("React"),
+            "Fragment" => self.registered_symbol("react.fragment"),
+            "StrictMode" => self.registered_symbol("react.strict_mode"),
+            "Suspense" => self.registered_symbol("react.suspense"),
+            "Profiler" => self.registered_symbol("react.profiler"),
+            other => match react_name(&format!("React.{other}")) {
+                Some(full) => self.native(full),
+                None => V::Undef,
+            },
+        }
+    }
+
+    pub fn react_static(&self, n: &'static str, key: &str) -> R<Option<V>> {
+        match (n, key) {
+            ("React", _) => Ok(Some(self.react_value(key))),
+            ("React.Children", m) => Ok(react_name(&format!("React.Children.{m}")).map(|f| self.native(f))),
+            ("React.Component" | "React.PureComponent", "prototype") => Ok(Some(V::Obj(self.component_proto(n)))),
+            _ => Ok(None),
+        }
+    }
+
+    /// A prototype built once per render, the same object every time it is asked for.
+    pub fn cached_proto(&self, n: &'static str, init: impl FnOnce(&O)) -> O {
+        if let Some(p) = self.react.protos.borrow().get(n) {
+            return p.clone();
+        }
+        let p = O::new(Kind::Plain, None);
+        init(&p);
+        self.react.protos.borrow_mut().insert(n, p.clone());
+        p
+    }
+
+    fn component_proto(&self, n: &'static str) -> O {
+        if let Some(p) = self.react.protos.borrow().get(n) {
+            return p.clone();
+        }
+        let p = O::new(Kind::Plain, None);
+        p.set_own("isReactComponent", V::Obj(O::new(Kind::Plain, None)));
+        if n == "React.PureComponent" {
+            p.set_own("isPureReactComponent", V::Bool(true));
+        }
+        p.set_own("setState", self.native("React.setState"));
+        p.set_own("forceUpdate", self.native("React.noop"));
+        self.react.protos.borrow_mut().insert(n, p.clone());
+        p
+    }
+
+    pub fn init_react_instance(&self, n: &'static str, inst: &V, args: &[V]) -> R<()> {
+        match n {
+            "React.Component" | "React.PureComponent" => {
+                let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
+                self.define(inst, "props", a(0));
+                self.define(inst, "context", a(1));
+                self.define(inst, "refs", V::Obj(O::new(Kind::Plain, None)));
+                self.define(inst, "updater", V::Null);
+                Ok(())
+            }
+            _ => self.unsupported(format!("a class that extends {n}")),
+        }
+    }
+
+    pub fn construct_react_native(&self, n: &'static str, args: &[V]) -> R<Option<V>> {
+        match n {
+            "React.Component" | "React.PureComponent" => {
+                let inst = V::Obj(O::new(Kind::Plain, Some(self.component_proto(n))));
+                self.init_react_instance(n, &inst, args)?;
+                Ok(Some(inst))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    // ---- elements ----------------------------------------------------------------------------------------------
+    fn make_element(&self, ty: V, props: O, key: V) -> V {
+        let el = O::new(Kind::Element, None);
+        el.set_own("$$typeof", self.registered_symbol("react.transitional.element"));
+        el.set_own("type", ty);
+        el.set_own("key", key);
+        el.set_own(
+            "ref",
+            props
+                .own("ref")
+                .and_then(|s| if let Slot::Data(v) = s { Some(v) } else { None })
+                .unwrap_or(V::Null),
+        );
+        el.set_own("props", V::Obj(props));
+        el.0.borrow_mut().frozen = true;
+        V::Obj(el)
+    }
+
+    fn with_children(&self, props: &O, children: Vec<V>) {
+        match children.len() {
+            0 => {}
+            1 => props.set_own("children", children.into_iter().next().unwrap()),
+            _ => props.set_own("children", self.array(children)),
+        }
+    }
+
+    /// Class components still get `defaultProps` for props left undefined.
+    fn default_props(&self, ty: &V, props: &O) -> R<()> {
+        if !matches!(
+            ty.obj().map(|o| matches!(o.0.borrow().kind, Kind::Class(_))),
+            Some(true)
+        ) {
+            return Ok(());
+        }
+        let defaults = self.get_str(ty, "defaultProps")?;
+        if let V::Obj(d) = &defaults {
+            for k in d.keys() {
+                let cur = props.own(&k);
+                if matches!(cur, None | Some(Slot::Data(V::Undef))) {
+                    props.set_own(&k, self.get_str(&defaults, &k)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A JSX element: `<Type {...props} key=…>children</Type>`.
+    pub fn element(&self, ty: &E, props: &[E], children: &[E], cx: &Cx) -> R<V> {
+        let ty = self.eval(ty, cx)?;
+        let p = O::new(Kind::Plain, None);
+        let mut key = V::Null;
+        for item in props {
+            match item {
+                E::Prop { key: k, v } => {
+                    let k = self.key(&self.eval(k, cx)?)?;
+                    let value = self.eval(v, cx)?;
+                    if &*k == "key" {
+                        key = if matches!(value, V::Undef) {
+                            V::Null
+                        } else {
+                            V::Str(self.to_str(&value)?)
+                        };
+                    } else {
+                        p.set_own(&k, value);
+                    }
+                }
+                E::Spread { v } => {
+                    let src = self.eval(v, cx)?;
+                    if let V::Obj(s) = &src {
+                        for k in s.keys() {
+                            let value = self.get_str(&src, &k)?;
+                            if &*k == "key" {
+                                key = if matches!(value, V::Undef) {
+                                    V::Null
+                                } else {
+                                    V::Str(self.to_str(&value)?)
+                                };
+                            } else {
+                                p.set_own(&k, value);
+                            }
+                        }
+                    }
+                }
+                _ => return self.unsupported("JSX attribute"),
+            }
+        }
+        let kids = self.args(children, cx)?;
+        self.with_children(&p, kids);
+        self.default_props(&ty, &p)?;
+        Ok(self.make_element(ty, p, key))
+    }
+
+    fn element_parts(&self, el: &V) -> Option<(V, V)> {
+        let o = el.obj()?;
+        if !matches!(o.0.borrow().kind, Kind::Element) {
+            return None;
+        }
+        let ty = match o.own("type") {
+            Some(Slot::Data(v)) => v,
+            _ => V::Undef,
+        };
+        let props = match o.own("props") {
+            Some(Slot::Data(v)) => v,
+            _ => V::Undef,
+        };
+        Some((ty, props))
+    }
+
+    fn flatten_children(&self, v: &V, out: &mut Vec<V>) -> R<()> {
+        match v {
+            V::Obj(o) if o.is_array() => {
+                for item in self.iterate(v)? {
+                    self.flatten_children(&item, out)?;
+                }
+            }
+            V::Undef | V::Bool(_) => out.push(V::Null),
+            other => out.push(other.clone()),
+        }
+        Ok(())
+    }
+
+    pub fn react_native(&self, name: &'static str, this: &V, args: &[V]) -> R<V> {
+        let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
+        Ok(match name {
+            "React.createElement" => {
+                let ty = a(0);
+                let p = O::new(Kind::Plain, None);
+                let mut key = V::Null;
+                let config = a(1);
+                if let V::Obj(c) = &config {
+                    for k in c.keys() {
+                        let value = self.get_str(&config, &k)?;
+                        match &*k {
+                            "key" => {
+                                key = if matches!(value, V::Undef) {
+                                    V::Null
+                                } else {
+                                    V::Str(self.to_str(&value)?)
+                                }
+                            }
+                            "__self" | "__source" => {}
+                            _ => p.set_own(&k, value),
+                        }
+                    }
+                }
+                self.with_children(&p, args.iter().skip(2).cloned().collect());
+                self.default_props(&ty, &p)?;
+                self.make_element(ty, p, key)
+            }
+            "React.cloneElement" => {
+                let Some((ty, old)) = self.element_parts(&a(0)) else {
+                    return self.type_error("cloneElement of a value that is not an element");
+                };
+                let p = O::new(Kind::Plain, None);
+                if let V::Obj(o) = &old {
+                    self.copy_props(&old, &p)?;
+                    let _ = o;
+                }
+                let mut key = self.get_str(&a(0), "key")?;
+                let config = a(1);
+                if let V::Obj(c) = &config {
+                    for k in c.keys() {
+                        let value = self.get_str(&config, &k)?;
+                        match &*k {
+                            "key" => {
+                                if !matches!(value, V::Undef) {
+                                    key = V::Str(self.to_str(&value)?);
+                                }
+                            }
+                            "__self" | "__source" => {}
+                            _ => p.set_own(&k, value),
+                        }
+                    }
+                }
+                if args.len() > 2 {
+                    self.with_children(&p, args.iter().skip(2).cloned().collect());
+                }
+                self.make_element(ty, p, key)
+            }
+            "React.renderToString" | "React.renderToStaticMarkup" => {
+                if name == "React.renderToStaticMarkup" {
+                    return self.unsupported("renderToStaticMarkup");
+                }
+                // A render of its own: nothing from the render around it (providers, text runs) leaks in.
+                let providers = std::mem::take(&mut *self.react.providers.borrow_mut());
+                let select = std::mem::take(&mut *self.react.select.borrow_mut());
+                let last = self.react.last_text.get();
+                let hoisted = std::mem::take(&mut *self.react.hoisted.borrow_mut());
+                let scopes = (
+                    self.react.in_svg.replace(0),
+                    self.react.in_picture.replace(0),
+                    self.react.in_noscript.replace(0),
+                );
+                let html = self.render_to_string(&a(0));
+                *self.react.hoisted.borrow_mut() = hoisted;
+                self.react.in_svg.set(scopes.0);
+                self.react.in_picture.set(scopes.1);
+                self.react.in_noscript.set(scopes.2);
+                // A component that suspends outside any Suspense boundary: React's own error.
+                let html = match html {
+                    Err(Ctl::Throw(e)) if self.is_suspension(&e) => {
+                        Err(Ctl::Throw(self.error("Error", SUSPENDED_OUTSIDE_BOUNDARY)))
+                    }
+                    other => other,
+                };
+                *self.react.providers.borrow_mut() = providers;
+                *self.react.select.borrow_mut() = select;
+                self.react.last_text.set(last);
+                V::Str(Rc::from(html?))
+            }
+            "React.isValidElement" => V::Bool(self.element_parts(&a(0)).is_some()),
+            "React.createContext" => {
+                let ctx = O::new(Kind::Context, None);
+                ctx.set_own("$$typeof", self.registered_symbol("react.context"));
+                ctx.set_own("_currentValue", a(0));
+                ctx.set_own("Provider", V::Obj(ctx.clone()));
+                let consumer = O::new(Kind::Plain, None);
+                consumer.set_own("$$typeof", self.registered_symbol("react.consumer"));
+                consumer.set_own("_context", V::Obj(ctx.clone()));
+                ctx.set_own("Consumer", V::Obj(consumer));
+                V::Obj(ctx)
+            }
+            "React.createRef" => {
+                let r = O::new(Kind::Plain, None);
+                r.set_own("current", V::Null);
+                V::Obj(r)
+            }
+            "React.forwardRef" => {
+                let o = O::new(Kind::Plain, None);
+                o.set_own("$$typeof", self.registered_symbol("react.forward_ref"));
+                o.set_own("render", a(0));
+                V::Obj(o)
+            }
+            "React.memo" => {
+                let o = O::new(Kind::Plain, None);
+                o.set_own("$$typeof", self.registered_symbol("react.memo"));
+                o.set_own("type", a(0));
+                o.set_own("compare", if a(1).is_nullish() { V::Null } else { a(1) });
+                V::Obj(o)
+            }
+            "React.lazy" => {
+                let payload = O::new(Kind::Plain, None);
+                payload.set_own("_status", V::Num(-1.0));
+                payload.set_own("_result", a(0));
+                let o = O::new(Kind::Plain, None);
+                o.set_own("$$typeof", self.registered_symbol("react.lazy"));
+                o.set_own("_payload", V::Obj(payload));
+                V::Obj(o)
+            }
+            "React.createPortal" => {
+                let o = O::new(Kind::Plain, None);
+                o.set_own("$$typeof", self.registered_symbol("react.portal"));
+                o.set_own("children", a(0));
+                V::Obj(o)
+            }
+            "React.startTransition" | "React.flushSync" => {
+                self.call(&a(0), V::Undef, vec![])?;
+                V::Undef
+            }
+            "React.Children.map" | "React.Children.forEach" | "React.Children.toArray" | "React.Children.count" => {
+                let children = a(0);
+                if children.is_nullish() && name == "React.Children.map" {
+                    return Ok(children);
+                }
+                let mut flat = Vec::new();
+                if !children.is_nullish() {
+                    self.flatten_children(&children, &mut flat)?;
+                } else if name == "React.Children.count" {
+                    return Ok(V::Num(0.0));
+                }
+                match name {
+                    "React.Children.count" => V::Num(flat.len() as f64),
+                    "React.Children.toArray" => self.array(flat.into_iter().filter(|v| !v.is_nullish()).collect()),
+                    _ => {
+                        let mut out = Vec::new();
+                        for (i, c) in flat.into_iter().enumerate() {
+                            let r = self.call(&a(1), a(2), vec![c, V::Num(i as f64)])?;
+                            if name == "React.Children.map" {
+                                self.flatten_children(&r, &mut out)?;
+                            }
+                        }
+                        if name == "React.Children.forEach" {
+                            V::Undef
+                        } else {
+                            self.array(out.into_iter().filter(|v| !v.is_nullish()).collect())
+                        }
+                    }
+                }
+            }
+            "React.Children.only" => {
+                if self.element_parts(&a(0)).is_none() {
+                    return Err(Ctl::Throw(self.error(
+                        "Error",
+                        "React.Children.only expected to receive a single React element child.",
+                    )));
+                }
+                a(0)
+            }
+            "React.useState" | "React.useReducer" => {
+                let init = if name == "React.useState" {
+                    a(0)
+                } else if args.len() > 2 {
+                    self.call(&a(2), V::Undef, vec![a(1)])?
+                } else {
+                    a(1)
+                };
+                let value = if name == "React.useState" && init.type_of() == "function" {
+                    self.call(&init, V::Undef, vec![])?
+                } else {
+                    init
+                };
+                self.array(vec![value, self.native("React.noop")])
+            }
+            "React.useMemo" => self.call(&a(0), V::Undef, vec![])?,
+            "React.useCallback" => a(0),
+            "React.useRef" => {
+                let r = O::new(Kind::Plain, None);
+                r.set_own("current", a(0));
+                V::Obj(r)
+            }
+            "React.useContext" | "React.use" => match &a(0) {
+                V::Obj(o) if matches!(o.0.borrow().kind, Kind::Context) => self.context_value(o),
+                V::Obj(o) if name == "React.use" && matches!(o.0.borrow().kind, Kind::Promise(_)) => {
+                    let state = match &o.0.borrow().kind {
+                        Kind::Promise(p) => p.settled(),
+                        _ => None,
+                    };
+                    match state {
+                        Some(Ok(v)) => v,
+                        Some(Err(e)) => return Err(Ctl::Throw(e)),
+                        None => return self.suspend(),
+                    }
+                }
+                _ => return self.unsupported("use() of something other than a context"),
+            },
+            "React.useEffect"
+            | "React.useLayoutEffect"
+            | "React.useInsertionEffect"
+            | "React.useImperativeHandle"
+            | "React.useDebugValue"
+            | "React.noop"
+            | "React.forceUpdate" => V::Undef,
+            "React.useId" => {
+                // React 19.0 writes ids as `:R<n>:` from the tree position; only the first one is known to match.
+                let n = self.react.id_counter.get();
+                self.react.id_counter.set(n + 1);
+                return self.unsupported(format!("useId (#{n})"));
+            }
+            "React.useSyncExternalStore" => {
+                let get = if a(2).is_nullish() { a(1) } else { a(2) };
+                self.call(&get, V::Undef, vec![])?
+            }
+            "React.useTransition" => self.array(vec![V::Bool(false), self.native("React.startTransition")]),
+            "React.useDeferredValue" => a(0),
+            "React.useOptimistic" => self.array(vec![a(0), self.native("React.noop")]),
+            "React.useActionState" => self.array(vec![a(1), self.native("React.noop"), V::Bool(false)]),
+            "React.setState" => {
+                // Only `componentWillMount` can reach this while rendering on the server: the update applies at once.
+                let state = self.get_str(this, "state")?;
+                let props = self.get_str(this, "props")?;
+                let partial = if a(0).type_of() == "function" {
+                    self.call(&a(0), this.clone(), vec![state.clone(), props])?
+                } else {
+                    a(0)
+                };
+                if !partial.is_nullish() {
+                    let next = O::new(Kind::Plain, None);
+                    self.copy_props(&state, &next)?;
+                    self.copy_props(&partial, &next)?;
+                    self.set(this, "state", V::Obj(next))?;
+                }
+                V::Undef
+            }
+            "React" | "React.Children" | "React.Component" | "React.PureComponent" => {
+                return self.type_error(format!("{name} is not a function"))
+            }
+            _ => return self.unsupported(format!("{name}()")),
+        })
+    }
+
+    fn context_value(&self, ctx: &O) -> V {
+        for (c, v) in self.react.providers.borrow().iter().rev() {
+            if c.ptr_eq(ctx) {
+                return v.clone();
+            }
+        }
+        match ctx.own("_currentValue") {
+            Some(Slot::Data(v)) => v,
+            _ => V::Undef,
+        }
+    }
+
+    // ---- HTML ----------------------------------------------------------------------------------------------------
+    /// The HTML `renderToString` writes for a node.
+    pub fn render_to_string(&self, node: &V) -> R<String> {
+        self.react.last_text.set(false);
+        *self.react.hoisted.borrow_mut() = Hoisted::default();
+        let mut out = String::new();
+        self.render_node(node, &mut out)?;
+        let mut html = self.react.hoisted.borrow().preamble();
+        html.push_str(&out);
+        Ok(html)
+    }
+
+    /// `<title>`, `<meta>`, `<link>` and images' preloads, as React 19 writes them before the tree. Returns
+    /// true when the element was taken out of its place.
+    fn hoist(&self, tag: &str, props: &V, attrs: &Mj, out: &mut String) -> R<bool> {
+        let in_svg = self.react.in_svg.get() > 0;
+        let in_noscript = self.react.in_noscript.get() > 0;
+        let item_prop = !self.get_str(props, "itemProp")?.is_nullish();
+        let separator = |out: &mut String| {
+            if self.react.last_text.get() {
+                out.push_str("<!-- -->");
+            }
+            self.react.last_text.set(false);
+        };
+        match tag {
+            "title" if !in_svg && !in_noscript && !item_prop => {
+                let tag_html = self.title_html(props, attrs)?;
+                self.react.hoisted.borrow_mut().hoistable.push_str(&tag_html);
+                self.react.last_text.set(false);
+                Ok(true)
+            }
+            "meta" if !in_svg && !in_noscript && !item_prop => {
+                separator(out);
+                let html = format!("<meta{}/>", react::element_attrs(attrs, tag, None, None));
+                let charset = matches!(self.get_str(props, "charSet")?, V::Str(_));
+                let viewport = matches!(self.get_str(props, "name")?, V::Str(ref n) if &**n == "viewport");
+                let mut h = self.react.hoisted.borrow_mut();
+                if charset {
+                    h.charset.push_str(&html)
+                } else if viewport {
+                    h.viewport.push_str(&html)
+                } else {
+                    h.hoistable.push_str(&html)
+                }
+                Ok(true)
+            }
+            "link" if !in_svg && !in_noscript && !item_prop => {
+                let rel = self.get_str(props, "rel")?;
+                let href = self.get_str(props, "href")?;
+                let (V::Str(rel), V::Str(href)) = (rel, href) else {
+                    return Ok(false);
+                };
+                if href.is_empty() {
+                    return Ok(false);
+                }
+                if &*rel == "stylesheet" {
+                    if !self.get_str(props, "precedence")?.is_nullish() {
+                        return self.unsupported("a stylesheet with precedence");
+                    }
+                    return Ok(false);
+                }
+                if !self.get_str(props, "onLoad")?.is_nullish() || !self.get_str(props, "onError")?.is_nullish() {
+                    return Ok(false);
+                }
+                separator(out);
+                let html = format!("<link{}/>", react::element_attrs(attrs, tag, None, None));
+                self.react.hoisted.borrow_mut().hoistable.push_str(&html);
+                Ok(true)
+            }
+            "script" if !in_svg && !in_noscript && !item_prop => {
+                let src = self.get_str(props, "src")?;
+                let is_async = matches!(self.get_str(props, "async")?, V::Bool(true));
+                if matches!(&src, V::Str(s) if !s.is_empty())
+                    && is_async
+                    && self.get_str(props, "onLoad")?.is_nullish()
+                    && self.get_str(props, "onError")?.is_nullish()
+                {
+                    return self.unsupported("an async script resource");
+                }
+                Ok(false)
+            }
+            "style" if !in_svg && !in_noscript && !item_prop => {
+                if !self.get_str(props, "precedence")?.is_nullish() && !self.get_str(props, "href")?.is_nullish() {
+                    return self.unsupported("a style with precedence");
+                }
+                Ok(false)
+            }
+            "img" if self.react.in_picture.get() == 0 && !in_noscript => {
+                self.image_preload(props)?;
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// React 19 preloads an image that is not lazy: the first ten, and any of high priority, before the tree.
+    fn image_preload(&self, props: &V) -> R<()> {
+        let src = self.get_str(props, "src")?;
+        let src_set = self.get_str(props, "srcSet")?;
+        let ok_type = |v: &V| matches!(v, V::Str(_) | V::Undef | V::Null);
+        let is_data = |v: &V| matches!(v, V::Str(s) if s.starts_with("data:") || s.starts_with("Data:") || s.starts_with("DATA:"));
+        let loading = self.get_str(props, "loading")?;
+        let priority = self.get_str(props, "fetchPriority")?;
+        if matches!(&loading, V::Str(l) if &**l == "lazy")
+            || !(src.truthy() || src_set.truthy())
+            || !ok_type(&src)
+            || !ok_type(&src_set)
+            || matches!(&priority, V::Str(p) if &**p == "low")
+            || is_data(&src)
+            || is_data(&src_set)
+        {
+            return Ok(());
+        }
+        let sizes = match self.get_str(props, "sizes")? {
+            V::Str(s) => Some(s),
+            _ => None,
+        };
+        let key = match &src_set {
+            V::Str(set) if !set.is_empty() => format!("{set}\n{}", sizes.as_deref().unwrap_or("")),
+            _ => self.to_str(&src)?.to_string(),
+        };
+        let high = matches!(&priority, V::Str(p) if &**p == "high");
+        let mut h = self.react.hoisted.borrow_mut();
+        if let Some(&i) = h.promotable.get(&key) {
+            if high || h.high.len() < 10 {
+                h.promotable.remove(&key);
+                h.high.push(i);
+            }
+            return Ok(());
+        }
+        if !h.seen_images.insert(key.clone()) {
+            return Ok(());
+        }
+        let cross_origin = match self.get_str(props, "crossOrigin")? {
+            V::Str(c) => V::str(if &*c == "use-credentials" {
+                "use-credentials"
+            } else {
+                ""
+            }),
+            _ => V::Undef,
+        };
+        let link: Vec<(&str, V)> = vec![
+            ("rel", V::str("preload")),
+            ("as", V::str("image")),
+            ("href", if src_set.truthy() { V::Undef } else { src.clone() }),
+            ("imageSrcSet", src_set.clone()),
+            ("imageSizes", sizes.map(V::Str).unwrap_or(V::Undef)),
+            ("crossOrigin", cross_origin),
+            ("integrity", self.get_str(props, "integrity")?),
+            ("type", self.get_str(props, "type")?),
+            ("fetchPriority", priority.clone()),
+            ("referrerPolicy", self.get_str(props, "referrerPolicy")?),
+        ];
+        drop(h);
+        let mut map: Vec<(String, Mj)> = Vec::new();
+        for (k, v) in link {
+            map.push((k.to_string(), self.to_mj(&v)?));
+        }
+        let html = format!(
+            "<link{}/>",
+            react::element_attrs(&Mj::from_iter(map), "link", None, None)
+        );
+        let mut h = self.react.hoisted.borrow_mut();
+        let i = h.images.len();
+        h.images.push(html);
+        if high || h.high.len() < 10 {
+            h.high.push(i);
+        } else {
+            h.bulk.push(i);
+            h.promotable.insert(key, i);
+        }
+        Ok(())
+    }
+
+    /// `<title>`: its attributes and the text of a single child, as React writes it.
+    fn title_html(&self, props: &V, attrs: &Mj) -> R<String> {
+        let children = self.get_str(props, "children")?;
+        let child = match &children {
+            V::Obj(o) if o.is_array() => {
+                let items = self.iterate(&children)?;
+                if items.len() < 2 {
+                    items.into_iter().next().unwrap_or(V::Undef)
+                } else {
+                    V::Undef
+                }
+            }
+            other => other.clone(),
+        };
+        let mut html = format!("<title{}>", react::element_attrs(attrs, "title", None, None));
+        if !child.is_nullish() && child.type_of() != "function" && child.type_of() != "symbol" {
+            html.push_str(&escape(&self.to_str(&child)?));
+        }
+        html.push_str("</title>");
+        Ok(html)
+    }
+
+    fn push_text(&self, text: &str, out: &mut String) {
+        if text.is_empty() {
+            return;
+        }
+        if self.react.last_text.get() {
+            out.push_str("<!-- -->");
+        }
+        out.push_str(&escape(text));
+        self.react.last_text.set(true);
+    }
+
+    fn render_node(&self, node: &V, out: &mut String) -> R<()> {
+        let _depth = self.enter()?;
+        match node {
+            V::Undef | V::Null | V::Bool(_) => Ok(()),
+            V::Str(s) => {
+                self.push_text(s, out);
+                Ok(())
+            }
+            V::Num(n) => {
+                self.push_text(&js_number(*n), out);
+                Ok(())
+            }
+            V::Obj(o) => {
+                if o.is_array() {
+                    for item in self.iterate(node)? {
+                        self.render_node(&item, out)?;
+                    }
+                    return Ok(());
+                }
+                if let Some((ty, props)) = self.element_parts(node) {
+                    return self.render_element(&ty, &props, out);
+                }
+                if node.type_of() == "function" {
+                    return Ok(());
+                }
+                if let Ok(V::Obj(t)) = self.get_str(node, "$$typeof") {
+                    if let Kind::Symbol(name) = &t.0.borrow().kind {
+                        if &**name == "react.portal" {
+                            return self.unsupported("Portals are not currently supported by the server renderer");
+                        }
+                    }
+                }
+                if self.has(node, "@@Symbol.iterator") {
+                    for item in self.iterate(node)? {
+                        self.render_node(&item, out)?;
+                    }
+                    return Ok(());
+                }
+                Err(Ctl::Throw(
+                    self.error("Error", "Objects are not valid as a React child"),
+                ))
+            }
+        }
+    }
+
+    fn symbol_name(v: &V) -> Option<Rc<str>> {
+        match v {
+            V::Obj(o) => match &o.0.borrow().kind {
+                Kind::Symbol(n) => Some(n.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn render_element(&self, ty: &V, props: &V, out: &mut String) -> R<()> {
+        match ty {
+            V::Str(tag) => self.render_host(tag, props, out),
+            V::Obj(o) => {
+                if let Some(sym) = Self::symbol_name(ty) {
+                    return match &*sym {
+                        "react.fragment" | "react.strict_mode" | "react.profiler" => {
+                            let children = self.get_str(props, "children")?;
+                            self.render_node(&children, out)
+                        }
+                        "react.suspense" => self.render_suspense(props, out),
+                        other => self.unsupported(format!("element type {other}")),
+                    };
+                }
+                let kind = match &o.0.borrow().kind {
+                    Kind::Context => 1,
+                    Kind::Class(_) => 2,
+                    Kind::Func(_) | Kind::Native(..) | Kind::Bound(..) => 3,
+                    _ => 4,
+                };
+                match kind {
+                    1 => {
+                        let value = self.get_str(props, "value")?;
+                        self.react.providers.borrow_mut().push((o.clone(), value));
+                        let children = self.get_str(props, "children")?;
+                        let r = self.render_node(&children, out);
+                        self.react.providers.borrow_mut().pop();
+                        r
+                    }
+                    2 => self.render_class(ty, props, out),
+                    3 => {
+                        let child = self.call(ty, V::Undef, vec![props.clone(), V::Undef])?;
+                        self.render_node(&child, out)
+                    }
+                    _ => {
+                        let tag = self.get_str(ty, "$$typeof")?;
+                        match Self::symbol_name(&tag).as_deref() {
+                            Some("react.memo") => {
+                                let inner = self.get_str(ty, "type")?;
+                                self.render_element(&inner, props, out)
+                            }
+                            Some("react.forward_ref") => {
+                                let render = self.get_str(ty, "render")?;
+                                let r = self.get_str(props, "ref")?;
+                                let child = self.call(
+                                    &render,
+                                    V::Undef,
+                                    vec![props.clone(), if r.is_nullish() { V::Null } else { r }],
+                                )?;
+                                self.render_node(&child, out)
+                            }
+                            Some("react.lazy") => {
+                                let inner = self.resolve_lazy(ty)?;
+                                self.render_element(&inner, props, out)
+                            }
+                            Some("react.consumer") => {
+                                let ctx = self.get_str(ty, "_context")?;
+                                let value = ctx.obj().map(|c| self.context_value(c)).unwrap_or(V::Undef);
+                                let f = self.get_str(props, "children")?;
+                                let child = self.call(&f, V::Undef, vec![value])?;
+                                self.render_node(&child, out)
+                            }
+                            _ => self.unsupported("an element type React does not know"),
+                        }
+                    }
+                }
+            }
+            _ => Err(Ctl::Throw(self.error(
+                "Error",
+                &format!(
+                    "Element type is invalid: expected a string or a class/function but got: {}",
+                    ty.type_of()
+                ),
+            ))),
+        }
+    }
+
+    /// `<Suspense>`: its children between `<!--$-->` markers, or, when something inside suspends, the fallback
+    /// marked for the browser to render the children itself.
+    fn render_suspense(&self, props: &V, out: &mut String) -> R<()> {
+        let children = self.get_str(props, "children")?;
+        let mut inner = String::new();
+        self.react.last_text.set(false);
+        match self.render_node(&children, &mut inner) {
+            Ok(()) => {
+                out.push_str("<!--$-->");
+                out.push_str(&inner);
+                out.push_str("<!--/$-->");
+            }
+            Err(Ctl::Throw(e)) if self.is_suspension(&e) => {
+                out.push_str("<!--$!--><template></template>");
+                self.react.last_text.set(false);
+                let fallback = self.get_str(props, "fallback")?;
+                self.render_node(&fallback, out)?;
+                out.push_str("<!--/$-->");
+            }
+            Err(e) => return Err(e),
+        }
+        self.react.last_text.set(false);
+        Ok(())
+    }
+
+    /// The component a `React.lazy` stands for, once its module has loaded; until then the render suspends.
+    fn resolve_lazy(&self, lazy: &V) -> R<V> {
+        let payload = self.get_str(lazy, "_payload")?;
+        let status = self.get_str(&payload, "_status")?;
+        let result = self.get_str(&payload, "_result")?;
+        let thenable = match status {
+            V::Num(1.0) => return self.get_str(&result, "default"),
+            V::Num(2.0) => return Err(Ctl::Throw(result)),
+            V::Num(0.0) => result,
+            _ => {
+                let t = self.call(&result, V::Undef, vec![])?;
+                self.set(&payload, "_status", V::Num(0.0))?;
+                self.set(&payload, "_result", t.clone())?;
+                t
+            }
+        };
+        let settled = match &thenable {
+            V::Obj(o) => match &o.0.borrow().kind {
+                Kind::Promise(p) => p.settled(),
+                _ => None,
+            },
+            _ => None,
+        };
+        match settled {
+            Some(Ok(module)) => {
+                self.set(&payload, "_status", V::Num(1.0))?;
+                self.set(&payload, "_result", module.clone())?;
+                self.get_str(&module, "default")
+            }
+            Some(Err(e)) => {
+                self.set(&payload, "_status", V::Num(2.0))?;
+                self.set(&payload, "_result", e.clone())?;
+                Err(Ctl::Throw(e))
+            }
+            None => self.suspend(),
+        }
+    }
+
+    pub fn suspend<T>(&self) -> R<T> {
+        Err(Ctl::Throw(self.error("LyiteSuspended", "a component suspended")))
+    }
+
+    pub fn is_suspension(&self, v: &V) -> bool {
+        matches!(v, V::Obj(o) if matches!(o.own("name"), Some(Slot::Data(V::Str(s))) if &*s == "LyiteSuspended"))
+    }
+
+    fn render_class(&self, ctor: &V, props: &V, out: &mut String) -> R<()> {
+        let context_type = self.get_str(ctor, "contextType")?;
+        let context = match &context_type {
+            V::Obj(c) if matches!(c.0.borrow().kind, Kind::Context) => self.context_value(c),
+            _ => V::Obj(O::new(Kind::Plain, None)),
+        };
+        let inst = self.construct(ctor, vec![props.clone(), context.clone()])?;
+        let state = self.get_str(&inst, "state")?;
+        self.set(&inst, "props", props.clone())?;
+        self.set(
+            &inst,
+            "state",
+            if matches!(state, V::Undef) {
+                V::Null
+            } else {
+                state.clone()
+            },
+        )?;
+        self.set(&inst, "context", context)?;
+        let derive = self.get_str(ctor, "getDerivedStateFromProps")?;
+        if derive.type_of() == "function" {
+            let cur = self.get_str(&inst, "state")?;
+            let partial = self.call(&derive, V::Undef, vec![props.clone(), cur.clone()])?;
+            if !partial.is_nullish() {
+                let next = O::new(Kind::Plain, None);
+                self.copy_props(&cur, &next)?;
+                self.copy_props(&partial, &next)?;
+                self.set(&inst, "state", V::Obj(next))?;
+            }
+        } else if self.get_str(&inst, "getSnapshotBeforeUpdate")?.type_of() != "function" {
+            for m in ["UNSAFE_componentWillMount", "componentWillMount"] {
+                let f = self.get_str(&inst, m)?;
+                if f.type_of() == "function" {
+                    self.call(&f, inst.clone(), vec![])?;
+                }
+            }
+        }
+        let render = self.get_str(&inst, "render")?;
+        let child = self.call(&render, inst.clone(), vec![])?;
+        self.render_node(&child, out)
+    }
+
+    /// A value as React's attribute code sees it: functions and symbols are left out.
+    fn to_mj(&self, v: &V) -> R<Mj> {
+        Ok(match v {
+            V::Undef => Mj::UNDEFINED,
+            V::Null => Mj::from(()),
+            V::Bool(b) => Mj::from(*b),
+            V::Num(n) => {
+                if n.fract() == 0.0 && n.abs() < 9e15 {
+                    Mj::from(*n as i64)
+                } else {
+                    Mj::from(*n)
+                }
+            }
+            V::Str(s) => Mj::from(&**s),
+            V::Obj(o) => {
+                if v.type_of() == "function" || v.type_of() == "symbol" {
+                    return Ok(Mj::UNDEFINED);
+                }
+                if o.is_array() {
+                    let mut items = Vec::new();
+                    for i in self.iterate(v)? {
+                        items.push(self.to_mj(&i)?);
+                    }
+                    return Ok(Mj::from(items));
+                }
+                if matches!(o.0.borrow().kind, Kind::Date(_)) {
+                    return Ok(Mj::from(&*self.to_str(v)?));
+                }
+                let mut map: Vec<(String, Mj)> = Vec::new();
+                for k in o.keys() {
+                    if k.starts_with("@@") {
+                        continue;
+                    }
+                    let value = self.get_str(v, &k)?;
+                    map.push((k.to_string(), self.to_mj(&value)?));
+                }
+                Mj::from_iter(map)
+            }
+        })
+    }
+
+    /// Props as React's attribute writer sees them, in order: objects other than `style` become their string form.
+    fn attr_props(&self, props: &V) -> R<Mj> {
+        let mut map: Vec<(String, Mj)> = Vec::new();
+        if let V::Obj(o) = props {
+            for k in o.keys() {
+                if matches!(&*k, "children" | "dangerouslySetInnerHTML") {
+                    continue;
+                }
+                let value = self.get_str(props, &k)?;
+                let mj = if &*k == "style" {
+                    self.to_mj(&value)?
+                } else {
+                    match &value {
+                        V::Obj(_) if value.type_of() == "object" => Mj::from(&*self.to_str(&value)?),
+                        _ => self.to_mj(&value)?,
+                    }
+                };
+                map.push((k.to_string(), mj));
+            }
+        }
+        Ok(Mj::from_iter(map))
+    }
+
+    fn render_host(&self, tag: &str, props: &V, out: &mut String) -> R<()> {
+        // React's own check: a tag name from data can never break out of the tag.
+        let mut chars = tag.chars();
+        let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '.' | '-'));
+        if !valid {
+            return Err(Ctl::Throw(self.error("Error", &format!("Invalid tag: {tag}"))));
+        }
+        let attrs = self.attr_props(props)?;
+        if self.hoist(tag, props, &attrs, out)? {
+            return Ok(());
+        }
+        if tag == "title" {
+            // In an `<svg>`, a `<noscript>` or with `itemProp`: written in place, the same way.
+            let html = self.title_html(props, &attrs)?;
+            out.push_str(&html);
+            self.react.last_text.set(false);
+            return Ok(());
+        }
+        let children = self.get_str(props, "children")?;
+        self.react.last_text.set(false);
+        out.push('<');
+        out.push_str(tag);
+        match tag {
+            "option" => {
+                let selected = self.react.select.borrow().last().cloned();
+                let label = if selected.is_some() {
+                    Some(self.text_content(&children)?)
+                } else {
+                    None
+                };
+                out.push_str(&react::element_attrs(&attrs, tag, selected.as_ref(), label.as_deref()));
+            }
+            _ => out.push_str(&react::element_attrs(&attrs, tag, None, None)),
+        }
+        if VOID.contains(&tag) {
+            out.push_str("/>");
+            self.react.last_text.set(false);
+            return Ok(());
+        }
+        out.push('>');
+        if tag == "textarea" {
+            out.push_str(&react::textarea_content(&attrs));
+            out.push_str("</textarea>");
+            self.react.last_text.set(false);
+            return Ok(());
+        }
+        let inner = self.get_str(props, "dangerouslySetInnerHTML")?;
+        if !inner.is_nullish() {
+            let html = self.get_str(&inner, "__html")?;
+            if !html.is_nullish() {
+                out.push_str(&self.to_str(&html)?);
+            }
+        }
+        let is_select = tag == "select";
+        if is_select {
+            self.react.select.borrow_mut().push(react::select_value(&attrs));
+        }
+        let scope = match tag {
+            "svg" => Some(&self.react.in_svg),
+            "picture" => Some(&self.react.in_picture),
+            "noscript" => Some(&self.react.in_noscript),
+            _ => None,
+        };
+        if let Some(c) = scope {
+            c.set(c.get() + 1);
+        }
+        let result = match &children {
+            V::Str(s) => {
+                if matches!(tag, "pre" | "listing") && s.starts_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&escape(s));
+                Ok(())
+            }
+            _ => self.render_node(&children, out),
+        };
+        if is_select {
+            self.react.select.borrow_mut().pop();
+        }
+        if let Some(c) = scope {
+            c.set(c.get() - 1);
+        }
+        result?;
+        out.push_str("</");
+        out.push_str(tag);
+        out.push('>');
+        self.react.last_text.set(false);
+        Ok(())
+    }
+
+    /// The text of an option's children, for comparing with the select's value.
+    fn text_content(&self, v: &V) -> R<String> {
+        Ok(match v {
+            V::Str(s) => s.to_string(),
+            V::Num(n) => js_number(*n),
+            V::Obj(o) if o.is_array() => {
+                let mut s = String::new();
+                for i in self.iterate(v)? {
+                    s.push_str(&self.text_content(&i)?);
+                }
+                s
+            }
+            _ => String::new(),
+        })
+    }
+}

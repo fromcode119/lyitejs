@@ -19,9 +19,13 @@ path = "src/main.rs"
 
 [dependencies]
 minijinja = { version = "2", features = ["builtins", "loop_controls", "preserve_order", "fuel"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
+indexmap = { version = "2", features = ["serde"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case", "unicode-gencat"] }
+regress = "0.12.0"
+foldhash = "0.2"
+smallvec = "1.16.6"
 
 [profile.release]
 opt-level = 3

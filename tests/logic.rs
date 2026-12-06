@@ -1,0 +1,244 @@
+//! Translated programs: values from data must not crash the server or break out of the HTML.
+
+use lyite::logic::{Host, Logic};
+use serde_json::{json, Value};
+
+/// A one-function program: `function f(x) { return <body>; }`.
+fn program(ret: Value) -> Logic {
+    let p = json!({
+        "version": 1,
+        "entries": { "f": "m#f@0" },
+        "globals": { "m#f@0": { "fn": {
+            "params": [{ "pat": { "k": "id", "n": "x" } }],
+            "body": [{ "k": "ret", "v": ret }]
+        } } }
+    });
+    Logic::from_json(&p.to_string()).unwrap()
+}
+
+fn run(ret: Value, x: Value) -> Result<String, String> {
+    program(ret).render(
+        "f",
+        &[x],
+        &Host {
+            env: json!({}),
+            now: 0.0,
+        },
+    )
+}
+
+fn global_call(name: &str) -> Value {
+    json!({ "k": "call", "f": { "k": "global", "n": name }, "a": [{ "k": "var", "n": "x" }] })
+}
+
+fn method_call(name: &str, arg: Value) -> Value {
+    json!({ "k": "call", "f": { "k": "get", "o": { "k": "var", "n": "x" }, "p": { "k": "lit", "v": name } }, "a": [arg] })
+}
+
+#[test]
+fn percent_followed_by_a_multibyte_character_is_a_uri_error_not_a_crash() {
+    let err = run(global_call("decodeURIComponent"), json!("%é1")).unwrap_err();
+    assert!(err.contains("URIError"), "{err}");
+    let err = run(global_call("decodeURIComponent"), json!("abc%")).unwrap_err();
+    assert!(err.contains("URIError"), "{err}");
+    assert_eq!(
+        run(global_call("decodeURIComponent"), json!("a%20b%C3%A9")).unwrap(),
+        "a b\u{e9}"
+    );
+}
+
+#[test]
+fn url_search_params_with_a_broken_escape_keep_the_text() {
+    let params = json!({ "k": "new", "f": { "k": "global", "n": "URLSearchParams" }, "a": [{ "k": "var", "n": "x" }] });
+    let get = json!({ "k": "call", "f": { "k": "get", "o": params, "p": { "k": "lit", "v": "get" } }, "a": [{ "k": "lit", "v": "q" }] });
+    assert_eq!(run(get, json!("q=%é%4")).unwrap(), "%\u{e9}%4");
+}
+
+#[test]
+fn a_tag_name_from_data_cannot_break_out_of_the_tag() {
+    let el = json!({ "k": "el", "type": { "k": "var", "n": "x" }, "props": [], "children": [] });
+    let err = run(el.clone(), json!("img src=x onerror=alert(1)")).unwrap_err();
+    assert!(err.contains("Invalid tag"), "{err}");
+    assert_eq!(run(el, json!("my-el")).unwrap(), "<my-el></my-el>");
+}
+
+#[test]
+fn huge_strings_and_arrays_are_refused() {
+    let err = run(method_call("repeat", json!({ "k": "lit", "v": 1e12 })), json!("ab")).unwrap_err();
+    assert!(err.contains("RangeError"), "{err}");
+    let err = run(method_call("padStart", json!({ "k": "lit", "v": 1e12 })), json!("ab")).unwrap_err();
+    assert!(err.contains("RangeError"), "{err}");
+    let new_array = json!({ "k": "new", "f": { "k": "global", "n": "Array" }, "a": [{ "k": "var", "n": "x" }] });
+    assert!(run(new_array.clone(), json!(4e9)).is_err());
+    assert!(run(new_array, json!(-1)).unwrap_err().contains("RangeError"));
+    let set_length = json!({ "k": "assign", "op": "=", "t": { "k": "get", "o": { "k": "var", "n": "x" }, "p": { "k": "lit", "v": "length" } }, "v": { "k": "lit", "v": 4e9 } });
+    assert!(run(set_length, json!([])).is_err());
+    let substr = method_call("substr", json!({ "k": "lit", "v": 1 }));
+    let substr = json!({ "k": "call", "f": substr["f"], "a": [{ "k": "lit", "v": 1 }, { "k": "lit", "v": 1.8e19 }] });
+    assert_eq!(run(substr, json!("abc")).unwrap(), "bc");
+}
+
+#[test]
+fn regular_expressions_built_from_data_are_bounded() {
+    let new_re = json!({ "k": "new", "f": { "k": "global", "n": "RegExp" }, "a": [{ "k": "var", "n": "x" }] });
+    let err = run(new_re, json!("(a{1000}){1000}")).unwrap_err();
+    assert!(err.contains("not translatable yet"), "{err}");
+}
+
+#[test]
+fn one_render_cannot_build_a_huge_string() {
+    // 40 MB is legal JavaScript, but past what a server render may build.
+    let err = run(method_call("repeat", json!({ "k": "lit", "v": 20e6 })), json!("ab")).unwrap_err();
+    assert!(err.contains("not translatable yet") && err.contains("MB"), "{err}");
+    let doubled = json!({ "k": "bin", "op": "+", "a": { "k": "var", "n": "x" }, "b": { "k": "var", "n": "x" } });
+    assert!(run(doubled, json!("a".repeat(20 << 20))).unwrap_err().contains("MB"));
+    assert_eq!(
+        run(method_call("repeat", json!({ "k": "lit", "v": 3 })), json!("ab")).unwrap(),
+        "ababab"
+    );
+}
+
+/// `function f(x) { return f(x); }`, called on a thread with a small native stack, as a server thread has.
+#[test]
+fn endless_recursion_is_a_range_error_not_a_crashed_process() {
+    let p = json!({
+        "version": 1,
+        "entries": { "f": "m#f@0" },
+        "globals": { "m#f@0": { "fn": {
+            "params": [{ "pat": { "k": "id", "n": "x" } }],
+            "body": [{ "k": "ret", "v": { "k": "call", "f": { "k": "ref", "id": "m#f@0" }, "a": [{ "k": "var", "n": "x" }] } }]
+        } } }
+    });
+    let text = p.to_string();
+    let err = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            Logic::from_json(&text).unwrap().render(
+                "f",
+                &[json!(1)],
+                &Host {
+                    env: json!({}),
+                    now: 0.0,
+                },
+            )
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap_err();
+    assert!(err.contains("Maximum call stack size exceeded"), "{err}");
+}
+
+#[test]
+fn a_cycle_in_json_stringify_is_a_type_error() {
+    // x.self = x; return JSON.stringify(x)
+    let set_self = json!({ "k": "assign", "op": "=", "t": { "k": "get", "o": { "k": "var", "n": "x" }, "p": { "k": "lit", "v": "self" } }, "v": { "k": "var", "n": "x" } });
+    let stringify = json!({ "k": "call", "f": { "k": "get", "o": { "k": "global", "n": "JSON" }, "p": { "k": "lit", "v": "stringify" } }, "a": [{ "k": "var", "n": "x" }] });
+    let err = run(json!({ "k": "seq", "items": [set_self, stringify] }), json!({})).unwrap_err();
+    assert!(err.contains("circular"), "{err}");
+    // The same object twice, not a cycle, is fine.
+    let twice = json!({ "k": "call", "f": stringify["f"], "a": [{ "k": "arr", "items": [{ "k": "var", "n": "x" }, { "k": "var", "n": "x" }] }] });
+    assert_eq!(run(twice, json!({ "a": 1 })).unwrap(), r#"[{"a":1},{"a":1}]"#);
+}
+
+#[test]
+fn joining_many_copies_of_a_big_string_stops_before_building_it() {
+    // new Array(64).fill(x).join("")  with x of 1 MB: 64 MB, past the 32 MB limit.
+    let filled = json!({ "k": "call", "f": { "k": "get", "o": { "k": "new", "f": { "k": "global", "n": "Array" }, "a": [{ "k": "lit", "v": 64 }] }, "p": { "k": "lit", "v": "fill" } }, "a": [{ "k": "var", "n": "x" }] });
+    let joined = json!({ "k": "call", "f": { "k": "get", "o": filled, "p": { "k": "lit", "v": "join" } }, "a": [{ "k": "lit", "v": "" }] });
+    assert!(run(joined, json!("a".repeat(1 << 20))).unwrap_err().contains("MB"));
+}
+
+/// `function f(n) { return n > 0 ? f(n - 1) : "deep"; }`: ordinary deep code still runs on a 2 MB thread.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "an unoptimised build spends many times the native stack per call; run with --release"
+)]
+fn deep_but_finite_recursion_still_runs() {
+    let n = json!({ "k": "var", "n": "x" });
+    let p = json!({
+        "version": 1,
+        "entries": { "f": "m#f@0" },
+        "globals": { "m#f@0": { "fn": {
+            "params": [{ "pat": { "k": "id", "n": "x" } }],
+            "body": [{ "k": "ret", "v": { "k": "cond",
+                "c": { "k": "bin", "op": ">", "a": n, "b": { "k": "lit", "v": 0 } },
+                "t": { "k": "call", "f": { "k": "ref", "id": "m#f@0" }, "a": [{ "k": "bin", "op": "-", "a": n, "b": { "k": "lit", "v": 1 } }] },
+                "e": { "k": "lit", "v": "deep" } } }]
+        } } }
+    });
+    let text = p.to_string();
+    let depth = |d: u32| {
+        let text = text.clone();
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || {
+                Logic::from_json(&text).unwrap().render(
+                    "f",
+                    &[json!(d)],
+                    &Host {
+                        env: json!({}),
+                        now: 0.0,
+                    },
+                )
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    let mut ok = 0;
+    while ok < 5000 && depth(ok + 10).is_ok() {
+        ok += 10;
+    }
+    assert!(ok >= 200, "only {ok} nested calls fit");
+}
+
+#[test]
+fn a_pattern_from_data_never_reaches_the_backtracking_engine() {
+    let new_re = json!({ "k": "new", "f": { "k": "global", "n": "RegExp" }, "a": [{ "k": "var", "n": "x" }] });
+    let err = run(new_re, json!("(?=(a+)+)b")).unwrap_err();
+    assert!(
+        err.contains("not translatable yet") && err.contains("lookaround"),
+        "{err}"
+    );
+    // The same pattern written in the program's code runs, with JavaScript's semantics.
+    let literal = json!({ "k": "call", "f": { "k": "get", "o": { "k": "regex", "src": "a(?=b)", "flags": "" }, "p": { "k": "lit", "v": "test" } }, "a": [{ "k": "var", "n": "x" }] });
+    let text = json!({ "k": "tpl", "parts": ["", literal, ""] });
+    assert_eq!(run(text, json!("ab")).unwrap(), "true");
+}
+
+#[test]
+fn racing_no_promises_ends_the_render_instead_of_spinning() {
+    let race = json!({ "k": "call", "f": { "k": "get", "o": { "k": "global", "n": "Promise" }, "p": { "k": "lit", "v": "race" } }, "a": [{ "k": "arr", "items": [] }] });
+    // A promise that never settles: the render reports it rather than waiting forever.
+    assert!(run(race, json!(null)).is_err());
+}
+
+#[test]
+fn a_world_keeps_module_state_and_frees_what_each_render_leaves_behind() {
+    // let n = 0; function f() { n = n + 1; const a = {}; a.self = a; const g = () => g; return `${n}`; }
+    let n = json!({ "k": "ref", "id": "m#n@0" });
+    let p = json!({
+        "version": 1,
+        "entries": { "f": "m#f@1" },
+        "globals": {
+            "m#n@0": { "init": { "k": "lit", "v": 0 } },
+            "m#f@1": { "fn": { "params": [], "body": [
+                { "k": "expr", "v": { "k": "assign", "op": "=", "t": n, "v": { "k": "bin", "op": "+", "a": n, "b": { "k": "lit", "v": 1 } } } },
+                { "k": "let", "pat": { "k": "id", "n": "a" }, "v": { "k": "obj", "props": [] } },
+                { "k": "expr", "v": { "k": "assign", "op": "=", "t": { "k": "get", "o": { "k": "var", "n": "a" }, "p": { "k": "lit", "v": "self" } }, "v": { "k": "var", "n": "a" } } },
+                { "k": "let", "pat": { "k": "id", "n": "g" }, "v": { "k": "fn", "fn": { "params": [], "body": [{ "k": "ret", "v": { "k": "var", "n": "g" } }], "arrow": true } } },
+                { "k": "ret", "v": { "k": "tpl", "parts": ["", n, ""] } }
+            ] } }
+        }
+    });
+    let logic = Logic::from_json(&p.to_string()).unwrap();
+    let world = logic.world(&json!({}));
+    for i in 1..=50 {
+        assert_eq!(world.render("f", &[], 0.0).unwrap(), i.to_string());
+    }
+    world.collect();
+    // The root scope and global object stay; fifty renders' cycles do not.
+    assert!(world.heap_size() < 10, "{} objects and scopes left", world.heap_size());
+}
