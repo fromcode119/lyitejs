@@ -1,0 +1,69 @@
+// lyite-compile compile <host module> <data.json> <out dir> [--check <lyite binary>]
+// lyite-compile publish <host module> --pages <dir> --lyite <binary> [--server http://host:port] [--port n]
+/* eslint-disable @typescript-eslint/no-explicit-any */
+import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { loadHost } from './host.ts';
+import { Session } from './session.ts';
+import { Compiler } from './compile.ts';
+import { Referee } from './referee.ts';
+import { Publisher } from './publish.ts';
+
+const USAGE = `usage:
+  lyite-compile compile <host module> <data.json> <out dir> [--check <lyite binary>]
+  lyite-compile publish <host module> --pages <dir> --lyite <binary> [--server http://host:port] [--port n]`;
+
+function flag(args: string[], name: string): string | undefined {
+  const i = args.indexOf(name);
+  return i >= 0 ? args[i + 1] : undefined;
+}
+
+async function compile(args: string[]): Promise<number> {
+  const [hostModule, dataFile, out] = args;
+  if (!hostModule || !dataFile || !out) { console.error(USAGE); return 2; }
+  const data = JSON.parse(fs.readFileSync(dataFile, 'utf8'));
+  const session = new Session(await loadHost(hostModule), 'lyite');
+  await session.boot();
+  const lyite = flag(args, '--check');
+  let compiler = new Compiler(session);
+  let c = await compiler.compile(data, out);
+  // With a check, the page is compiled again with outputs stored for data it has never seen, then proved on both.
+  const other = lyite ? compiler.variant(data) : null;
+  if (other) { compiler = new Compiler(session); c = await compiler.compile(data, out, [other]); }
+  console.log(`compiled in ${c.ms.toFixed(0)} ms: ${c.slots} data slots, ${c.computed.length} computed part(s), ${c.assumptions} values held fixed`);
+  for (const p of c.computed) console.log(`  computed: ${p.name} (${p.why}); reads ${p.reads} data path(s)${p.pure ? '' : '; not pure, so not stored'}`);
+  for (const i of c.impure) console.log(`  impure call: ${i}`);
+  if (!lyite || !other) return 0;
+  // Proof: the executor's HTML against React's, for the real data and for data the compiler never saw.
+  const referee = new Referee(hostModule);
+  let failed = 0;
+  try {
+    for (const [label, d] of [['real data', data], ['other data', other]] as const) {
+      const file = `${out}/check-${label.replace(' ', '-')}.json`;
+      fs.writeFileSync(file, JSON.stringify(d));
+      const expected = await referee.render(d);
+      try {
+        const html = execFileSync(lyite, ['page', out, file], { encoding: 'utf8', maxBuffer: 1 << 28 });
+        if (html === expected) console.log(`${label}: identical to React (${html.length} bytes)`);
+        else { failed++; let k = 0; while (k < html.length && html[k] === expected[k]) k++; console.log(`${label}: differs at ${k}\n  react: ${expected.slice(Math.max(0, k - 80), k + 80)}\n  lyite: ${html.slice(Math.max(0, k - 80), k + 80)}`); }
+      } catch (e: any) { failed++; console.log(`${label}: ${String(e.stderr || e.message).trim()}`); }
+      fs.rmSync(file);
+    }
+  } finally { referee.close(); }
+  return failed ? 1 : 0;
+}
+
+async function publish(args: string[]): Promise<number> {
+  const [hostModule] = args;
+  const pages = flag(args, '--pages'), lyite = flag(args, '--lyite');
+  if (!hostModule || !pages || !lyite) { console.error(USAGE); return 2; }
+  const publisher = await Publisher.start({ host: hostModule, pages, lyite, server: flag(args, '--server') });
+  const port = Number(flag(args, '--port') ?? 7071);
+  publisher.listen(port);
+  console.error(`lyite-compile: publishing into ${pages} on 127.0.0.1:${port}`);
+  return new Promise(() => undefined);
+}
+
+const [command, ...rest] = process.argv.slice(2);
+const run = command === 'compile' ? compile(rest) : command === 'publish' ? publish(rest) : Promise.resolve((console.error(USAGE), 2));
+run.then((code) => process.exit(code), (e) => { console.error(e?.stack ?? e); process.exit(1); });

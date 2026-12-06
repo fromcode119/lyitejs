@@ -1,0 +1,166 @@
+// The publisher, kept booted beside a Lyite server. Publishing a page's data:
+//   1. If the data keeps everything the current program holds fixed (and every computed part already has an
+//      output for it), the program is kept and only the data is new. Otherwise the page is compiled again.
+//   2. The new version is rendered by the Lyite executor and by React (the referee) and the two are compared byte
+//      for byte. A difference on a kept program means compiling again; a difference after compiling refuses the
+//      publish, and the page stays as it was.
+//   3. `<pages>/<name>` is pointed at the new version in one step, and the Lyite server is told to reload it.
+/* eslint-disable @typescript-eslint/no-explicit-any */
+import fs from 'node:fs';
+import path from 'node:path';
+import http from 'node:http';
+import { execFileSync } from 'node:child_process';
+import { loadHost } from './host.ts';
+import { Session } from './session.ts';
+import { Compiler, keepsAssumptions, lookup } from './compile.ts';
+import { Referee } from './referee.ts';
+
+export interface PublisherOptions {
+  /** The host module (see host.ts). */
+  host: string;
+  /** The pages directory the Lyite server serves (`lyite serve --pages`). */
+  pages: string;
+  /** The `lyite` binary. */
+  lyite: string;
+  /** The Lyite server to tell, `http://host:port`; none to only write the pages. */
+  server?: string;
+  /** Versions kept per page, the current one included. */
+  keep?: number;
+}
+
+export interface Published { name: string; version: string; compiled: boolean; ms: number; bytes: number }
+
+export class Refused extends Error {}
+
+const NAME = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,199}$/;
+
+function firstDifference(a: string, b: string): string {
+  let k = 0;
+  while (k < a.length && a[k] === b[k]) k++;
+  return `at ${k}: lyite …${JSON.stringify(a.slice(Math.max(0, k - 60), k + 60))} react …${JSON.stringify(b.slice(Math.max(0, k - 60), k + 60))}`;
+}
+
+export class Publisher {
+  private queue: Promise<unknown> = Promise.resolve();
+
+  readonly options: PublisherOptions;
+  private readonly session: Session;
+  private readonly referee: Referee;
+
+  private constructor(options: PublisherOptions, session: Session, referee: Referee) {
+    this.options = options; this.session = session; this.referee = referee;
+  }
+
+  /** Boots the app once for compiling and once, in its own process, with React for checking. */
+  static async start(options: PublisherOptions): Promise<Publisher> {
+    const session = new Session(await loadHost(options.host), 'lyite');
+    await session.boot();
+    fs.mkdirSync(options.pages, { recursive: true });
+    return new Publisher(options, session, new Referee(options.host));
+  }
+
+  close(): void { this.referee.close(); }
+
+  /** Publishes one page; publishes run one at a time. */
+  publish(name: string, data: any): Promise<Published> {
+    const run = this.queue.then(() => this.publishNow(name, data));
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  private versions(name: string): string { return path.join(this.options.pages, '.versions', name); }
+
+  private current(name: string): string | null {
+    try { return fs.realpathSync(path.join(this.options.pages, name)); } catch { return null; }
+  }
+
+  private render(dir: string): string {
+    return execFileSync(this.options.lyite, ['page', dir], { encoding: 'utf8', maxBuffer: 1 << 28 });
+  }
+
+  /** Every computed part of the program in `dir` has an output stored for this data. */
+  private computedCovered(dir: string, data: any): boolean {
+    const computed: { deps: (string | number)[][]; entries: { values: any[] }[] }[] = JSON.parse(fs.readFileSync(path.join(dir, 'computed.json'), 'utf8'));
+    return computed.every((c) => {
+      const key = JSON.stringify(c.deps.map((p) => lookup(data, p) ?? null));
+      return c.entries.some((e) => JSON.stringify(e.values) === key);
+    });
+  }
+
+  private async publishNow(name: string, data: any): Promise<Published> {
+    if (!NAME.test(name)) throw new Refused('a page name is letters, digits, "-", "_" and "."');
+    const t0 = performance.now();
+    const all = this.versions(name);
+    fs.mkdirSync(all, { recursive: true });
+    const numbers = fs.readdirSync(all).map((v) => Number(v.slice(1))).filter((n) => Number.isInteger(n));
+    const version = `v${Math.max(0, ...numbers) + 1}`;
+    const dir = path.join(all, version);
+    const expected = await this.referee.render(data);
+    const now = this.current(name);
+    let compiled = false;
+    let html: string | null = null;
+    if (now && keepsAssumptions(now, data) && this.computedCovered(now, data)) {
+      fs.mkdirSync(dir);
+      for (const f of ['program.json', 'computed.json', 'assumptions.json']) fs.copyFileSync(path.join(now, f), path.join(dir, f));
+      fs.writeFileSync(path.join(dir, 'data.json'), JSON.stringify(data));
+      const rendered = this.session.render(data);
+      if (this.session.host.meta) fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify(this.session.host.meta(data, rendered) ?? null));
+      html = this.render(dir);
+      if (html !== expected) { fs.rmSync(dir, { recursive: true }); html = null; }
+    }
+    if (html === null) {
+      compiled = true;
+      try { await new Compiler(this.session).compile(data, dir); }
+      catch (e: any) { fs.rmSync(dir, { recursive: true, force: true }); throw new Refused(`the page could not be compiled: ${e?.message ?? e}`); }
+      html = this.render(dir);
+      if (html !== expected) {
+        const why = firstDifference(html, expected);
+        fs.rmSync(dir, { recursive: true });
+        throw new Refused(`the compiled page differs from React ${why}`);
+      }
+    }
+    // One step: a new link renamed over the old one.
+    const link = path.join(this.options.pages, name);
+    const tmp = `${link}.${process.pid}.tmp`;
+    fs.rmSync(tmp, { force: true });
+    fs.symlinkSync(path.join('.versions', name, version), tmp);
+    fs.renameSync(tmp, link);
+    if (this.options.server) await this.reload(name);
+    this.prune(name, version);
+    return { name, version, compiled, ms: Math.round(performance.now() - t0), bytes: Buffer.byteLength(html) };
+  }
+
+  private async reload(name: string): Promise<void> {
+    const res = await fetch(`${this.options.server}/page/${encodeURIComponent(name)}/reload`, { method: 'POST' });
+    if (res.status !== 204) throw new Error(`the Lyite server did not reload ${name}: ${res.status} ${await res.text()}`);
+  }
+
+  private prune(name: string, current: string): void {
+    const keep = Math.max(1, this.options.keep ?? 3);
+    const all = this.versions(name);
+    const old = fs.readdirSync(all).filter((v) => /^v\d+$/.test(v) && v !== current).sort((a, b) => Number(b.slice(1)) - Number(a.slice(1)));
+    for (const v of old.slice(keep - 1)) fs.rmSync(path.join(all, v), { recursive: true, force: true });
+  }
+
+  /** `POST /publish/<name>` with the page's data as the body: 200 with what was published, 409 when refused. */
+  listen(port: number, host = '127.0.0.1'): http.Server {
+    const server = http.createServer((req, res) => {
+      const name = decodeURIComponent((req.url ?? '').replace(/^\/publish\//, '').split('?')[0]);
+      if (req.method !== 'POST' || !(req.url ?? '').startsWith('/publish/')) { res.writeHead(404).end('not found'); return; }
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', async () => {
+        let data: any;
+        try { data = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch (e: any) { res.writeHead(400).end(`body is not JSON: ${e.message}`); return; }
+        try {
+          const done = await this.publish(name, data);
+          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(done));
+        } catch (e: any) {
+          res.writeHead(e instanceof Refused ? 409 : 500, { 'content-type': 'text/plain; charset=utf-8' }).end(String(e?.message ?? e));
+        }
+      });
+    });
+    server.listen(port, host);
+    return server;
+  }
+}

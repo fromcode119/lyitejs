@@ -40,6 +40,42 @@ Lyite matches what React writes, rule for rule from `react-dom/server`:
 - `null` and missing values print nothing;
 - template indentation and line breaks are not markup.
 
+## Compiled pages: no templates at all
+
+Writing templates is optional. `compiler/` compiles your React app's pages at publish time into programs the
+Rust server runs directly:
+
+1. The compiler runs your page through your own server code twice: once with the real data, once with every
+   text of the data replaced by a marker.
+2. What is the same in both renders is fixed HTML. A marker that arrives intact is a *slot*, filled from the
+   data at request time. A component whose output is computed from its data (a count, a format) becomes a
+   *computed part*: its output is stored for each set of values it reads.
+3. Values the page decides with instead of showing (ids, a mode, a list's length) are held fixed. Publishing
+   data that changes one of them compiles the page again.
+
+```bash
+cd compiler && npm install
+node src/cli.ts compile example/host.ts example/data.json out --check ../target/release/lyite
+#   compiled in 2 ms: 13 data slots, 2 computed part(s), 20 values held fixed
+#   real data: identical to React (1292 bytes)
+#   other data: identical to React (1485 bytes)
+```
+
+Your app takes part through a small *host* module (`compiler/src/host.ts`, example in `compiler/example`): it
+loads the app with the React it is given and renders a page for some data. The app calls `renderToString`
+exactly as it does in production, inside whatever providers and request scope it sets up.
+
+The publisher keeps both your app and a React reference booted. On every publish it compiles when needed,
+compares Lyite's HTML with React's byte for byte, refuses a publish that differs, and only then points the
+page at the new version and tells the server to reload it:
+
+```bash
+lyite serve none --pages pages --listen 127.0.0.1:7070
+node compiler/src/cli.ts publish compiler/example/host.ts --pages pages --lyite target/release/lyite --server http://127.0.0.1:7070 --port 7071
+curl -X POST --data @compiler/example/data.json http://127.0.0.1:7071/publish/notes
+curl http://127.0.0.1:7070/page/notes
+```
+
 ## React helpers
 
 | In a template | Writes |
@@ -84,6 +120,16 @@ lyite serve templates --listen unix:/run/site.sock
   dropped, so a slow sender cannot hold the server. Past `--max-connections` (256) open connections, new ones
   get 503 at once. Chunked bodies are refused with 411; send `Content-Length`.
 - `--watch` reloads the templates when a file changes, for development.
+- With `--pages <dir>`, compiled pages are served from that directory, one folder (or link to one) per name:
+  - `GET /page/<name>` renders with the data the page was published with; `POST /page/<name>` with the data in
+    the body.
+  - A computed part with no output for that data answers 409 with `{"missing": {"page", "part", "key", "values"}}`.
+    The caller computes it (by publishing that data, or itself) and stores it with
+    `PUT /page/<name>/computed/<part>` `{"key", "tree"}`, then asks again. `--max-results` (64) outputs are kept
+    per computed part.
+  - `POST /page/<name>/reload` loads the page's current version; the publisher calls it.
+  - An embedder adds its own answer shape (a document head, its JSON) with `ServeOptions::finish`, which receives
+    the page and its HTML.
 
 Run one process per site under its own user; a process with a small set of templates stays near 3 MB.
 
@@ -102,7 +148,10 @@ locale data your browser bundle uses. Add it as your own filter and check it wit
 lyite render <templates> <template> <data.json>
 lyite parity <templates> <template> <data.json> <expected.html>   # exit 1 and the first difference
 lyite bench  <templates> <template> <data.json> <runs>
-lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--watch] [--max-body bytes] [--socket-mode octal]
+lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n]
+lyite page        <page dir> [data.json]                    # a compiled page's HTML
+lyite page-parity <page dir> <data.json> <expected.html>
+lyite page-bench  <page dir> <runs>
 ```
 
 ## License

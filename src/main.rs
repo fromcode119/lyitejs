@@ -1,7 +1,10 @@
 //! lyite render <templates> <template> <data.json>
 //! lyite parity <templates> <template> <data.json> <expected.html>
 //! lyite bench  <templates> <template> <data.json> <runs>
-//! lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal]
+//! lyite page        <page dir> [data.json]
+//! lyite page-parity <page dir> <data.json> <expected.html>
+//! lyite page-bench  <page dir> <runs>
+//! lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n]
 
 use lyite::server::{serve, ServeOptions};
 use std::process::ExitCode;
@@ -11,7 +14,10 @@ const USAGE: &str = "usage:
   lyite render <templates> <template> <data.json>
   lyite parity <templates> <template> <data.json> <expected.html>
   lyite bench  <templates> <template> <data.json> <runs>
-  lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal]";
+  lyite page        <page dir> [data.json]
+  lyite page-parity <page dir> <data.json> <expected.html>
+  lyite page-bench  <page dir> <runs>
+  lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n]";
 
 fn render(dir: &str, template: &str, data_path: &str) -> Result<(lyite::Renderer, serde_json::Value, String), String> {
     let renderer = lyite::Renderer::builder()
@@ -50,11 +56,68 @@ fn first_difference(actual: &str, expected: &str) -> Option<String> {
     ))
 }
 
+fn load_page(dir: &str, data_path: Option<&String>) -> Result<(lyite::program::Page, serde_json::Value), String> {
+    let page = lyite::program::Page::load(std::path::Path::new(dir))?;
+    let data = match data_path {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?
+        }
+        None => page.data.clone(),
+    };
+    Ok((page, data))
+}
+
+fn page_html(page: &lyite::program::Page, data: &serde_json::Value) -> Result<String, String> {
+    page.render(data).map_err(|m| {
+        format!(
+            "computed part {} has no output for {}; publish the page with this data",
+            m.part, m.key
+        )
+    })
+}
+
 fn run(args: &[String]) -> Result<ExitCode, String> {
     let Some(command) = args.first() else {
         return Err(USAGE.into());
     };
     match (command.as_str(), &args[1..]) {
+        ("page", [dir, rest @ ..]) if rest.len() <= 1 => {
+            let (page, data) = load_page(dir, rest.first())?;
+            print!("{}", page_html(&page, &data)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        ("page-parity", [dir, data, expected]) => {
+            let (page, data) = load_page(dir, Some(data))?;
+            let html = page_html(&page, &data)?;
+            let expected = std::fs::read_to_string(expected).map_err(|e| format!("{expected}: {e}"))?;
+            match first_difference(&html, &expected) {
+                None => {
+                    println!("identical: {} bytes", html.len());
+                    Ok(ExitCode::SUCCESS)
+                }
+                Some(report) => {
+                    println!("{report}");
+                    Ok(ExitCode::FAILURE)
+                }
+            }
+        }
+        ("page-bench", [dir, runs]) => {
+            let runs: u32 = runs.parse().map_err(|_| "runs must be a number".to_string())?;
+            let (page, data) = load_page(dir, None)?;
+            let html = page_html(&page, &data)?;
+            let started = Instant::now();
+            for _ in 0..runs {
+                std::hint::black_box(page_html(&page, &data)?);
+            }
+            let per = started.elapsed() / runs.max(1);
+            println!(
+                "{} bytes, {:.4} ms per page over {runs} runs",
+                html.len(),
+                per.as_secs_f64() * 1e3
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         ("render", [dir, template, data]) => {
             print!("{}", render(dir, template, data)?.2);
             Ok(ExitCode::SUCCESS)
@@ -108,6 +171,10 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     }
                     "--max-body" => options.max_body = value()?.parse().map_err(|_| "--max-body must be a number")?,
                     "--watch" => options.watch = true,
+                    "--pages" => options.pages = Some(value()?.into()),
+                    "--max-results" => {
+                        options.max_results = value()?.parse().map_err(|_| "--max-results must be a number")?
+                    }
                     "--socket-mode" => {
                         let mode = value()?;
                         options.socket_mode = Some(

@@ -37,3 +37,11 @@ jobs:
 
       - name: Release build
         run: cargo build --release --locked
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: Compiler
+        working-directory: compiler
+        run: npm ci && npm test

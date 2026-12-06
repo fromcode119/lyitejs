@@ -1,10 +1,13 @@
-//! A small HTTP server around one set of templates: `POST /render` and `GET /health`.
+//! A small HTTP server around one set of templates: `POST /render` and `GET /health`, and around compiled
+//! pages (see [`crate::program`]): `GET`/`POST /page/<name>`.
 //! Run one process per site, each with its own user, so sites stay apart.
 //!
 //! Every connection has a deadline for its whole request, so a client that sends slowly is cut off
 //! instead of holding the server, and the number of open connections has a ceiling.
 
+use crate::program::Page;
 use crate::Renderer;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -31,7 +34,17 @@ pub struct ServeOptions {
     /// process umask gives it. The socket's directory is what decides who can reach it, so a server run as
     /// one user and called by another sets this.
     pub socket_mode: Option<u32>,
+    /// A directory of compiled pages, one folder (or link to one) per page name. `None` serves templates only.
+    pub pages: Option<PathBuf>,
+    /// Outputs kept for each computed part of a page.
+    pub max_results: usize,
+    /// Turns a page's HTML into the answer sent back, with its content type. Without it the answer is the
+    /// HTML itself. This is where a host adds what its own pages need (a document head, its own JSON shape).
+    pub finish: Option<Finish>,
 }
+
+/// See [`ServeOptions::finish`].
+pub type Finish = Arc<dyn Fn(&Page, String) -> Result<(String, &'static str), String> + Send + Sync>;
 
 impl Default for ServeOptions {
     fn default() -> Self {
@@ -44,6 +57,9 @@ impl Default for ServeOptions {
             watch: false,
             max_body: 8 << 20,
             socket_mode: None,
+            pages: None,
+            max_results: crate::program::DEFAULT_MAX_RESULTS,
+            finish: None,
         }
     }
 }
@@ -100,6 +116,12 @@ fn newest_change(dir: &Path) -> SystemTime {
 
 fn load(options: &ServeOptions) -> Result<Loaded, String> {
     let stamp = newest_stamp(options);
+    if options.pages.is_some() && !options.templates.exists() {
+        return Ok(Loaded {
+            renderer: Renderer::builder().build(),
+            stamp,
+        });
+    }
     let mut builder = Renderer::builder()
         .templates_dir(&options.templates)
         .map_err(|e| format!("{e:#}"))?;
@@ -118,6 +140,146 @@ fn newest_stamp(options: &ServeOptions) -> SystemTime {
         .iter()
         .map(|(_, dir)| newest_change(dir))
         .fold(newest_change(&options.templates), SystemTime::max)
+}
+
+/// The compiled pages, loaded by name. A publisher replaces one with `POST /page/<name>/reload`.
+type Pages = RwLock<HashMap<String, Arc<RwLock<Page>>>>;
+
+fn page_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 200
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn load_page(options: &ServeOptions, name: &str) -> Result<Page, String> {
+    let dir = options.pages.as_ref().ok_or("this server has no pages")?.join(name);
+    Page::load_with(&dir, options.max_results)
+}
+
+fn load_pages(options: &ServeOptions) -> Result<HashMap<String, Arc<RwLock<Page>>>, String> {
+    let mut pages = HashMap::new();
+    let Some(dir) = &options.pages else {
+        return Ok(pages);
+    };
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if page_name_ok(&name) && entry.path().join("program.json").is_file() {
+            pages.insert(name.clone(), Arc::new(RwLock::new(load_page(options, &name)?)));
+        }
+    }
+    Ok(pages)
+}
+
+fn json(status: u16, value: serde_json::Value) -> Response {
+    Response {
+        status,
+        kind: "application/json",
+        body: value.to_string(),
+        timing: None,
+    }
+}
+
+/// `GET /page/<name>` renders with the data the page was published with, `POST /page/<name>` with the data in
+/// the body. A computed part with no output for that data is 409 with `{"missing": {"page", "part", "key",
+/// "values"}}`: the caller computes it and stores it with `PUT /page/<name>/computed/<part>` `{"key", "tree"}`,
+/// then asks again.
+fn route_page(request: &Request, rest: &str, pages: &Pages, options: &ServeOptions) -> Response {
+    let (name, action) = rest.split_once('/').unwrap_or((rest, ""));
+    if !page_name_ok(name) {
+        return Response::text(400, "a page name is letters, digits, '-', '_' and '.'");
+    }
+    if (request.method.as_str(), action) == ("POST", "reload") {
+        return match load_page(options, name) {
+            Ok(page) => match pages.write() {
+                Ok(mut all) => {
+                    all.insert(name.to_string(), Arc::new(RwLock::new(page)));
+                    Response::text(204, "")
+                }
+                Err(_) => Response::text(500, "pages unavailable"),
+            },
+            Err(message) => Response::text(404, message),
+        };
+    }
+    let found = pages.read().ok().and_then(|all| all.get(name).cloned());
+    let page = match found {
+        Some(page) => page,
+        None => match load_page(options, name) {
+            Ok(page) => {
+                let page = Arc::new(RwLock::new(page));
+                if let Ok(mut all) = pages.write() {
+                    all.entry(name.to_string()).or_insert_with(|| page.clone());
+                }
+                page
+            }
+            Err(_) => return Response::text(404, format!("no page {name}")),
+        },
+    };
+    if let Some(part) = action.strip_prefix("computed/") {
+        if request.method != "PUT" {
+            return Response::text(405, "method not allowed");
+        }
+        let Ok(part) = part.parse::<usize>() else {
+            return Response::text(400, "a computed part is a number");
+        };
+        let input: serde_json::Value = match serde_json::from_slice(&request.body) {
+            Ok(input) => input,
+            Err(error) => return Response::text(400, format!("body is not JSON: {error}")),
+        };
+        let (Some(key), Some(tree)) = (input.get("key").and_then(|k| k.as_str()), input.get("tree")) else {
+            return Response::text(400, "\"key\" and \"tree\" are required");
+        };
+        return match page.write() {
+            Ok(mut page) if part < page.computed_parts() => {
+                page.store(part, key.to_string(), tree);
+                Response::text(204, "")
+            }
+            Ok(_) => Response::text(404, format!("no computed part {part}")),
+            Err(_) => Response::text(500, "page unavailable"),
+        };
+    }
+    if !action.is_empty() {
+        return Response::text(404, "not found");
+    }
+    let posted: Option<serde_json::Value> = match request.method.as_str() {
+        "GET" => None,
+        "POST" => match serde_json::from_slice(&request.body) {
+            Ok(data) => Some(data),
+            Err(error) => return Response::text(400, format!("body is not JSON: {error}")),
+        },
+        _ => return Response::text(405, "method not allowed"),
+    };
+    let started = Instant::now();
+    let Ok(page) = page.read() else {
+        return Response::text(500, "page unavailable");
+    };
+    let data = posted.as_ref().unwrap_or(&page.data);
+    let html = match page.render(data) {
+        Ok(html) => html,
+        Err(missing) => {
+            let values: serde_json::Value = serde_json::from_str(&missing.key).unwrap_or(serde_json::Value::Null);
+            return json(
+                409,
+                serde_json::json!({ "missing": { "page": name, "part": missing.part, "key": missing.key, "values": values } }),
+            );
+        }
+    };
+    let (body, kind) = match &options.finish {
+        Some(finish) => match finish(&page, html) {
+            Ok(answer) => answer,
+            Err(message) => return Response::text(500, message),
+        },
+        None => (html, "text/html; charset=utf-8"),
+    };
+    Response {
+        status: 200,
+        kind,
+        body,
+        timing: Some(format!("{:.3}", started.elapsed().as_secs_f64() * 1e3)),
+    }
 }
 
 /// A connected client, over TCP or a unix socket.
@@ -298,7 +460,19 @@ fn read_request(stream: &mut dyn Connection, options: &ServeOptions) -> Result<R
     Ok(Request { method, path, body })
 }
 
-fn route(request: Request, state: &RwLock<Loaded>, shared: &RwLock<Shared>, options: &ServeOptions) -> Response {
+fn route(
+    request: Request,
+    state: &RwLock<Loaded>,
+    shared: &RwLock<Shared>,
+    pages: &Pages,
+    options: &ServeOptions,
+) -> Response {
+    if let Some(rest) = request.path.strip_prefix("/page/") {
+        if options.pages.is_none() {
+            return Response::text(404, "this server has no pages");
+        }
+        return route_page(&request, rest, pages, options);
+    }
     if let Some(name) = request.path.strip_prefix("/shared/") {
         if request.method != "PUT" {
             return Response::text(405, "method not allowed");
@@ -321,11 +495,15 @@ fn route(request: Request, state: &RwLock<Loaded>, shared: &RwLock<Shared>, opti
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/health") => {
             let count = state.read().map(|loaded| loaded.renderer.template_count()).unwrap_or(0);
+            let pages_field = match options.pages {
+                Some(_) => format!(",\"pages\":{}", pages.read().map(|all| all.len()).unwrap_or(0)),
+                None => String::new(),
+            };
             Response {
                 status: 200,
                 kind: "application/json",
                 body: format!(
-                    "{{\"status\":\"ok\",\"templates\":{count},\"pid\":{}}}",
+                    "{{\"status\":\"ok\",\"templates\":{count}{pages_field},\"pid\":{}}}",
                     std::process::id()
                 ),
                 timing: None,
@@ -417,10 +595,11 @@ fn serve_connection(
     mut stream: Box<dyn Connection>,
     state: &RwLock<Loaded>,
     shared: &RwLock<Shared>,
+    pages: &Pages,
     options: &ServeOptions,
 ) {
     let response = match read_request(stream.as_mut(), options) {
-        Ok(request) => route(request, state, shared, options),
+        Ok(request) => route(request, state, shared, pages, options),
         Err(status) => Response::text(status, reason(status)),
     };
     write_response(stream.as_mut(), &response, Instant::now() + options.request_timeout);
@@ -473,12 +652,14 @@ impl Listener {
 pub fn serve(options: ServeOptions) -> Result<(), String> {
     let state = Arc::new(RwLock::new(load(&options)?));
     let shared = Arc::new(RwLock::new(Shared::default()));
+    let pages: Arc<Pages> = Arc::new(RwLock::new(load_pages(&options)?));
     let listener = Listener::bind(&options.listen, options.socket_mode)?;
     let options = Arc::new(options);
     let open = Arc::new(AtomicUsize::new(0));
     eprintln!(
-        "lyite: serving {} templates on {}",
+        "lyite: serving {} templates and {} pages on {}",
         state.read().map(|l| l.renderer.template_count()).unwrap_or(0),
+        pages.read().map(|p| p.len()).unwrap_or(0),
         options.listen
     );
     loop {
@@ -511,9 +692,15 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
             );
             continue;
         }
-        let (state, shared, options, counter) = (state.clone(), shared.clone(), options.clone(), open.clone());
+        let (state, shared, pages, options, counter) = (
+            state.clone(),
+            shared.clone(),
+            pages.clone(),
+            options.clone(),
+            open.clone(),
+        );
         let spawned = std::thread::Builder::new().spawn(move || {
-            serve_connection(stream, &state, &shared, &options);
+            serve_connection(stream, &state, &shared, &pages, &options);
             counter.fetch_sub(1, Ordering::SeqCst);
         });
         if spawned.is_err() {

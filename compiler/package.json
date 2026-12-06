@@ -1,0 +1,20 @@
+{
+  "name": "lyite-compiler",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Compiles a React app's pages at publish time into programs the Lyite server runs without JavaScript.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "test": "node --test test/*.test.ts"
+  },
+  "peerDependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "react": "19.0.0",
+    "react-dom": "19.0.0"
+  }
+}
