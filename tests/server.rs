@@ -46,6 +46,7 @@ fn renders_over_http_and_rejects_bad_requests() {
         watch: true,
         max_body: 120,
         socket_mode: None,
+        ..ServeOptions::default()
     };
     std::thread::spawn(move || serve(options).unwrap());
 

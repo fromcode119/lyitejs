@@ -10,6 +10,7 @@
 //! assert_eq!(html, "<h1>Hello, Tom &amp; Jerry</h1>");
 //! ```
 
+pub mod program;
 pub mod react;
 pub mod report;
 pub mod server;
