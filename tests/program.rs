@@ -56,3 +56,45 @@ fn stored_outputs_are_capped_and_published_ones_stay() {
     // The page's own outputs were never at risk.
     assert_eq!(page.render(&page.data).unwrap(), read("react.html"));
 }
+
+/// emotion writes a `<style data-emotion>` only where its key is first used. A computed part and a style with data
+/// in it take part in that like the fixed ones: whichever comes first in the page is written, the rest are not.
+#[test]
+fn write_once_styles_are_settled_across_computed_parts_and_data() {
+    let dir = std::env::temp_dir().join(format!("lyite-styles-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let style = |attr: serde_json::Value, css: serde_json::Value| serde_json::json!({"t": "style", "p": {"data-emotion": attr}, "c": [], "h": css});
+    let program = serde_json::json!([
+        {"r": 0},
+        {"t": "div", "p": {}, "c": [style("css a1".into(), ".a1{color:red}".into()), {"t": "p", "p": {"className": "a1"}, "c": ["fixed"]}]},
+        style(serde_json::json!({"$": ["css ", ["k"]]}), serde_json::json!({"$": [".", ["k"], "{}"]})),
+        style("css b2".into(), ".b2{}".into()),
+        style("css c3".into(), ".c3{}".into()),
+        style("css c3".into(), ".c3{}".into()),
+    ]);
+    let computed = serde_json::json!([{"deps": [["n"]], "entries": [{"values": ["x"], "tree": [
+        style("css a1".into(), ".a1{color:red}".into()),
+        {"t": "span", "p": {"className": "a1"}, "c": ["computed"]}
+    ]}]}]);
+    std::fs::write(dir.join("program.json"), program.to_string()).unwrap();
+    std::fs::write(dir.join("computed.json"), computed.to_string()).unwrap();
+    std::fs::write(dir.join("data.json"), r#"{"n": "x", "k": "b2"}"#).unwrap();
+    let page = Page::load(&dir).unwrap();
+    assert_eq!(
+        page.render(&page.data).unwrap(),
+        concat!(
+            r#"<style data-emotion="css a1">.a1{color:red}</style><span class="a1">computed</span>"#,
+            r#"<div><p class="a1">fixed</p></div>"#,
+            r#"<style data-emotion="css b2">.b2{}</style>"#,
+            r#"<style data-emotion="css c3">.c3{}</style>"#,
+        )
+    );
+    // With other data the style holding it is a different one, so the fixed one after it is written too.
+    let other = serde_json::json!({"n": "x", "k": "z9"});
+    assert!(page.render(&other).unwrap().ends_with(concat!(
+        r#"<style data-emotion="css z9">.z9{}</style>"#,
+        r#"<style data-emotion="css b2">.b2{}</style>"#,
+        r#"<style data-emotion="css c3">.c3{}</style>"#,
+    )));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

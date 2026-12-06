@@ -52,13 +52,13 @@ enum Ir {
     Susp { x: bool, kids: Vec<Ir> },
     /// A computed part: its output for the values of the data it reads.
     Comp(usize),
+    /// A fixed write-once `<style>` (emotion's): written only where its key is first seen in the page.
+    Style { id: u64, html: String },
 }
 
+/// A computed part's output, built like the page itself so its write-once styles are settled in the page.
 struct Output {
-    html: String,
-    pre: Vec<(String, String)>,
-    starts_text: bool,
-    ends_text: bool,
+    ir: Vec<Ir>,
 }
 
 struct Computed {
@@ -396,7 +396,9 @@ fn plain_node(n: &Value) -> Value {
     }
     Value::Object(o)
 }
-fn build(list: &Value, scoped: bool) -> Vec<Ir> {
+/// `split`: write-once styles stay separate nodes, to be settled while the page is written (a page with computed
+/// parts or styles that hold data). Without it, a fixed subtree is written once at load, styles and all.
+fn build(list: &Value, scoped: bool, split: bool) -> Vec<Ir> {
     let mut out = Vec::new();
     for c in flatten_groups(list) {
         match &c {
@@ -407,12 +409,19 @@ fn build(list: &Value, scoped: bool) -> Vec<Ir> {
             Value::Object(o) if o.contains_key("r") => out.push(Ir::Comp(o["r"].as_u64().unwrap_or(0) as usize)),
             Value::Object(o) if o.contains_key("s") => out.push(Ir::Susp {
                 x: o.contains_key("x"),
-                kids: build(&o["c"], scoped),
+                kids: build(&o["c"], scoped, split),
             }),
             Value::Object(o) => {
                 let tag = o["t"].as_str().unwrap_or("").to_string();
                 let inner = scoped || tag == "noscript" || tag == "picture";
-                if !is_dynamic(&c) && tag != "option" {
+                if let (true, false, Some(key)) = (split, is_dynamic(&c), style_key(&c)) {
+                    let mut html = String::new();
+                    write_node(&plain_node(&c), None, &mut html);
+                    out.push(Ir::Style {
+                        id: style_id(&key),
+                        html,
+                    });
+                } else if !is_dynamic(&c) && tag != "option" && !(split && has_style(&c)) {
                     let n = plain_node(&c);
                     let mut html = String::new();
                     write_node(&n, None, &mut html);
@@ -432,11 +441,11 @@ fn build(list: &Value, scoped: bool) -> Vec<Ir> {
                     out.push(Ir::Wrap {
                         open,
                         close: format!("</{tag}>"),
-                        kids: build(&o["c"], inner),
+                        kids: build(&o["c"], inner, split),
                     });
                 } else {
                     out.push(Ir::Elem {
-                        kids: build(&o["c"], inner),
+                        kids: build(&o["c"], inner, split),
                         props: o["p"].clone(),
                         void: o.contains_key("v"),
                         h: o.get("h").cloned(),
@@ -452,25 +461,52 @@ fn build(list: &Value, scoped: bool) -> Vec<Ir> {
     out
 }
 
-/// emotion writes a component's `<style>` only where its class is used first; the compiler leaves one at
-/// every use. This keeps the first of each, in document order. Styles with data in them stay, and are counted.
-fn once_styles(list: &mut Value, seen: &mut HashSet<String>, unsure: &mut usize) {
+// emotion (a CSS-in-JS library) writes a component's `<style data-emotion>` only where its class is used first;
+// the compiler leaves one at every use. The page keeps the first of each in document order: fixed duplicates are
+// dropped at load, and styles with data in them or inside computed parts are settled while the page is written.
+fn is_write_once_style(n: &Value) -> bool {
+    n.get("t").and_then(|t| t.as_str()) == Some("style") && n.get("p").is_some_and(|p| p.get("data-emotion").is_some())
+}
+/// A write-once style's identity: its `data-emotion` and its CSS.
+fn style_key(n: &Value) -> Option<String> {
+    if !is_write_once_style(n) {
+        return None;
+    }
+    let attr = n["p"]["data-emotion"].as_str()?;
+    Some(format!(
+        "{attr}\u{0}{}",
+        n.get("h").and_then(|h| h.as_str()).unwrap_or("")
+    ))
+}
+fn style_id(key: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    h.finish()
+}
+/// A write-once style with data in it, somewhere in this tree.
+fn has_dynamic_style(n: &Value) -> bool {
+    (is_write_once_style(n) && is_dynamic(n))
+        || n.get("c")
+            .and_then(|c| c.as_array())
+            .is_some_and(|c| c.iter().any(has_dynamic_style))
+}
+fn has_style(n: &Value) -> bool {
+    is_write_once_style(n)
+        || n.get("c")
+            .and_then(|c| c.as_array())
+            .is_some_and(|c| c.iter().any(has_style))
+}
+fn once_styles(list: &mut Value, seen: &mut HashSet<String>) {
     let Some(items) = list.as_array_mut() else { return };
     items.retain_mut(|n| {
-        let Value::Object(o) = n else { return true };
-        if o.get("t").and_then(|t| t.as_str()) == Some("style") {
-            if let Some(attr) = o.get("p").and_then(|p| p.get("data-emotion")) {
-                return match (attr.as_str(), o.get("h").and_then(|h| h.as_str())) {
-                    (Some(a), Some(h)) => seen.insert(format!("{a}\u{0}{h}")),
-                    _ => {
-                        *unsure += 1;
-                        true
-                    }
-                };
+        if !is_dynamic(n) {
+            if let Some(key) = style_key(n) {
+                return seen.insert(key);
             }
         }
-        if let Some(c) = o.get_mut("c") {
-            once_styles(c, seen, unsure);
+        if let Some(c) = n.get_mut("c") {
+            once_styles(c, seen);
         }
         true
     });
@@ -482,16 +518,8 @@ fn read_json(path: &Path) -> Result<Value, String> {
 }
 
 fn output(tree: &Value) -> Output {
-    let mut html = String::new();
-    write_kids(tree, None, &mut html);
-    let mut pre = Vec::new();
-    preload_items(tree, false, &mut pre);
-    let items = tree.as_array().cloned().unwrap_or_default();
     Output {
-        html,
-        pre,
-        starts_text: items.first().is_some_and(is_text),
-        ends_text: items.last().is_some_and(is_text),
+        ir: build(tree, false, true),
     }
 }
 
@@ -504,11 +532,7 @@ impl Page {
     /// As `load`, keeping at most `max_results` outputs for each computed part.
     pub fn load_with(dir: &Path, max_results: usize) -> Result<Page, String> {
         let mut program = read_json(&dir.join("program.json"))?;
-        let (mut seen, mut unsure) = (HashSet::new(), 0usize);
-        once_styles(&mut program, &mut seen, &mut unsure);
-        if unsure > 0 {
-            eprintln!("lyite: {unsure} emotion style(s) with data in them; the first of each is not settled at load");
-        }
+        once_styles(&mut program, &mut HashSet::new());
         let computed_path = dir.join("computed.json");
         let computed_json = if computed_path.exists() {
             read_json(&computed_path)?
@@ -516,7 +540,12 @@ impl Page {
             Value::Array(vec![])
         };
         let mut page = Page {
-            root: build(&program, false),
+            root: build(
+                &program,
+                false,
+                computed_json.as_array().is_some_and(|c| !c.is_empty())
+                    || has_dynamic_style(&serde_json::json!({ "c": program })),
+            ),
             computed: Vec::new(),
             max_results: max_results.max(1),
             data: read_json(&dir.join("data.json"))?,
@@ -608,27 +637,42 @@ impl Page {
                     self.collect(kids, data, pre)?;
                 }
                 Ir::Susp { kids, .. } | Ir::Wrap { kids, .. } => self.collect(kids, data, pre)?,
-                Ir::Comp(i) => pre.extend(self.output(*i, data)?.pre.iter().cloned()),
+                Ir::Comp(i) => self.collect(&self.output(*i, data)?.ir, data, pre)?,
                 _ => {}
             }
         }
         Ok(())
     }
 
-    fn write(&self, list: &[Ir], data: &Value, sel: Option<&Mv>, out: &mut String) -> Result<(), Missing> {
-        let mut prev_text = false;
+    /// Writes a list of siblings. `prev_text` carries across a computed part, whose output joins this list;
+    /// `styles` holds the write-once styles already written.
+    fn write(
+        &self,
+        list: &[Ir],
+        data: &Value,
+        sel: Option<&Mv>,
+        out: &mut String,
+        styles: &mut HashSet<u64>,
+        prev_text: &mut bool,
+    ) -> Result<(), Missing> {
         for n in list {
             match n {
                 Ir::Raw { html, .. } => {
                     out.push_str(html);
-                    prev_text = false;
+                    *prev_text = false;
+                }
+                Ir::Style { id, html } => {
+                    if styles.insert(*id) {
+                        out.push_str(html);
+                        *prev_text = false;
+                    }
                 }
                 Ir::Text(t) => {
-                    if prev_text {
+                    if *prev_text {
                         out.push_str("<!-- -->");
                     }
                     out.push_str(t);
-                    prev_text = true;
+                    *prev_text = true;
                 }
                 Ir::Slot(parts) => {
                     let s: String = parts
@@ -641,17 +685,17 @@ impl Page {
                     if s.is_empty() {
                         continue;
                     }
-                    if prev_text {
+                    if *prev_text {
                         out.push_str("<!-- -->");
                     }
                     out.push_str(&crate::escape(&s));
-                    prev_text = true;
+                    *prev_text = true;
                 }
                 Ir::Wrap { open, close, kids } => {
                     out.push_str(open);
-                    self.write(kids, data, sel, out)?;
+                    self.write(kids, data, sel, out, styles, &mut false)?;
                     out.push_str(close);
-                    prev_text = false;
+                    *prev_text = false;
                 }
                 Ir::Susp { x, kids } => {
                     out.push_str(if *x {
@@ -659,17 +703,13 @@ impl Page {
                     } else {
                         "<!--$-->"
                     });
-                    self.write(kids, data, sel, out)?;
+                    self.write(kids, data, sel, out, styles, &mut false)?;
                     out.push_str("<!--/$-->");
-                    prev_text = false;
+                    *prev_text = false;
                 }
                 Ir::Comp(i) => {
                     let e = self.output(*i, data)?;
-                    if prev_text && e.starts_text {
-                        out.push_str("<!-- -->");
-                    }
-                    out.push_str(&e.html);
-                    prev_text = e.ends_text && !e.html.is_empty();
+                    self.write(&e.ir, data, sel, out, styles, prev_text)?;
                 }
                 Ir::Elem {
                     tag,
@@ -680,15 +720,23 @@ impl Page {
                     l,
                     ..
                 } => {
-                    let filled = Mv::from_serialize(fill(props, data));
+                    let props = fill(props, data);
                     let h = h.as_ref().map(|h| js_string(&fill(h, data)));
                     let l = l.as_ref().map(|l| js_string(&fill(l, data)));
+                    if tag == "style" {
+                        if let Some(attr) = props.get("data-emotion").and_then(|a| a.as_str()) {
+                            if !styles.insert(style_id(&format!("{attr}\u{0}{}", h.as_deref().unwrap_or("")))) {
+                                continue;
+                            }
+                        }
+                    }
+                    let filled = Mv::from_serialize(props);
                     let mut result = Ok(());
                     open_close(tag, &filled, *void, h.as_deref(), l.as_deref(), sel, out, |sel, out| {
-                        result = self.write(kids, data, sel, out);
+                        result = self.write(kids, data, sel, out, styles, &mut false);
                     });
                     result?;
-                    prev_text = false;
+                    *prev_text = false;
                 }
             }
         }
@@ -708,7 +756,7 @@ impl Page {
                 out.push_str(link);
             }
         }
-        self.write(&self.root, data, None, &mut out)?;
+        self.write(&self.root, data, None, &mut out, &mut HashSet::new(), &mut false)?;
         Ok(out)
     }
 }
