@@ -51,7 +51,8 @@ fn renders_over_http_and_rejects_bad_requests() {
 
     let health = call(&socket, "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     assert!(health.starts_with("HTTP/1.1 200"), "{health}");
-    assert!(health.ends_with(r#"{"status":"ok","templates":5}"#), "{health}");
+    let expected = format!(r#"{{"status":"ok","templates":5,"pid":{}}}"#, std::process::id());
+    assert!(health.ends_with(&expected), "{health}");
 
     // A missing include is "not converted yet" (404); text that merely says so is just text (200).
     let missing = post(&socket, r#"{"template":"inc.html","data":{"k":"z"}}"#);
@@ -144,5 +145,48 @@ fn sets_the_socket_mode_it_is_given() {
     assert!(health.starts_with("HTTP/1.1 200"), "{health}");
     let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o666);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn put(socket: &str, name: &str, body: &str) -> String {
+    call(
+        socket,
+        &format!(
+            "PUT /shared/{name} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+}
+
+#[test]
+fn renders_with_a_value_stored_once() {
+    let dir = std::env::temp_dir().join(format!("lyite-shared-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("p.html"), "<p>{{ t.nav.home }} {{ name }}</p>").unwrap();
+    let socket = dir.join("sh.sock").to_string_lossy().to_string();
+    let options = ServeOptions {
+        templates: dir.clone(),
+        listen: format!("unix:{socket}"),
+        ..ServeOptions::default()
+    };
+    std::thread::spawn(move || serve(options).unwrap());
+
+    let render = r#"{"template":"p.html","data":{"name":"Ana","t":{"nav":{"home":"ignored"}}},"report":true,"track":["t"],"shared":{"t":"bg-1"}}"#;
+    let missing = post(&socket, render);
+    assert!(missing.starts_with("HTTP/1.1 409"), "{missing}");
+    assert!(missing.ends_with("shared value not stored: bg-1"), "{missing}");
+
+    let stored = put(&socket, "bg-1", r#"{"nav":{"home":"Начало","about":"За нас"}}"#);
+    assert!(stored.starts_with("HTTP/1.1 204"), "{stored}");
+    let page = post(&socket, render);
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert!(page.contains(r#""html":"<p>Начало Ana</p>""#), "{page}");
+    assert!(page.contains(r#""reads":{"t":["nav.home"]}"#), "{page}");
+
+    let bad = put(&socket, "a/b", "{}");
+    assert!(
+        bad.starts_with("HTTP/1.1 400") || bad.starts_with("HTTP/1.1 404"),
+        "{bad}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

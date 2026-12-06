@@ -49,6 +49,28 @@ impl Default for ServeOptions {
 }
 
 const MAX_HEADER_BYTES: usize = 16 << 10;
+/// Shared values kept at once; storing one more forgets the one stored first.
+const MAX_SHARED: usize = 32;
+
+/// Values a client stored with `PUT /shared/<name>` and names in a render's `"shared"`, newest last.
+#[derive(Default)]
+struct Shared {
+    values: std::collections::BTreeMap<String, Arc<serde_json::Value>>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl Shared {
+    fn put(&mut self, name: String, value: serde_json::Value) {
+        self.order.retain(|stored| stored != &name);
+        self.order.push_back(name.clone());
+        self.values.insert(name, Arc::new(value));
+        while self.order.len() > MAX_SHARED {
+            if let Some(oldest) = self.order.pop_front() {
+                self.values.remove(&oldest);
+            }
+        }
+    }
+}
 
 struct Loaded {
     renderer: Renderer,
@@ -139,9 +161,11 @@ impl Response {
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        204 => "No Content",
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         408 => "Request Timeout",
         411 => "Length Required",
         413 => "Payload Too Large",
@@ -274,14 +298,36 @@ fn read_request(stream: &mut dyn Connection, options: &ServeOptions) -> Result<R
     Ok(Request { method, path, body })
 }
 
-fn route(request: Request, state: &RwLock<Loaded>, options: &ServeOptions) -> Response {
+fn route(request: Request, state: &RwLock<Loaded>, shared: &RwLock<Shared>, options: &ServeOptions) -> Response {
+    if let Some(name) = request.path.strip_prefix("/shared/") {
+        if request.method != "PUT" {
+            return Response::text(405, "method not allowed");
+        }
+        if name.is_empty() || name.len() > 200 || name.contains('/') {
+            return Response::text(400, "a shared value needs a name of up to 200 characters, without '/'");
+        }
+        let value: serde_json::Value = match serde_json::from_slice(&request.body) {
+            Ok(value) => value,
+            Err(error) => return Response::text(400, format!("body is not JSON: {error}")),
+        };
+        return match shared.write() {
+            Ok(mut stored) => {
+                stored.put(name.to_string(), value);
+                Response::text(204, "")
+            }
+            Err(_) => Response::text(500, "shared values unavailable"),
+        };
+    }
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/health") => {
             let count = state.read().map(|loaded| loaded.renderer.template_count()).unwrap_or(0);
             Response {
                 status: 200,
                 kind: "application/json",
-                body: format!("{{\"status\":\"ok\",\"templates\":{count}}}"),
+                body: format!(
+                    "{{\"status\":\"ok\",\"templates\":{count},\"pid\":{}}}",
+                    std::process::id()
+                ),
                 timing: None,
             }
         }
@@ -310,6 +356,21 @@ fn route(request: Request, state: &RwLock<Loaded>, options: &ServeOptions) -> Re
                 return Response::text(400, "\"template\" is required");
             };
             let data = input.get("data").cloned().unwrap_or(serde_json::Value::Null);
+            // "shared": {"key": "name"} places the value stored under that name at `key`. A name not stored
+            // (never sent, or forgotten to make room) is 409, so the client stores it and renders again.
+            let mut values = Vec::new();
+            if let Some(names) = input.get("shared").and_then(|s| s.as_object()) {
+                let Ok(stored) = shared.read() else {
+                    return Response::text(500, "shared values unavailable");
+                };
+                for (key, name) in names {
+                    let name = name.as_str().unwrap_or("");
+                    match stored.values.get(name) {
+                        Some(value) => values.push((key.clone(), value.clone())),
+                        None => return Response::text(409, format!("shared value not stored: {name}")),
+                    }
+                }
+            }
             let started = Instant::now();
             // With "report": true the answer is JSON: the HTML, the templates used and the paths read
             // under each key named in "track".
@@ -325,7 +386,7 @@ fn route(request: Request, state: &RwLock<Loaded>, options: &ServeOptions) -> Re
             let result: Result<(String, &'static str), (bool, String)> = match state.read() {
                 Ok(loaded) if wants_report => loaded
                     .renderer
-                    .render_report(template, data, &track)
+                    .render_report_with(template, data, values, &track)
                     .map_err(failed)
                     .and_then(|report| serde_json::to_string(&report).map_err(|e| (false, e.to_string())))
                     .map(|body| (body, "application/json")),
@@ -352,9 +413,14 @@ fn route(request: Request, state: &RwLock<Loaded>, options: &ServeOptions) -> Re
     }
 }
 
-fn serve_connection(mut stream: Box<dyn Connection>, state: &RwLock<Loaded>, options: &ServeOptions) {
+fn serve_connection(
+    mut stream: Box<dyn Connection>,
+    state: &RwLock<Loaded>,
+    shared: &RwLock<Shared>,
+    options: &ServeOptions,
+) {
     let response = match read_request(stream.as_mut(), options) {
-        Ok(request) => route(request, state, options),
+        Ok(request) => route(request, state, shared, options),
         Err(status) => Response::text(status, reason(status)),
     };
     write_response(stream.as_mut(), &response, Instant::now() + options.request_timeout);
@@ -406,6 +472,7 @@ impl Listener {
 /// Serves until the process is stopped.
 pub fn serve(options: ServeOptions) -> Result<(), String> {
     let state = Arc::new(RwLock::new(load(&options)?));
+    let shared = Arc::new(RwLock::new(Shared::default()));
     let listener = Listener::bind(&options.listen, options.socket_mode)?;
     let options = Arc::new(options);
     let open = Arc::new(AtomicUsize::new(0));
@@ -444,9 +511,9 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
             );
             continue;
         }
-        let (state, options, counter) = (state.clone(), options.clone(), open.clone());
+        let (state, shared, options, counter) = (state.clone(), shared.clone(), options.clone(), open.clone());
         let spawned = std::thread::Builder::new().spawn(move || {
-            serve_connection(stream, &state, &options);
+            serve_connection(stream, &state, &shared, &options);
             counter.fetch_sub(1, Ordering::SeqCst);
         });
         if spawned.is_err() {
