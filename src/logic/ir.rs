@@ -7,13 +7,19 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::value::V;
+use super::value::{Layout, Resolved, V};
+
+/// The layout of a scope, filled in by the loader (`resolve.rs`); empty means no scope is made there.
+pub type Lay = OnceCell<Rc<Layout>>;
 
 #[derive(Deserialize)]
 pub struct Program {
     pub version: u32,
     pub entries: HashMap<String, String>,
     pub globals: HashMap<String, Global>,
+    /// Each global's place among the interpreter's module values, given when the program is loaded.
+    #[serde(skip)]
+    pub global_index: HashMap<String, usize>,
     #[serde(default)]
     pub problems: Vec<String>,
     /// Module namespaces (`import * as m`, `import()`), by module: each export and the value it stands for.
@@ -22,6 +28,12 @@ pub struct Program {
     /// What evaluating a module runs, in order, the first time `import()` loads it.
     #[serde(default)]
     pub inits: HashMap<String, Vec<E>>,
+    /// A statically imported module's top-level statements, run once before an entry that imports it is called.
+    #[serde(default)]
+    pub effects: HashMap<String, Vec<E>>,
+    /// For each entry, the modules whose `effects` run before its first call, in evaluation order.
+    #[serde(default)]
+    pub boot: HashMap<String, Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -45,6 +57,8 @@ pub struct Func {
     /// Whether the function reads `arguments`, so the list is made only for one that does.
     #[serde(default)]
     pub args: bool,
+    #[serde(skip)]
+    pub layout: Lay,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +76,8 @@ pub struct Field {
     pub v: Option<E>,
     /// A `static { ... }` block, run in order with the static fields.
     pub block: Option<Vec<S>>,
+    #[serde(skip)]
+    pub layout: Lay,
 }
 
 #[derive(Deserialize)]
@@ -108,7 +124,11 @@ pub struct MemberDecorators {
 #[serde(tag = "k")]
 pub enum Pat {
     #[serde(rename = "id")]
-    Id { n: Rc<str> },
+    Id {
+        n: Rc<str>,
+        #[serde(skip)]
+        r: OnceCell<Resolved>,
+    },
     #[serde(rename = "obj")]
     Obj { props: Vec<PatProp>, rest: Option<Rc<str>> },
     #[serde(rename = "arr")]
@@ -154,19 +174,62 @@ pub enum S {
     #[serde(rename = "expr")]
     Expr { v: E },
     #[serde(rename = "if")]
-    If { c: E, t: Vec<S>, e: Vec<S> },
+    If {
+        c: E,
+        t: Vec<S>,
+        e: Vec<S>,
+        #[serde(skip)]
+        lt: Lay,
+        #[serde(skip)]
+        le: Lay,
+    },
     #[serde(rename = "block")]
-    Block { body: Vec<S> },
+    Block {
+        body: Vec<S>,
+        #[serde(skip)]
+        l: Lay,
+    },
     #[serde(rename = "for-of")]
-    ForOf { pat: Pat, of: E, body: Vec<S> },
+    ForOf {
+        pat: Pat,
+        of: E,
+        body: Vec<S>,
+        #[serde(skip)]
+        l: Lay,
+    },
     #[serde(rename = "for-in")]
-    ForIn { pat: Pat, of: E, body: Vec<S> },
+    ForIn {
+        pat: Pat,
+        of: E,
+        body: Vec<S>,
+        #[serde(skip)]
+        l: Lay,
+    },
     #[serde(rename = "for")]
-    For { init: Vec<S>, c: E, step: E, body: Vec<S> },
+    For {
+        init: Vec<S>,
+        c: E,
+        step: E,
+        body: Vec<S>,
+        #[serde(skip)]
+        lo: Lay,
+        #[serde(skip)]
+        lb: Lay,
+    },
     #[serde(rename = "while")]
-    While { c: E, body: Vec<S> },
+    While {
+        c: E,
+        body: Vec<S>,
+        #[serde(skip)]
+        l: Lay,
+    },
     #[serde(rename = "do")]
-    Do { c: E, body: Vec<S> },
+    Do {
+        c: E,
+        body: Vec<S>,
+        #[serde(skip)]
+        l: Lay,
+    },
     #[serde(rename = "break")]
     Break { label: Option<String> },
     #[serde(rename = "continue")]
@@ -174,9 +237,25 @@ pub enum S {
     #[serde(rename = "throw")]
     Throw { v: E },
     #[serde(rename = "try")]
-    Try { body: Vec<S>, param: Option<Pat>, handler: Option<Vec<S>>, fin: Option<Vec<S>> },
+    Try {
+        body: Vec<S>,
+        param: Option<Pat>,
+        handler: Option<Vec<S>>,
+        fin: Option<Vec<S>>,
+        #[serde(skip)]
+        lb: Lay,
+        #[serde(skip)]
+        lc: Lay,
+        #[serde(skip)]
+        lf: Lay,
+    },
     #[serde(rename = "switch")]
-    Switch { v: E, cases: Vec<Case> },
+    Switch {
+        v: E,
+        cases: Vec<Case>,
+        #[serde(skip)]
+        l: Lay,
+    },
     #[serde(rename = "label")]
     Label { label: String, body: Vec<S> },
 }
@@ -198,7 +277,11 @@ pub enum E {
     #[serde(rename = "undef")]
     Undef,
     #[serde(rename = "var")]
-    Var { n: Rc<str> },
+    Var {
+        n: Rc<str>,
+        #[serde(skip)]
+        r: OnceCell<Resolved>,
+    },
     #[serde(rename = "this")]
     This,
     #[serde(rename = "super")]
@@ -210,7 +293,12 @@ pub enum E {
     #[serde(rename = "react")]
     React { n: String },
     #[serde(rename = "ref")]
-    Ref { id: String },
+    Ref {
+        id: String,
+        /// The global's place, from `Program::global_index`.
+        #[serde(skip)]
+        g: OnceCell<usize>,
+    },
     #[serde(rename = "get")]
     Get {
         o: Box<E>,

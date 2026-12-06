@@ -1609,6 +1609,33 @@ impl<'p> Interp<'p> {
     }
 
     fn array_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
+        // What only touches the ends of a real array works on it in place: copying the items first made a loop
+        // of `push` take time in the square of its length.
+        if let V::Obj(o) = this {
+            if matches!(o.0.borrow().kind, Kind::Array(_)) {
+                match name {
+                    "a.push" => {
+                        self.charge(args.len() * 16)?;
+                        return Ok(V::Num(self.with_items(o, |v| {
+                            v.extend(args.iter().cloned());
+                            v.len()
+                        })? as f64));
+                    }
+                    "a.pop" => return self.with_items(o, |v| v.pop().unwrap_or(V::Undef)),
+                    "a.shift" => return self.with_items(o, |v| if v.is_empty() { V::Undef } else { v.remove(0) }),
+                    "a.unshift" => {
+                        self.charge(args.len() * 16)?;
+                        return Ok(V::Num(self.with_items(o, |v| {
+                            for (i, x) in args.iter().enumerate() {
+                                v.insert(i, x.clone());
+                            }
+                            v.len()
+                        })? as f64));
+                    }
+                    _ => {}
+                }
+            }
+        }
         let (o, items) = self.array_items(this)?;
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
         let cb = a(0);

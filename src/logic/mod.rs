@@ -8,6 +8,7 @@ pub mod interp;
 pub mod ir;
 mod promise;
 mod regexp;
+mod resolve;
 mod render;
 mod url;
 pub mod value;
@@ -32,10 +33,12 @@ pub struct Host {
 
 impl Logic {
     pub fn from_json(text: &str) -> Result<Logic, String> {
-        let program: ir::Program = serde_json::from_str(text).map_err(|e| format!("translated program: {e}"))?;
+        let mut program: ir::Program = serde_json::from_str(text).map_err(|e| format!("translated program: {e}"))?;
         if program.version != 1 {
             return Err(format!("translated program version {} is not supported", program.version));
         }
+        program.global_index = program.globals.keys().enumerate().map(|(i, id)| (id.clone(), i)).collect();
+        resolve::program(&program);
         Ok(Logic { program })
     }
 
@@ -101,6 +104,7 @@ impl World<'_> {
 fn call(interp: &Interp, entry: &str, args: &[serde_json::Value]) -> Result<String, String> {
         let id = interp.prog.entries.get(entry).ok_or_else(|| format!("{entry} is not an entry of this program"))?;
         let run = || -> Result<String, Ctl> {
+            interp.boot(entry)?;
             let f = interp.global(id)?;
             let args = args.iter().map(V::from_json).collect();
             let node = interp.call(&f, V::Undef, args)?;

@@ -68,7 +68,8 @@ impl Interp<'_> {
                 if s.mark.replace(epoch) == epoch {
                     continue;
                 }
-                values.extend(s.vars.borrow().iter().map(|(_, v)| v.clone()));
+                values.extend(s.slots.borrow().iter().flatten().cloned());
+                values.extend(s.extra.borrow().iter().map(|(_, v)| v.clone()));
                 scopes.extend(s.parent.iter().cloned());
                 continue;
             }
@@ -93,7 +94,7 @@ impl Interp<'_> {
             if s.mark.get() == epoch {
                 continue;
             }
-            scope_garbage.push(std::mem::take(&mut *s.vars.borrow_mut()));
+            scope_garbage.push((std::mem::take(&mut *s.slots.borrow_mut()), std::mem::take(&mut *s.extra.borrow_mut())));
             freed += 1;
         }
         drop(garbage);

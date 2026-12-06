@@ -4,6 +4,8 @@
 import * as React from 'react';
 import { renderToString } from 'react-dom/server';
 import { Chip, label } from './chip';
+import { registered } from './registry';
+import type { Shape } from './only-types';
 
 function prop(target: object, key: string) {
   Object.defineProperty(target, key, { get(this: { props: Record<string, unknown> }) { return this.props[key]; } });
@@ -59,6 +61,7 @@ function counted(..._items: unknown[]): string {
   const read = () => arguments.length;
   return `${read()}`;
 }
+const shape: Shape = { label: 'shape' };
 const spreadKeys = (o: object) => Object.keys({ ...o }).join(',');
 const withGetter = { get lazy() { return 'got'; }, b: 1, 2: 'two', a: 2 };
 
@@ -80,6 +83,7 @@ function App({ data }: { data: { title: string; image: string; items: string[]; 
       <Chip text={shared.label} />
       <p>{data.body.replace(BOLD, '[$1]')}</p>
       <time dateTime={when.toISOString()}>{when.getUTCDate()}</time>
+      <p>{registered.join(',')} {shape.label}</p>
       <p>{counted(...data.items)} {spreadKeys(withGetter)} {({ ...withGetter }).lazy} {[...Object.entries(withGetter)].map(([k, v]) => `${k}=${v}`).join(';')}</p>
       <React.Suspense fallback={<i>loading</i>}><Pending /></React.Suspense>
       <React.Suspense fallback={null}><b>ready</b></React.Suspense>

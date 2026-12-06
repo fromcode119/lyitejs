@@ -77,34 +77,99 @@ pub enum Kind {
     Promise(super::promise::PState),
 }
 
+/// The names a scope declares, worked out once when the program is loaded (see `resolve.rs`): each has a slot.
+pub struct Layout {
+    pub names: Box<[Rc<str>]>,
+}
+
+impl Layout {
+    pub fn slot_of(&self, name: &str) -> Option<usize> {
+        self.names.iter().position(|n| &**n == name)
+    }
+}
+
+thread_local! {
+    /// The layout of a scope nothing was worked out for: every name it gets is kept by name.
+    static DYNAMIC: Rc<Layout> = Rc::new(Layout { names: Box::new([]) });
+}
+
 pub struct Scope {
-    /// A few variables live in the scope itself, so most scopes are one allocation.
-    pub vars: RefCell<SmallVec<[(Rc<str>, V); 4]>>,
+    pub layout: Rc<Layout>,
+    /// One value per name of the layout; `None` until its declaration has run.
+    pub slots: RefCell<SmallVec<[Option<V>; 4]>>,
+    /// Names the layout does not have, kept by name.
+    pub extra: RefCell<Vec<(Rc<str>, V)>>,
     pub parent: Option<Rc<Scope>>,
     /// The last collection that found this scope reachable.
     pub mark: Cell<u32>,
+    /// Whether the collector tracks it: only a scope a closure or class keeps can be part of a cycle.
+    pub tracked: Cell<bool>,
+}
+
+/// Where a variable reference lives, as the loader worked it out: so many scopes up, in this slot of a scope with
+/// this layout.
+pub struct Resolved {
+    pub hops: u32,
+    pub slot: u32,
+    pub layout: Rc<Layout>,
 }
 
 impl Scope {
-    pub fn root() -> Rc<Scope> {
-        Heap::scope(Rc::new(Scope { vars: RefCell::new(SmallVec::new()), parent: None, mark: Cell::new(0) }))
+    fn make(layout: Rc<Layout>, parent: Option<Rc<Scope>>) -> Rc<Scope> {
+        let slots = std::iter::repeat_with(|| None).take(layout.names.len()).collect();
+        Rc::new(Scope { layout, slots: RefCell::new(slots), extra: RefCell::new(Vec::new()), parent, mark: Cell::new(0), tracked: Cell::new(false) })
     }
+    /// Hands this scope and the ones above it to the collector, because a closure or a class now keeps it: that
+    /// is the only way a scope becomes part of a cycle (the closure is reachable from a variable of the scope).
+    /// A scope no closure keeps is freed by reference counting alone.
+    pub fn capture(self: &Rc<Scope>) {
+        let mut cur = Some(self);
+        while let Some(s) = cur {
+            if s.tracked.replace(true) {
+                return;
+            }
+            Heap::scope(s);
+            cur = s.parent.as_ref();
+        }
+    }
+    pub fn root() -> Rc<Scope> {
+        Scope::make(DYNAMIC.with(Rc::clone), None)
+    }
+    /// A scope whose names were not worked out: everything declared in it is kept by name.
     pub fn child(parent: &Rc<Scope>) -> Rc<Scope> {
-        Heap::scope(Rc::new(Scope { vars: RefCell::new(SmallVec::new()), parent: Some(parent.clone()), mark: Cell::new(0) }))
+        Scope::make(DYNAMIC.with(Rc::clone), Some(parent.clone()))
+    }
+    pub fn with_layout(parent: &Rc<Scope>, layout: &Rc<Layout>) -> Rc<Scope> {
+        Scope::make(layout.clone(), Some(parent.clone()))
     }
     pub fn declare(&self, name: &Rc<str>, value: V) {
-        let mut vars = self.vars.borrow_mut();
-        if let Some(slot) = vars.iter_mut().find(|(n, _)| n == name) {
+        let names = &self.layout.names;
+        let slot = names.iter().position(|n| Rc::ptr_eq(n, name)).or_else(|| names.iter().position(|n| n == name));
+        if let Some(i) = slot {
+            self.slots.borrow_mut()[i] = Some(value);
+            return;
+        }
+        let mut extra = self.extra.borrow_mut();
+        if let Some(slot) = extra.iter_mut().find(|(n, _)| n == name) {
             slot.1 = value;
         } else {
-            vars.push((name.clone(), value));
+            extra.push((name.clone(), value));
         }
+    }
+    /// A name declared in this scope itself, if its declaration has run.
+    fn own(&self, name: &str) -> Option<V> {
+        if let Some(i) = self.layout.slot_of(name) {
+            if let Some(v) = &self.slots.borrow()[i] {
+                return Some(v.clone());
+            }
+        }
+        self.extra.borrow().iter().find(|(n, _)| &**n == name).map(|(_, v)| v.clone())
     }
     pub fn lookup(&self, name: &str) -> Option<V> {
         let mut scope = self;
         loop {
-            if let Some((_, v)) = scope.vars.borrow().iter().find(|(n, _)| &**n == name) {
-                return Some(v.clone());
+            if let Some(v) = scope.own(name) {
+                return Some(v);
             }
             scope = scope.parent.as_deref()?;
         }
@@ -112,7 +177,14 @@ impl Scope {
     pub fn assign(&self, name: &str, value: V) -> bool {
         let mut scope = self;
         loop {
-            if let Some(slot) = scope.vars.borrow_mut().iter_mut().find(|(n, _)| &**n == name) {
+            if let Some(i) = scope.layout.slot_of(name) {
+                let mut slots = scope.slots.borrow_mut();
+                if slots[i].is_some() {
+                    slots[i] = Some(value);
+                    return true;
+                }
+            }
+            if let Some(slot) = scope.extra.borrow_mut().iter_mut().find(|(n, _)| &**n == name) {
                 slot.1 = value;
                 return true;
             }
@@ -122,11 +194,78 @@ impl Scope {
             }
         }
     }
+    /// The scope a resolved reference points at, when the scopes on the way are the ones the loader expected;
+    /// `None` sends the caller to the lookup by name.
+    pub fn target(&self, r: &Resolved) -> Option<&Scope> {
+        let mut scope = self;
+        for _ in 0..r.hops {
+            // A name kept by name on the way could hide the one the loader found.
+            if !scope.extra.borrow().is_empty() {
+                return None;
+            }
+            scope = scope.parent.as_deref()?;
+        }
+        Rc::ptr_eq(&scope.layout, &r.layout).then_some(scope)
+    }
+    /// The value of a resolved reference: its slot, or, before its declaration has run, the lookup by name from
+    /// the scope above (what JavaScript scoping gives this interpreter elsewhere).
+    pub fn get_resolved(&self, r: &Resolved, name: &str) -> Option<V> {
+        match self.target(r) {
+            Some(t) => match &t.slots.borrow()[r.slot as usize] {
+                Some(v) => Some(v.clone()),
+                None => t.parent.as_deref().and_then(|p| p.lookup(name)),
+            },
+            None => self.lookup(name),
+        }
+    }
+    pub fn set_resolved(&self, r: &Resolved, name: &str, value: V) -> bool {
+        match self.target(r) {
+            Some(t) => {
+                let mut slots = t.slots.borrow_mut();
+                if slots[r.slot as usize].is_some() {
+                    slots[r.slot as usize] = Some(value);
+                    return true;
+                }
+                drop(slots);
+                t.parent.as_deref().is_some_and(|p| p.assign(name, value))
+            }
+            None => self.assign(name, value),
+        }
+    }
 }
 
 impl O {
     pub fn new(kind: Kind, proto: Option<O>) -> O {
         Heap::object(O(Rc::new(RefCell::new(Data { kind, props: IndexMap::default(), proto, frozen: false, mark: Cell::new(0) }))))
+    }
+    /// A data property read along a chain of plain objects; `None` for anything else (an accessor, a built-in
+    /// kind, the end of the chain), which the full lookup then answers.
+    #[inline]
+    pub fn plain_get(&self, key: &str) -> Option<V> {
+        let mut next = {
+            let d = self.0.borrow();
+            if !matches!(d.kind, Kind::Plain) {
+                return None;
+            }
+            match d.props.get(key) {
+                Some(Slot::Data(v)) => return Some(v.clone()),
+                Some(_) => return None,
+                None => d.proto.clone()?,
+            }
+        };
+        loop {
+            let d = next.0.borrow();
+            if !matches!(d.kind, Kind::Plain) {
+                return None;
+            }
+            let after = match d.props.get(key) {
+                Some(Slot::Data(v)) => return Some(v.clone()),
+                Some(_) => return None,
+                None => d.proto.clone()?,
+            };
+            drop(d);
+            next = after;
+        }
     }
     pub fn ptr_eq(&self, other: &O) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
@@ -329,13 +468,12 @@ impl Heap {
         o
     }
 
-    fn scope(s: Rc<Scope>) -> Rc<Scope> {
+    fn scope(s: &Rc<Scope>) {
         CURRENT.with(|c| {
             if let Some(h) = &*c.borrow() {
-                h.scopes.borrow_mut().push(Rc::downgrade(&s));
+                h.scopes.borrow_mut().push(Rc::downgrade(s));
             }
         });
-        s
     }
 
     pub fn len(&self) -> usize {

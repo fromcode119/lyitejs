@@ -19,6 +19,11 @@ export type Program = {
   modules: Record<string, Record<string, Expr>>;
   /** What evaluating a module runs, in source order, the first time `import()` loads it. */
   inits: Record<string, Expr[]>;
+  /** A statically imported module's top-level statements (not its declarations, which are made when first read). */
+  effects: Record<string, Expr[]>;
+  /** For each entry, the modules it imports statically, in the order JavaScript evaluates them: each one's
+   * `effects` run once, before the entry is first called. */
+  boot: Record<string, string[]>;
   problems: string[];
 };
 type Fn = { params: Param[]; body: Stmt[]; arrow?: boolean; name?: string; args?: boolean };
@@ -124,7 +129,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     return problem(at, `library ${specifier} has no runtime export ${name}`);
   };
   const isNodeBuiltin = (m: string) => m.startsWith('node:') || NODE_BUILTINS.has(m.split('/')[0]);
-  const out: Program = { version: 1, entries: {}, globals: {}, modules: {}, inits: {}, problems: [] };
+  const out: Program = { version: 1, entries: {}, globals: {}, modules: {}, inits: {}, effects: {}, boot: {}, problems: [] };
   const queue: { id: string; decl: ts.Node }[] = [];
   const queued = new Set<string>();
   const root = path.resolve(options.root ?? path.dirname(path.resolve(options.tsconfig)));
@@ -257,11 +262,66 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
       if (ts.isClassDeclaration(st) && st.name) list.push({ k: 'ref', id: idOf(st) });
       else if (ts.isEnumDeclaration(st)) list.push({ k: 'ref', id: idOf(st) });
       else if (ts.isVariableStatement(st) && !st.modifiers?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword)) for (const d of st.declarationList.declarations) { if (ts.isIdentifier(d.name)) list.push({ k: 'ref', id: idOf(d) }); else problem(d, 'destructured module variable'); }
-      else if (ts.isExpressionStatement(st)) list.push(expr(st.expression, []));
       else if (ts.isExportAssignment(st)) list.push({ k: 'ref', id: idOf(st) });
+      else { const e = effect(st); if (e) list.push(e); }
     }
     out.inits[id] = list;
     void at;
+  };
+  // A top-level statement that does something when the module is evaluated, as an expression: a statement is
+  // run as the body of a function called on the spot. Declarations, imports and types are not effects.
+  const effect = (st: ts.Statement): Expr | null => {
+    // A directive (`'use client'`) does nothing when the module runs.
+    if (ts.isExpressionStatement(st) && ts.isStringLiteral(st.expression)) return null;
+    if (ts.isExpressionStatement(st)) return expr(st.expression, []);
+    if (ts.isImportDeclaration(st) || ts.isImportEqualsDeclaration(st) || ts.isExportDeclaration(st) || ts.isExportAssignment(st)) return null;
+    if (ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isVariableStatement(st) || ts.isEnumDeclaration(st)) return null;
+    if (ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st) || ts.isModuleDeclaration(st) || ts.isEmptyStatement(st)) return null;
+    if (ts.isIfStatement(st) || ts.isIterationStatement(st, false) || ts.isBlock(st) || ts.isTryStatement(st) || ts.isSwitchStatement(st) || ts.isLabeledStatement(st) || ts.isThrowStatement(st)) {
+      const own = new Set<string>();
+      return { k: 'call', f: { k: 'fn', fn: { params: [], body: stmt(st, [own], own), arrow: true } }, a: [] };
+    }
+    return problem(st, 'top-level statement');
+  };
+  // A statically imported module's effects, made once.
+  const effectsOf = (file: string): void => {
+    const id = path.relative(root, file);
+    if (out.effects[id]) return;
+    out.effects[id] = [];
+    const sf = programs.map((p) => p.getSourceFile(file)).find(Boolean);
+    if (!sf) return;
+    out.effects[id] = sf.statements.map(effect).filter((e): e is Expr => e !== null);
+  };
+  // The modules a file imports, as its compiled JavaScript does: TypeScript drops an import used only for types,
+  // as a bundler does, so that module is not evaluated for it.
+  const importsOf = (file: string): string[] => {
+    const js = ts.transpileModule(fs.readFileSync(file, 'utf8'), { fileName: file, compilerOptions: { ...optionsFor(file), module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ESNext, jsx: ts.JsxEmit.Preserve, isolatedModules: true, verbatimModuleSyntax: false, noEmit: false, declaration: false, sourceMap: false, inlineSourceMap: false } }).outputText;
+    const sf = ts.createSourceFile(file + '.js', js, ts.ScriptTarget.ESNext, false, ts.ScriptKind.JS);
+    const list: string[] = [];
+    for (const st of sf.statements) {
+      const spec = (ts.isImportDeclaration(st) || ts.isExportDeclaration(st)) && st.moduleSpecifier && ts.isStringLiteral(st.moduleSpecifier) ? st.moduleSpecifier.text : null;
+      if (spec) list.push(spec);
+    }
+    return list;
+  };
+  // Every module an entry's file imports statically, dependencies first, the file itself last: the order
+  // JavaScript evaluates them. Libraries (a package's own files), React and the host's modules are left out.
+  const bootOrder = (entryFile: string): string[] => {
+    const seen = new Set<string>();
+    const order: string[] = [];
+    const visit = (file: string) => {
+      if (seen.has(file)) return;
+      seen.add(file);
+      for (const spec of importsOf(file)) {
+        if (isNodeBuiltin(spec) || REACT_MODULES.has(spec)) continue;
+        const target = moduleFile(spec, file);
+        if (!target || /[\\/]node_modules[\\/]/.test(target) || /\.d\.[mc]?ts$/.test(target) || !/\.(m|c)?[jt]sx?$/.test(target)) continue;
+        visit(target);
+      }
+      order.push(file);
+    };
+    visit(entryFile);
+    return order;
   };
   const moduleFile = (specifier: string, fromFile: string): string | null => {
     const r = ts.resolveModuleName(specifier, fromFile, { ...optionsFor(fromFile), allowJs: true, resolveJsonModule: true }, ts.sys).resolvedModule;
@@ -628,6 +688,9 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     if (!exp) throw new Error(`${e.file} does not export ${e.name}`);
     const target = exp.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(exp) : exp;
     out.entries[e.name] = idOf(target.valueDeclaration ?? target.declarations![0]);
+    const order = bootOrder(path.resolve(e.file));
+    for (const f of order) effectsOf(f);
+    out.boot[e.name] = order.map((f) => path.relative(root, f)).filter((id) => out.effects[id]?.length);
   }
   while (queue.length) { const { id, decl } = queue.shift()!; top(id, decl); }
   return out;
