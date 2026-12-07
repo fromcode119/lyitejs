@@ -191,3 +191,59 @@ fn renders_with_a_value_stored_once() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn post_to(socket: &str, path: &str, body: &str) -> String {
+    call(
+        socket,
+        &format!(
+            "POST {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+}
+
+#[test]
+fn runs_a_translated_program() {
+    let dir = std::env::temp_dir().join(format!("lyite-program-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // `echo(x)` answers its argument; `broken(x)` calls what is not a function.
+    let program = serde_json::json!({
+        "version": 1,
+        "entries": { "echo": "m#echo@0", "broken": "m#broken@0" },
+        "globals": {
+            "m#echo@0": { "fn": { "params": [{ "pat": { "k": "id", "n": "x" } }], "body": [{ "k": "ret", "v": { "k": "var", "n": "x" } }] } },
+            "m#broken@0": { "fn": { "params": [{ "pat": { "k": "id", "n": "x" } }], "body": [{ "k": "ret", "v":
+                { "k": "call", "f": { "k": "get", "o": { "k": "var", "n": "x" }, "p": { "k": "lit", "v": "nope" } }, "a": [] } }] } }
+        }
+    });
+    std::fs::write(dir.join("program.json"), program.to_string()).unwrap();
+    let socket = dir.join("s.sock").to_string_lossy().to_string();
+    let options = ServeOptions {
+        templates: dir.join("none"),
+        listen: format!("unix:{socket}"),
+        program: Some(dir.join("program.json")),
+        ..ServeOptions::default()
+    };
+    std::thread::spawn(move || serve(options).unwrap());
+
+    let health = call(&socket, "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    assert!(health.contains(r#""entries":["broken","echo"]"#), "{health}");
+    let answer = post_to(&socket, "/logic/echo", r#"{"args":["<b>as it is</b>"],"now":0}"#);
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(answer.ends_with("\r\n\r\n<b>as it is</b>"), "{answer}");
+    let json = post_to(&socket, "/logic/echo", r#"{"args":[{"a":[1,"x"]}]}"#);
+    assert!(json.ends_with(r#"{"a":[1,"x"]}"#), "{json}");
+    let thrown = post_to(&socket, "/logic/broken", r#"{"args":[{}]}"#);
+    assert!(
+        thrown.starts_with("HTTP/1.1 500") && thrown.ends_with("render failed"),
+        "{thrown}"
+    );
+    assert!(post_to(&socket, "/logic/other", "{}").starts_with("HTTP/1.1 404"));
+    assert!(post_to(&socket, "/logic/echo", r#"{"args":1}"#).starts_with("HTTP/1.1 400"));
+    assert!(call(
+        &socket,
+        "GET /logic/echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )
+    .starts_with("HTTP/1.1 405"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

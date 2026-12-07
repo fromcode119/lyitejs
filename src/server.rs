@@ -1,5 +1,6 @@
-//! A small HTTP server around one set of templates: `POST /render` and `GET /health`, and around compiled
-//! pages (see [`crate::program`]): `GET`/`POST /page/<name>`.
+//! A small HTTP server around one set of templates: `POST /render` and `GET /health`, around compiled
+//! pages (see [`crate::program`]): `GET`/`POST /page/<name>`, and around a translated program (see
+//! [`crate::logic`]): `POST /logic/<entry>`.
 //! Run one process per site, each with its own user, so sites stay apart.
 //!
 //! Every connection has a deadline for its whole request, so a client that sends slowly is cut off
@@ -12,7 +13,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{mpsc, Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 pub struct ServeOptions {
@@ -44,6 +45,10 @@ pub struct ServeOptions {
     /// The token a client must send as `Authorization: Bearer <token>` to change a page (store a computed output,
     /// reload). `None` turns page changes off.
     pub write_token: Option<String>,
+    /// A translated program (`program.json`, with its `program.data/` beside it) served at `POST /logic/<entry>`.
+    pub program: Option<PathBuf>,
+    /// What the program reads as `process.env`.
+    pub program_env: serde_json::Value,
 }
 
 /// See [`ServeOptions::finish`].
@@ -64,6 +69,8 @@ impl Default for ServeOptions {
             max_results: crate::program::DEFAULT_MAX_RESULTS,
             finish: None,
             write_token: None,
+            program: None,
+            program_env: serde_json::json!({}),
         }
     }
 }
@@ -120,7 +127,7 @@ fn newest_change(dir: &Path) -> SystemTime {
 
 fn load(options: &ServeOptions) -> Result<Loaded, String> {
     let stamp = newest_stamp(options);
-    if options.pages.is_some() && !options.templates.exists() {
+    if (options.pages.is_some() || options.program.is_some()) && !options.templates.exists() {
         return Ok(Loaded {
             renderer: Renderer::builder().build(),
             stamp,
@@ -144,6 +151,145 @@ fn newest_stamp(options: &ServeOptions) -> SystemTime {
         .iter()
         .map(|(_, dir)| newest_change(dir))
         .fold(newest_change(&options.templates), SystemTime::max)
+}
+
+/// One render asked of the program: the entry, its arguments, the clock, and where the answer goes.
+struct Job {
+    entry: String,
+    args: Vec<serde_json::Value>,
+    now: f64,
+    answer: mpsc::Sender<Progress>,
+}
+
+/// What the program's thread tells a waiting request: that its render has begun, then how it ended.
+enum Progress {
+    Started,
+    Done(Result<String, String>),
+}
+
+/// Requests waiting for the program's thread; one more is answered 503 at once.
+const MAX_QUEUED: usize = 64;
+
+/// The translated program, run by a thread of its own. Its values are not shared between threads, so every
+/// render goes through that thread, one at a time, in one world that stays: modules are evaluated by the first
+/// render and keep their state, as in a Node process.
+struct Program {
+    jobs: mpsc::SyncSender<Job>,
+    entries: Vec<String>,
+}
+
+impl Program {
+    fn start(file: &Path, env: serde_json::Value) -> Result<Program, String> {
+        let (jobs, queue) = mpsc::sync_channel::<Job>(MAX_QUEUED);
+        let (ready, started) = mpsc::channel::<Result<Vec<String>, String>>();
+        let file = file.to_path_buf();
+        std::thread::Builder::new()
+            .name("program".into())
+            .spawn(move || {
+                let logic = match crate::logic::Logic::from_file(&file) {
+                    Ok(logic) => logic,
+                    Err(message) => {
+                        let _ = ready.send(Err(message));
+                        return;
+                    }
+                };
+                // Loading comes first, so what the loader frees goes back to the system; from here on this
+                // thread keeps the small blocks its renders free, for reuse.
+                crate::alloc::keep_freed_blocks();
+                let world = logic.world(&env);
+                let mut entries: Vec<String> = logic.entries().map(str::to_string).collect();
+                entries.sort();
+                let _ = ready.send(Ok(entries));
+                for job in queue {
+                    // A request that stopped waiting (it was answered 503) is not rendered.
+                    if job.answer.send(Progress::Started).is_ok() {
+                        let _ = job
+                            .answer
+                            .send(Progress::Done(world.render(&job.entry, &job.args, job.now)));
+                    }
+                }
+            })
+            .map_err(|e| format!("cannot start the program's thread: {e}"))?;
+        let entries = started
+            .recv()
+            .map_err(|_| "the program's thread stopped while loading".to_string())??;
+        Ok(Program { jobs, entries })
+    }
+}
+
+/// `POST /logic/<entry>` with `{"args": [...], "now": <ms since 1970>}` answers what the entry returns: the HTML
+/// of an element, a string as it is, anything else as JSON. Requests render one at a time: one that waits longer
+/// than the request timeout for its turn, or finds `MAX_QUEUED` already waiting, is answered 503 and not rendered.
+/// A render that runs longer than the timeout holds the only thread that renders, so the process then exits, for
+/// whoever started it to start it again; so does a program whose thread has stopped.
+fn route_logic(request: &Request, entry: &str, program: Option<&Program>, options: &ServeOptions) -> Response {
+    let Some(program) = program else {
+        return Response::text(404, "this server runs no program");
+    };
+    if request.method != "POST" {
+        return Response::text(405, "method not allowed");
+    }
+    if !program.entries.iter().any(|e| e == entry) {
+        return Response::text(404, format!("{entry} is not an entry of the program"));
+    }
+    let input: serde_json::Value = match serde_json::from_slice(&request.body) {
+        Ok(input) => input,
+        Err(error) => return Response::text(400, format!("body is not JSON: {error}")),
+    };
+    let args = match input.get("args") {
+        None => Vec::new(),
+        Some(serde_json::Value::Array(args)) => args.clone(),
+        Some(_) => return Response::text(400, "\"args\" must be an array"),
+    };
+    let now = input.get("now").and_then(|n| n.as_f64()).unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64() * 1e3)
+    });
+    let (answer, answered) = mpsc::channel();
+    let job = Job {
+        entry: entry.to_string(),
+        args,
+        now,
+        answer,
+    };
+    let stopped = || -> ! {
+        eprintln!("lyite: the program's thread has stopped; exiting");
+        std::process::exit(1)
+    };
+    match program.jobs.try_send(job) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(_)) => return Response::text(503, "busy"),
+        Err(mpsc::TrySendError::Disconnected(_)) => stopped(),
+    }
+    match answered.recv_timeout(options.request_timeout) {
+        Ok(Progress::Started) => {}
+        Ok(Progress::Done(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => stopped(),
+        // Dropping `answered` tells the thread to skip this request when its turn comes.
+        Err(mpsc::RecvTimeoutError::Timeout) => return Response::text(503, "busy"),
+    }
+    let started = Instant::now();
+    match answered.recv_timeout(options.request_timeout) {
+        Ok(Progress::Done(Ok(body))) => Response {
+            status: 200,
+            kind: "text/plain; charset=utf-8",
+            body,
+            timing: Some(format!("{:.3}", started.elapsed().as_secs_f64() * 1e3)),
+        },
+        // What went wrong goes to the log of whoever runs the process, not to the client.
+        Ok(Progress::Done(Err(message))) => {
+            eprintln!("lyite: {entry}: {message}");
+            Response::text(500, "render failed")
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!(
+                "lyite: a render of {entry} did not finish in {:?}; exiting",
+                options.request_timeout
+            );
+            std::process::exit(1);
+        }
+        Ok(Progress::Started) | Err(mpsc::RecvTimeoutError::Disconnected) => stopped(),
+    }
 }
 
 /// The compiled pages, loaded by name. A publisher replaces one with `POST /page/<name>/reload`.
@@ -513,8 +659,12 @@ fn route(
     state: &RwLock<Loaded>,
     shared: &RwLock<Shared>,
     pages: &Pages,
+    program: Option<&Program>,
     options: &ServeOptions,
 ) -> Response {
+    if let Some(entry) = request.path.strip_prefix("/logic/") {
+        return route_logic(&request, entry, program, options);
+    }
     if let Some(rest) = request.path.strip_prefix("/page/") {
         if options.pages.is_none() {
             return Response::text(404, "this server has no pages");
@@ -543,10 +693,13 @@ fn route(
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/health") => {
             let count = state.read().map(|loaded| loaded.renderer.template_count()).unwrap_or(0);
-            let pages_field = match options.pages {
+            let mut pages_field = match options.pages {
                 Some(_) => format!(",\"pages\":{}", pages.read().map(|all| all.len()).unwrap_or(0)),
                 None => String::new(),
             };
+            if let Some(program) = program {
+                pages_field += &format!(",\"entries\":{}", serde_json::json!(program.entries));
+            }
             Response {
                 status: 200,
                 kind: "application/json",
@@ -644,10 +797,11 @@ fn serve_connection(
     state: &RwLock<Loaded>,
     shared: &RwLock<Shared>,
     pages: &Pages,
+    program: Option<&Program>,
     options: &ServeOptions,
 ) {
     let response = match read_request(stream.as_mut(), options) {
-        Ok(request) => route(request, state, shared, pages, options),
+        Ok(request) => route(request, state, shared, pages, program, options),
         Err(status) => Response::text(status, reason(status)),
     };
     write_response(stream.as_mut(), &response, Instant::now() + options.request_timeout);
@@ -701,13 +855,18 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
     let state = Arc::new(RwLock::new(load(&options)?));
     let shared = Arc::new(RwLock::new(Shared::default()));
     let pages: Arc<Pages> = Arc::new(RwLock::new(load_pages(&options)?));
+    let program: Option<Arc<Program>> = match &options.program {
+        Some(file) => Some(Arc::new(Program::start(file, options.program_env.clone())?)),
+        None => None,
+    };
     let listener = Listener::bind(&options.listen, options.socket_mode)?;
     let options = Arc::new(options);
     let open = Arc::new(AtomicUsize::new(0));
     eprintln!(
-        "lyite: serving {} templates and {} pages on {}",
+        "lyite: serving {} templates, {} pages and {} program entries on {}",
         state.read().map(|l| l.renderer.template_count()).unwrap_or(0),
         pages.read().map(|p| p.len()).unwrap_or(0),
+        program.as_ref().map_or(0, |p| p.entries.len()),
         options.listen
     );
     loop {
@@ -740,15 +899,16 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
             );
             continue;
         }
-        let (state, shared, pages, options, counter) = (
+        let (state, shared, pages, program, options, counter) = (
             state.clone(),
             shared.clone(),
             pages.clone(),
+            program.clone(),
             options.clone(),
             open.clone(),
         );
         let spawned = std::thread::Builder::new().spawn(move || {
-            serve_connection(stream, &state, &shared, &pages, &options);
+            serve_connection(stream, &state, &shared, &pages, program.as_deref(), &options);
             counter.fetch_sub(1, Ordering::SeqCst);
         });
         if spawned.is_err() {
