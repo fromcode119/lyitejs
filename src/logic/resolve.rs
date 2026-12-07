@@ -311,6 +311,7 @@ impl Resolver<'_> {
         match e {
             E::Lit { .. }
             | E::Undef
+            | E::Untranslated { .. }
             | E::This
             | E::Super
             | E::Global { .. }

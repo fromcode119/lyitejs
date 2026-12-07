@@ -118,7 +118,7 @@ lyite logic dist/program.json Page call.json expected.html  # or: identical / th
 ```
 
 Code that cannot be translated is listed with its file and line, and fails the build (`--allow-problems` writes
-the program anyway).
+the program anyway; a render that reaches such code then fails, even inside a `try`, instead of reading `undefined`).
 
 The input can be the app's source or what its bundler built (`react/jsx-runtime` calls, class expressions, a
 module reading a file beside itself through `import.meta.url`): a server that holds only built files translates

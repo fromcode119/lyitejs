@@ -188,7 +188,13 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   };
 
   const where = (n: ts.Node) => { const sf = n.getSourceFile(); const p = sf.getLineAndCharacterOfPosition(n.getStart(sf)); return `${path.relative(root, sf.fileName)}:${p.line + 1}`; };
-  const problem = (n: ts.Node, what: string): Expr => { out.problems.push(`${where(n)} ${what}: ${n.getText().slice(0, 80).replace(/\s+/g, ' ')}`); return { k: 'undef' }; };
+  // Reaching what could not be translated fails the render (`--allow-problems` writes the program anyway), so it
+  // never passes for `undefined`.
+  const problem = (n: ts.Node, what: string): Expr => {
+    const text = `${where(n)} ${what}: ${n.getText().slice(0, 80).replace(/\s+/g, ' ')}`;
+    out.problems.push(text);
+    return { k: 'untranslated', what: text };
+  };
 
   // A declaration's global id, queued for translation the first time it is referenced.
   const idOf = (decl: ts.Node): string => {

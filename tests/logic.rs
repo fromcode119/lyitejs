@@ -328,3 +328,16 @@ fn calling_something_that_is_not_a_function_names_it() {
     let err = run(call, json!({ "a": 1 })).unwrap_err();
     assert!(err.contains("x.nope is not a function"), "{err}");
 }
+
+#[test]
+fn reaching_untranslated_code_fails_the_render_even_inside_a_catch() {
+    let guarded = json!({ "k": "call", "a": [], "f": { "k": "fn", "fn": { "params": [], "arrow": true, "body": [{
+        "k": "try",
+        "body": [{ "k": "ret", "v": { "k": "untranslated", "what": "lib.js:3 something new" } }],
+        "param": null,
+        "handler": [{ "k": "ret", "v": { "k": "lit", "v": "caught" } }],
+        "fin": null
+    }] } } });
+    let err = run(guarded, json!(null)).unwrap_err();
+    assert_eq!(err, "not translatable yet: lib.js:3 something new");
+}

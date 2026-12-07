@@ -356,6 +356,10 @@ pub enum E {
     Lit(Lit),
     #[serde(rename = "undef")]
     Undef,
+    /// Code the compiler could not translate (allowed with `--allow-problems`): reaching it fails the render
+    /// with `LyiteUnsupported`, which no `catch` in the program takes, so it can never pass for a value.
+    #[serde(rename = "untranslated")]
+    Untranslated { what: Box<str> },
     #[serde(rename = "var")]
     Var {
         n: Rc<str>,
