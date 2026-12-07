@@ -10,8 +10,9 @@ use std::rc::Rc;
 
 use super::interp::{num_binary, to_i32, to_u32, type_name, written, Callee, Ctl, Cx, Interp, R};
 use super::ir::{Func, Lay, Lit, Op, OpCode, Pat, TplPart, E, S};
+use super::props::Props;
 use super::regexp::Re;
-use super::value::{num_to_str, strict_eq, Closure, Kind, Resolved, Scope, Slot, O, V};
+use super::value::{num_to_str, strict_eq, Closure, Kind, PropCache, Resolved, Scope, Slot, O, V};
 
 pub type Ex = Box<dyn Fn(&Interp<'_>, &Cx) -> R<V>>;
 type St = Box<dyn Fn(&Interp<'_>, &Cx) -> R<()>>;
@@ -942,10 +943,14 @@ pub fn expr(e: &E) -> Ex {
             match literal_key(p) {
                 Some(k) => {
                     let key = V::Str(k.clone());
+                    let cache = PropCache::new(&k);
                     Box::new(move |it, cx| {
                         let b = base.get(it, cx)?;
                         if let V::Obj(ob) = &b {
-                            if let Some(v) = ob.plain_get(&k) {
+                            if let Some(v) = ob.cached_get(&cache) {
+                                return Ok(v);
+                            }
+                            if let Some(v) = cache.get_and_fill(ob, &k) {
                                 return Ok(v);
                             }
                         }
@@ -985,9 +990,10 @@ pub fn expr(e: &E) -> Ex {
                 } if !matches!(**o, E::Super) => {
                     let Some(key) = literal_key(p) else { return fallback(e) };
                     let base = Opd::of(o);
+                    let cache = PropCache::new(&key);
                     Box::new(move |it, cx| {
                         let b = base.get(it, cx)?;
-                        let func = match it.method(&b, &key)? {
+                        let func = match it.method_cached(&b, &key, &cache)? {
                             Callee::Value(v) => v,
                             Callee::Native(n) => {
                                 let args = run_args(&list, it, cx)?;
@@ -1021,6 +1027,35 @@ pub fn expr(e: &E) -> Ex {
             let items: Box<[Opd]> = items.iter().map(Opd::of).collect();
             Box::new(move |it, cx| Ok(V::Obj(O::new(Kind::Array(run_args(&items, it, cx)?), None))))
         }
+        E::Obj { props } if props.iter().any(|p| matches!(p, E::Spread { .. })) => {
+            // Spreads and keys written in the code, in order: `{ ...base, key: value }`.
+            let mut parts: Vec<(Option<Rc<str>>, Ex, usize)> = Vec::with_capacity(props.len());
+            for (i, p) in props.iter().enumerate() {
+                // How many keys come after this part: room made for them when a spread copies a whole object.
+                let after = props[i + 1..].iter().filter(|p| matches!(p, E::Prop { .. })).count();
+                match p {
+                    E::Spread { v } => parts.push((None, expr(v), after)),
+                    E::Prop { key, v } => {
+                        let Some(k) = literal_key(key) else { return fallback(e) };
+                        parts.push((Some(k), expr(v), after));
+                    }
+                    _ => return fallback(e),
+                }
+            }
+            Box::new(move |it, cx| {
+                let o = O::new(Kind::Plain, None);
+                for (key, v, after) in parts.iter() {
+                    let value = v(it, cx)?;
+                    match key {
+                        None => it.copy_props_room(&value, &o, *after)?,
+                        Some(k) => {
+                            o.0.borrow_mut().props.insert(k.clone(), Slot::Data(value));
+                        }
+                    }
+                }
+                Ok(V::Obj(o))
+            })
+        }
         E::Obj { props } => {
             // Distinct keys written in the code, each with a plain value: made in one pass, without looking for
             // a key the object cannot have yet.
@@ -1035,17 +1070,24 @@ pub fn expr(e: &E) -> Ex {
                 keys.push(k);
                 values.push(expr(v));
             }
+            // Every object made here has the same keys in the same order: one shape, found the first time.
+            let shape = std::cell::OnceCell::new();
             Box::new(move |it, cx| {
-                let o = O::new(Kind::Plain, None);
-                {
-                    let mut d = o.0.borrow_mut();
-                    d.props.reserve(keys.len());
+                let mut slots = Vec::with_capacity(keys.len());
+                for v in values.iter() {
+                    slots.push(Slot::Data(v(it, cx)?));
                 }
-                for (k, v) in keys.iter().zip(values.iter()) {
-                    let value = v(it, cx)?;
-                    o.0.borrow_mut().props.push_new(k.clone(), Slot::Data(value));
-                }
-                Ok(V::Obj(o))
+                let props = match shape.get_or_init(|| super::props::shape_of(&keys)) {
+                    Some(s) => Props::with_shape(s.clone(), slots),
+                    None => {
+                        let mut props = Props::default();
+                        for (k, v) in keys.iter().zip(slots) {
+                            props.push_new(k.clone(), v);
+                        }
+                        props
+                    }
+                };
+                Ok(V::Obj(O::with_props(props)))
             })
         }
         _ => other(e),

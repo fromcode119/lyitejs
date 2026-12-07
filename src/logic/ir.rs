@@ -323,8 +323,14 @@ pub enum Pat {
     Target { t: Box<E> },
 }
 
+fn interned<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Rc<str>, D::Error> {
+    let s = <std::borrow::Cow<'de, str>>::deserialize(d)?;
+    Ok(super::props::intern(&s))
+}
+
 #[derive(Deserialize)]
 pub struct PatProp {
+    #[serde(deserialize_with = "interned")]
     pub key: Rc<str>,
     pub pat: Pat,
     pub def: Option<E>,
@@ -597,7 +603,12 @@ impl From<LitText> for Lit {
             (Some(j), _) => Lit::Text(j.into()),
             (None, Some(f)) => Lit::File(f.into()),
             (None, None) if l.v.is_object() || l.v.is_array() => Lit::Data(Box::new(l.v)),
-            (None, None) => Lit::Prim(V::from_json(&l.v)),
+            // A string written in the code is shared with every other place that writes the same text, so a
+            // property name read here and stored there is the same memory (see `props::intern`).
+            (None, None) => Lit::Prim(match &l.v {
+                serde_json::Value::String(s) => V::Str(super::props::intern(s)),
+                v => V::from_json(v),
+            }),
         }
     }
 }
