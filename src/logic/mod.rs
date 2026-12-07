@@ -6,6 +6,7 @@ mod builtins;
 mod gc;
 pub mod interp;
 mod intl;
+mod intl_data;
 pub mod ir;
 mod promise;
 mod props;

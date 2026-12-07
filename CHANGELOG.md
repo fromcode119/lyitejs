@@ -40,6 +40,9 @@ What changed in each version of lyite.js, newest first.
 - Operators carry a code read with the program, so arithmetic and comparisons do not compare their text.
 - A Proxy answers `in`, `Reflect.has`, `hasOwnProperty`, `getOwnPropertyDescriptor` and `JSON.stringify`
   through its traps, as in JS: a dictionary a bundler reads lazily through a Proxy is found and serialised.
+- `Intl.getCanonicalLocales`, `Intl.DisplayNames` for language names in English, and `Intl.Locale` with
+  `maximize()`, answering as ICU does from Unicode CLDR 48: three-letter language codes such as `fil` are known,
+  and the likely script of a language (`ar` → Arab, `zh-TW` → Hant) is found.
 - A component library that caches a theme per theme object kept every render's theme, so a server grew without
   bound.
 

@@ -947,6 +947,9 @@ impl<'p> Interp<'p> {
             ("Symbol", "for") => Some("Symbol.for"),
             ("Reflect", "get") => Some("Reflect.get"),
             ("Reflect", "has") => Some("Reflect.has"),
+            ("Intl", "getCanonicalLocales") => Some("Intl.getCanonicalLocales"),
+            ("Intl", "DisplayNames") => Some("Intl.DisplayNames"),
+            ("Intl", "Locale") => Some("Intl.Locale"),
             ("Reflect", "getOwnPropertyDescriptor") => Some("Object.getOwnPropertyDescriptor"),
             ("Reflect", "ownKeys") => Some("Object.keys"),
             ("Reflect", "apply") => Some("Reflect.apply"),
@@ -989,6 +992,7 @@ impl<'p> Interp<'p> {
     pub fn construct_native(&self, n: &'static str, args: Vec<V>, _new_target: Option<V>) -> R<V> {
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
         Ok(match n {
+            "Intl.DisplayNames" | "Intl.Locale" => return self.construct_intl(n, &args),
             "Object" => V::Obj(O::new(Kind::Plain, None)),
             "Array" => match args.as_slice() {
                 [V::Num(len)] => {
@@ -1115,6 +1119,7 @@ impl<'p> Interp<'p> {
             "React" | "ReactDOM" | "hook" => return self.react_native(name, &this, &args),
             "url" | "usp" => return self.url_method(name, &this, &args),
             "fs" => return self.fs_native(name, &args),
+            "intl" => return self.intl_method(name, &this, &args),
             "promise" | "Promise" | "queueMicrotask" => return self.promise_native(name, &this, &args),
             _ => {}
         }
@@ -1533,6 +1538,10 @@ impl<'p> Interp<'p> {
                     }
                     _ => return self.unsupported(n),
                 })
+            }
+            "Intl.getCanonicalLocales" => return self.canonical_locales(&a(0)),
+            "Intl.DisplayNames" | "Intl.Locale" => {
+                return self.type_error(format!("Constructor {name} requires 'new'"))
             }
             "JSON.stringify" => {
                 let indent = match a(2) {
