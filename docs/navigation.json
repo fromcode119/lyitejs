@@ -1,0 +1,9 @@
+{
+  "groups": [
+    { "label": "Get started", "pages": ["introduction.md", "getting-started.md"] },
+    { "label": "Without templates", "pages": ["compiled-pages.md", "translated-apps.md"] },
+    { "label": "Reference", "pages": ["react-helpers.md", "filters.md", "cli.md", "limits.md"] },
+    { "label": "Run it", "pages": ["server.md"] },
+    { "label": "Project", "pages": ["contributing.md", "../CHANGELOG.md"] }
+  ]
+}
