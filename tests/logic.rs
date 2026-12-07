@@ -341,3 +341,34 @@ fn reaching_untranslated_code_fails_the_render_even_inside_a_catch() {
     let err = run(guarded, json!(null)).unwrap_err();
     assert_eq!(err, "not translatable yet: lib.js:3 something new");
 }
+
+#[test]
+fn a_declaration_is_read_from_the_program_file_only_when_it_is_used() {
+    let dir = std::env::temp_dir().join(format!("lyite-lazy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // `m#unused@0` is not a declaration the interpreter could make ready: reading it would fail the render.
+    let p = json!({
+        "version": 1,
+        "entries": { "f": "m#f@0" },
+        "globals": {
+            "m#f@0": { "fn": {
+                "params": [{ "pat": { "k": "id", "n": "x" } }],
+                "body": [{ "k": "ret", "v": { "k": "call", "f": { "k": "ref", "id": "m#twice@0" }, "a": [{ "k": "var", "n": "x" }] } }]
+            } },
+            "m#twice@0": { "fn": {
+                "params": [{ "pat": { "k": "id", "n": "y" } }],
+                "body": [{ "k": "ret", "v": { "k": "bin", "op": "+", "a": { "k": "var", "n": "y" }, "b": { "k": "var", "n": "y" } } }]
+            } },
+            "m#unused@0": { "fn": { "params": "not a list" } }
+        }
+    });
+    std::fs::write(dir.join("p.json"), p.to_string()).unwrap();
+    let host = Host {
+        env: json!({}),
+        now: 0.0,
+    };
+    let logic = Logic::from_file(dir.join("p.json")).unwrap();
+    assert_eq!(logic.render("f", &[json!("ab")], &host).unwrap(), "abab");
+    assert_eq!(logic.render("f", &[json!("c")], &host).unwrap(), "cc");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

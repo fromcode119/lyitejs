@@ -245,7 +245,9 @@ impl<'p> Interp<'p> {
             .prog
             .globals
             .get(id)
-            .ok_or_else(|| Ctl::Throw(self.error("ReferenceError", &format!("{id} is not in the program"))))?;
+            .ok_or_else(|| Ctl::Throw(self.error("ReferenceError", &format!("{id} is not in the program"))))?
+            .get(self.prog)
+            .map_err(|message| Ctl::Throw(self.error("Error", &message)))?;
         let cx = Cx {
             scope: self.root.clone(),
             this: V::Undef,

@@ -8,25 +8,32 @@
 
 use std::rc::Rc;
 
-use super::ir::{Cls, Func, Lay, Pat, Program, TplPart, E, S};
+use super::ir::{Cls, Func, Global, Lay, Pat, Program, TplPart, E, S};
 use super::value::{Layout, Resolved};
 
+/// Lays out one declaration, when it is first used (`LazyGlobal::get`).
+pub fn global(p: &Program, g: &Global) {
+    let mut r = Resolver {
+        stack: Vec::new(),
+        prog: p,
+    };
+    if let Some(e) = &g.init {
+        r.expr(e);
+    }
+    if let Some(f) = &g.func {
+        r.func(f);
+    }
+    if let Some(c) = &g.cls {
+        r.class(c);
+    }
+}
+
+/// Lays out what a program runs besides its declarations: module namespaces, inits and effects.
 pub fn program(p: &Program) {
     let mut r = Resolver {
         stack: Vec::new(),
         prog: p,
     };
-    for g in p.globals.values() {
-        if let Some(e) = &g.init {
-            r.expr(e);
-        }
-        if let Some(f) = &g.func {
-            r.func(f);
-        }
-        if let Some(c) = &g.cls {
-            r.class(c);
-        }
-    }
     for exports in p.modules.values() {
         for e in exports.values() {
             r.expr(e);

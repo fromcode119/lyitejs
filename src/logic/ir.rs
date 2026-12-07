@@ -16,7 +16,7 @@ pub type Lay = OnceCell<Rc<Layout>>;
 pub struct Program {
     pub version: u32,
     pub entries: HashMap<String, String>,
-    pub globals: HashMap<String, Global>,
+    pub globals: HashMap<String, LazyGlobal>,
     /// Each global's place among the interpreter's module values, given when the program is loaded.
     #[serde(skip)]
     pub global_index: HashMap<String, usize>,
@@ -112,6 +112,99 @@ impl Program {
             }
         }
         first
+    }
+}
+
+/// A declaration of the program, made ready the first time it is used.
+///
+/// A page uses a fraction of what a program declares (a prelude carries a whole framework, admin screens
+/// included), and a declaration made ready is several times the size of its text. A program loaded from its file
+/// therefore keeps only where each declaration is in that file, and reads it from there when it is first used.
+/// One loaded from text keeps the declaration's text until then.
+pub struct LazyGlobal {
+    source: GlobalSource,
+    ready: OnceCell<Result<Global, String>>,
+}
+
+enum GlobalSource {
+    Text(Box<serde_json::value::RawValue>),
+    File {
+        file: Rc<std::fs::File>,
+        at: u64,
+        len: usize,
+    },
+}
+
+/// The program file being read, so each declaration can remember where in it it is. Set by [`Program::load`]
+/// while its text is parsed.
+struct Loading {
+    base: usize,
+    file: Rc<std::fs::File>,
+}
+
+thread_local! {
+    static LOADING: std::cell::RefCell<Option<Loading>> = const { std::cell::RefCell::new(None) };
+}
+
+impl<'de> Deserialize<'de> for LazyGlobal {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = <&'de serde_json::value::RawValue>::deserialize(d)?;
+        let source = LOADING.with(|l| match &*l.borrow() {
+            Some(loading) => GlobalSource::File {
+                file: loading.file.clone(),
+                at: (raw.get().as_ptr() as usize - loading.base) as u64,
+                len: raw.get().len(),
+            },
+            None => GlobalSource::Text(raw.to_owned()),
+        });
+        Ok(LazyGlobal {
+            source,
+            ready: OnceCell::new(),
+        })
+    }
+}
+
+impl LazyGlobal {
+    /// The declaration, read and laid out (`resolve.rs`) the first time it is asked for.
+    pub fn get(&self, prog: &Program) -> Result<&Global, String> {
+        self.ready
+            .get_or_init(|| {
+                let global: Global = match &self.source {
+                    GlobalSource::Text(raw) => serde_json::from_str(raw.get()),
+                    GlobalSource::File { file, at, len } => {
+                        use std::io::{Read, Seek, SeekFrom};
+                        let mut text = vec![0u8; *len];
+                        let mut f: &std::fs::File = file;
+                        f.seek(SeekFrom::Start(*at))
+                            .and_then(|_| f.read_exact(&mut text))
+                            .map_err(|e| format!("reading a declaration from the program file: {e}"))?;
+                        serde_json::from_slice(&text)
+                    }
+                }
+                .map_err(|e| format!("a declaration of the program: {e}"))?;
+                super::resolve::global(prog, &global);
+                Ok(global)
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+}
+
+impl Program {
+    /// Reads a program file. Its declarations stay in the file until they are used ([`LazyGlobal`]); the file
+    /// stays open for that.
+    pub fn load(path: &std::path::Path) -> Result<Program, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        LOADING.with(|l| {
+            *l.borrow_mut() = Some(Loading {
+                base: text.as_ptr() as usize,
+                file: Rc::new(file),
+            })
+        });
+        let program = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()));
+        LOADING.with(|l| *l.borrow_mut() = None);
+        program
     }
 }
 
