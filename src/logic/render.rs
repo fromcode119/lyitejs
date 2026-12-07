@@ -16,6 +16,10 @@ const REACT_NAMES: &[&str] = &[
     "React.Component",
     "React.PureComponent",
     "React.createElement",
+    // What compiled JSX calls (`react/jsx-runtime`): the props arrive with their children, the key on its own.
+    "React.jsx",
+    "React.jsxs",
+    "React.jsxDEV",
     "React.cloneElement",
     "React.createContext",
     "React.createRef",
@@ -369,6 +373,30 @@ impl<'p> Interp<'p> {
                     }
                 }
                 self.with_children(&p, args.iter().skip(2).cloned().collect());
+                self.default_props(&ty, &p)?;
+                self.make_element(ty, p, key)
+            }
+            "React.jsx" | "React.jsxs" | "React.jsxDEV" => {
+                let ty = a(0);
+                let p = O::new(Kind::Plain, None);
+                let config = a(1);
+                // The key passed on its own; a `key` among spread props is used only without one, as React does.
+                let mut key = match a(2) {
+                    V::Undef => V::Null,
+                    k => V::Str(self.to_str(&k)?),
+                };
+                if let V::Obj(c) = &config {
+                    for k in c.keys() {
+                        let value = self.get_str(&config, &k)?;
+                        if &*k == "key" {
+                            if matches!(key, V::Null) && !matches!(value, V::Undef) {
+                                key = V::Str(self.to_str(&value)?);
+                            }
+                        } else {
+                            p.set_own(&k, value);
+                        }
+                    }
+                }
                 self.default_props(&ty, &p)?;
                 self.make_element(ty, p, key)
             }

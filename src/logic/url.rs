@@ -242,6 +242,28 @@ fn parse(input: &str, base: Option<&Parts>) -> Option<Parts> {
             if let Some(b) = base.filter(|b| b.scheme == scheme && !rest.starts_with('/') && !rest.starts_with('\\')) {
                 return relative(rest, b);
             }
+            // `file:` takes exactly two slashes before its host, which is usually empty: `file:///a/b` is the path
+            // `/a/b` on no host. Other special schemes skip any number of slashes.
+            if scheme == "file" {
+                let (host, path) = match rest.strip_prefix("//").or_else(|| rest.strip_prefix("\\\\")) {
+                    Some(after) => {
+                        let end = after.find(['/', '\\', '?', '#']).unwrap_or(after.len());
+                        (after[..end].to_ascii_lowercase(), &after[end..])
+                    }
+                    None => (String::new(), rest),
+                };
+                let path = if path.starts_with(['/', '\\', '?', '#']) || path.is_empty() {
+                    path.to_string()
+                } else {
+                    format!("/{path}")
+                };
+                let p = Parts {
+                    scheme,
+                    host: Some(if host == "localhost" { String::new() } else { host }),
+                    ..Default::default()
+                };
+                return Some(finish(p, &path));
+            }
             let rest = rest.trim_start_matches(['/', '\\']);
             let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
             let (username, password, host, port) = parse_authority(&rest[..end], &scheme)?;
@@ -365,7 +387,7 @@ fn form_encode(s: &str) -> String {
     out
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

@@ -563,9 +563,47 @@ impl<'p> Interp<'p> {
     }
 
     /// The server's environment: no browser objects; `process.env` is what the host gives.
+    /// `readFileSync` of a file a module shipped beside itself, named by a `file:` URL made from `import.meta.url`.
+    /// Only the files the build shipped with the program can be read, and only as text.
+    fn fs_native(&self, name: &str, args: &[V]) -> R<V> {
+        if name != "fs.readFileSync" {
+            return self.unsupported(name);
+        }
+        let target = args.first().cloned().unwrap_or(V::Undef);
+        let href = match &target {
+            V::Obj(o) => match o.own("@@href") {
+                Some(Slot::Data(V::Str(s))) => s.to_string(),
+                _ => return self.unsupported("readFileSync of something that is not a file: URL"),
+            },
+            v => self.to_str(v)?.to_string(),
+        };
+        let text = match args.get(1) {
+            Some(V::Str(e)) => e.to_ascii_lowercase(),
+            Some(V::Obj(o)) => match o.own("encoding") {
+                Some(Slot::Data(V::Str(e))) => e.to_ascii_lowercase(),
+                _ => String::new(),
+            },
+            _ => String::new(),
+        };
+        if text != "utf8" && text != "utf-8" {
+            return self.unsupported("readFileSync without a text encoding");
+        }
+        let Some(path) = href.strip_prefix("file:///") else {
+            return self.unsupported(format!(
+                "readFileSync of {href}: only files beside the program's modules"
+            ));
+        };
+        let path = super::url::percent_decode(path);
+        match self.prog.read_file(&path) {
+            Ok(t) => Ok(V::Str(Rc::from(t))),
+            Err(e) => Err(Ctl::Throw(self.error("Error", &format!("ENOENT: {e}")))),
+        }
+    }
+
     pub fn host_value(&self, n: &str) -> V {
         match n {
             "queueMicrotask" => self.native("queueMicrotask"),
+            "node:fs#readFileSync" | "fs#readFileSync" => self.native("fs.readFileSync"),
             "process" => {
                 let p = O::new(Kind::Plain, None);
                 p.set_own("env", self.env.clone());
@@ -883,6 +921,7 @@ impl<'p> Interp<'p> {
             "re" => return self.regex_method(name, &this, &args),
             "React" | "ReactDOM" | "hook" => return self.react_native(name, &this, &args),
             "url" | "usp" => return self.url_method(name, &this, &args),
+            "fs" => return self.fs_native(name, &args),
             "promise" | "Promise" | "queueMicrotask" => return self.promise_native(name, &this, &args),
             _ => {}
         }
@@ -994,12 +1033,7 @@ impl<'p> Interp<'p> {
             },
             "Object.keys" => {
                 let keys = match &a(0) {
-                    V::Obj(o) => {
-                        if let Kind::Proxy(..) = &o.0.borrow().kind {
-                            return self.unsupported("Object.keys of a Proxy");
-                        }
-                        o.keys()
-                    }
+                    V::Obj(o) => self.own_keys(o)?,
                     V::Str(s) => (0..s.encode_utf16().count()).map(|i| Rc::from(i.to_string())).collect(),
                     V::Undef | V::Null => return self.type_error("Cannot convert undefined or null to object"),
                     _ => vec![],
@@ -1012,7 +1046,7 @@ impl<'p> Interp<'p> {
                     return self.type_error("Cannot convert undefined or null to object");
                 }
                 let keys = match &src {
-                    V::Obj(o) => o.keys(),
+                    V::Obj(o) => self.own_keys(o)?,
                     _ => vec![],
                 };
                 let mut out = Vec::with_capacity(keys.len());

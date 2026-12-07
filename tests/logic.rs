@@ -273,3 +273,58 @@ fn data_in_a_file_is_read_beside_the_program_and_named_when_missing() {
     assert!(err.contains("p.data/0.json"), "{err}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_file_url_keeps_its_empty_host_and_resolves_relative_paths() {
+    let url = json!({ "k": "get", "o": { "k": "new", "f": { "k": "global", "n": "URL" }, "a": [{ "k": "var", "n": "x" }, { "k": "lit", "v": "file:///pkg/ui/entry.mjs" }] }, "p": { "k": "lit", "v": "href" } });
+    assert_eq!(
+        run(url.clone(), json!("./i18n/0-bg.json")).unwrap(),
+        "file:///pkg/ui/i18n/0-bg.json"
+    );
+    assert_eq!(run(url, json!("../../x.json")).unwrap(), "file:///x.json");
+}
+
+#[test]
+fn read_file_sync_reads_only_the_files_shipped_with_the_program() {
+    let dir = std::env::temp_dir().join(format!("lyite-files-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("p.data/files/m")).unwrap();
+    std::fs::write(dir.join("p.data/files/m/a.json"), "shipped").unwrap();
+    std::fs::write(dir.join("secret.txt"), "not shipped").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.join("secret.txt"), dir.join("p.data/files/m/link.json")).unwrap();
+    let read = json!({ "k": "call", "f": { "k": "host", "n": "node:fs#readFileSync" }, "a": [{ "k": "var", "n": "x" }, { "k": "lit", "v": "utf8" }] });
+    let p = json!({
+        "version": 1, "filesDir": "p.data/files",
+        "entries": { "f": "m#f@0" },
+        "globals": { "m#f@0": { "fn": { "params": [{ "pat": { "k": "id", "n": "x" } }], "body": [{ "k": "ret", "v": read }] } } }
+    });
+    std::fs::write(dir.join("p.json"), p.to_string()).unwrap();
+    let logic = Logic::from_file(dir.join("p.json")).unwrap();
+    let host = Host {
+        env: json!({}),
+        now: 0.0,
+    };
+    assert_eq!(
+        logic.render("f", &[json!("file:///m/a.json")], &host).unwrap(),
+        "shipped"
+    );
+    for outside in [
+        "file:///../secret.txt",
+        "file:///m/../../secret.txt",
+        "/etc/passwd",
+        "file:///m/missing.json",
+        "file:///m/link.json",
+        "file:///C:/m/a.json",
+    ] {
+        let err = logic.render("f", &[json!(outside)], &host).unwrap_err();
+        assert!(!err.contains("not shipped"), "{outside}: {err}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn calling_something_that_is_not_a_function_names_it() {
+    let call = json!({ "k": "call", "f": { "k": "get", "o": { "k": "var", "n": "x" }, "p": { "k": "lit", "v": "nope" } }, "a": [] });
+    let err = run(call, json!({ "a": 1 })).unwrap_err();
+    assert!(err.contains("x.nope is not a function"), "{err}");
+}

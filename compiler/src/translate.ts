@@ -25,6 +25,9 @@ export type Program = {
    * `effects` run once, before the entry is first called. */
   boot: Record<string, string[]>;
   problems: string[];
+  /** Files a module reads beside itself (`readFileSync(new URL('./x.json', import.meta.url))`), by their path from
+   * the root to the file on disk. The build ships them with the program and leaves this out of it. */
+  files?: Record<string, string>;
 };
 type Fn = { params: Param[]; body: Stmt[]; arrow?: boolean; name?: string; args?: boolean };
 type Param = { pat: Pattern; def?: Expr; rest?: boolean };
@@ -133,6 +136,32 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   const queue: { id: string; decl: ts.Node }[] = [];
   const queued = new Set<string>();
   const root = path.resolve(options.root ?? path.dirname(path.resolve(options.tsconfig)));
+  // What a module that reads files relative to itself can read: only the files it names. A string literal in
+  // that module of the form `./a/b.json` that is a file in its own directory or below it, not code, not a source
+  // map, and with no part starting with a dot (`.env`, `.git`). Nothing else beside it is shipped.
+  const shipped = new Set<string>();
+  const shipFilesBeside = (sf: ts.SourceFile) => {
+    if (shipped.has(sf.fileName)) return;
+    shipped.add(sf.fileName);
+    const dir = path.dirname(sf.fileName);
+    out.files ??= {};
+    const visit = (n: ts.Node) => {
+      if ((ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) && n.text.startsWith('./')) {
+        const parts = n.text.slice(2).split('/');
+        const named = parts.length > 0 && parts.every((p) => p !== '' && !p.startsWith('.') && !p.includes('\\') && !p.includes(':'));
+        const abs = path.join(dir, ...parts);
+        // A link is followed only when what it leads to is still inside the module's directory.
+        const real = fs.statSync(abs, { throwIfNoEntry: false })?.isFile() ? fs.realpathSync(abs) : '';
+        const rel = real && path.relative(fs.realpathSync(dir), real);
+        const inside = Boolean(rel) && !rel.split(path.sep).includes('..') && !path.isAbsolute(rel);
+        if (named && inside && !/\.(m|c)?[jt]sx?$|\.map$/.test(abs) && !parts.includes('node_modules')) {
+          out.files![path.relative(root, abs).split(path.sep).join('/')] = abs;
+        }
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(sf);
+  };
 
   const where = (n: ts.Node) => { const sf = n.getSourceFile(); const p = sf.getLineAndCharacterOfPosition(n.getStart(sf)); return `${path.relative(root, sf.fileName)}:${p.line + 1}`; };
   const problem = (n: ts.Node, what: string): Expr => { out.problems.push(`${where(n)} ${what}: ${n.getText().slice(0, 80).replace(/\s+/g, ' ')}`); return { k: 'undef' }; };
@@ -372,6 +401,13 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   // ---- expressions -------------------------------------------------------------------------------------------
   const expr = (n: ts.Expression, L: Set<string>[]): Expr => {
     if (ts.isParenthesizedExpression(n) || ts.isAsExpression(n) || ts.isNonNullExpression(n) || ts.isTypeAssertionExpression(n) || ts.isSatisfiesExpression(n) || ts.isExpressionWithTypeArguments(n)) return expr((n as any).expression, L);
+    // `import.meta.url`: the module's place under the root, as a file URL. What the module reads beside itself
+    // through it is shipped with the program.
+    if (ts.isPropertyAccessExpression(n) && ts.isMetaProperty(n.expression) && n.expression.keywordToken === ts.SyntaxKind.ImportKeyword && n.name.text === 'url') {
+      const file = n.getSourceFile().fileName;
+      shipFilesBeside(n.getSourceFile());
+      return { k: 'lit', v: 'file:///' + path.relative(root, file).split(path.sep).map(encodeURIComponent).join('/') };
+    }
     if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) return { k: 'lit', v: n.text };
     if (ts.isNumericLiteral(n)) return { k: 'lit', v: Number(n.text) };
     if (n.kind === ts.SyntaxKind.TrueKeyword) return { k: 'lit', v: true };
@@ -425,7 +461,12 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     if (ts.isArrowFunction(n) || ts.isFunctionExpression(n)) return { k: 'fn', fn: fn(n, L, ts.isArrowFunction(n)) };
     if (ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n) || ts.isJsxFragment(n)) return jsx(n, L);
     if (ts.isSpreadElement(n)) return { k: 'spread', v: expr(n.expression, L) };
-    if (ts.isClassExpression(n)) return { k: 'class', cls: cls(n, L) };
+    if (ts.isClassExpression(n)) {
+      if (!n.name) return { k: 'class', cls: cls(n, L) };
+      // A class expression's own name is a binding inside the class only: `const A = class B { m() { return B; } }`.
+      const name = n.name.text;
+      return { k: 'call', f: { k: 'fn', fn: { params: [], body: [{ k: 'let', pat: { k: 'id', n: name }, v: { k: 'class', cls: { ...cls(n, [...L, new Set([name])]), selfName: name } } }, { k: 'ret', v: { k: 'var', n: name } }], arrow: true } }, a: [] };
+    }
     // Asynchronous code is translated as it is; the server refuses it only if a render actually reaches it.
     if (ts.isAwaitExpression(n)) return { k: 'await', v: expr(n.expression, L) };
     if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword) return { k: 'import', a: args(n.arguments, L) };

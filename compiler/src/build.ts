@@ -70,7 +70,19 @@ export function build(b: BuildFile): Built {
   fs.mkdirSync(path.dirname(b.out), { recursive: true });
   const files = dataFiles(b.out);
   fs.rmSync(files.dir, { recursive: true, force: true });
-  fs.writeFileSync(b.out, JSON.stringify(program, files.replacer));
+  // Files the modules read beside themselves, under `<program>.data/files/` at their path from the root.
+  const { files: shipped, ...rest } = program;
+  const written: Program = { ...rest };
+  if (shipped && Object.keys(shipped).length) {
+    const filesDir = path.join(files.dir, 'files');
+    for (const [rel, abs] of Object.entries(shipped)) {
+      const to = path.join(filesDir, ...rel.split('/'));
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      fs.copyFileSync(abs, to);
+    }
+    (written as Program & { filesDir: string }).filesDir = path.basename(files.dir) + '/files';
+  }
+  fs.writeFileSync(b.out, JSON.stringify(written, files.replacer));
   return { program, out: b.out, ms: performance.now() - t0 };
 }
 
