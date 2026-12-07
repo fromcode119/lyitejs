@@ -378,6 +378,9 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     if (ts.isExpressionStatement(st) && ts.isStringLiteral(st.expression)) return null;
     if (ts.isExpressionStatement(st)) return expr(st.expression, []);
     if (ts.isImportDeclaration(st) || ts.isImportEqualsDeclaration(st) || ts.isExportDeclaration(st) || ts.isExportAssignment(st)) return null;
+    // A class whose static fields, static blocks or decorators call something acts when the module runs, as a
+    // class that registers itself (`static readonly registered = Registry.provide(Self)`): the class is made then.
+    if (ts.isClassDeclaration(st) && st.name && classActs(st)) return { k: 'ref', id: idOf(st) };
     if (ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isVariableStatement(st) || ts.isEnumDeclaration(st)) return null;
     if (ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st) || ts.isModuleDeclaration(st) || ts.isEmptyStatement(st)) return null;
     if (ts.isIfStatement(st) || ts.isIterationStatement(st, false) || ts.isBlock(st) || ts.isTryStatement(st) || ts.isSwitchStatement(st) || ts.isLabeledStatement(st) || ts.isThrowStatement(st)) {
@@ -386,6 +389,12 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     }
     return problem(st, 'top-level statement');
   };
+  const calls = (n: ts.Node): boolean =>
+    ts.isCallExpression(n) || ts.isNewExpression(n) || ts.isTaggedTemplateExpression(n) || (!ts.isFunctionLike(n) && !!ts.forEachChild(n, (c) => calls(c) || undefined));
+  const classActs = (c: ts.ClassDeclaration): boolean =>
+    !!ts.getDecorators(c)?.length || c.members.some((m) => ts.isClassStaticBlockDeclaration(m)
+      || (ts.isPropertyDeclaration(m) && !!m.modifiers?.some((x) => x.kind === ts.SyntaxKind.StaticKeyword) && !!m.initializer && calls(m.initializer))
+      || !!(ts.canHaveDecorators(m) && ts.getDecorators(m)?.length));
   // A statically imported module's effects, made once.
   const effectsOf = (file: string): void => {
     const id = path.relative(root, file);
