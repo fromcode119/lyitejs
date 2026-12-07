@@ -28,7 +28,17 @@ export type Program = {
   /** Files a module reads beside itself (`readFileSync(new URL('./x.json', import.meta.url))`), by their path from
    * the root to the file on disk. The build ships them with the program and leaves this out of it. */
   files?: Record<string, string>;
+  /** A prelude's offer to the programs built against it: each module specifier it exposes and the namespace in
+   * `modules` that stands for it. */
+  exposed?: Record<string, string>;
+  /** The modules whose `effects` run before anything a prelude exposes is used, in evaluation order. */
+  exposedBoot?: string[];
+  /** The prelude this program was built against, by its path from this program's file. The server loads both. */
+  link?: string;
 };
+
+/** What a program built against a prelude takes from it: the prelude's `exposed`, `modules` and `exposedBoot`. */
+export type Link = Required<Pick<Program, 'exposed' | 'exposedBoot'>> & Pick<Program, 'modules'>;
 type Fn = { params: Param[]; body: Stmt[]; arrow?: boolean; name?: string; args?: boolean };
 type Param = { pat: Pattern; def?: Expr; rest?: boolean };
 type Pattern = { k: 'id'; n: string } | { k: 'target'; t: Expr } | { k: 'obj'; props: { key: string; pat: Pattern; def?: Expr }[]; rest?: string } | { k: 'arr'; items: ({ pat: Pattern; def?: Expr } | null)[]; rest?: string };
@@ -58,14 +68,28 @@ const GLOBALS = new Set(['Proxy', 'Array', 'Object', 'String', 'Number', 'Boolea
  * packages may both say `@lib/*`), lists them in `projects`: a file inside a project's directory resolves its
  * imports with that project's options, as the package's own build would.
  */
-export function translate(options: { tsconfig: string; projects?: { dir: string; tsconfig: string }[]; root?: string; entries: { file: string; name: string; as?: string }[] }): Program {
+/**
+ * `expose` makes this program a prelude: each module specifier, resolved from the file named with it, is offered
+ * to programs built against it. `link` builds against a prelude: an import of a specifier it exposes takes the
+ * prelude's value and is not translated again; TypeScript never opens those modules, so a small app built against
+ * a large prelude is translated in a fraction of the time and memory.
+ */
+export function translate(options: { tsconfig: string; projects?: { dir: string; tsconfig: string }[]; root?: string; entries: { file: string; name: string; as?: string }[]; expose?: { specifier: string; from: string }[]; link?: Link }): Program {
+  const link = options.link;
+  const linked = (spec: string | null): spec is string => spec !== null && link !== undefined && Object.hasOwn(link.exposed, spec);
   const parse = (file: string) => ts.getParsedCommandLineOfConfigFile(file, {}, { ...ts.sys, onUnRecoverableConfigFileDiagnostic: (d) => { throw new Error(ts.flattenDiagnosticMessageText(d.messageText, '\n')); } })!;
   const config = parse(options.tsconfig);
   const projects = (options.projects ?? []).map((p) => ({ dir: path.resolve(p.dir) + path.sep, config: parse(p.tsconfig) })).sort((a, b) => b.dir.length - a.dir.length);
   const optionsFor = (file: string): ts.CompilerOptions => (projects.find((p) => file.startsWith(p.dir))?.config ?? config).options;
-  const rootNames = [...new Set([...config.fileNames, ...projects.flatMap((p) => p.config.fileNames), ...options.entries.map((e) => path.resolve(e.file))])];
+  const exposeFiles = (options.expose ?? []).map((x) => {
+    const r = ts.resolveModuleName(x.specifier, path.resolve(x.from), { ...optionsFor(path.resolve(x.from)), allowJs: true, resolveJsonModule: true }, ts.sys).resolvedModule;
+    if (!r || /\.d\.[mc]?ts$/.test(r.resolvedFileName)) throw new Error(`cannot expose ${x.specifier}: it does not resolve to code from ${x.from}`);
+    return { specifier: x.specifier, file: r.resolvedFileName };
+  });
+  const rootNames = [...new Set([...config.fileNames, ...projects.flatMap((p) => p.config.fileNames), ...options.entries.map((e) => path.resolve(e.file)), ...exposeFiles.map((x) => x.file)])];
   const host = ts.createCompilerHost({ ...config.options, noEmit: true, allowJs: true });
-  host.resolveModuleNames = (names, containingFile) => names.map((name) => ts.resolveModuleName(name, containingFile, { ...optionsFor(containingFile), allowJs: true, resolveJsonModule: true }, ts.sys).resolvedModule);
+  // What the prelude exposes is not resolved: the prelude already holds it.
+  host.resolveModuleNames = (names, containingFile) => names.map((name) => (linked(name) ? undefined : ts.resolveModuleName(name, containingFile, { ...optionsFor(containingFile), allowJs: true, resolveJsonModule: true }, ts.sys).resolvedModule));
   const program = ts.createProgram({ rootNames, options: { ...config.options, noEmit: true, allowJs: true, resolveJsonModule: true }, host });
   const checkers = new Map<string, ts.TypeChecker>();
   const programs: ts.Program[] = [program];
@@ -164,7 +188,13 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   };
 
   const where = (n: ts.Node) => { const sf = n.getSourceFile(); const p = sf.getLineAndCharacterOfPosition(n.getStart(sf)); return `${path.relative(root, sf.fileName)}:${p.line + 1}`; };
-  const problem = (n: ts.Node, what: string): Expr => { out.problems.push(`${where(n)} ${what}: ${n.getText().slice(0, 80).replace(/\s+/g, ' ')}`); return { k: 'undef' }; };
+  // Reaching what could not be translated fails the render (`--allow-problems` writes the program anyway), so it
+  // never passes for `undefined`.
+  const problem = (n: ts.Node, what: string): Expr => {
+    const text = `${where(n)} ${what}: ${n.getText().slice(0, 80).replace(/\s+/g, ' ')}`;
+    out.problems.push(text);
+    return { k: 'untranslated', what: text };
+  };
 
   // A declaration's global id, queued for translation the first time it is referenced.
   const idOf = (decl: ts.Node): string => {
@@ -198,6 +228,13 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     const importDecl = sym.declarations?.[0];
     if (importDecl && (ts.isImportSpecifier(importDecl) || ts.isImportClause(importDecl) || ts.isNamespaceImport(importDecl))) {
       const mod = moduleOf(importDecl);
+      // A module the prelude exposes: its value there.
+      if (linked(mod)) {
+        const ns = link!.exposed[mod];
+        if (ts.isNamespaceImport(importDecl)) return { k: 'ns', id: ns };
+        const imported = ts.isImportSpecifier(importDecl) ? (importDecl.propertyName ?? importDecl.name).text : 'default';
+        return link!.modules[ns]?.[imported] ?? problem(node, `${mod} as the prelude exposes it has no export ${imported}`);
+      }
       if (mod && REACT_MODULES.has(mod)) {
         const imported = ts.isImportSpecifier(importDecl) ? (importDecl.propertyName ?? importDecl.name).text : ts.isNamespaceImport(importDecl) ? '*' : 'default';
         return { k: 'react', n: imported };
@@ -342,7 +379,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
       if (seen.has(file)) return;
       seen.add(file);
       for (const spec of importsOf(file)) {
-        if (isNodeBuiltin(spec) || REACT_MODULES.has(spec)) continue;
+        if (isNodeBuiltin(spec) || REACT_MODULES.has(spec) || linked(spec)) continue;
         const target = moduleFile(spec, file);
         if (!target || /[\\/]node_modules[\\/]/.test(target) || /\.d\.[mc]?ts$/.test(target) || !/\.(m|c)?[jt]sx?$/.test(target)) continue;
         visit(target);
@@ -734,7 +771,21 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     out.entries[called] = idOf(target.valueDeclaration ?? target.declarations![0]);
     const order = bootOrder(path.resolve(e.file));
     for (const f of order) effectsOf(f);
-    out.boot[called] = order.map((f) => path.relative(root, f)).filter((id) => out.effects[id]?.length);
+    // What the prelude runs first, then this program's own modules.
+    out.boot[called] = [...(link?.exposedBoot ?? []), ...order.map((f) => path.relative(root, f)).filter((id) => out.effects[id]?.length)];
+  }
+  if (exposeFiles.length) {
+    out.exposed = {};
+    const boot: string[] = [];
+    for (const x of exposeFiles) {
+      const ns = nsOf(x.file, program.getSourceFile(x.file)!);
+      if (ns.k !== 'ns') throw new Error(`cannot expose ${x.specifier}: ${x.file} is not a module of the program`);
+      out.exposed[x.specifier] = ns.id as string;
+      const order = bootOrder(x.file);
+      for (const f of order) effectsOf(f);
+      for (const id of order.map((f) => path.relative(root, f))) if (out.effects[id]?.length && !boot.includes(id)) boot.push(id);
+    }
+    out.exposedBoot = boot;
   }
   while (queue.length) { const { id, decl } = queue.shift()!; top(id, decl); }
   return out;

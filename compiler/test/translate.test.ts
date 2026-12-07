@@ -168,3 +168,46 @@ test('a built bundle translates as its source does: compiled JSX, class names, f
     fs.rmSync(dir + '.secret.json', { force: true });
   }
 });
+
+test('a program built against a prelude uses what the prelude exposes, translated once', async () => {
+  const cli = path.join(here, '..', 'src', 'cli.ts');
+  const dir = fs.mkdtempSync(path.join(here, '.prelude-'));
+  try {
+    // The prelude: a module with state set up when it is evaluated, and a dictionary large enough to be written
+    // beside the prelude rather than into it.
+    fs.writeFileSync(path.join(dir, 'words.json'), JSON.stringify({ hello: 'Hello', filler: 'x'.repeat(20000) }));
+    fs.writeFileSync(path.join(dir, 'ui.mjs'), [
+      "import { jsxs } from 'react/jsx-runtime';",
+      "import words from './words.json' with { type: 'json' };",
+      'export const registry = [];',
+      "registry.push('booted');",
+      "export function Badge({ label }) { return jsxs('b', { children: [label, ' ', registry.length, ' ', words.hello] }); }",
+    ].join('\n'));
+    // The app, which imports the prelude's module by the specifier the prelude exposes.
+    fs.writeFileSync(path.join(dir, 'app.mjs'), [
+      "import { jsx } from 'react/jsx-runtime';",
+      "import { Badge } from './ui.mjs';",
+      "export function page(n) { return jsx('p', { children: jsx(Badge, { label: 'n' + n }) }); }",
+    ].join('\n'));
+    const tsconfig = (include: string) => ({ compilerOptions: { allowJs: true, module: 'esnext', moduleResolution: 'bundler', target: 'es2022', resolveJsonModule: true }, include: [include] });
+    fs.writeFileSync(path.join(dir, 'tsconfig.prelude.json'), JSON.stringify(tsconfig('ui.mjs')));
+    fs.writeFileSync(path.join(dir, 'tsconfig.app.json'), JSON.stringify(tsconfig('app.mjs')));
+    fs.writeFileSync(path.join(dir, 'prelude.json'), JSON.stringify({ tsconfig: 'tsconfig.prelude.json', entries: [], expose: [{ specifier: './ui.mjs', from: 'app.mjs' }], out: 'pre/prelude.json' }));
+    fs.writeFileSync(path.join(dir, 'app.json'), JSON.stringify({ tsconfig: 'tsconfig.app.json', entries: [{ file: 'app.mjs', export: 'page' }], link: 'pre/prelude.json', out: 'out/app.json' }));
+    assert.doesNotMatch(execFileSync(process.execPath, [cli, 'build', path.join(dir, 'prelude.json')], { encoding: 'utf8' }), /could not be translated/);
+    assert.doesNotMatch(execFileSync(process.execPath, [cli, 'build', path.join(dir, 'app.json')], { encoding: 'utf8' }), /could not be translated/);
+    const app = JSON.parse(fs.readFileSync(path.join(dir, 'out', 'app.json'), 'utf8'));
+    assert.equal(app.link, '../pre/prelude.json');
+    assert.ok(!Object.keys(app.globals).some((id) => id.includes('ui.mjs')), 'the prelude is not translated into the app');
+    assert.ok(fs.readdirSync(path.join(dir, 'pre', 'prelude.data')).length > 0, 'the dictionary is a data file of the prelude');
+    const { renderToString } = await import('react-dom/server');
+    const { page } = await import(pathToFileURL(path.join(dir, 'app.mjs')).href);
+    const expected = renderToString(page(5));
+    fs.writeFileSync(path.join(dir, 'expected.html'), expected);
+    fs.writeFileSync(path.join(dir, 'call.json'), JSON.stringify({ args: [5], env: {}, now: 0 }));
+    const out = execFileSync(LYITE, ['logic', path.join(dir, 'out', 'app.json'), 'page', path.join(dir, 'call.json'), path.join(dir, 'expected.html')], { encoding: 'utf8' });
+    assert.match(out, /^identical/, `${out}\nReact: ${expected}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1119,6 +1119,7 @@ impl<'p> Interp<'p> {
                 Ok(o)
             }
             E::Undef => Ok(V::Undef),
+            E::Untranslated { what } => self.unsupported(what),
             E::Var { n, r } => match r
                 .get()
                 .map_or_else(|| cx.scope.lookup(n), |r| cx.scope.get_resolved(r, n))
