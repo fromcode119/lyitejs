@@ -111,7 +111,7 @@ export name; `"as"` gives it another one, for two files that export the same nam
 
 ```bash
 node compiler/src/cli.ts build lyite.build.json
-#   dist/program.json: 884 declarations, 129 modules, entries Page; 7400 ms
+#   dist/program.json: 945 declarations, 129 modules, entries Page; 8500 ms
 echo '{"args":[{"title":"Hello"}],"env":{},"now":0}' > call.json
 lyite logic dist/program.json Page call.json                # the HTML React would render
 lyite logic dist/program.json Page call.json expected.html  # or: identical / the first difference
@@ -119,6 +119,10 @@ lyite logic dist/program.json Page call.json expected.html  # or: identical / th
 
 Code that cannot be translated is listed with its file and line, and fails the build (`--allow-problems` writes
 the program anyway).
+
+Large data the app imports, such as a dictionary in every language, is written beside the program in
+`program.data/`, and read only when a render first uses it. Deploy the two together. An app of 945 declarations
+holds about 14 MB once loaded; after rendering its first page the process is about 30 MB.
 
 ## React helpers
 

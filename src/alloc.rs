@@ -34,15 +34,16 @@ const EMPTY: List = List {
     len: 0,
 };
 
-struct Lists(UnsafeCell<[List; CLASSES]>);
-
-const OFF: u8 = 0;
-const ON: u8 = 1;
+/// What a thread keeps: whether it keeps freed blocks, and its lists. One thread-local, so an allocation looks it
+/// up once.
+struct Local {
+    on: Cell<bool>,
+    lists: UnsafeCell<[List; CLASSES]>,
+}
 
 thread_local! {
-    // Neither has a destructor, so both can be used at any moment, even while the thread ends.
-    static LISTS: Lists = const { Lists(UnsafeCell::new([EMPTY; CLASSES])) };
-    static STATE: Cell<u8> = const { Cell::new(OFF) };
+    // No destructor, so it can be used at any moment, even while the thread ends.
+    static LOCAL: Local = const { Local { on: Cell::new(false), lists: UnsafeCell::new([EMPTY; CLASSES]) } };
     // Registered by `keep_freed_blocks`: when the thread ends it returns the kept blocks to the system.
     static END: EndOfThread = const { EndOfThread };
 }
@@ -51,9 +52,9 @@ struct EndOfThread;
 
 impl Drop for EndOfThread {
     fn drop(&mut self) {
-        STATE.with(|s| s.set(OFF));
-        LISTS.with(|l| {
-            let lists = unsafe { &mut *l.0.get() };
+        LOCAL.with(|l| {
+            l.on.set(false);
+            let lists = unsafe { &mut *l.lists.get() };
             for (c, list) in lists.iter_mut().enumerate() {
                 let mut p = std::mem::replace(list, EMPTY).head;
                 while !p.is_null() {
@@ -69,14 +70,9 @@ impl Drop for EndOfThread {
 /// Makes this thread keep small freed blocks for reuse, for the rest of its life. For a thread that renders;
 /// it has an effect only when [`Small`] is the global allocator.
 pub fn keep_freed_blocks() {
-    // Registering the end-of-thread hook may allocate: that happens while the thread is still OFF.
+    // Registering the end-of-thread hook may allocate: that happens while the thread is still off.
     let _ = END.try_with(|_| ());
-    STATE.with(|s| s.set(ON));
-}
-
-#[inline]
-fn on() -> bool {
-    STATE.try_with(|s| s.get() == ON).unwrap_or(false)
+    LOCAL.with(|l| l.on.set(true));
 }
 
 #[inline]
@@ -97,19 +93,20 @@ unsafe impl GlobalAlloc for Small {
         let Some(c) = class(&layout) else {
             return unsafe { System.alloc(layout) };
         };
-        if on() {
-            let p = LISTS.with(|l| unsafe {
-                let list = &mut (*l.0.get())[c];
-                let p = list.head;
-                if !p.is_null() {
-                    list.head = *(p as *mut *mut u8);
-                    list.len -= 1;
-                }
-                p
-            });
-            if !p.is_null() {
-                return p;
+        let p = LOCAL.with(|l| unsafe {
+            if !l.on.get() {
+                return null_mut();
             }
+            let list = &mut (*l.lists.get())[c];
+            let p = list.head;
+            if !p.is_null() {
+                list.head = *(p as *mut *mut u8);
+                list.len -= 1;
+            }
+            p
+        });
+        if !p.is_null() {
+            return p;
         }
         unsafe { System.alloc(class_layout(c)) }
     }
@@ -119,21 +116,21 @@ unsafe impl GlobalAlloc for Small {
         let Some(c) = class(&layout) else {
             return unsafe { System.dealloc(ptr, layout) };
         };
-        if on() {
-            let kept = LISTS.with(|l| unsafe {
-                let list = &mut (*l.0.get())[c];
-                if list.len >= KEEP {
-                    return false;
-                }
-                *(ptr as *mut *mut u8) = list.head;
-                list.head = ptr;
-                list.len += 1;
-                true
-            });
-            if kept {
-                return;
+        let kept = LOCAL.with(|l| unsafe {
+            if !l.on.get() {
+                return false;
             }
+            let list = &mut (*l.lists.get())[c];
+            if list.len >= KEEP {
+                return false;
+            }
+            *(ptr as *mut *mut u8) = list.head;
+            list.head = ptr;
+            list.len += 1;
+            true
+        });
+        if !kept {
+            unsafe { System.dealloc(ptr, class_layout(c)) }
         }
-        unsafe { System.dealloc(ptr, class_layout(c)) }
     }
 }

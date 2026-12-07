@@ -33,8 +33,24 @@ pub struct Host {
 }
 
 impl Logic {
+    /// Loads a program file, with the data files the build wrote beside it.
+    pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Logic, String> {
+        let path = path.as_ref();
+        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let program = serde_json::from_reader(std::io::BufReader::with_capacity(1 << 16, file))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut logic = Logic::from_program(program)?;
+        logic.program.dir = Some(path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf());
+        Ok(logic)
+    }
+
+    /// Loads a program from its text. Data files are not found this way: use [`Logic::from_file`] for a program
+    /// that has them.
     pub fn from_json(text: &str) -> Result<Logic, String> {
-        let mut program: ir::Program = serde_json::from_str(text).map_err(|e| format!("translated program: {e}"))?;
+        Logic::from_program(serde_json::from_str(text).map_err(|e| format!("translated program: {e}"))?)
+    }
+
+    fn from_program(mut program: ir::Program) -> Result<Logic, String> {
         if program.version != 1 {
             return Err(format!(
                 "translated program version {} is not supported",

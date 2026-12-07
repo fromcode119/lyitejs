@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use super::ir::{Cls, Func, Lay, Pat, Program, TplPart, E, S};
+use super::ir::{Cls, Func, Lay, Lit, Pat, Program, TplPart, E, S};
 use super::value::{num_to_str, same_value_zero, strict_eq, ClassData, Closure, Data, Kind, Scope, Slot, O, V};
 
 pub enum Ctl {
@@ -96,6 +96,12 @@ pub struct Interp<'p> {
 }
 
 impl<'p> Interp<'p> {
+    /// Parses data the program carries as JSON text.
+    fn data(&self, text: &str) -> R<serde_json::Value> {
+        serde_json::from_str(text)
+            .map_err(|e| Ctl::Throw(self.error("SyntaxError", &format!("data in the program: {e}"))))
+    }
+
     pub fn new(prog: &'p Program, env: V, now: f64) -> Self {
         Interp {
             prog,
@@ -626,7 +632,13 @@ impl<'p> Interp<'p> {
             Pat::Target { t } => self.assign_to(t, v, cx)?,
             Pat::Id { n, r } => {
                 if declare {
-                    cx.scope.declare(n, v);
+                    // The loader found the slot in this very scope: write it without searching the names.
+                    match r.get() {
+                        Some(r) if r.hops == 0 && Rc::ptr_eq(&cx.scope.layout, &r.layout) => {
+                            cx.scope.slots.borrow_mut()[r.slot as usize] = Some(v);
+                        }
+                        _ => cx.scope.declare(n, v),
+                    }
                 } else if !match r.get() {
                     Some(r) => cx.scope.set_resolved(r, n, v),
                     None => cx.scope.assign(n, v),
@@ -961,9 +973,7 @@ impl<'p> Interp<'p> {
                 }
                 self.eval_full(e, cx)
             }
-            E::Lit { j: None, cache, v } if !v.is_object() && !v.is_array() => {
-                Ok(cache.get_or_init(|| V::from_json(v)).clone())
-            }
+            E::Lit(Lit::Prim(v)) => Ok(v.clone()),
             E::This => Ok(cx.this.clone()),
             E::Ref { g, .. } => {
                 let known = g.get().and_then(|&i| self.globals.borrow()[i].clone());
@@ -987,7 +997,7 @@ impl<'p> Interp<'p> {
                 if let E::Var { n, r: cell } = &**t {
                     if let Some(r) = cell.get() {
                         if let Some(V::Num(old)) = cx.scope.get_resolved(r, n) {
-                            let new = if op == "++" { old + 1.0 } else { old - 1.0 };
+                            let new = if &**op == "++" { old + 1.0 } else { old - 1.0 };
                             if cx.scope.set_resolved(r, n, V::Num(new)) {
                                 return Ok(V::Num(if *prefix { new } else { old }));
                             }
@@ -996,8 +1006,8 @@ impl<'p> Interp<'p> {
                 }
                 self.eval_full(e, cx)
             }
-            E::Assign { op, t, v } if !matches!(op.as_str(), "&&=" | "||=" | "??=") => {
-                let value = if op == "=" {
+            E::Assign { op, t, v } if !matches!(&**op, "&&=" | "||=" | "??=") => {
+                let value = if &**op == "=" {
                     self.eval(v, cx)?
                 } else {
                     let cur = self.eval(t, cx)?;
@@ -1034,8 +1044,8 @@ impl<'p> Interp<'p> {
                     self.eval(e, cx)
                 }
             }
-            E::Un { op, a } if op == "!" => Ok(V::Bool(!self.eval(a, cx)?.truthy())),
-            E::Un { op, a } if op == "typeof" => {
+            E::Un { op, a } if &**op == "!" => Ok(V::Bool(!self.eval(a, cx)?.truthy())),
+            E::Un { op, a } if &**op == "typeof" => {
                 let v = match &**a {
                     E::Var { n, r } => r
                         .get()
@@ -1054,23 +1064,27 @@ impl<'p> Interp<'p> {
     fn eval_full(&self, e: &E, cx: &Cx) -> R<V> {
         match e {
             // A primitive is shared by every world; an object belongs to this one, so no other world can change it.
-            E::Lit { v, j, cache } if j.is_some() || v.is_object() || v.is_array() => {
+            E::Lit(Lit::Prim(v)) => Ok(v.clone()),
+            E::Lit(l) => {
                 let key = e as *const E as usize;
                 if let Some(o) = self.lits.borrow().get(&key) {
                     return Ok(o.clone());
                 }
-                let o = match j {
-                    Some(text) => V::from_json(
-                        &serde_json::from_str(text)
-                            .map_err(|e| Ctl::Throw(self.error("SyntaxError", &format!("data in the program: {e}"))))?,
-                    ),
-                    None => V::from_json(v),
+                let o = match l {
+                    Lit::Text(text) => V::from_json(&self.data(text)?),
+                    Lit::File(file) => {
+                        let text = self
+                            .prog
+                            .read_data(file)
+                            .map_err(|e| Ctl::Throw(self.error("Error", &e)))?;
+                        V::from_json(&self.data(&text)?)
+                    }
+                    Lit::Data(v) => V::from_json(v),
+                    Lit::Prim(v) => v.clone(),
                 };
                 self.lits.borrow_mut().insert(key, o.clone());
-                let _ = cache;
                 Ok(o)
             }
-            E::Lit { v, cache, .. } => Ok(cache.get_or_init(|| V::from_json(v)).clone()),
             E::Undef => Ok(V::Undef),
             E::Var { n, r } => match r
                 .get()
@@ -1123,7 +1137,7 @@ impl<'p> Interp<'p> {
                 }
             }
             E::Un { op, a } => {
-                if op == "typeof" {
+                if &**op == "typeof" {
                     if let E::Var { n, r } = &**a {
                         let v = r
                             .get()
@@ -1133,7 +1147,7 @@ impl<'p> Interp<'p> {
                     return Ok(V::str(self.eval(a, cx)?.type_of()));
                 }
                 let v = self.eval(a, cx)?;
-                Ok(match op.as_str() {
+                Ok(match &**op {
                     "!" => V::Bool(!v.truthy()),
                     "-" => V::Num(-self.to_num(&v)?),
                     "+" => V::Num(self.to_num(&v)?),
@@ -1143,7 +1157,7 @@ impl<'p> Interp<'p> {
             }
             E::Update { op, prefix, t } => {
                 let old = self.to_num(&self.eval(t, cx)?)?;
-                let new = if op == "++" { old + 1.0 } else { old - 1.0 };
+                let new = if &**op == "++" { old + 1.0 } else { old - 1.0 };
                 self.assign_to(t, V::Num(new), cx)?;
                 Ok(V::Num(if *prefix { new } else { old }))
             }
@@ -1165,11 +1179,11 @@ impl<'p> Interp<'p> {
                 Ok(V::Bool(true))
             }
             E::Assign { op, t, v } => {
-                let value = match op.as_str() {
+                let value = match &**op {
                     "=" => self.eval(v, cx)?,
                     "&&=" | "||=" | "??=" => {
                         let cur = self.eval(t, cx)?;
-                        let keep = match op.as_str() {
+                        let keep = match &**op {
                             "&&=" => !cur.truthy(),
                             "||=" => cur.truthy(),
                             _ => !cur.is_nullish(),
@@ -1190,7 +1204,7 @@ impl<'p> Interp<'p> {
             }
             E::Logic { op, a, b } => {
                 let left = self.eval(a, cx)?;
-                let use_left = match op.as_str() {
+                let use_left = match &**op {
                     "&&" => !left.truthy(),
                     "||" => left.truthy(),
                     _ => !left.is_nullish(),
@@ -1433,7 +1447,7 @@ impl<'p> Interp<'p> {
                 if !matches!(func, V::Obj(_)) {
                     let what = match &**f {
                         E::Var { n, .. } => n.to_string(),
-                        E::Ref { id, .. } => id.clone(),
+                        E::Ref { id, .. } => id.to_string(),
                         E::Global { n } | E::Host { n } => n.to_string(),
                         _ => self.describe(&func),
                     };

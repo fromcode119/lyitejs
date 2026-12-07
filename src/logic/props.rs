@@ -26,7 +26,9 @@ pub struct Props {
 fn same(k: &Rc<str>, key: &str) -> bool {
     // A key read through the string the object stores (the usual case for literal keys and `Object.keys`)
     // is the same memory: no need to compare the text.
-    k.len() == key.len() && (std::ptr::eq(k.as_ptr(), key.as_ptr()) || **k == *key)
+    // Keys that differ mostly differ in their first byte: that check costs less than calling `memcmp`.
+    k.len() == key.len()
+        && (std::ptr::eq(k.as_ptr(), key.as_ptr()) || (k.as_bytes().first() == key.as_bytes().first() && **k == *key))
 }
 
 impl Props {

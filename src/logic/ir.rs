@@ -34,6 +34,21 @@ pub struct Program {
     /// For each entry, the modules whose `effects` run before its first call, in evaluation order.
     #[serde(default)]
     pub boot: HashMap<String, Vec<String>>,
+    /// The directory of the program file, where data written beside it ([`Lit::file`]) is read from.
+    #[serde(skip)]
+    pub dir: Option<std::path::PathBuf>,
+}
+
+impl Program {
+    /// Reads a data file written beside the program.
+    pub fn read_data(&self, file: &str) -> Result<String, String> {
+        let dir = self
+            .dir
+            .as_ref()
+            .ok_or_else(|| format!("data file {file}: a program with data files is loaded from its file"))?;
+        let path = dir.join(file);
+        std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
+    }
 }
 
 #[derive(Deserialize)]
@@ -46,8 +61,8 @@ pub struct Global {
 
 #[derive(Deserialize)]
 pub struct Func {
-    pub params: Vec<Param>,
-    pub body: Vec<S>,
+    pub params: Box<[Param]>,
+    pub body: Box<[S]>,
     #[serde(default)]
     pub arrow: bool,
     #[serde(default, rename = "async")]
@@ -75,7 +90,7 @@ pub struct Field {
     pub n: String,
     pub v: Option<E>,
     /// A `static { ... }` block, run in order with the static fields.
-    pub block: Option<Vec<S>>,
+    pub block: Option<Box<[S]>>,
     #[serde(skip)]
     pub layout: Lay,
 }
@@ -84,14 +99,14 @@ pub struct Field {
 pub struct Cls {
     pub ext: Option<E>,
     pub ctor: Option<Rc<Func>>,
-    pub fields: Vec<Field>,
+    pub fields: Box<[Field]>,
     pub methods: IndexMap<String, Rc<Func>>,
     pub getters: IndexMap<String, Rc<Func>>,
     pub statics: IndexMap<String, Rc<Func>>,
     #[serde(rename = "staticGetters")]
     pub static_getters: IndexMap<String, Rc<Func>>,
     #[serde(rename = "staticFields")]
-    pub static_fields: Vec<Field>,
+    pub static_fields: Box<[Field]>,
     #[serde(default)]
     pub setters: IndexMap<String, Rc<Func>>,
     #[serde(default, rename = "staticSetters")]
@@ -102,10 +117,10 @@ pub struct Cls {
     pub assign: bool,
     /// Legacy (`experimentalDecorators`) decorators of the members, applied in this order once the class exists.
     #[serde(default, rename = "memberDecorators")]
-    pub member_decorators: Vec<MemberDecorators>,
+    pub member_decorators: Box<[MemberDecorators]>,
     /// Legacy decorators of the class itself; one that returns a value replaces the class.
     #[serde(default)]
-    pub decorators: Vec<E>,
+    pub decorators: Box<[E]>,
 }
 
 #[derive(Deserialize)]
@@ -117,7 +132,7 @@ pub struct MemberDecorators {
     #[serde(default)]
     pub desc: bool,
     /// In source order; they are applied last to first.
-    pub ds: Vec<E>,
+    pub ds: Box<[E]>,
 }
 
 #[derive(Deserialize)]
@@ -130,10 +145,13 @@ pub enum Pat {
         r: OnceCell<Resolved>,
     },
     #[serde(rename = "obj")]
-    Obj { props: Vec<PatProp>, rest: Option<Rc<str>> },
+    Obj {
+        props: Box<[PatProp]>,
+        rest: Option<Rc<str>>,
+    },
     #[serde(rename = "arr")]
     Arr {
-        items: Vec<Option<PatItem>>,
+        items: Box<[Option<PatItem>]>,
         rest: Option<Rc<str>>,
     },
     /// In a destructuring assignment, any assignable place: `[a[i], a[j]] = [a[j], a[i]]`.
@@ -164,7 +182,7 @@ pub enum TplPart {
 #[derive(Deserialize)]
 pub struct Case {
     pub test: Option<E>,
-    pub body: Vec<S>,
+    pub body: Box<[S]>,
 }
 
 #[derive(Deserialize)]
@@ -179,8 +197,8 @@ pub enum S {
     #[serde(rename = "if")]
     If {
         c: E,
-        t: Vec<S>,
-        e: Vec<S>,
+        t: Box<[S]>,
+        e: Box<[S]>,
         #[serde(skip)]
         lt: Lay,
         #[serde(skip)]
@@ -188,7 +206,7 @@ pub enum S {
     },
     #[serde(rename = "block")]
     Block {
-        body: Vec<S>,
+        body: Box<[S]>,
         #[serde(skip)]
         l: Lay,
     },
@@ -196,7 +214,7 @@ pub enum S {
     ForOf {
         pat: Pat,
         of: E,
-        body: Vec<S>,
+        body: Box<[S]>,
         #[serde(skip)]
         l: Lay,
     },
@@ -204,16 +222,16 @@ pub enum S {
     ForIn {
         pat: Pat,
         of: E,
-        body: Vec<S>,
+        body: Box<[S]>,
         #[serde(skip)]
         l: Lay,
     },
     #[serde(rename = "for")]
     For {
-        init: Vec<S>,
+        init: Box<[S]>,
         c: E,
         step: E,
-        body: Vec<S>,
+        body: Box<[S]>,
         #[serde(skip)]
         lo: Lay,
         #[serde(skip)]
@@ -222,14 +240,14 @@ pub enum S {
     #[serde(rename = "while")]
     While {
         c: E,
-        body: Vec<S>,
+        body: Box<[S]>,
         #[serde(skip)]
         l: Lay,
     },
     #[serde(rename = "do")]
     Do {
         c: E,
-        body: Vec<S>,
+        body: Box<[S]>,
         #[serde(skip)]
         l: Lay,
     },
@@ -241,10 +259,10 @@ pub enum S {
     Throw { v: E },
     #[serde(rename = "try")]
     Try {
-        body: Vec<S>,
+        body: Box<[S]>,
         param: Option<Pat>,
-        handler: Option<Vec<S>>,
-        fin: Option<Vec<S>>,
+        handler: Option<Box<[S]>>,
+        fin: Option<Box<[S]>>,
         #[serde(skip)]
         lb: Lay,
         #[serde(skip)]
@@ -255,28 +273,19 @@ pub enum S {
     #[serde(rename = "switch")]
     Switch {
         v: E,
-        cases: Vec<Case>,
+        cases: Box<[Case]>,
         #[serde(skip)]
         l: Lay,
     },
     #[serde(rename = "label")]
-    Label { label: String, body: Vec<S> },
+    Label { label: String, body: Box<[S]> },
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "k")]
 pub enum E {
     #[serde(rename = "lit")]
-    Lit {
-        #[serde(default)]
-        v: serde_json::Value,
-        /// Data (an object or array) kept as its JSON text and parsed when first read: a program may carry
-        /// large data, every language of a dictionary, that a render never touches.
-        #[serde(default)]
-        j: Option<String>,
-        #[serde(skip)]
-        cache: OnceCell<V>,
-    },
+    Lit(Lit),
     #[serde(rename = "undef")]
     Undef,
     #[serde(rename = "var")]
@@ -290,14 +299,14 @@ pub enum E {
     #[serde(rename = "super")]
     Super,
     #[serde(rename = "global")]
-    Global { n: String },
+    Global { n: Box<str> },
     #[serde(rename = "host")]
-    Host { n: String },
+    Host { n: Box<str> },
     #[serde(rename = "react")]
-    React { n: String },
+    React { n: Box<str> },
     #[serde(rename = "ref")]
     Ref {
-        id: String,
+        id: Box<str>,
         /// The global's place, from `Program::global_index`.
         #[serde(skip)]
         g: OnceCell<usize>,
@@ -314,36 +323,36 @@ pub enum E {
     #[serde(rename = "call")]
     Call {
         f: Box<E>,
-        a: Vec<E>,
+        a: Box<[E]>,
         #[serde(default)]
         opt: bool,
         #[serde(default)]
         chain: bool,
     },
     #[serde(rename = "super-call")]
-    SuperCall { a: Vec<E> },
+    SuperCall { a: Box<[E]> },
     #[serde(rename = "new")]
-    New { f: Box<E>, a: Vec<E> },
+    New { f: Box<E>, a: Box<[E]> },
     #[serde(rename = "cond")]
     Cond { c: Box<E>, t: Box<E>, e: Box<E> },
     #[serde(rename = "un")]
-    Un { op: String, a: Box<E> },
+    Un { op: Box<str>, a: Box<E> },
     #[serde(rename = "update")]
-    Update { op: String, prefix: bool, t: Box<E> },
+    Update { op: Box<str>, prefix: bool, t: Box<E> },
     #[serde(rename = "seq")]
-    Seq { items: Vec<E> },
+    Seq { items: Box<[E]> },
     #[serde(rename = "delete")]
     Delete { t: Box<E> },
     #[serde(rename = "assign")]
-    Assign { op: String, t: Box<E>, v: Box<E> },
+    Assign { op: Box<str>, t: Box<E>, v: Box<E> },
     #[serde(rename = "logic")]
-    Logic { op: String, a: Box<E>, b: Box<E> },
+    Logic { op: Box<str>, a: Box<E>, b: Box<E> },
     #[serde(rename = "bin")]
-    Bin { op: String, a: Box<E>, b: Box<E> },
+    Bin { op: Box<str>, a: Box<E>, b: Box<E> },
     #[serde(rename = "arr")]
-    Arr { items: Vec<E> },
+    Arr { items: Box<[E]> },
     #[serde(rename = "obj")]
-    Obj { props: Vec<E> },
+    Obj { props: Box<[E]> },
     #[serde(rename = "prop")]
     Prop { key: Box<E>, v: Box<E> },
     #[serde(rename = "getter")]
@@ -365,19 +374,56 @@ pub enum E {
     El {
         #[serde(rename = "type")]
         ty: Box<E>,
-        props: Vec<E>,
-        children: Vec<E>,
+        props: Box<[E]>,
+        children: Box<[E]>,
     },
     #[serde(rename = "regex")]
-    Regex { src: String, flags: String },
+    Regex { src: Box<str>, flags: Box<str> },
     #[serde(rename = "tpl")]
-    Tpl { parts: Vec<TplPart> },
+    Tpl { parts: Box<[TplPart]> },
     #[serde(rename = "await")]
     Await { v: Box<E> },
     #[serde(rename = "import")]
-    Import { a: Vec<E>, ns: Option<Box<E>> },
+    Import { a: Box<[E]>, ns: Option<Box<E>> },
     #[serde(rename = "ns")]
-    Ns { id: String },
+    Ns { id: Box<str> },
     #[serde(rename = "pattern")]
     Pattern { pat: Pat },
+}
+
+/// A literal value. A primitive is made once, when the program is loaded, and shared by every world; data (an
+/// object or array) is made once per world, the first time it is read, so no world can change another's.
+#[derive(Deserialize)]
+#[serde(from = "LitText")]
+pub enum Lit {
+    Prim(V),
+    Data(Box<serde_json::Value>),
+    /// Data kept as its JSON text and parsed when first read: a program may carry large data, every language of
+    /// a dictionary, that a render never touches.
+    Text(Box<str>),
+    /// Data the build wrote to a file of its own beside the program, read when first used, so that it takes no
+    /// memory until then. The path is relative to the program file.
+    File(Box<str>),
+}
+
+/// A literal as the program file writes it.
+#[derive(Deserialize)]
+struct LitText {
+    #[serde(default)]
+    v: serde_json::Value,
+    #[serde(default)]
+    j: Option<String>,
+    #[serde(default)]
+    file: Option<String>,
+}
+
+impl From<LitText> for Lit {
+    fn from(l: LitText) -> Lit {
+        match (l.j, l.file) {
+            (Some(j), _) => Lit::Text(j.into()),
+            (None, Some(f)) => Lit::File(f.into()),
+            (None, None) if l.v.is_object() || l.v.is_array() => Lit::Data(Box::new(l.v)),
+            (None, None) => Lit::Prim(V::from_json(&l.v)),
+        }
+    }
 }

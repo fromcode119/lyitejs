@@ -320,7 +320,7 @@ impl Resolver<'_> {
             | E::Ns { .. } => {}
             E::Var { n, r } => self.resolve(n, r),
             E::Ref { id, g } => {
-                if let Some(&i) = self.prog.global_index.get(id) {
+                if let Some(&i) = self.prog.global_index.get(&**id) {
                     let _ = g.set(i);
                 }
             }

@@ -242,3 +242,34 @@ fn a_world_keeps_module_state_and_frees_what_each_render_leaves_behind() {
     // The root scope and global object stay; fifty renders' cycles do not.
     assert!(world.heap_size() < 10, "{} objects and scopes left", world.heap_size());
 }
+
+#[test]
+fn data_in_a_file_is_read_beside_the_program_and_named_when_missing() {
+    let dir = std::env::temp_dir().join(format!("lyite-data-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("p.data")).unwrap();
+    let p = json!({
+        "version": 1,
+        "entries": { "f": "m#f@0" },
+        "globals": { "m#f@0": { "fn": {
+            "params": [{ "pat": { "k": "id", "n": "x" } }],
+            "body": [{ "k": "ret", "v": { "k": "get", "o": { "k": "lit", "file": "p.data/0.json" }, "p": { "k": "var", "n": "x" } } }]
+        } } }
+    });
+    std::fs::write(dir.join("p.json"), p.to_string()).unwrap();
+    std::fs::write(dir.join("p.data/0.json"), r#"{"a":"from the file"}"#).unwrap();
+    let host = Host {
+        env: json!({}),
+        now: 0.0,
+    };
+    let out = Logic::from_file(dir.join("p.json"))
+        .unwrap()
+        .render("f", &[json!("a")], &host);
+    assert_eq!(out.unwrap(), "from the file");
+    // Loaded from text, the program has no directory to read the file from, and says so.
+    let err = Logic::from_json(&p.to_string())
+        .unwrap()
+        .render("f", &[json!("a")], &host)
+        .unwrap_err();
+    assert!(err.contains("p.data/0.json"), "{err}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
