@@ -530,14 +530,16 @@ pub fn emotion_hash(s: &str) -> String {
     const M: u32 = 0x5bd1_e995;
     let units: Vec<u32> = s.encode_utf16().map(|u| u32::from(u) & 0xff).collect();
     let mut h: u32 = 0;
-    let mut chunks = units.chunks_exact(4);
-    for c in &mut chunks {
-        let mut k = c[0] | (c[1] << 8) | (c[2] << 16) | (c[3] << 24);
+    let whole = units.len() / 4 * 4;
+    let mut i = 0;
+    while i < whole {
+        let mut k = units[i] | (units[i + 1] << 8) | (units[i + 2] << 16) | (units[i + 3] << 24);
         k = k.wrapping_mul(M);
         k ^= k >> 24;
         h = k.wrapping_mul(M) ^ h.wrapping_mul(M);
+        i += 4;
     }
-    let rest = chunks.remainder();
+    let rest = &units[whole..];
     if rest.len() >= 3 {
         h ^= rest[2] << 16;
     }
