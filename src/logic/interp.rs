@@ -90,6 +90,9 @@ enum Callee {
     Native(&'static str),
 }
 
+/// A string and its UTF-16 units.
+type KeptUnits = (Rc<str>, Rc<[u16]>);
+
 pub struct Interp<'p> {
     pub prog: &'p Program,
     /// Module values, by `Program::global_index`; `None` until first read.
@@ -117,6 +120,9 @@ pub struct Interp<'p> {
     pub react: super::render::ReactState,
     /// Object and array literals, made once per world as a module would hold them (see `E::Lit`).
     lits: RefCell<HashMap<usize, V, foldhash::fast::RandomState>>,
+    /// The UTF-16 units of the strings last read by index, so a loop over a long string
+    /// (`charCodeAt(i)`, `slice`, `length`) does not convert the whole string at every step.
+    units: RefCell<Vec<KeptUnits>>,
 }
 
 impl<'p> Interp<'p> {
@@ -146,6 +152,7 @@ impl<'p> Interp<'p> {
             stack_base: Cell::new(0),
             react: Default::default(),
             lits: RefCell::new(HashMap::default()),
+            units: RefCell::new(Vec::new()),
         }
     }
 
@@ -1838,10 +1845,14 @@ impl<'p> Interp<'p> {
             )),
             V::Str(s) => {
                 if key == "length" {
-                    return Ok(V::Num(s.encode_utf16().count() as f64));
+                    return Ok(V::Num(self.utf16_len(s) as f64));
                 }
                 if let Ok(i) = key.parse::<usize>() {
-                    return Ok(utf16_at(s, i).map(|c| V::Str(Rc::from(c))).unwrap_or(V::Undef));
+                    return Ok(self
+                        .units_of(s)
+                        .get(i)
+                        .map(|c| V::Str(Rc::from(String::from_utf16_lossy(&[*c]))))
+                        .unwrap_or(V::Undef));
                 }
                 Ok(super::builtins::method_for(target, key)
                     .map(|n| V::Obj(O::new(Kind::Native(n, Some(target.clone())), None)))
@@ -2173,12 +2184,37 @@ pub fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
 
-pub fn utf16_at(s: &str, i: usize) -> Option<String> {
-    let units: Vec<u16> = s.encode_utf16().collect();
-    units.get(i).map(|u| String::from_utf16_lossy(&[*u]))
-}
-
 impl<'p> Interp<'p> {
+    /// A string's UTF-16 units, kept for the few strings read last: the same string read again is not converted again.
+    pub(crate) fn units_of(&self, s: &Rc<str>) -> Rc<[u16]> {
+        const KEPT: usize = 4;
+        // A short string converts faster than it is looked up.
+        if s.len() < 64 {
+            return s.encode_utf16().collect();
+        }
+        let mut kept = self.units.borrow_mut();
+        if let Some(at) = kept.iter().position(|(k, _)| Rc::ptr_eq(k, s)) {
+            let hit = kept.remove(at);
+            let units = hit.1.clone();
+            kept.push(hit);
+            return units;
+        }
+        let units: Rc<[u16]> = s.encode_utf16().collect();
+        if kept.len() == KEPT {
+            kept.remove(0);
+        }
+        kept.push((s.clone(), units.clone()));
+        units
+    }
+
+    /// A string's `length`: its UTF-16 units, which an ASCII string has one per byte.
+    pub(crate) fn utf16_len(&self, s: &Rc<str>) -> usize {
+        if s.len() < 64 {
+            return s.encode_utf16().count();
+        }
+        self.units_of(s).len()
+    }
+
     /// A module's namespace object: one getter per export, read when it is used, as live bindings are.
     pub fn namespace(&self, id: &str) -> V {
         if let Some(v) = self.namespaces.borrow().get(id) {
