@@ -619,6 +619,18 @@ impl<'p> Interp<'p> {
     }
 
     pub fn run_closure(&self, clo: &Closure, this: V, args: Vec<V>) -> R<V> {
+        let body = super::compile::Body::of_func(&clo.func);
+        if let Some(slots) = body.plain_params() {
+            let scope = self.fn_scope(&clo.func, &clo.env);
+            if !slots.is_empty() {
+                let mut args = args.into_iter();
+                let mut s = scope.slots.borrow_mut();
+                for &k in slots {
+                    s[k as usize] = Some(args.next().unwrap_or(V::Undef));
+                }
+            }
+            return self.run_body(clo, body, this, scope);
+        }
         let _depth = self.enter()?;
         if clo.func.gen {
             return self.unsupported("a generator function was called while rendering");
@@ -635,7 +647,7 @@ impl<'p> Interp<'p> {
             cx.scope.declare(&Rc::from("arguments"), list);
         }
         self.bind_params(&clo.func.params, args, &cx)?;
-        let result = super::compile::Body::of_func(&clo.func).call(self, &cx);
+        let result = body.call(self, &cx);
 
         if clo.func.is_async {
             return self.async_result(result);

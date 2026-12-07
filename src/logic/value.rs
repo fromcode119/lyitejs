@@ -11,7 +11,10 @@ use std::rc::{Rc, Weak};
 use super::ir::{Cls, Func};
 use crate::js_number;
 
+/// The tag takes a whole word: with a one-byte tag, a value moved right after it was made was read back as one
+/// wide load over several narrow stores, which stalls the processor; the size is the same either way.
 #[derive(Clone)]
+#[repr(u64)]
 pub enum V {
     Undef,
     Null,
@@ -117,16 +120,28 @@ pub struct Resolved {
 
 impl Scope {
     fn make(layout: Rc<Layout>, parent: Option<Rc<Scope>>) -> Rc<Scope> {
-        let slots = std::iter::repeat_with(|| None).take(layout.names.len()).collect();
-        Rc::new(Scope {
+        let n = layout.names.len();
+        let scope = Rc::new(Scope {
             layout,
-            slots: RefCell::new(slots),
+            slots: RefCell::new(SmallVec::new()),
             extra: RefCell::new(Vec::new()),
             has_extra: Cell::new(false),
             parent,
             mark: Cell::new(0),
             tracked: Cell::new(false),
-        })
+        });
+        // Filled where it lies: slots made on the stack first and then moved were read back before their
+        // writes had landed, which stalls the processor on every call.
+        {
+            let mut slots = scope.slots.borrow_mut();
+            if n > 4 {
+                slots.reserve_exact(n);
+            }
+            for _ in 0..n {
+                slots.push(None);
+            }
+        }
+        scope
     }
     /// Hands this scope and the ones above it to the collector, because a closure or a class now keeps it: that
     /// is the only way a scope becomes part of a cycle (the closure is reachable from a variable of the scope).
@@ -229,12 +244,19 @@ impl Scope {
     /// the scope above (what JavaScript scoping gives this interpreter elsewhere).
     #[inline(always)]
     pub fn get_resolved(&self, r: &Resolved, name: &str) -> Option<V> {
-        match self.target(r) {
-            Some(t) => match &t.slots.borrow()[r.slot as usize] {
-                Some(v) => Some(v.clone()),
-                None => t.parent.as_deref().and_then(|p| p.lookup(name)),
-            },
-            None => self.lookup(name),
+        let Some(t) = self.target(r) else {
+            return self.lookup(name);
+        };
+        // SAFETY: the slots are read only for as long as it takes to clone one value, which runs no JavaScript
+        // and borrows no scope, so no `borrow_mut` can start while the reference is held. A `borrow_mut` already
+        // open makes this an `Err`, which then panics in `borrow` as it always did.
+        let found = match unsafe { t.slots.try_borrow_unguarded() } {
+            Ok(slots) => slots[r.slot as usize].clone(),
+            Err(_) => t.slots.borrow()[r.slot as usize].clone(),
+        };
+        match found {
+            Some(v) => Some(v),
+            None => t.parent.as_deref().and_then(|p| p.lookup(name)),
         }
     }
     pub fn set_resolved(&self, r: &Resolved, name: &str, value: V) -> bool {

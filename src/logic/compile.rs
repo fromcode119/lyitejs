@@ -65,6 +65,12 @@ impl Body {
         })
     }
 
+    /// The slot of each parameter, when they are all plain names of the function's own scope.
+    #[inline]
+    pub fn plain_params(&self) -> Option<&[u32]> {
+        self.params.as_deref()
+    }
+
     #[inline]
     fn hoist(&self, it: &Interp<'_>, cx: &Cx) {
         for (n, func) in self.hoisted.iter() {
