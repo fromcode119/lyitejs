@@ -396,11 +396,13 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   const handsOver = (n: ts.Node, name: string): boolean =>
     ((ts.isCallExpression(n) || ts.isNewExpression(n)) && !!n.arguments?.some((a) => (ts.isIdentifier(a) && a.text === name) || a.kind === ts.SyntaxKind.ThisKeyword))
     || (!ts.isFunctionLike(n) && !!ts.forEachChild(n, (c) => handsOver(c, name) || undefined));
-  // A class that registers itself when its module runs, from a static field or a static block. A static field that
-  // only makes a value (`static readonly log = new Logger()`) does not make its class: it waits until something reads it.
+  // A class that acts when its module runs: one with a static block, which is written for exactly that
+  // (`static { Translations.register(); }`), or one whose static field hands the class to a call, as a registration
+  // does. A static field that only makes a value (`static readonly log = new Logger()`) does not make its class: it
+  // waits until something reads it.
   const registersItself = (c: ts.ClassDeclaration): boolean => {
     const name = c.name!.text;
-    return c.members.some((m) => (ts.isClassStaticBlockDeclaration(m) && handsOver(m.body, name))
+    return c.members.some((m) => ts.isClassStaticBlockDeclaration(m)
       || (ts.isPropertyDeclaration(m) && !!m.modifiers?.some((x) => x.kind === ts.SyntaxKind.StaticKeyword) && !!m.initializer && handsOver(m.initializer, name)));
   };
   // A statically imported module's effects, made once.

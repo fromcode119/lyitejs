@@ -262,6 +262,8 @@ test('a class that registers itself when its module runs is made then, though no
       'export class Shell { static provide(impl) { found.push(impl.label); return true; } static all() { return found.join(\'+\'); } }',
       "export class Default { static label = 'default'; static registered = Shell.provide(Default); }",
       "class Extra { static label = 'extra'; static { Shell.provide(Extra); } }",
+      // A static block acts at load whatever it calls, as one that registers translations does.
+      "class Words { static add() { Shell.provide({ label: 'words' }); } static { Words.add(); } }",
       'class Quiet { static size = 3; static named = `q${Quiet.size}`; }',
     ].join('\n'));
     fs.writeFileSync(path.join(dir, 'app.mjs'), [
@@ -280,7 +282,7 @@ test('a class that registers itself when its module runs is made then, though no
     const { renderToString } = await import('react-dom/server');
     const { page } = await import(pathToFileURL(path.join(dir, 'app.mjs')).href);
     const expected = renderToString(page());
-    assert.equal(expected, '<p>default+extra</p>');
+    assert.equal(expected, '<p>default+extra+words</p>');
     fs.writeFileSync(path.join(dir, 'expected.html'), expected);
     fs.writeFileSync(path.join(dir, 'call.json'), JSON.stringify({ args: [], env: {}, now: 0 }));
     const out = execFileSync(LYITE, ['logic', path.join(dir, 'out', 'program.json'), 'page', path.join(dir, 'call.json'), path.join(dir, 'expected.html')], { encoding: 'utf8' });
