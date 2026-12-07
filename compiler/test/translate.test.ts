@@ -274,7 +274,8 @@ test('a built-in method called with another this, numbers and dates written for 
       // Dates as shops and course pages write them; every one names its time zone, so Node here writes the same.
       'const options = [undefined, { day: "numeric", month: "long", year: "numeric" }, { day: "numeric", month: "short", year: "numeric" },',
       '  { weekday: "long", day: "numeric", month: "long" }, { month: "long" }, { dateStyle: "long" }, { dateStyle: "medium" },',
-      '  { hour: "2-digit", minute: "2-digit" }, { day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit" }];',
+      '  { hour: "2-digit", minute: "2-digit" }, { day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit" },',
+      '  { month: "long", year: "numeric" }, { weekday: "long", day: "numeric", month: "long", year: "numeric" }];',
       'function dates(locale) {',
       '  return [Date.UTC(2026, 0, 5, 7, 4, 9), Date.UTC(2026, 8, 5, 0, 4, 9), Date.UTC(2026, 11, 24, 19, 30)].flatMap((t) => {',
       '    const d = new Date(t);',
