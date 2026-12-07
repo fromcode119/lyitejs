@@ -24,6 +24,9 @@ What changed in each version of lyite.js, newest first.
   compiled object rest does with `{}.hasOwnProperty.call`. `toLocaleString` writes numbers in Bulgarian as well as
   English and takes `minimumFractionDigits` and `maximumFractionDigits`; `toFixed` keeps the sign of a negative
   number that rounds to zero.
+- Dates written for a locale: `toLocaleDateString`, `toLocaleTimeString` and `toLocaleString` in Bulgarian and
+  English, with the fields and styles pages use. Errors keep their type: `constructor`, `instanceof` between error
+  types, and a class that extends one is written as one. Built-in functions have a `name`.
 
 ## 0.1.0 · 6 December 2026
 

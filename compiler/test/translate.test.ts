@@ -252,7 +252,7 @@ test('a var belongs to its whole function, and a function may read a name declar
   }
 });
 
-test('a built-in method called with another this, and numbers written for a locale', async () => {
+test('a built-in method called with another this, numbers and dates written for a locale, and errors that keep their type', async () => {
   const cli = path.join(here, '..', 'src', 'cli.ts');
   const dir = fs.mkdtempSync(path.join(here, '.methods-'));
   try {
@@ -271,9 +271,28 @@ test('a built-in method called with another this, and numbers written for a loca
       '    x.toLocaleString(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 }), x.toFixed(2),',
       "  ].join(' ')).join(' | ');",
       '}',
+      // Dates as shops and course pages write them; every one names its time zone, so Node here writes the same.
+      'const options = [undefined, { day: "numeric", month: "long", year: "numeric" }, { day: "numeric", month: "short", year: "numeric" },',
+      '  { weekday: "long", day: "numeric", month: "long" }, { month: "long" }, { dateStyle: "long" }, { dateStyle: "medium" },',
+      '  { hour: "2-digit", minute: "2-digit" }, { day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit" }];',
+      'function dates(locale) {',
+      '  return [Date.UTC(2026, 0, 5, 7, 4, 9), Date.UTC(2026, 8, 5, 0, 4, 9), Date.UTC(2026, 11, 24, 19, 30)].flatMap((t) => {',
+      '    const d = new Date(t);',
+      '    return options.map((o) => { const z = { timeZone: "UTC", ...o };',
+      '      return [d.toLocaleDateString(locale, z), d.toLocaleString(locale, z), o && o.dateStyle ? "" : d.toLocaleTimeString(locale, z)].join(" / "); })',
+      '      .concat(d.toLocaleString(locale, { timeZone: "UTC", dateStyle: "long", timeStyle: "short" }));',
+      "  }).concat(new Date(NaN).toLocaleDateString(locale)).join(' | ');",
+      '}',
+      // Errors keep their type: its constructor and name, and a class that extends one is written as one.
+      "class ColorError extends Error { constructor(m) { super(m); this.name = 'ColorError'; } }",
+      'function errors() {',
+      "  const r = [String(new ColorError('c')), new RangeError('r') instanceof TypeError, new ColorError('c') instanceof Error];",
+      '  try { undefined.y; } catch (e) { r.push(e.constructor === TypeError, e.constructor.name, e instanceof RangeError); }',
+      "  return r.join(',');",
+      '}',
       'export function page(locale) {',
       "  const props = without({ focusable: false, size: 1, className: 'icon' }, ['size']);",
-      "  return jsx('div', { children: [jsx('svg', props), slice.call([1, 2, 3], 1).join(','), Object.prototype.toString.bind([])(), numbers(locale)] });",
+      "  return jsx('div', { children: [jsx('svg', props), slice.call([1, 2, 3], 1).join(','), Object.prototype.toString.bind([])(), numbers(locale), dates(locale), errors()] });",
       '}',
     ].join('\n'));
     fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { allowJs: true, module: 'esnext', moduleResolution: 'bundler', target: 'es2022' }, include: ['*.mjs'] }));

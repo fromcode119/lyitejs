@@ -142,6 +142,9 @@ const DATE: &[&str] = &[
     "d.toISOString",
     "d.toJSON",
     "d.toString",
+    "d.toLocaleDateString",
+    "d.toLocaleTimeString",
+    "d.toLocaleString",
     "d.setDate",
     "d.setHours",
     "d.setMonth",
@@ -686,6 +689,22 @@ impl<'p> Interp<'p> {
         Ok(V::Obj(O::new(Kind::Regex(re, Rc::from(src), Rc::from(flags), 0), None)))
     }
 
+    /// The prototype an error of the built-in type `name` has: its `constructor`, and `Error.prototype` above it.
+    pub fn error_prototype(&self, name: &str) -> Option<O> {
+        let n = match name {
+            "Error" => "Error",
+            "TypeError" => "TypeError",
+            "RangeError" => "RangeError",
+            "ReferenceError" => "ReferenceError",
+            "SyntaxError" => "SyntaxError",
+            _ => return None,
+        };
+        self.native_static(n, "prototype")
+            .ok()
+            .flatten()
+            .and_then(|v| v.obj().cloned())
+    }
+
     pub fn native_static(&self, n: &'static str, key: &str) -> R<Option<V>> {
         use std::f64::consts as c;
         if n.starts_with("React") {
@@ -706,12 +725,28 @@ impl<'p> Interp<'p> {
                 if let Some(v) = self.natives.borrow().get(id) {
                     return Ok(Some(v.clone()));
                 }
-                let p = O::new(Kind::Plain, None);
+                let parent = if n == "Error" {
+                    None
+                } else {
+                    self.error_prototype("Error")
+                };
+                let p = O::new(Kind::Plain, parent);
                 p.set_own("name", V::str(n));
                 p.set_own("message", V::str(""));
+                p.set_own("constructor", self.native(n));
                 let v = V::Obj(p);
                 self.natives.borrow_mut().insert(id, v.clone());
                 return Ok(Some(v));
+            }
+        }
+        // A built-in function's name: `TypeError.name`, `[].push.name`.
+        if key == "name" && !n.contains("prototype") {
+            if let Some(name) = n
+                .rsplit('.')
+                .next()
+                .filter(|s| s.chars().next().is_some_and(char::is_alphabetic))
+            {
+                return Ok(Some(V::str(name)));
             }
         }
         let constant = match (n, key) {
@@ -2732,6 +2767,27 @@ impl<'p> Interp<'p> {
                 V::Str(Rc::from(iso(t)))
             }
             "d.toString" => V::Str(Rc::from(date_to_string(t))),
+            "d.toLocaleDateString" | "d.toLocaleTimeString" | "d.toLocaleString" => {
+                let wants = match name {
+                    "d.toLocaleDateString" => super::intl::Wants::Date,
+                    "d.toLocaleTimeString" => super::intl::Wants::Time,
+                    _ => super::intl::Wants::Both,
+                };
+                let parts = (!t.is_nan()).then(|| {
+                    let c = civil(t);
+                    super::intl::Parts {
+                        year: c.0,
+                        month: c.1 as usize,
+                        day: c.2,
+                        hour: c.3,
+                        minute: c.4,
+                        second: c.5,
+                        weekday: weekday(t),
+                    }
+                });
+                let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
+                return self.locale_date(parts, wants, &a(0), &a(1));
+            }
             "d.setTime" => set(n(0)?),
             "d.setFullYear" => set(make_time(
                 n(0)?,

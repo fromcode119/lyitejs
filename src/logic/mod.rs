@@ -5,6 +5,7 @@
 mod builtins;
 mod gc;
 pub mod interp;
+mod intl;
 pub mod ir;
 mod promise;
 mod props;

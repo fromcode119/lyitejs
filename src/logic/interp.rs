@@ -217,7 +217,7 @@ impl<'p> Interp<'p> {
 
     // ---- errors ----------------------------------------------------------------------------------------------
     pub fn error(&self, name: &str, message: &str) -> V {
-        let o = O::new(Kind::Error, None);
+        let o = O::new(Kind::Error, self.error_prototype(name));
         o.set_own("name", V::str(name));
         o.set_own("message", V::str(message));
         o.set_own("stack", V::str(&format!("{name}: {message}")));
@@ -1643,25 +1643,29 @@ impl<'p> Interp<'p> {
         if let (V::Obj(o), Some(c)) = (v, class.obj()) {
             if let Kind::Native(n, _) = &c.0.borrow().kind {
                 let d = o.0.borrow();
-                return Ok(match *n {
-                    "Array" => matches!(d.kind, Kind::Array(_)),
-                    "Map" => matches!(d.kind, Kind::Map(_)),
-                    "Set" => matches!(d.kind, Kind::Set(_)),
-                    "Date" => matches!(d.kind, Kind::Date(_)),
-                    "RegExp" => matches!(d.kind, Kind::Regex(..)),
-                    "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" => {
-                        matches!(d.kind, Kind::Error)
-                    }
-                    "Object" => true,
-                    "URL" => d.props.contains_key("@@href"),
-                    "Promise" => matches!(d.kind, Kind::Promise(_)),
-                    "URLSearchParams" => d.props.contains_key("@@list"),
-                    "Function" => matches!(
-                        d.kind,
-                        Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..)
-                    ),
-                    _ => false,
-                });
+                // An error answers through its prototype chain, as a class that extends one does.
+                let error_type = matches!(*n, "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError");
+                if error_type || (*n == "Error" && !matches!(d.kind, Kind::Error)) {
+                    drop(d);
+                } else {
+                    return Ok(match *n {
+                        "Array" => matches!(d.kind, Kind::Array(_)),
+                        "Map" => matches!(d.kind, Kind::Map(_)),
+                        "Set" => matches!(d.kind, Kind::Set(_)),
+                        "Date" => matches!(d.kind, Kind::Date(_)),
+                        "RegExp" => matches!(d.kind, Kind::Regex(..)),
+                        "Error" => true,
+                        "Object" => true,
+                        "URL" => d.props.contains_key("@@href"),
+                        "Promise" => matches!(d.kind, Kind::Promise(_)),
+                        "URLSearchParams" => d.props.contains_key("@@list"),
+                        "Function" => matches!(
+                            d.kind,
+                            Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..)
+                        ),
+                        _ => false,
+                    });
+                }
             }
         }
         while let Some(p) = cur {
@@ -1713,6 +1717,20 @@ impl<'p> Interp<'p> {
         }
     }
 
+    fn inherits_error(&self, o: &O) -> bool {
+        let Some(V::Obj(error)) = self.natives.borrow().get("Error.prototype").cloned() else {
+            return false;
+        };
+        let mut cur = o.0.borrow().proto.clone();
+        while let Some(p) = cur {
+            if p.ptr_eq(&error) {
+                return true;
+            }
+            cur = p.0.borrow().proto.clone();
+        }
+        false
+    }
+
     pub fn to_str(&self, v: &V) -> R<Rc<str>> {
         Ok(match v {
             V::Undef => Rc::from("undefined"),
@@ -1736,6 +1754,8 @@ impl<'p> Interp<'p> {
                             Ok("function () { [native code] }".into())
                         }
                         Kind::Symbol(d) => Ok(format!("Symbol({d})")),
+                        // An instance of a class that extends an error type is written as an error is.
+                        _ if self.inherits_error(o) => Ok(String::new()),
                         _ => Ok("[object Object]".into()),
                     }
                 };
