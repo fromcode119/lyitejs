@@ -8,9 +8,9 @@
 use std::cell::OnceCell;
 use std::rc::Rc;
 
-use super::interp::{num_binary, to_i32, type_name, written, Callee, Ctl, Cx, Interp, R};
-use super::ir::{Func, Lay, Lit, OpCode, Pat, TplPart, E, S};
-use super::value::{strict_eq, Kind, Resolved, Scope, Slot, O, V};
+use super::interp::{num_binary, to_i32, to_u32, type_name, written, Callee, Ctl, Cx, Interp, R};
+use super::ir::{Func, Lay, Lit, Op, OpCode, Pat, TplPart, E, S};
+use super::value::{num_to_str, strict_eq, Kind, Resolved, Scope, Slot, O, V};
 
 pub type Ex = Box<dyn Fn(&Interp<'_>, &Cx) -> R<V>>;
 type St = Box<dyn Fn(&Interp<'_>, &Cx) -> R<()>>;
@@ -120,16 +120,10 @@ fn statement(s: &S) -> St {
             Box::new(move |it, cx| v(it, cx).map(|_| ()))
         }
         S::If { c, t, e, lt, le } => {
-            let c = expr(c);
+            let c = test(c);
             let t = Block::of(t, lt);
             let e = Block::of(e, le);
-            Box::new(move |it, cx| {
-                if c(it, cx)?.truthy() {
-                    t.run(it, cx)
-                } else {
-                    e.run(it, cx)
-                }
-            })
+            Box::new(move |it, cx| if c(it, cx)? { t.run(it, cx) } else { e.run(it, cx) })
         }
         S::Block { body, l } => {
             let b = Block::of(body, l);
@@ -144,7 +138,7 @@ fn statement(s: &S) -> St {
             lb,
         } => {
             let init: Box<[St]> = init.iter().map(statement).collect();
-            let c = expr(c);
+            let c = test(c);
             let step = expr(step);
             let body = Block::of(body, lb);
             let lo = keep(lo);
@@ -155,7 +149,7 @@ fn statement(s: &S) -> St {
                     s(it, outer)?;
                 }
                 let mut guard = 0u64;
-                while c(it, outer)?.truthy() {
+                while c(it, outer)? {
                     guard += 1;
                     if guard > 50_000_000 {
                         return it.unsupported("a loop ran more than 50 million times");
@@ -171,10 +165,10 @@ fn statement(s: &S) -> St {
             })
         }
         S::While { c, body, l } => {
-            let c = expr(c);
+            let c = test(c);
             let body = Block::of(body, l);
             Box::new(move |it, cx| {
-                while c(it, cx)?.truthy() {
+                while c(it, cx)? {
                     match body.run(it, cx) {
                         Err(Ctl::Brk(None)) => break,
                         Err(Ctl::Cont(None)) => {}
@@ -185,7 +179,7 @@ fn statement(s: &S) -> St {
             })
         }
         S::Do { c, body, l } => {
-            let c = expr(c);
+            let c = test(c);
             let body = Block::of(body, l);
             Box::new(move |it, cx| {
                 loop {
@@ -194,7 +188,7 @@ fn statement(s: &S) -> St {
                         Err(Ctl::Cont(None)) => {}
                         other => other?,
                     }
-                    if !c(it, cx)?.truthy() {
+                    if !c(it, cx)? {
                         break;
                     }
                 }
@@ -527,6 +521,40 @@ impl Opd {
             Opd::Ex(f) => f(it, cx),
         }
     }
+
+    /// A variable or a constant, read without any effect: `None` where reading it would need the full lookup.
+    #[inline(always)]
+    fn pure(&self, cx: &Cx) -> Option<V> {
+        match self {
+            Opd::Var(_, n, r) => cx.scope.get_resolved(r, n),
+            Opd::Lit(v) => Some(v.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// `t op= v` as `eval_inner` runs it: the current value, then the right side, then the write.
+fn compound(
+    it: &Interp<'_>,
+    cx: &Cx,
+    cur: &Opd,
+    value: &Opd,
+    op: &Op,
+    t: &E,
+    resolved: Option<(&Rc<str>, &Resolved)>,
+) -> R<V> {
+    let c = cur.get(it, cx)?;
+    let rhs = value.get(it, cx)?;
+    let v = match (&c, &rhs) {
+        (V::Num(x), V::Num(y)) if num_binary(op.bin, *x, *y).is_some() => num_binary(op.bin, *x, *y).unwrap(),
+        (V::Str(x), V::Str(y)) if op.bin == OpCode::Add => join(it, x, y)?,
+        _ => it.binary(&op[..op.len() - 1], c, rhs)?,
+    };
+    match resolved {
+        Some((n, r)) => set_var(it, t, &cx.scope, n, r, v.clone(), cx)?,
+        None => it.assign_to(t, v.clone(), cx)?,
+    }
+    Ok(v)
 }
 
 /// A variable the loader resolved, read from its slot.
@@ -583,8 +611,8 @@ pub fn expr(e: &E) -> Ex {
         E::This => Box::new(|_, cx| Ok(cx.this.clone())),
         E::Undef => Box::new(|_, _| Ok(V::Undef)),
         E::Bin { op, a, b } => {
-            if let Some(test) = type_test(op.code, a, b) {
-                return test;
+            if let Some((arg, name, ne)) = type_test(op.code, a, b) {
+                return Box::new(move |it, cx| Ok(V::Bool((arg.get(it, cx)? == &*name) != ne)));
             }
             let (a, b) = (Opd::of(a), Opd::of(b));
             let code = op.code;
@@ -596,27 +624,7 @@ pub fn expr(e: &E) -> Ex {
                     Ok(V::Bool(strict_eq(&l, &r) != ne))
                 });
             }
-            Box::new(move |it, cx| {
-                let l = a.get(it, cx)?;
-                let r = b.get(it, cx)?;
-                match (&l, &r) {
-                    (V::Num(x), V::Num(y)) => {
-                        if let Some(v) = num_binary(code, *x, *y) {
-                            return Ok(v);
-                        }
-                    }
-                    // Two strings joined: what `binary` does for them, without converting either.
-                    (V::Str(x), V::Str(y)) if code == OpCode::Add => {
-                        it.string_size(x.len() + y.len())?;
-                        let mut s = String::with_capacity(x.len() + y.len());
-                        s.push_str(x);
-                        s.push_str(y);
-                        return Ok(V::Str(Rc::from(s)));
-                    }
-                    _ => {}
-                }
-                it.binary(op, l, r)
-            })
+            arith(a, b, op)
         }
         E::Un { op, a } if &**op == "typeof" => {
             let a = TypeOf::of(a);
@@ -658,18 +666,12 @@ pub fn expr(e: &E) -> Ex {
             })
         }
         E::Cond { c, t, e } => {
-            let (c, t, e) = (Opd::of(c), Opd::of(t), Opd::of(e));
-            Box::new(move |it, cx| {
-                if c.get(it, cx)?.truthy() {
-                    t.get(it, cx)
-                } else {
-                    e.get(it, cx)
-                }
-            })
+            let (c, t, e) = (test(c), Opd::of(t), Opd::of(e));
+            Box::new(move |it, cx| if c(it, cx)? { t.get(it, cx) } else { e.get(it, cx) })
         }
         E::Un { op, a } if op.code == OpCode::Not => {
-            let a = expr(a);
-            Box::new(move |it, cx| Ok(V::Bool(!a(it, cx)?.truthy())))
+            let a = test(a);
+            Box::new(move |it, cx| Ok(V::Bool(!a(it, cx)?)))
         }
         E::Update { op, prefix, t } => {
             let (E::Var { n, r }, Some(_)) = (&**t, t_resolved(t)) else {
@@ -686,8 +688,16 @@ pub fn expr(e: &E) -> Ex {
             };
             let inc = op.code == OpCode::Inc;
             let prefix = *prefix;
+            let r = r.get().unwrap();
             Box::new(move |it, cx| {
-                let r = r.get().unwrap();
+                // A number in its slot is changed where it lies: what reading it and writing it back would do.
+                if let Some(t) = cx.scope.target(r) {
+                    if let Some(V::Num(x)) = &mut t.slots.borrow_mut()[r.slot as usize] {
+                        let old = *x;
+                        *x = if inc { old + 1.0 } else { old - 1.0 };
+                        return Ok(V::Num(if prefix { *x } else { old }));
+                    }
+                }
                 if let Some(V::Num(old)) = cx.scope.get_resolved(r, n) {
                     let new = if inc { old + 1.0 } else { old - 1.0 };
                     if cx.scope.set_resolved(r, n, V::Num(new)) {
@@ -720,19 +730,27 @@ pub fn expr(e: &E) -> Ex {
             let cur = Opd::of(t);
             let value = Opd::of(v);
             let bin = op.bin;
-            Box::new(move |it, cx| {
-                let c = cur.get(it, cx)?;
-                let rhs = value.get(it, cx)?;
-                let v = match (&c, &rhs) {
-                    (V::Num(x), V::Num(y)) if num_binary(bin, *x, *y).is_some() => num_binary(bin, *x, *y).unwrap(),
-                    _ => it.binary(&op[..op.len() - 1], c, rhs)?,
-                };
-                match resolved {
-                    Some((n, r)) => set_var(it, t, &cx.scope, n, r, v.clone(), cx)?,
-                    None => it.assign_to(t, v.clone(), cx)?,
-                }
-                Ok(v)
-            })
+            // `t += i`, `h ^= 1`: a number variable changed by a number read without side effects, in its slot.
+            if let (Some((_, r)), Opd::Var(..) | Opd::Lit(_)) = (resolved, &value) {
+                return Box::new(move |it, cx| {
+                    if let Some(t) = cx.scope.target(r) {
+                        let held = match t.slots.borrow()[r.slot as usize] {
+                            Some(V::Num(x)) => Some(x),
+                            _ => None,
+                        };
+                        if let Some(x) = held {
+                            if let Some(V::Num(y)) = value.pure(cx) {
+                                if let Some(v) = num_binary(bin, x, y) {
+                                    t.slots.borrow_mut()[r.slot as usize] = Some(v.clone());
+                                    return Ok(v);
+                                }
+                            }
+                        }
+                    }
+                    compound(it, cx, &cur, &value, op, t, resolved)
+                });
+            }
+            Box::new(move |it, cx| compound(it, cx, &cur, &value, op, t, resolved))
         }
         E::Assign { op, t, v } => {
             let cur = Opd::of(t);
@@ -891,10 +909,7 @@ fn other(e: &'static E) -> Ex {
             let r = Opd::of(e);
             Box::new(move |it, cx| r.get(it, cx))
         }
-        E::Global { n } => match &**n {
-            "undefined" => Box::new(|_, _| Ok(V::Undef)),
-            _ => Box::new(move |it, _| Ok(it.global_value(n))),
-        },
+        E::Global { n } => Box::new(move |it, _| Ok(it.global_value(n))),
         E::Host { n } => Box::new(move |it, _| Ok(it.host_value(n))),
         E::React { n } => Box::new(move |it, _| Ok(it.react_value(n))),
         E::Seq { items } => {
@@ -932,6 +947,7 @@ fn other(e: &'static E) -> Ex {
                         Part::Expr(e) => {
                             match e.get(it, cx)? {
                                 V::Str(s) => out.push_str(&s),
+                                V::Num(n) => push_num(&mut out, n),
                                 v => out.push_str(&it.to_str(&v)?),
                             }
                             it.string_size(out.len())?;
@@ -981,6 +997,114 @@ fn other(e: &'static E) -> Ex {
     }
 }
 
+/// A condition: whether an expression's value is truthy, worked out without making the value where its form
+/// allows (a comparison, `typeof`, `!`, `&&` and `||`).
+type Test = Box<dyn Fn(&Interp<'_>, &Cx) -> R<bool>>;
+
+fn test(e: &E) -> Test {
+    let e = keep(e);
+    match e {
+        E::Un { op, a } if op.code == OpCode::Not => {
+            let a = test(a);
+            Box::new(move |it, cx| Ok(!a(it, cx)?))
+        }
+        // `a && b` is truthy when both are, `a || b` when either is: the value it picks is the one tested.
+        E::Logic { op, a, b } if op.code == OpCode::And => {
+            let (a, b) = (test(a), test(b));
+            Box::new(move |it, cx| Ok(a(it, cx)? && b(it, cx)?))
+        }
+        E::Logic { op, a, b } if op.code == OpCode::Or => {
+            let (a, b) = (test(a), test(b));
+            Box::new(move |it, cx| Ok(a(it, cx)? || b(it, cx)?))
+        }
+        E::Bin { op, a, b } if matches!(op.code, OpCode::StrictEq | OpCode::StrictNe) => {
+            if let Some((arg, name, ne)) = type_test(op.code, a, b) {
+                return Box::new(move |it, cx| Ok((arg.get(it, cx)? == &*name) != ne));
+            }
+            let (a, b) = (Opd::of(a), Opd::of(b));
+            let ne = op.code == OpCode::StrictNe;
+            Box::new(move |it, cx| {
+                let l = a.get(it, cx)?;
+                let r = b.get(it, cx)?;
+                Ok(strict_eq(&l, &r) != ne)
+            })
+        }
+        _ => {
+            let x = Opd::of(e);
+            Box::new(move |it, cx| Ok(x.get(it, cx)?.truthy()))
+        }
+    }
+}
+
+/// A binary operator, its case for two numbers made for that operator alone, as `num_binary` computes it.
+fn arith(a: Opd, b: Opd, op: &'static Op) -> Ex {
+    match op.code {
+        OpCode::Add => num_op(a, b, op, |x, y| V::Num(x + y)),
+        OpCode::Sub => num_op(a, b, op, |x, y| V::Num(x - y)),
+        OpCode::Mul => num_op(a, b, op, |x, y| V::Num(x * y)),
+        OpCode::Div => num_op(a, b, op, |x, y| V::Num(x / y)),
+        OpCode::Rem => num_op(a, b, op, |x, y| V::Num(x % y)),
+        OpCode::Lt => num_op(a, b, op, |x, y| V::Bool(x < y)),
+        OpCode::Gt => num_op(a, b, op, |x, y| V::Bool(x > y)),
+        OpCode::Le => num_op(a, b, op, |x, y| V::Bool(x <= y)),
+        OpCode::Ge => num_op(a, b, op, |x, y| V::Bool(x >= y)),
+        OpCode::Eq => num_op(a, b, op, |x, y| V::Bool(x == y)),
+        OpCode::Ne => num_op(a, b, op, |x, y| V::Bool(x != y)),
+        OpCode::BitAnd => num_op(a, b, op, |x, y| V::Num((to_i32(x) & to_i32(y)) as f64)),
+        OpCode::BitOr => num_op(a, b, op, |x, y| V::Num((to_i32(x) | to_i32(y)) as f64)),
+        OpCode::BitXor => num_op(a, b, op, |x, y| V::Num((to_i32(x) ^ to_i32(y)) as f64)),
+        OpCode::Shl => num_op(a, b, op, |x, y| V::Num(to_i32(x).wrapping_shl(to_u32(y) & 31) as f64)),
+        OpCode::Shr => num_op(a, b, op, |x, y| V::Num((to_i32(x) >> (to_u32(y) & 31)) as f64)),
+        OpCode::UShr => num_op(a, b, op, |x, y| V::Num((to_u32(x) >> (to_u32(y) & 31)) as f64)),
+        _ => Box::new(move |it, cx| {
+            let l = a.get(it, cx)?;
+            let r = b.get(it, cx)?;
+            it.binary(op, l, r)
+        }),
+    }
+}
+
+fn num_op(a: Opd, b: Opd, op: &'static Op, f: impl Fn(f64, f64) -> V + 'static) -> Ex {
+    Box::new(move |it, cx| {
+        let l = a.get(it, cx)?;
+        let r = b.get(it, cx)?;
+        if let (V::Num(x), V::Num(y)) = (&l, &r) {
+            return Ok(f(*x, *y));
+        }
+        not_numbers(it, op, l, r)
+    })
+}
+
+/// An operator on anything but two numbers. Two strings are joined without converting either.
+#[inline(never)]
+fn not_numbers(it: &Interp<'_>, op: &Op, l: V, r: V) -> R<V> {
+    if let (V::Str(x), V::Str(y)) = (&l, &r) {
+        if op.code == OpCode::Add {
+            return join(it, x, y);
+        }
+    }
+    it.binary(op, l, r)
+}
+
+/// Two strings joined, as `binary` joins them for `+`.
+fn join(it: &Interp<'_>, x: &str, y: &str) -> R<V> {
+    it.string_size(x.len() + y.len())?;
+    let mut s = String::with_capacity(x.len() + y.len());
+    s.push_str(x);
+    s.push_str(y);
+    Ok(V::Str(Rc::from(s)))
+}
+
+/// A number written into a string as `to_str` writes it; a whole number directly, without a string of its own.
+fn push_num(out: &mut String, n: f64) {
+    if n.fract() == 0.0 && n.abs() < 1e15 {
+        use std::fmt::Write;
+        let _ = write!(out, "{}", n as i64);
+    } else {
+        out.push_str(&num_to_str(n));
+    }
+}
+
 /// A part of a template literal.
 enum Part {
     Text(&'static str),
@@ -1016,7 +1140,8 @@ impl TypeOf {
 }
 
 /// `typeof x === "string"` and its kin: the answer compared with the name, without making the answer's string.
-fn type_test(code: OpCode, a: &E, b: &E) -> Option<Ex> {
+/// Gives what is asked about, the name, and whether the operator is a "not equal".
+fn type_test(code: OpCode, a: &E, b: &E) -> Option<(TypeOf, Rc<str>, bool)> {
     if !matches!(code, OpCode::StrictEq | OpCode::StrictNe | OpCode::Eq | OpCode::Ne) {
         return None;
     }
@@ -1028,9 +1153,7 @@ fn type_test(code: OpCode, a: &E, b: &E) -> Option<Ex> {
         }
         _ => return None,
     };
-    let arg = TypeOf::of(arg);
-    let ne = matches!(code, OpCode::StrictNe | OpCode::Ne);
-    Some(Box::new(move |it, cx| Ok(V::Bool((arg.get(it, cx)? == &*name) != ne))))
+    Some((TypeOf::of(arg), name, matches!(code, OpCode::StrictNe | OpCode::Ne)))
 }
 
 /// A list of arguments or array items, some of them spread.
