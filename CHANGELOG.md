@@ -1,0 +1,37 @@
+# Changelog
+
+What changed in each version of lyite.js, newest first.
+
+## 0.2.0 · 7 December 2026
+
+- Translated apps: React components in TypeScript, the helpers and classes they call and the libraries they
+  import are translated into a program Rust runs with JavaScript's rules, so any data renders with no
+  JavaScript engine on the server. `node compiler/src/cli.ts build`, `lyite logic`.
+- Serve a translated app over HTTP: `lyite serve --program`, `POST /logic/<entry>`.
+- Translate what a bundler built, not only the source.
+- Translate an app against a prelude: shared code is translated once, and the rest of the app in a fraction of
+  the time and memory.
+- A loaded program takes a third of the memory; large data the app imports is read only when a render first
+  uses it.
+
+## 0.1.0 · 6 December 2026
+
+The first version on crates.io.
+
+- One name, like Next.js: `cargo add lyite`, `use lyite::Renderer` and the `lyite` command.
+- Compiled pages: React pages compiled at publish time and served by Rust, with no templates.
+  `lyite serve --pages`, `lyite page`, `page-parity`, `page-bench`, and a publisher that refuses a page whose
+  HTML differs from React's.
+- Templates that write the same HTML as React's `renderToString`: React rules for attributes, styles, text and
+  form elements, kept as tests rendered with React 19.
+- `lyite render`, `parity` and `bench`.
+- `lyite serve`: `POST /render`, `GET /health`, and `PUT /shared/<name>` to keep large values between renders.
+- Server limits: request deadlines, body size, connection count; `--socket-mode` so a server run as one user can
+  be called by another.
+- `javascript:` URLs blocked the way React blocks them.
+- Template directories mounted under a name prefix.
+- A report of what a render used: templates and tracked reads.
+- A missing template answers 404 at any include depth, and an error reports its whole chain.
+- JavaScript `split`/`replace`, a per-render `once`, and `fallback(reason)` for a case templates leave to another
+  renderer.
+- `{% raw %}` blocks kept byte for byte.
