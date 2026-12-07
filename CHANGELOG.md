@@ -33,6 +33,10 @@ What changed in each version of lyite.js, newest first.
   stopping the translation.
 - A loop that reads a long string by index (`charCodeAt(i)`, `slice`, `length`) no longer converts the whole
   string at each step: a page whose style library parses its CSS this way renders about four times faster.
+- Faster renders of pages styled with emotion (MUI, Chakra): `@emotion/hash` runs natively with the library's
+  results, built-in methods are found through an index, a variable or primitive is read without the frame other
+  expressions need, and the collector runs after the server has answered. A Chakra storefront page renders in
+  half the time.
   A component library that caches a theme per theme object kept every render's theme, so a server grew without
   bound.
 

@@ -136,14 +136,11 @@ pub struct World<'p> {
 
 impl World<'_> {
     pub fn render(&self, entry: &str, args: &[serde_json::Value], now: f64) -> Result<String, String> {
-        let result = {
-            let _current = Heap::enter(&self.heap);
-            self.interp.begin_render(now);
-            let r = call(&self.interp, entry, args);
-            self.interp.end_render();
-            r
-        };
-        result
+        let _current = Heap::enter(&self.heap);
+        self.interp.begin_render(now);
+        let r = call(&self.interp, entry, args);
+        self.interp.end_render();
+        r
     }
 
     /// Frees what renders left behind once the heap has doubled since the last collection. A server calls it
