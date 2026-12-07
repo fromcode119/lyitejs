@@ -268,11 +268,15 @@ test('a class that registers itself when its module runs is made then, though no
       "import { jsx } from 'react/jsx-runtime';",
       "import { Shell } from './shell.mjs';",
       "export function page() { return jsx('p', { children: Shell.all() }); }",
+      // A generator is not translated yet: it is named as a problem, and the rest of the program still builds.
+      'export function* count(n) { for (let i = 1; i <= n; i++) yield i; }',
+      'export const counted = () => [...count(2)];',
     ].join('\n'));
     fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { allowJs: true, module: 'esnext', moduleResolution: 'bundler', target: 'es2022' }, include: ['*.mjs'] }));
-    fs.writeFileSync(path.join(dir, 'build.json'), JSON.stringify({ tsconfig: 'tsconfig.json', entries: [{ file: 'app.mjs', export: 'page' }], out: 'out/program.json' }));
-    const log = execFileSync(process.execPath, [cli, 'build', path.join(dir, 'build.json')], { encoding: 'utf8' });
-    assert.doesNotMatch(log, /could not be translated/);
+    fs.writeFileSync(path.join(dir, 'build.json'), JSON.stringify({ tsconfig: 'tsconfig.json', entries: [{ file: 'app.mjs', export: 'page' }, { file: 'app.mjs', export: 'counted' }], out: 'out/program.json' }));
+    const log = execFileSync(process.execPath, [cli, 'build', path.join(dir, 'build.json'), '--allow-problems'], { encoding: 'utf8' });
+    assert.match(log, /YieldExpression/);
+    assert.doesNotMatch(log, /shell\.mjs:\d+ /);
     const { renderToString } = await import('react-dom/server');
     const { page } = await import(pathToFileURL(path.join(dir, 'app.mjs')).href);
     const expected = renderToString(page());
