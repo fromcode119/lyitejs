@@ -124,6 +124,13 @@ The input can be the app's source or what its bundler built (`react/jsx-runtime`
 module reading a file beside itself through `import.meta.url`): a server that holds only built files translates
 those. Files such a module reads are shipped in `program.data/files/`, and only they can be read.
 
+A large app whose shared code changes rarely can be translated in two parts. A *prelude* holds the shared code
+and names what it offers (`"expose": [{ "specifier": "@acme/ui", "from": "src/page.tsx" }]`); it is translated
+once. A program built against it (`"link": "prelude/program.json"`) takes each exposed module from the prelude
+instead of translating it again, and TypeScript never opens those modules: on an app whose prelude is 984
+declarations, the rest translated in 0.6 s and 430 MB instead of 7 s and 3.5 GB. The server loads the prelude with
+the program, from the same place relative to it; modules both reach by the same path are kept once.
+
 Large data the app imports, such as a dictionary in every language, is written beside the program in
 `program.data/`, and read only when a render first uses it. Deploy the two together. An app of 945 declarations
 holds about 14 MB once loaded; after rendering its first page the process is about 30 MB.

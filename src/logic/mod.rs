@@ -34,14 +34,47 @@ pub struct Host {
 
 impl Logic {
     /// Loads a program file, with the data files the build wrote beside it.
+    /// A program built against a prelude is loaded with it, as one program.
     pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Logic, String> {
-        let path = path.as_ref();
+        Logic::from_program(Logic::read(path.as_ref(), 0)?)
+    }
+
+    fn read(path: &std::path::Path, depth: usize) -> Result<ir::Program, String> {
         let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let program = serde_json::from_reader(std::io::BufReader::with_capacity(1 << 16, file))
+        let mut program: ir::Program = serde_json::from_reader(std::io::BufReader::with_capacity(1 << 16, file))
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut logic = Logic::from_program(program)?;
-        logic.program.dir = Some(path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf());
-        Ok(logic)
+        let dir = path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
+        if let Some(link) = program.link.take() {
+            if depth >= 8 {
+                return Err(format!("{}: preludes linked more than 8 deep", path.display()));
+            }
+            let prelude = Logic::read(&dir.join(link), depth + 1)?;
+            // The program's own declarations come first; what it shares with the prelude (a library both reach
+            // by the same path) is the same module, kept once.
+            for (id, global) in prelude.globals {
+                program.globals.entry(id).or_insert(global);
+            }
+            for (id, ns) in prelude.modules {
+                program.modules.entry(id).or_insert(ns);
+            }
+            for (id, init) in prelude.inits {
+                program.inits.entry(id).or_insert(init);
+            }
+            for (id, effects) in prelude.effects {
+                program.effects.entry(id).or_insert(effects);
+            }
+            for (name, id) in prelude.entries {
+                program.entries.entry(name.clone()).or_insert(id);
+                if let Some(boot) = prelude.boot.get(&name) {
+                    program.boot.entry(name).or_insert_with(|| boot.clone());
+                }
+            }
+            program.problems.extend(prelude.problems);
+            program.linked.extend(prelude.dir.map(|d| (d, prelude.files_dir)));
+            program.linked.extend(prelude.linked);
+        }
+        program.dir = Some(dir);
+        Ok(program)
     }
 
     /// Loads a program from its text. Data files are not found this way: use [`Logic::from_file`] for a program

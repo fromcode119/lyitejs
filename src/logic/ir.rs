@@ -41,15 +41,33 @@ pub struct Program {
     /// The directory of the program file, where data written beside it ([`Lit::file`]) is read from.
     #[serde(skip)]
     pub dir: Option<std::path::PathBuf>,
+    /// The prelude this program was built against, by its path from the program file; loaded with it.
+    #[serde(default)]
+    pub link: Option<String>,
+    /// The directories and shipped files of the preludes loaded with this program, nearest first: what this
+    /// program's own directory does not hold is read from them.
+    #[serde(skip)]
+    pub linked: Vec<(std::path::PathBuf, Option<String>)>,
 }
 
 impl Program {
     /// Reads a file a module shipped beside itself, by its path from the program's root. Nothing outside the
     /// shipped files can be named: no absolute path, no `..`.
     pub fn read_file(&self, path: &str) -> Result<String, String> {
-        let (Some(dir), Some(files)) = (self.dir.as_ref(), self.files_dir.as_ref()) else {
-            return Err(format!("{path}: this program ships no files"));
-        };
+        let own = self.dir.clone().map(|dir| (dir, self.files_dir.clone()));
+        let mut last = Err(format!("{path}: this program ships no files"));
+        for (dir, files) in own.iter().chain(self.linked.iter()) {
+            if let Some(files) = files {
+                last = Program::read_shipped(dir, files, path);
+                if last.is_ok() {
+                    break;
+                }
+            }
+        }
+        last
+    }
+
+    fn read_shipped(dir: &std::path::Path, files: &str, path: &str) -> Result<String, String> {
         let refused = || format!("{path}: not a file the program ships");
         let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
         // Each part must be one plain name: no `..`, no drive or other prefix, no separator of another system.
@@ -77,13 +95,23 @@ impl Program {
     }
 
     /// Reads a data file written beside the program.
+    /// A prelude's data is read from the prelude's directory.
     pub fn read_data(&self, file: &str) -> Result<String, String> {
         let dir = self
             .dir
             .as_ref()
             .ok_or_else(|| format!("data file {file}: a program with data files is loaded from its file"))?;
         let path = dir.join(file);
-        std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
+        let first = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()));
+        if first.is_ok() {
+            return first;
+        }
+        for (dir, _) in &self.linked {
+            if let Ok(text) = std::fs::read_to_string(dir.join(file)) {
+                return Ok(text);
+            }
+        }
+        first
     }
 }
 
