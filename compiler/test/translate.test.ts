@@ -252,6 +252,66 @@ test('a var belongs to its whole function, and a function may read a name declar
   }
 });
 
+test('a component library runs as in React: its modules\' top-level code, useId, and the built-ins it reaches for', async () => {
+  const cli = path.join(here, '..', 'src', 'cli.ts');
+  const dir = fs.mkdtempSync(path.join(here, '.library-'));
+  try {
+    // A package as style libraries ship one: an ES module build beside a CommonJS one, and a module that decides
+    // at its top level whether it runs in a browser.
+    const pkg = path.join(dir, 'node_modules', 'styled-lib');
+    fs.mkdirSync(path.join(pkg, 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ name: 'styled-lib', version: '1.0.0', exports: { '.': { module: './dist/lib.esm.js', import: './dist/lib.cjs.mjs', default: './dist/lib.cjs.js' } } }));
+    // The same library in both builds, as a package ships it; Node runs the CommonJS one, a translation the other.
+    fs.writeFileSync(path.join(pkg, 'dist', 'lib.cjs.js'), [
+      "var isBrowser = typeof document !== 'undefined';",
+      "var withCache = function (f) { return function () { return f('browser'); }; };",
+      "if (!isBrowser) { withCache = function (f) { return function () { return f('server'); }; }; }",
+      'exports.withCache = withCache;',
+    ].join('\n'));
+    fs.writeFileSync(path.join(pkg, 'dist', 'lib.cjs.mjs'), "export { withCache } from './lib.cjs.js';");
+    fs.writeFileSync(path.join(pkg, 'dist', 'lib.esm.js'), [
+      "var isBrowser = typeof document !== 'undefined';",
+      "var withCache = function (f) { return function () { return f('browser'); }; };",
+      "if (!isBrowser) { withCache = function (f) { return function () { return f('server'); }; }; }",
+      'export { withCache };',
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'app.mjs'), [
+      "import { jsx, jsxs } from 'react/jsx-runtime';",
+      "import { useId } from 'react';",
+      "import { withCache } from 'styled-lib';",
+      'class ColorError extends Error { constructor(m) { super(m); this.name = "ColorError"; } }',
+      "const where = withCache((mode) => mode);",
+      'function hash(s) { let h = 0; for (let i = 0; i < s.length; i++) h = Math.imul(31, h) + s.charCodeAt(i) | 0; return h >>> 0; }',
+      'function rest(f) { return f.length; }',
+      "const root = Function('return this')();",
+      'function Field({ label }) { const id = useId(); const hint = useId(); return jsxs("label", { htmlFor: id, children: [label, jsx("i", { id: hint })] }); }',
+      'export function page(n) {',
+      "  let error = ''; try { throw new ColorError('bad'); } catch (e) { error = e.name + ':' + e.message; }",
+      "  const keys = Object.keys(Object.getOwnPropertyDescriptors({ a: 1, get b() { return 2; } })).join('');",
+      "  const info = [where(), hash('emotion'), rest((a, b, c = 1) => a), typeof root, error, keys].join(',');",
+      "  return jsxs('main', { children: [info, Array.from({ length: n }, (_, i) => jsx(Field, { label: 'f' + i }, i))] });",
+      '}',
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { allowJs: true, module: 'esnext', moduleResolution: 'bundler', target: 'es2022' }, include: ['*.mjs'] }));
+    fs.writeFileSync(path.join(dir, 'build.json'), JSON.stringify({ tsconfig: 'tsconfig.json', entries: [{ file: 'app.mjs', export: 'page' }], out: 'out/program.json' }));
+    const log = execFileSync(process.execPath, [cli, 'build', path.join(dir, 'build.json')], { encoding: 'utf8' });
+    assert.doesNotMatch(log, /could not be translated/);
+    const { renderToString } = await import('react-dom/server');
+    // React is resolved from the package, the library from beside the app: as the app imports them.
+    const { page } = await import(pathToFileURL(path.join(dir, 'app.mjs')).href);
+    for (const n of [2, 40]) {
+      const expected = renderToString(page(n));
+      assert.match(expected, /^<main>server,/);
+      fs.writeFileSync(path.join(dir, 'expected.html'), expected);
+      fs.writeFileSync(path.join(dir, 'call.json'), JSON.stringify({ args: [n], env: {}, now: 0 }));
+      const out = execFileSync(LYITE, ['logic', path.join(dir, 'out', 'program.json'), 'page', path.join(dir, 'call.json'), path.join(dir, 'expected.html')], { encoding: 'utf8' });
+      assert.match(out, /^identical/, `${out}\nReact: ${expected}`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('a program built against a prelude uses what the prelude exposes, translated once', async () => {
   const cli = path.join(here, '..', 'src', 'cli.ts');
   const dir = fs.mkdtempSync(path.join(here, '.prelude-'));

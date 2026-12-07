@@ -61,7 +61,7 @@ function readsArguments(f: ts.FunctionLikeDeclaration): boolean {
 }
 
 const NODE_BUILTINS = new Set(['fs', 'path', 'url', 'module', 'crypto', 'os', 'util', 'stream', 'events', 'http', 'https', 'zlib', 'child_process', 'worker_threads', 'buffer', 'assert', 'net', 'tls', 'vm', 'perf_hooks', 'async_hooks', 'process', 'readline', 'querystring', 'string_decoder', 'timers', 'dns']);
-const GLOBALS = new Set(['Proxy', 'Array', 'Object', 'String', 'Number', 'Boolean', 'Math', 'JSON', 'Date', 'RegExp', 'Map', 'Set', 'Symbol', 'Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError', 'Promise', 'Reflect', 'Intl', 'URL', 'URLSearchParams', 'encodeURIComponent', 'decodeURIComponent', 'encodeURI', 'decodeURI', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'undefined', 'NaN', 'Infinity', 'globalThis', 'console', 'WeakMap', 'WeakSet']);
+const GLOBALS = new Set(['Proxy', 'Array', 'Function', 'Object', 'String', 'Number', 'Boolean', 'Math', 'JSON', 'Date', 'RegExp', 'Map', 'Set', 'Symbol', 'Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError', 'Promise', 'Reflect', 'Intl', 'URL', 'URLSearchParams', 'encodeURIComponent', 'decodeURIComponent', 'encodeURI', 'decodeURI', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'undefined', 'NaN', 'Infinity', 'globalThis', 'console', 'WeakMap', 'WeakSet']);
 
 /**
  * `tsconfig` governs the whole program. An app made of several packages, each with its own path aliases (two
@@ -388,6 +388,8 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     out.effects[id] = [];
     const sf = programs.map((p) => p.getSourceFile(file)).find(Boolean);
     if (!sf) return;
+    // Its checker binds the file, so every node in it knows its parents (a library file is parsed on its own).
+    chk(sf);
     out.effects[id] = sf.statements.map(effect).filter((e): e is Expr => e !== null);
   };
   // The modules a file imports, as its compiled JavaScript does: TypeScript drops an import used only for types,
@@ -895,6 +897,40 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     out.exposedBoot = boot;
   }
   while (queue.length) { const { id, decl } = queue.shift()!; top(id, decl); }
+  // A library's modules run their top-level statements when imported, like the app's own: a style library decides
+  // there whether it runs in a browser (`if (!isBrowser) { withCache = ... }`). Every library file the program
+  // reached, and each one those import, dependencies first; translating their statements may reach more.
+  const libOrder: string[] = [];
+  const libSeen = new Set<string>();
+  const visitLib = (file: string) => {
+    if (libSeen.has(file)) return;
+    libSeen.add(file);
+    // Only ES modules: a CommonJS file's top level runs when something requires it, which a translation does not do.
+    const sf = libraryPrograms.get(file);
+    if (!sf || !ts.isExternalModule(sf)) return;
+    // A library file is JavaScript as it ships: its imports are read off it, not off a compiled copy.
+    for (const st of sf.statements) {
+      const spec = (ts.isImportDeclaration(st) || ts.isExportDeclaration(st)) && st.moduleSpecifier && ts.isStringLiteral(st.moduleSpecifier) ? st.moduleSpecifier.text : null;
+      if (!spec || isNodeBuiltin(spec) || REACT_MODULES.has(spec) || linked(spec)) continue;
+      const target = libraryEntry(spec, file)?.fileName;
+      if (target && /\.(m|c)?js$/.test(target)) visitLib(target);
+    }
+    // Most library files only declare: those need no checker and no translation here.
+    const acts = sf.statements.some((st) => !(ts.isImportDeclaration(st) || ts.isExportDeclaration(st) || ts.isExportAssignment(st) || ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isVariableStatement(st) || ts.isEmptyStatement(st) || (ts.isExpressionStatement(st) && ts.isStringLiteral(st.expression))));
+    if (acts) effectsOf(file);
+    libOrder.push(path.relative(root, file));
+  };
+  for (let before = -1; before !== libSeen.size || queue.length;) {
+    before = libSeen.size;
+    for (const file of [...libraryPrograms.keys()]) visitLib(file);
+    while (queue.length) { const { id, decl } = queue.shift()!; top(id, decl); }
+  }
+  const libBoot = libOrder.filter((id) => out.effects[id]?.length);
+  if (libBoot.length) {
+    const prelude = new Set(link?.exposedBoot ?? []);
+    for (const [called, list] of Object.entries(out.boot)) out.boot[called] = [...list.filter((id) => prelude.has(id)), ...libBoot.filter((id) => !prelude.has(id)), ...list.filter((id) => !prelude.has(id))];
+    if (out.exposedBoot) out.exposedBoot = [...libBoot.filter((id) => !out.exposedBoot!.includes(id)), ...out.exposedBoot];
+  }
   return out;
 }
 
