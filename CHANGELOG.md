@@ -38,7 +38,9 @@ What changed in each version of lyite.js, newest first.
   expressions need, and the collector runs after the server has answered. A page styled this way renders in half
   the time.
 - Operators carry a code read with the program, so arithmetic and comparisons do not compare their text.
-  A component library that caches a theme per theme object kept every render's theme, so a server grew without
+- A Proxy answers `in`, `Reflect.has`, `hasOwnProperty`, `getOwnPropertyDescriptor` and `JSON.stringify`
+  through its traps, as in JS: a dictionary a bundler reads lazily through a Proxy is found and serialised.
+- A component library that caches a theme per theme object kept every render's theme, so a server grew without
   bound.
 
 ## 0.1.0 · 6 December 2026

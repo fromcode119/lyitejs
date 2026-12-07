@@ -1633,7 +1633,7 @@ impl<'p> Interp<'p> {
             ">>>" => V::Num((to_u32(self.to_num(&l)?) >> (to_u32(self.to_num(&r)?) & 31)) as f64),
             "in" => {
                 let k = self.key(&l)?;
-                V::Bool(self.has(&r, &k))
+                V::Bool(self.has_prop(&r, &k)?)
             }
             "instanceof" => V::Bool(self.instance_of(&l, &r)?),
             _ => return self.unsupported(format!("operator {op}")),
@@ -2019,6 +2019,45 @@ impl<'p> Interp<'p> {
             }
             _ => Ok(Callee::Value(self.get_str(base, key)?)),
         }
+    }
+
+    /// A Proxy's target and handler, when the value is one.
+    pub fn proxy_parts(&self, v: &V) -> Option<(V, V)> {
+        match v {
+            V::Obj(o) => match &o.0.borrow().kind {
+                Kind::Proxy(t, h) => Some((t.clone(), h.clone())),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// `key in target`: a Proxy answers through its `has` trap, or with its target.
+    pub fn has_prop(&self, target: &V, key: &str) -> R<bool> {
+        let Some((t, h)) = self.proxy_parts(target) else {
+            return Ok(self.has(target, key));
+        };
+        let trap = self.get_str(&h, "has")?;
+        if trap.is_nullish() {
+            return self.has_prop(&t, key);
+        }
+        Ok(self.call(&trap, h, vec![t, V::str(key)])?.truthy())
+    }
+
+    /// An own property's descriptor, or `undefined`: a Proxy answers through its `getOwnPropertyDescriptor` trap.
+    pub fn proxy_own_descriptor(&self, target: &V, key: &str) -> R<Option<V>> {
+        let Some((t, h)) = self.proxy_parts(target) else {
+            return Ok(None);
+        };
+        let trap = self.get_str(&h, "getOwnPropertyDescriptor")?;
+        if trap.is_nullish() {
+            return Ok(Some(self.call_native(
+                "Object.getOwnPropertyDescriptor",
+                V::Undef,
+                vec![t, V::str(key)],
+            )?));
+        }
+        Ok(Some(self.call(&trap, h, vec![t, V::str(key)])?))
     }
 
     pub fn has(&self, target: &V, key: &str) -> bool {
