@@ -170,28 +170,36 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let logic = lyite::logic::Logic::from_file(program)?;
             // This thread runs the renders: from here on it keeps their small blocks for reuse.
             lyite::alloc::keep_freed_blocks();
-            let mut calls = Vec::new();
-            for pair in pairs.chunks(2) {
-                let call: serde_json::Value =
-                    serde_json::from_str(&std::fs::read_to_string(&pair[0]).map_err(|e| format!("{}: {e}", pair[0]))?)
-                        .map_err(|e| format!("{}: {e}", pair[0]))?;
-                let expected = std::fs::read_to_string(&pair[1]).map_err(|e| format!("{}: {e}", pair[1]))?;
-                calls.push((pair[0].clone(), call, expected));
-            }
-            let env = calls[0].1.get("env").cloned().unwrap_or_else(|| serde_json::json!({}));
+            // Each request is read from its files when its turn comes, as a server receives it, so the process
+            // holds only what one request needs besides the world: its memory is the server's.
+            let read = |call: &String, expected: &String| -> Result<(serde_json::Value, String), String> {
+                let text = std::fs::read_to_string(call).map_err(|e| format!("{call}: {e}"))?;
+                let call = serde_json::from_str(&text).map_err(|e| format!("{call}: {e}"))?;
+                let expected = std::fs::read_to_string(expected).map_err(|e| format!("{expected}: {e}"))?;
+                Ok((call, expected))
+            };
+            let env = read(&pairs[0], &pairs[1])?
+                .0
+                .get("env")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
             let world = logic.world(&env);
             let (mut same, mut different, mut renders) = (0u32, 0u32, 0u32);
-            let started = Instant::now();
+            let mut elapsed = std::time::Duration::ZERO;
             for pass in 0..passes {
-                for (name, call, expected) in &calls {
+                for pair in pairs.chunks(2) {
+                    let (name, (call, expected)) = (&pair[0], read(&pair[0], &pair[1])?);
                     let args = call
                         .get("args")
                         .and_then(|a| a.as_array())
                         .map_or(&[][..], |a| a.as_slice());
                     let now = call.get("now").and_then(|n| n.as_f64()).unwrap_or(0.0);
                     renders += 1;
-                    match world.render(entry, args, now) {
-                        Ok(html) => match first_difference(&html, expected) {
+                    let started = Instant::now();
+                    let rendered = world.render(entry, args, now);
+                    elapsed += started.elapsed();
+                    match rendered {
+                        Ok(html) => match first_difference(&html, &expected) {
                             None => same += 1,
                             Some(report) => {
                                 different += 1;
@@ -205,7 +213,6 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     }
                 }
             }
-            let elapsed = started.elapsed();
             let before = world.heap_size();
             let freed = world.collect();
             println!("{same} identical, {different} different, {renders} renders in one world, {:.3} ms per render; heap {before} -> {} after collecting ({freed} freed)", elapsed.as_secs_f64() * 1e3 / renders as f64, world.heap_size());
