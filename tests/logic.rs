@@ -419,10 +419,7 @@ fn emotion_hash_runs_natively_with_the_library_s_results() {
         ("abcde", "1fj65kk"),
         ("Здравей, свят", "1mrt5hy"),
         ("emoji 😀🎉 mixed", "1x0rg1q"),
-        (
-            "display:flex;padding:4px 12px;color:var(--chakra-colors-gray-500);",
-            "gb0uqo",
-        ),
+        ("display:flex;padding:4px 12px;color:var(--colors-gray-500);", "1szr8tk"),
     ];
     for (text, hash) in cases {
         assert_eq!(
