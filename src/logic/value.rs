@@ -156,6 +156,27 @@ impl Scope {
             cur = s.parent.as_ref();
         }
     }
+    /// A scope nothing else holds any more, emptied to be used again by the next call of the same function;
+    /// `None` when something still holds it (a closure made in it, the collector).
+    pub fn recycle(mut scope: Rc<Scope>) -> Option<Rc<Scope>> {
+        let s = Rc::get_mut(&mut scope)?;
+        for slot in s.slots.get_mut().iter_mut() {
+            *slot = None;
+        }
+        if s.has_extra.get() {
+            s.extra.get_mut().clear();
+            s.has_extra.set(false);
+        }
+        s.parent = None;
+        Some(scope)
+    }
+    /// A recycled scope, placed under `parent`.
+    pub fn reuse(mut scope: Rc<Scope>, parent: &Rc<Scope>) -> Rc<Scope> {
+        if let Some(s) = Rc::get_mut(&mut scope) {
+            s.parent = Some(parent.clone());
+        }
+        scope
+    }
     pub fn root() -> Rc<Scope> {
         Scope::make(DYNAMIC.with(Rc::clone), None)
     }

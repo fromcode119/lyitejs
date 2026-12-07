@@ -621,7 +621,7 @@ impl<'p> Interp<'p> {
     pub fn run_closure(&self, clo: &Closure, this: V, args: Vec<V>) -> R<V> {
         let body = super::compile::Body::of_func(&clo.func);
         if let Some(slots) = body.plain_params() {
-            let scope = self.fn_scope(&clo.func, &clo.env);
+            let scope = body.scope(self, &clo.func, &clo.env);
             if !slots.is_empty() {
                 let mut args = args.into_iter();
                 let mut s = scope.slots.borrow_mut();
@@ -667,7 +667,9 @@ impl<'p> Interp<'p> {
             home: clo.home.clone(),
             class: None,
         };
-        body.call(self, &cx)
+        let result = body.call(self, &cx);
+        body.release_call(cx.scope, &clo.func);
+        result
     }
 
     /// The scope a call of `func` runs in: a new one when it declares names, its closure's own when it declares none.

@@ -23,6 +23,8 @@ pub struct Body {
     /// For a function whose parameters are all plain names of its own scope (no default, no rest, no
     /// `arguments`, not async or a generator): the slot of each, so a call writes its arguments straight in.
     params: Option<Box<[u32]>>,
+    /// The scope of a call that returned with nothing keeping it, kept for the next call (see `Scope::recycle`).
+    spare: std::cell::Cell<Option<Rc<Scope>>>,
 }
 
 /// The program's nodes outlive the closures made from them: a closure is kept in the `Func` whose body holds the
@@ -53,6 +55,7 @@ impl Body {
             statements: statements.iter().map(statement).collect(),
             tail,
             params: None,
+            spare: std::cell::Cell::new(None),
         }
     }
 
@@ -63,6 +66,32 @@ impl Body {
             params: plain_params(func),
             ..Body::of(&func.body)
         })
+    }
+
+    /// The scope a call of `func` runs in: the spare one when there is one.
+    #[inline]
+    pub fn scope(&self, it: &Interp<'_>, func: &Func, env: &Rc<Scope>) -> Rc<Scope> {
+        match self.spare.take() {
+            Some(s) => Scope::reuse(s, env),
+            None => it.fn_scope(func, env),
+        }
+    }
+
+    /// Takes back the scope of a call or block that has finished, if nothing else holds it. Only a scope made
+    /// for this body is given back: never the closure's own, which a function declaring no names runs in.
+    #[inline]
+    fn release(&self, scope: Rc<Scope>) {
+        if let Some(s) = Scope::recycle(scope) {
+            self.spare.set(Some(s));
+        }
+    }
+
+    /// Takes back the scope a call of `func` ran in.
+    #[inline]
+    pub fn release_call(&self, scope: Rc<Scope>, func: &Func) {
+        if func.layout.get().is_some_and(|l| !l.names.is_empty()) {
+            self.release(scope);
+        }
     }
 
     /// The slot of each parameter, when they are all plain names of the function's own scope.
@@ -140,7 +169,7 @@ fn call(it: &Interp<'_>, cx: &Cx, f: &V, this: V, list: &[Opd]) -> R<V> {
     if let Some(clo) = clo {
         let body = Body::of_func(&clo.func);
         if let Some(slots) = &body.params {
-            let scope = it.fn_scope(&clo.func, &clo.env);
+            let scope = body.scope(it, &clo.func, &clo.env);
             for (i, a) in list.iter().enumerate() {
                 let v = a.get(it, cx)?;
                 if let Some(&k) = slots.get(i) {
@@ -178,7 +207,22 @@ impl Block {
     fn run(&self, it: &Interp<'_>, cx: &Cx) -> R<()> {
         match self.lay.get() {
             Some(l) if l.names.is_empty() => self.body.run(it, cx),
-            _ => {
+            Some(l) => {
+                let scope = match self.body.spare.take() {
+                    Some(s) => Scope::reuse(s, &cx.scope),
+                    None => Scope::with_layout(&cx.scope, l),
+                };
+                let inner = Cx {
+                    scope,
+                    this: cx.this.clone(),
+                    home: cx.home.clone(),
+                    class: cx.class.clone(),
+                };
+                let result = self.body.run(it, &inner);
+                self.body.release(inner.scope);
+                result
+            }
+            None => {
                 let inner = it.scoped(cx, self.lay);
                 self.body.run(it, inner.as_ref().unwrap_or(cx))
             }
