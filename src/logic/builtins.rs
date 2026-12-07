@@ -1647,7 +1647,7 @@ impl<'p> Interp<'p> {
     fn string_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
         let s = self.this_str(this)?;
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
-        let u = || units(&s);
+        let u = || self.units_of(&s);
         let int = |v: &V, d: f64| -> R<f64> {
             if matches!(v, V::Undef) {
                 return Ok(d);
@@ -1776,9 +1776,9 @@ impl<'p> Interp<'p> {
                 self.charge(target.saturating_mul(2))?;
                 let pad: Vec<u16> = fill.iter().copied().cycle().take(need).collect();
                 let out: Vec<u16> = if name == "s.padStart" {
-                    pad.into_iter().chain(all).collect()
+                    pad.into_iter().chain(all.iter().copied()).collect()
                 } else {
-                    all.into_iter().chain(pad).collect()
+                    all.iter().copied().chain(pad).collect()
                 };
                 from_units(&out)
             }
