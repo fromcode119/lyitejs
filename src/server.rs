@@ -230,6 +230,7 @@ impl Program {
                             Err(message) => Progress::Rejected(message),
                         };
                         let _ = job.answer.send(answer);
+                        world.collect_if_grown();
                     }
                 }
             })

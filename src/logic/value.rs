@@ -209,6 +209,7 @@ impl Scope {
     }
     /// The scope a resolved reference points at, when the scopes on the way are the ones the loader expected;
     /// `None` sends the caller to the lookup by name.
+    #[inline(always)]
     pub fn target(&self, r: &Resolved) -> Option<&Scope> {
         let mut scope = self;
         for _ in 0..r.hops {
@@ -222,6 +223,7 @@ impl Scope {
     }
     /// The value of a resolved reference: its slot, or, before its declaration has run, the lookup by name from
     /// the scope above (what JavaScript scoping gives this interpreter elsewhere).
+    #[inline(always)]
     pub fn get_resolved(&self, r: &Resolved, name: &str) -> Option<V> {
         match self.target(r) {
             Some(t) => match &t.slots.borrow()[r.slot as usize] {

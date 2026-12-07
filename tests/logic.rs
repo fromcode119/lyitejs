@@ -406,3 +406,29 @@ fn a_declaration_is_read_from_the_program_file_only_when_it_is_used() {
     assert_eq!(logic.render("f", &[json!("c")], &host).unwrap(), "cc");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn emotion_hash_runs_natively_with_the_library_s_results() {
+    // As `@emotion/hash` 0.9 answers them: empty, every remainder of four, non-Latin text and a surrogate pair.
+    let cases = [
+        ("", "0"),
+        ("a", "acqbnw"),
+        ("ab", "10sn731"),
+        ("abc", "1pgwlfu"),
+        ("abcd", "rsjkja"),
+        ("abcde", "1fj65kk"),
+        ("Здравей, свят", "1mrt5hy"),
+        ("emoji 😀🎉 mixed", "1x0rg1q"),
+        (
+            "display:flex;padding:4px 12px;color:var(--chakra-colors-gray-500);",
+            "gb0uqo",
+        ),
+    ];
+    for (text, hash) in cases {
+        assert_eq!(
+            run(global_call("@emotion/hash"), json!(text)).unwrap(),
+            hash,
+            "{text:?}"
+        );
+    }
+}

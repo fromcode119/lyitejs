@@ -46,6 +46,9 @@ type Cls = { ext?: Expr; ctor?: Fn; fields: { n: string; v?: Expr }[]; methods: 
 
 // A JSON module's value: its text, which the server parses only if a render reads it.
 const data = (text: string): Expr => { const v = JSON.parse(text); return v !== null && typeof v === 'object' ? { k: 'lit', j: JSON.stringify(v) } : { k: 'lit', v }; };
+// Library functions the server runs natively, with the same results: pure, hot in every render, and stable across the
+// library's versions. Emotion hashes every style it serializes.
+const INTRINSICS: Record<string, Record<string, string>> = { '@emotion/hash': { default: '@emotion/hash' } };
 const REACT_MODULES = new Set(['react', 'react/jsx-runtime', 'react-dom', 'react-dom/server', 'react-dom/client']);
 // Browser objects are absent on the server; `process` carries the environment the host gives the render.
 const HOST = new Set(['window', 'document', 'navigator', 'location', 'localStorage', 'sessionStorage', 'history', 'process', 'self', 'requestAnimationFrame', 'cancelAnimationFrame', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask', 'fetch', 'performance', 'crypto', 'matchMedia', 'getComputedStyle', 'HTMLElement', 'Element', 'Node', 'Event', 'CustomEvent', 'IntersectionObserver', 'ResizeObserver', 'MutationObserver', 'structuredClone', 'atob', 'btoa', 'TextEncoder', 'TextDecoder', 'Buffer', 'require', 'module', 'exports', '__dirname', '__filename']);
@@ -284,6 +287,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
         const file = moduleFile(mod.replace(/\?raw$/, ''), node.getSourceFile().fileName);
         if (file) return { k: 'lit', v: fs.readFileSync(file, 'utf8') };
       }
+      if (mod && INTRINSICS[mod]?.[name]) return { k: 'global', n: INTRINSICS[mod][name] };
       if ((!realDecl || realDecl.getSourceFile().isDeclarationFile) && mod && !REACT_MODULES.has(mod)) return libraryExport(mod, node.getSourceFile().fileName, name, node);
       void imp;
     }

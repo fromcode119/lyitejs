@@ -10,7 +10,7 @@ use std::rc::Rc;
 use super::interp::{to_i32, utf16_cmp, Ctl, Interp, R};
 use super::value::{num_to_str, same_value_zero, strict_eq, Kind, Slot, O, V};
 
-const STRING: &[&str] = &[
+const STRING_LIST: &[&str] = &[
     "s.split",
     "s.trim",
     "s.trimStart",
@@ -45,14 +45,14 @@ const STRING: &[&str] = &[
     "s.toString",
     "s.valueOf",
 ];
-const NUMBER: &[&str] = &[
+const NUMBER_LIST: &[&str] = &[
     "n.toFixed",
     "n.toString",
     "n.toLocaleString",
     "n.toPrecision",
     "n.valueOf",
 ];
-const ARRAY: &[&str] = &[
+const ARRAY_LIST: &[&str] = &[
     "a.map",
     "a.filter",
     "a.forEach",
@@ -89,7 +89,7 @@ const ARRAY: &[&str] = &[
     "a.toReversed",
     "a.with",
 ];
-const OBJECT: &[&str] = &[
+const OBJECT_LIST: &[&str] = &[
     "o.hasOwnProperty",
     "o.toString",
     "o.valueOf",
@@ -97,8 +97,8 @@ const OBJECT: &[&str] = &[
     "o.propertyIsEnumerable",
     "o.toLocaleString",
 ];
-const FUNCTION: &[&str] = &["f.call", "f.apply", "f.bind", "f.toString"];
-const MAP: &[&str] = &[
+const FUNCTION_LIST: &[&str] = &["f.call", "f.apply", "f.bind", "f.toString"];
+const MAP_LIST: &[&str] = &[
     "map.get",
     "map.set",
     "map.has",
@@ -109,7 +109,7 @@ const MAP: &[&str] = &[
     "map.entries",
     "map.forEach",
 ];
-const SET: &[&str] = &[
+const SET_LIST: &[&str] = &[
     "set.add",
     "set.has",
     "set.delete",
@@ -119,8 +119,8 @@ const SET: &[&str] = &[
     "set.entries",
     "set.forEach",
 ];
-const REGEX: &[&str] = &["re.test", "re.exec", "re.toString"];
-const DATE: &[&str] = &[
+const REGEX_LIST: &[&str] = &["re.test", "re.exec", "re.toString"];
+const DATE_LIST: &[&str] = &[
     "d.getTime",
     "d.valueOf",
     "d.getFullYear",
@@ -155,35 +155,74 @@ const DATE: &[&str] = &[
     "d.setMilliseconds",
 ];
 
-fn find(list: &'static [&'static str], key: &str) -> Option<&'static str> {
-    // Every entry is `<prefix>.<method>`: match the method part without searching each name for the dot.
-    list.iter().copied().find(|n| {
-        n.len() > key.len()
-            && n.ends_with(key)
-            && n.as_bytes()[n.len() - key.len() - 1] == b'.'
-            && !n[..n.len() - key.len() - 1].contains('.')
-    })
+static STRING: Methods = Methods::new(STRING_LIST);
+static NUMBER: Methods = Methods::new(NUMBER_LIST);
+static ARRAY: Methods = Methods::new(ARRAY_LIST);
+static OBJECT: Methods = Methods::new(OBJECT_LIST);
+static FUNCTION: Methods = Methods::new(FUNCTION_LIST);
+static MAP: Methods = Methods::new(MAP_LIST);
+static SET: Methods = Methods::new(SET_LIST);
+static REGEX: Methods = Methods::new(REGEX_LIST);
+static DATE: Methods = Methods::new(DATE_LIST);
+
+/// A method list indexed by its method part: every entry is `<prefix>.<method>`, the prefix without a dot, and the
+/// first entry for a method is the one found, as a search of the list in order finds it.
+struct Methods {
+    list: &'static [&'static str],
+    index: std::sync::OnceLock<foldhash::HashMap<&'static str, &'static str>>,
+}
+
+impl Methods {
+    const fn new(list: &'static [&'static str]) -> Methods {
+        Methods {
+            list,
+            index: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+fn find(methods: &'static Methods, key: &str) -> Option<&'static str> {
+    let index = methods.index.get_or_init(|| {
+        let mut index = foldhash::HashMap::default();
+        for n in methods.list.iter().copied() {
+            if let Some(dot) = n.find('.') {
+                index.entry(&n[dot + 1..]).or_insert(n);
+            }
+        }
+        index
+    });
+    index.get(key).copied()
 }
 
 /// Whether `name` is a built-in method read from a value: it keeps the value it was read from as `this`, which
 /// `call`, `apply` and `bind` replace, as they do for any method.
 fn is_method(name: &str) -> bool {
     name == "b.toString"
-        || [STRING, NUMBER, ARRAY, OBJECT, FUNCTION, MAP, SET, REGEX, DATE]
-            .iter()
-            .any(|list| list.contains(&name))
+        || [
+            STRING_LIST,
+            NUMBER_LIST,
+            ARRAY_LIST,
+            OBJECT_LIST,
+            FUNCTION_LIST,
+            MAP_LIST,
+            SET_LIST,
+            REGEX_LIST,
+            DATE_LIST,
+        ]
+        .iter()
+        .any(|list| list.contains(&name))
 }
 
 /// The built-in method every function has under `key` (`call`, `apply`, `bind`, …), when it has one.
 pub fn function_method(key: &str) -> Option<&'static str> {
-    find(FUNCTION, key)
+    find(&FUNCTION, key)
 }
 
 /// The built-in method a value has under `key`, when it has one.
 pub fn method_for(v: &V, key: &str) -> Option<&'static str> {
     match v {
-        V::Str(_) => find(STRING, key),
-        V::Num(_) => find(NUMBER, key),
+        V::Str(_) => find(&STRING, key),
+        V::Num(_) => find(&NUMBER, key),
         V::Bool(_) => {
             if key == "toString" || key == "valueOf" {
                 Some("b.toString")
@@ -194,15 +233,15 @@ pub fn method_for(v: &V, key: &str) -> Option<&'static str> {
         V::Obj(o) => {
             let d = o.0.borrow();
             let own = match &d.kind {
-                Kind::Array(_) => find(ARRAY, key),
-                Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..) => find(FUNCTION, key),
-                Kind::Map(_) => find(MAP, key),
-                Kind::Set(_) => find(SET, key),
-                Kind::Regex(..) => find(REGEX, key),
-                Kind::Date(_) => find(DATE, key),
+                Kind::Array(_) => find(&ARRAY, key),
+                Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..) => find(&FUNCTION, key),
+                Kind::Map(_) => find(&MAP, key),
+                Kind::Set(_) => find(&SET, key),
+                Kind::Regex(..) => find(&REGEX, key),
+                Kind::Date(_) => find(&DATE, key),
                 _ => None,
             };
-            own.or_else(|| find(OBJECT, key))
+            own.or_else(|| find(&OBJECT, key))
         }
         _ => None,
     }
@@ -458,9 +497,17 @@ thread_local! {
 }
 
 fn utf16_index(s: &str, byte: usize) -> usize {
-    s[..byte].encode_utf16().count()
+    // Counted from the bytes without decoding: every byte that starts a character is one unit, and a character of
+    // four bytes is two (a surrogate pair). The loop has no branches, so it runs many bytes at a time.
+    s.as_bytes()[..byte]
+        .iter()
+        .map(|&b| usize::from(b & 0xc0 != 0x80) + usize::from(b >= 0xf0))
+        .sum()
 }
 fn byte_index(s: &str, unit: usize) -> usize {
+    if unit <= s.len() && s.as_bytes()[..unit].is_ascii() {
+        return unit;
+    }
     let mut count = 0;
     for (b, c) in s.char_indices() {
         if count >= unit {
@@ -475,6 +522,48 @@ fn units(s: &str) -> Vec<u16> {
 }
 fn from_units(u: &[u16]) -> V {
     V::Str(Rc::from(String::from_utf16_lossy(u)))
+}
+
+/// `@emotion/hash`: MurmurHash2 over each UTF-16 unit's low byte, written in base 36. Its JavaScript multiplies in
+/// halves and lets the bitwise operators reduce the sums to 32 bits, which is a wrapping 32-bit multiply.
+pub fn emotion_hash(s: &str) -> String {
+    const M: u32 = 0x5bd1_e995;
+    let units: Vec<u32> = s.encode_utf16().map(|u| u32::from(u) & 0xff).collect();
+    let mut h: u32 = 0;
+    let whole = units.len() / 4 * 4;
+    let mut i = 0;
+    while i < whole {
+        let mut k = units[i] | (units[i + 1] << 8) | (units[i + 2] << 16) | (units[i + 3] << 24);
+        k = k.wrapping_mul(M);
+        k ^= k >> 24;
+        h = k.wrapping_mul(M) ^ h.wrapping_mul(M);
+        i += 4;
+    }
+    let rest = &units[whole..];
+    if rest.len() >= 3 {
+        h ^= rest[2] << 16;
+    }
+    if rest.len() >= 2 {
+        h ^= rest[1] << 8;
+    }
+    if !rest.is_empty() {
+        h ^= rest[0];
+        h = h.wrapping_mul(M);
+    }
+    h ^= h >> 13;
+    h = h.wrapping_mul(M);
+    h ^= h >> 15;
+    let mut n = h;
+    let mut out = Vec::new();
+    loop {
+        out.push(b"0123456789abcdefghijklmnopqrstuvwxyz"[(n % 36) as usize]);
+        n /= 36;
+        if n == 0 {
+            break;
+        }
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
 }
 
 /// JavaScript's `Number.prototype.toFixed`: the exact decimal expansion rounded half up.
@@ -585,6 +674,7 @@ impl<'p> Interp<'p> {
             "parseFloat" => self.native("parseFloat"),
             "isNaN" => self.native("isNaN"),
             "isFinite" => self.native("isFinite"),
+            "@emotion/hash" => self.native("@emotion/hash"),
             _ => V::Undef,
         }
     }
@@ -870,7 +960,7 @@ impl<'p> Interp<'p> {
             ("Promise", "any") => Some("Promise.any"),
             ("Promise", "prototype") => return Ok(Some(V::Obj(self.promise_prototype()))),
             ("Error", "captureStackTrace") => Some("console.log"),
-            ("Array.prototype", m) => find(ARRAY, m),
+            ("Array.prototype", m) => find(&ARRAY, m),
             _ => None,
         };
         Ok(full.map(|f| self.native(f)))
@@ -1010,7 +1100,10 @@ impl<'p> Interp<'p> {
 
     pub fn call_native(&self, name: &'static str, this: V, args: Vec<V>) -> R<V> {
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
-        let prefix = name.split('.').next().unwrap_or("");
+        let prefix = match name.as_bytes().iter().position(|&b| b == b'.') {
+            Some(dot) => &name[..dot],
+            None => name,
+        };
         match prefix {
             "s" => return self.string_method(name, &this, &args),
             "n" => return self.number_method(name, &this, &args),
@@ -1336,6 +1429,7 @@ impl<'p> Interp<'p> {
                         .unwrap_or(f64::NAN),
                 )
             }
+            "@emotion/hash" => V::str(&emotion_hash(&self.to_str(&a(0))?)),
             "parseInt" => {
                 let s = self.to_str(&a(0))?;
                 let mut t = s.trim();

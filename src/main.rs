@@ -145,11 +145,15 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     world.render(entry, &args, host.now)?;
                     let first = started.elapsed();
                     let runs = 200u32;
-                    let started = Instant::now();
+                    // The render alone, as a request waits for it: the collector runs after it, as the server runs it.
+                    let mut spent = std::time::Duration::ZERO;
                     for _ in 0..runs {
+                        let started = Instant::now();
                         std::hint::black_box(world.render(entry, &args, host.now)?);
+                        spent += started.elapsed();
+                        world.collect_if_grown();
                     }
-                    let per = started.elapsed() / runs;
+                    let per = spent / runs;
                     println!(
                         "identical: {} bytes, {:.3} ms per render ({:.3} ms the first, which evaluates the modules)",
                         html.len(),
@@ -198,6 +202,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     let started = Instant::now();
                     let rendered = world.render(entry, args, now);
                     elapsed += started.elapsed();
+                    world.collect_if_grown();
                     match rendered {
                         Ok(html) => match first_difference(&html, &expected) {
                             None => same += 1,

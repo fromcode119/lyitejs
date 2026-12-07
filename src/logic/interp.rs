@@ -1001,10 +1001,11 @@ impl<'p> Interp<'p> {
     }
 
     // ---- expressions -----------------------------------------------------------------------------------------
-    /// Evaluates an expression. The commonest nodes are answered here, in a small function; everything else, and
-    /// these when they are not the simple case, goes to `eval_full`, whose large frame would otherwise be paid
-    /// for on every variable read and every addition.
-    #[inline]
+    /// Evaluates an expression. The leaves (a variable, a primitive, `this`), half of what a render evaluates, are
+    /// read inline, without the frame the other expressions need; the commonest of the others are answered in
+    /// `eval_inner`, and everything else goes to `eval_full`, whose large frame would otherwise be paid for on
+    /// every addition.
+    #[inline(always)]
     pub fn eval(&self, e: &E, cx: &Cx) -> R<V> {
         match e {
             E::Var { n, r: cell } => {
@@ -1017,6 +1018,13 @@ impl<'p> Interp<'p> {
             }
             E::Lit(Lit::Prim(v)) => Ok(v.clone()),
             E::This => Ok(cx.this.clone()),
+            _ => self.eval_inner(e, cx),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_inner(&self, e: &E, cx: &Cx) -> R<V> {
+        match e {
             E::Ref { g, .. } => {
                 let known = g.get().and_then(|&i| self.globals.borrow()[i].clone());
                 match known {
