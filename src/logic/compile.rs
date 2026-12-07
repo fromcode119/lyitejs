@@ -170,15 +170,23 @@ fn call(it: &Interp<'_>, cx: &Cx, f: &V, this: V, list: &[Opd]) -> R<V> {
         let body = Body::of_func(&clo.func);
         if let Some(slots) = &body.params {
             let scope = body.scope(it, &clo.func, &clo.env);
-            for (i, a) in list.iter().enumerate() {
-                let v = a.get(it, cx)?;
-                if let Some(&k) = slots.get(i) {
-                    scope.slots.borrow_mut()[k as usize] = Some(v);
+            if slots.is_empty() {
+                // No parameters: the arguments are still evaluated, for what they do. The scope may be the
+                // closure's own, which they can read, so it is not borrowed here.
+                for a in list.iter() {
+                    a.get(it, cx)?;
                 }
-            }
-            if slots.len() > list.len() {
+            } else {
+                // A function with parameters has names, so the scope is new or a spare one: nothing else can
+                // reach it while the arguments are evaluated.
                 let mut s = scope.slots.borrow_mut();
-                for &k in &slots[list.len()..] {
+                for (i, a) in list.iter().enumerate() {
+                    let v = a.get(it, cx)?;
+                    if let Some(&k) = slots.get(i) {
+                        s[k as usize] = Some(v);
+                    }
+                }
+                for &k in slots.iter().skip(list.len()) {
                     s[k as usize] = Some(V::Undef);
                 }
             }

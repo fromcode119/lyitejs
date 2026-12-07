@@ -590,31 +590,37 @@ impl<'p> Interp<'p> {
         let Some(o) = f.obj() else {
             return self.type_error(format!("{} is not a function", self.describe(f)));
         };
-        let kind = {
-            let d = o.0.borrow();
-            match &d.kind {
-                Kind::Func(c) => Ok(c.clone()),
-                Kind::Native(n, bound) => Err((Some(*n), bound.clone(), None)),
-                Kind::Bound(target, bthis, bargs) => {
-                    Err((None, Some(bthis.clone()), Some((target.clone(), bargs.clone()))))
-                }
-                Kind::Class(_) => return self.type_error("Class constructor cannot be invoked without 'new'"),
-                Kind::Proxy(t, _) => {
-                    let t = t.clone();
-                    drop(d);
-                    return self.call(&t, this, args);
-                }
-                _ => return self.type_error(format!("{} is not a function", self.describe(f))),
+        let d = o.0.borrow();
+        match &d.kind {
+            Kind::Func(c) => {
+                let c = c.clone();
+                drop(d);
+                self.run_closure(&c, this, args)
             }
-        };
-        match kind {
-            Ok(clo) => self.run_closure(&clo, this, args),
-            Err((Some(n), bound, _)) => self.call_native(n, bound.unwrap_or(this), args),
-            Err((None, Some(bthis), Some((target, mut bargs)))) => {
-                bargs.extend(args);
-                self.call(&target, bthis, bargs)
+            Kind::Native(n, bound) => {
+                let (n, this) = (*n, bound.clone().unwrap_or(this));
+                drop(d);
+                self.call_native(n, this, args)
             }
-            _ => self.type_error("not a function"),
+            Kind::Bound(target, bthis, bargs) => {
+                let (target, bthis, mut all) = (target.clone(), bthis.clone(), bargs.clone());
+                drop(d);
+                all.extend(args);
+                self.call(&target, bthis, all)
+            }
+            Kind::Class(_) => {
+                drop(d);
+                self.type_error("Class constructor cannot be invoked without 'new'")
+            }
+            Kind::Proxy(t, _) => {
+                let t = t.clone();
+                drop(d);
+                self.call(&t, this, args)
+            }
+            _ => {
+                drop(d);
+                self.type_error(format!("{} is not a function", self.describe(f)))
+            }
         }
     }
 

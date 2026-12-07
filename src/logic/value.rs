@@ -280,17 +280,23 @@ impl Scope {
             None => t.parent.as_deref().and_then(|p| p.lookup(name)),
         }
     }
+    #[inline(always)]
     pub fn set_resolved(&self, r: &Resolved, name: &str, value: V) -> bool {
-        match self.target(r) {
-            Some(t) => {
-                let mut slots = t.slots.borrow_mut();
-                if slots[r.slot as usize].is_some() {
-                    slots[r.slot as usize] = Some(value);
-                    return true;
-                }
-                drop(slots);
-                t.parent.as_deref().is_some_and(|p| p.assign(name, value))
+        if let Some(t) = self.target(r) {
+            if let Some(slot) = &mut t.slots.borrow_mut()[r.slot as usize] {
+                *slot = value;
+                return true;
             }
+        }
+        self.set_by_name(r, name, value)
+    }
+    /// `set_resolved` when the slot cannot take the value: its declaration has not run, or the scopes on the way
+    /// are not the ones the loader expected.
+    #[cold]
+    #[inline(never)]
+    fn set_by_name(&self, r: &Resolved, name: &str, value: V) -> bool {
+        match self.target(r) {
+            Some(t) => t.parent.as_deref().is_some_and(|p| p.assign(name, value)),
             None => self.assign(name, value),
         }
     }
