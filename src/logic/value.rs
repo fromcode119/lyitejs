@@ -470,6 +470,8 @@ pub fn same_value_zero(a: &V, b: &V) -> bool {
 pub struct Heap {
     pub objects: RefCell<Vec<Weak<RefCell<Data>>>>,
     pub scopes: RefCell<Vec<Weak<Scope>>>,
+    /// The `WeakMap`s and `WeakSet`s: an entry stays only while its key is reachable some other way.
+    pub weak: RefCell<Vec<Weak<RefCell<Data>>>>,
     /// The number of the current collection; what carries it in `mark` was reached by it.
     pub epoch: Cell<u32>,
 }
@@ -499,6 +501,15 @@ impl Heap {
         CURRENT.with(|c| {
             if let Some(h) = &*c.borrow() {
                 h.scopes.borrow_mut().push(Rc::downgrade(s));
+            }
+        });
+    }
+
+    /// Marks `o`, a `WeakMap` or `WeakSet`, as holding its keys weakly.
+    pub fn weak_container(o: &O) {
+        CURRENT.with(|c| {
+            if let Some(h) = &*c.borrow() {
+                h.weak.borrow_mut().push(Rc::downgrade(&o.0));
             }
         });
     }

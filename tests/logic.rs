@@ -244,6 +244,40 @@ fn a_world_keeps_module_state_and_frees_what_each_render_leaves_behind() {
 }
 
 #[test]
+fn a_weak_map_keeps_an_entry_only_while_its_key_is_reachable() {
+    // const cache = new WeakMap(); const keep = {};
+    // function f() { cache.set({}, { n: 1 }); if (!cache.has(keep)) cache.set(keep, { n: 7 }); return `${cache.get(keep).n}`; }
+    let cache = json!({ "k": "ref", "id": "m#cache@0" });
+    let keep = json!({ "k": "ref", "id": "m#keep@1" });
+    let call = |o: &Value, m: &str, a: Value| json!({ "k": "call", "f": { "k": "get", "o": o, "p": { "k": "lit", "v": m } }, "a": a });
+    let entry = |n: i64| json!({ "k": "obj", "props": [{ "k": "prop", "key": { "k": "lit", "v": "n" }, "v": { "k": "lit", "v": n } }] });
+    let p = json!({
+        "version": 1,
+        "entries": { "f": "m#f@2" },
+        "globals": {
+            "m#cache@0": { "init": { "k": "new", "f": { "k": "global", "n": "WeakMap" }, "a": [] } },
+            "m#keep@1": { "init": { "k": "obj", "props": [] } },
+            "m#f@2": { "fn": { "params": [], "body": [
+                { "k": "expr", "v": call(&cache, "set", json!([{ "k": "obj", "props": [] }, entry(1)])) },
+                { "k": "if", "c": { "k": "un", "op": "!", "a": call(&cache, "has", json!([keep])) },
+                  "t": [{ "k": "expr", "v": call(&cache, "set", json!([keep, entry(7)])) }], "e": [] },
+                { "k": "ret", "v": { "k": "tpl", "parts": ["", { "k": "get", "o": call(&cache, "get", json!([keep])), "p": { "k": "lit", "v": "n" } }, ""] } }
+            ] } }
+        }
+    });
+    let logic = Logic::from_json(&p.to_string()).unwrap();
+    let world = logic.world(&json!({}));
+    for _ in 0..50 {
+        assert_eq!(world.render("f", &[], 0.0).unwrap(), "7");
+    }
+    world.collect();
+    // The entry under a key the module keeps stays; fifty entries under keys nothing else holds do not.
+    assert_eq!(world.render("f", &[], 0.0).unwrap(), "7");
+    world.collect();
+    assert!(world.heap_size() < 20, "{} objects and scopes left", world.heap_size());
+}
+
+#[test]
 fn data_in_a_file_is_read_beside_the_program_and_named_when_missing() {
     let dir = std::env::temp_dir().join(format!("lyite-data-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("p.data")).unwrap();

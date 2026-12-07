@@ -27,6 +27,9 @@ What changed in each version of lyite.js, newest first.
 - Dates written for a locale: `toLocaleDateString`, `toLocaleTimeString` and `toLocaleString` in Bulgarian and
   English, with the fields and styles pages use. Errors keep their type: `constructor`, `instanceof` between error
   types, and a class that extends one is written as one. Built-in functions have a `name`.
+- `WeakMap` and `WeakSet` hold their keys weakly in a long-lived world: an entry goes once its key is unreachable.
+  A component library that caches a theme per theme object kept every render's theme, so a server grew without
+  bound.
 
 ## 0.1.0 · 6 December 2026
 

@@ -4,11 +4,15 @@
 //! was created in, and that scope keeps the closure. Between renders everything still reachable from the world
 //! (module values, natives, the root scope, React's caches) is marked; every other registered object and scope is
 //! emptied, which breaks its cycles so reference counting frees it. Nothing runs during a render.
+//!
+//! A `WeakMap` or `WeakSet` does not keep its keys: an entry's value is reached only once its key is reached some
+//! other way, and the entries whose keys were not are dropped, as JavaScript does. A library that caches per object
+//! in one (a theme processed once per theme object) would otherwise keep every render's objects.
 
 use std::rc::Rc;
 
 use super::interp::Interp;
-use super::value::{Heap, Kind, Scope, Slot, V};
+use super::value::{Heap, Kind, Scope, Slot, O, V};
 
 impl Interp<'_> {
     /// Marks from the world's roots and empties the rest of `heap`. Returns how many objects and scopes were freed.
@@ -20,11 +24,26 @@ impl Interp<'_> {
         // A new number for this collection: whatever carries it in `mark` has been reached.
         let epoch = heap.epoch.get().wrapping_add(1).max(1);
         heap.epoch.set(epoch);
+        let weak: Vec<O> = heap.weak.borrow().iter().filter_map(|w| w.upgrade()).map(O).collect();
+        let is_weak = |o: &O| weak.iter().any(|w| w.ptr_eq(o));
+        // The weak containers reached so far, and how many of each one's entries have been reached.
+        let mut reached_weak: Vec<O> = Vec::new();
         loop {
             if let Some(v) = values.pop() {
                 let V::Obj(o) = v else { continue };
                 let d = o.0.borrow();
                 if d.mark.replace(epoch) == epoch {
+                    continue;
+                }
+                if !weak.is_empty() && matches!(d.kind, Kind::Map(_) | Kind::Set(_)) && is_weak(&o) {
+                    for slot in d.props.values() {
+                        match slot {
+                            Slot::Data(v) => values.push(v.clone()),
+                            Slot::Accessor(g, s) => values.extend(g.iter().chain(s.iter()).cloned()),
+                        }
+                    }
+                    values.extend(d.proto.iter().map(|p| V::Obj(p.clone())));
+                    reached_weak.push(o.clone());
                     continue;
                 }
                 for slot in d.props.values() {
@@ -73,8 +92,35 @@ impl Interp<'_> {
                 scopes.extend(s.parent.iter().cloned());
                 continue;
             }
-            break;
+            // An entry whose key is now reached keeps its value; marking that may reach more keys.
+            for w in &reached_weak {
+                if let Kind::Map(pairs) = &w.0.borrow().kind {
+                    for (k, v) in pairs {
+                        if reached(k, epoch) && !reached(v, epoch) {
+                            values.push(v.clone());
+                        }
+                    }
+                }
+            }
+            if values.is_empty() {
+                break;
+            }
         }
+        for w in &reached_weak {
+            // Decided before the container is borrowed to change it, since a key may be the container itself.
+            let keep: Vec<bool> = match &w.0.borrow().kind {
+                Kind::Map(pairs) => pairs.iter().map(|(k, _)| reached(k, epoch)).collect(),
+                Kind::Set(items) => items.iter().map(|k| reached(k, epoch)).collect(),
+                _ => continue,
+            };
+            let mut keep = keep.into_iter();
+            match &mut w.0.borrow_mut().kind {
+                Kind::Map(pairs) => pairs.retain(|_| keep.next().unwrap_or(true)),
+                Kind::Set(items) => items.retain(|_| keep.next().unwrap_or(true)),
+                _ => {}
+            }
+        }
+        heap.weak.borrow_mut().retain(|w| w.strong_count() > 0);
 
         // Empty the unreachable, holding what comes out until no borrow is open, then let it all drop.
         let mut garbage = Vec::new();
@@ -109,5 +155,13 @@ impl Interp<'_> {
         heap.objects.borrow_mut().retain(|w| w.strong_count() > 0);
         heap.scopes.borrow_mut().retain(|w| w.strong_count() > 0);
         freed
+    }
+}
+
+/// Whether a collection has reached `v`: a value that is not an object is never collected.
+fn reached(v: &V, epoch: u32) -> bool {
+    match v {
+        V::Obj(o) => o.0.borrow().mark.get() == epoch,
+        _ => true,
     }
 }
