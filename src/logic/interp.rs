@@ -22,7 +22,7 @@ thread_local! {
 }
 
 /// The shared string for a `typeof` answer.
-fn type_name(t: &str) -> Rc<str> {
+pub(crate) fn type_name(t: &str) -> Rc<str> {
     TYPE_NAMES.with(|names| {
         names
             .iter()
