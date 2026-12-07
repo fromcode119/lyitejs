@@ -252,6 +252,40 @@ test('a var belongs to its whole function, and a function may read a name declar
   }
 });
 
+test('a class that registers itself when its module runs is made then, though nothing names it', async () => {
+  const cli = path.join(here, '..', 'src', 'cli.ts');
+  const dir = fs.mkdtempSync(path.join(here, '.register-'));
+  try {
+    // As a library registers its default implementation: a static field calls the registry, and nothing else reads the class.
+    fs.writeFileSync(path.join(dir, 'shell.mjs'), [
+      'const found = [];',
+      'export class Shell { static provide(impl) { found.push(impl.label); return true; } static all() { return found.join(\'+\'); } }',
+      "export class Default { static label = 'default'; static registered = Shell.provide(Default); }",
+      "class Extra { static label = 'extra'; static { Shell.provide(Extra); } }",
+      'class Quiet { static size = 3; static named = `q${Quiet.size}`; }',
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'app.mjs'), [
+      "import { jsx } from 'react/jsx-runtime';",
+      "import { Shell } from './shell.mjs';",
+      "export function page() { return jsx('p', { children: Shell.all() }); }",
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { allowJs: true, module: 'esnext', moduleResolution: 'bundler', target: 'es2022' }, include: ['*.mjs'] }));
+    fs.writeFileSync(path.join(dir, 'build.json'), JSON.stringify({ tsconfig: 'tsconfig.json', entries: [{ file: 'app.mjs', export: 'page' }], out: 'out/program.json' }));
+    const log = execFileSync(process.execPath, [cli, 'build', path.join(dir, 'build.json')], { encoding: 'utf8' });
+    assert.doesNotMatch(log, /could not be translated/);
+    const { renderToString } = await import('react-dom/server');
+    const { page } = await import(pathToFileURL(path.join(dir, 'app.mjs')).href);
+    const expected = renderToString(page());
+    assert.equal(expected, '<p>default+extra</p>');
+    fs.writeFileSync(path.join(dir, 'expected.html'), expected);
+    fs.writeFileSync(path.join(dir, 'call.json'), JSON.stringify({ args: [], env: {}, now: 0 }));
+    const out = execFileSync(LYITE, ['logic', path.join(dir, 'out', 'program.json'), 'page', path.join(dir, 'call.json'), path.join(dir, 'expected.html')], { encoding: 'utf8' });
+    assert.match(out, /^identical/, `${out}\nReact: ${expected}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('a built-in method called with another this, numbers and dates written for a locale, and errors that keep their type', async () => {
   const cli = path.join(here, '..', 'src', 'cli.ts');
   const dir = fs.mkdtempSync(path.join(here, '.methods-'));
