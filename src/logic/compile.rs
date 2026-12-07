@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use super::interp::{num_binary, written, Callee, Ctl, Cx, Interp, R};
 use super::ir::{Func, Lay, Lit, OpCode, Pat, E, S};
-use super::value::{Kind, Resolved, Scope, Slot, O, V};
+use super::value::{Closure, Kind, Resolved, Scope, Slot, O, V};
 
 pub type Ex = Box<dyn Fn(&Interp<'_>, &Cx) -> R<V>>;
 type St = Box<dyn Fn(&Interp<'_>, &Cx) -> R<()>>;
@@ -18,6 +18,11 @@ type St = Box<dyn Fn(&Interp<'_>, &Cx) -> R<()>>;
 pub struct Body {
     hoisted: Box<[(Rc<str>, Rc<Func>)]>,
     statements: Box<[St]>,
+    /// A last statement `return v`: its value, which a call takes as it is instead of through `Ctl::Ret`.
+    tail: Option<Ex>,
+    /// For a function whose parameters are all plain names of its own scope (no default, no rest, no
+    /// `arguments`, not async or a generator): the slot of each, so a call writes its arguments straight in.
+    params: Option<Box<[u32]>>,
 }
 
 /// The program's nodes outlive the closures made from them: a closure is kept in the `Func` whose body holds the
@@ -39,22 +44,114 @@ impl Body {
                 _ => None,
             })
             .collect();
+        let (statements, tail) = match body.split_last() {
+            Some((S::Ret { v }, rest)) => (rest, Some(expr(v))),
+            _ => (body, None),
+        };
         Body {
             hoisted,
-            statements: body.iter().map(statement).collect(),
+            statements: statements.iter().map(statement).collect(),
+            tail,
+            params: None,
         }
     }
 
+    /// The body of `func`, made the first time it is called.
     #[inline]
-    pub fn run(&self, it: &Interp<'_>, cx: &Cx) -> R<()> {
+    pub fn of_func(func: &Func) -> &Body {
+        func.compiled.get_or_init(|| Body {
+            params: plain_params(func),
+            ..Body::of(&func.body)
+        })
+    }
+
+    #[inline]
+    fn hoist(&self, it: &Interp<'_>, cx: &Cx) {
         for (n, func) in self.hoisted.iter() {
             cx.scope.declare(n, it.closure(func, cx));
         }
+    }
+
+    /// Runs the body as a block: a `return` leaves through `Ctl::Ret`, to the call that is returning.
+    #[inline]
+    pub fn run(&self, it: &Interp<'_>, cx: &Cx) -> R<()> {
+        self.hoist(it, cx);
         for s in self.statements.iter() {
             s(it, cx)?;
         }
-        Ok(())
+        match &self.tail {
+            Some(t) => Err(Ctl::Ret(t(it, cx)?)),
+            None => Ok(()),
+        }
     }
+
+    /// Runs the body of a function being called, to the value it returns.
+    #[inline]
+    pub fn call(&self, it: &Interp<'_>, cx: &Cx) -> R<V> {
+        self.hoist(it, cx);
+        for s in self.statements.iter() {
+            match s(it, cx) {
+                Ok(()) => {}
+                Err(Ctl::Ret(v)) => return Ok(v),
+                Err(e) => return Err(e),
+            }
+        }
+        match &self.tail {
+            Some(t) => t(it, cx),
+            None => Ok(V::Undef),
+        }
+    }
+}
+
+fn plain_params(func: &Func) -> Option<Box<[u32]>> {
+    if func.args || func.gen || func.is_async {
+        return None;
+    }
+    let layout = func.layout.get()?;
+    func.params
+        .iter()
+        .map(|p| match (&p.pat, &p.def, p.rest) {
+            (Pat::Id { r, .. }, None, false) => r
+                .get()
+                .filter(|r| r.hops == 0 && Rc::ptr_eq(&r.layout, layout))
+                .map(|r| r.slot),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A call from compiled code. A closure whose parameters are plain names gets each argument written straight
+/// into its slot, without a list of them and without the general call; anything else goes through `Interp::call`.
+#[inline]
+fn call(it: &Interp<'_>, cx: &Cx, f: &V, this: V, list: &[Opd]) -> R<V> {
+    let clo: Option<Rc<Closure>> = match f {
+        V::Obj(o) => match &o.0.borrow().kind {
+            Kind::Func(c) => Some(c.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(clo) = clo {
+        let body = Body::of_func(&clo.func);
+        if let Some(slots) = &body.params {
+            let scope = it.fn_scope(&clo.func, &clo.env);
+            for (i, a) in list.iter().enumerate() {
+                let v = a.get(it, cx)?;
+                if let Some(&k) = slots.get(i) {
+                    scope.slots.borrow_mut()[k as usize] = Some(v);
+                }
+            }
+            if slots.len() > list.len() {
+                let mut s = scope.slots.borrow_mut();
+                for &k in &slots[list.len()..] {
+                    s[k as usize] = Some(V::Undef);
+                }
+            }
+            return it.run_body(&clo, body, this, scope);
+        }
+    }
+    let args = run_args(list, it, cx)?;
+    it.call(f, this, args)
 }
 
 /// A block: its own scope when it declares names, then its body.
@@ -436,8 +533,7 @@ pub fn expr(e: &E) -> Ex {
                                 written(o).unwrap_or_else(|| it.describe(&b))
                             ));
                         }
-                        let args = run_args(&list, it, cx)?;
-                        it.call(&func, b, args)
+                        call(it, cx, &func, b, &list)
                     })
                 }
                 E::Get { .. } | E::Call { .. } | E::Super => fallback(e),
@@ -449,8 +545,7 @@ pub fn expr(e: &E) -> Ex {
                             let what = written(f).unwrap_or_else(|| it.describe(&fv));
                             return it.type_error(format!("{what} is not a function"));
                         }
-                        let args = run_args(&list, it, cx)?;
-                        it.call(&fv, V::Undef, args)
+                        call(it, cx, &fv, V::Undef, &list)
                     })
                 }
             }

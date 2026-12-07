@@ -635,15 +635,7 @@ impl<'p> Interp<'p> {
             cx.scope.declare(&Rc::from("arguments"), list);
         }
         self.bind_params(&clo.func.params, args, &cx)?;
-        let body = clo
-            .func
-            .compiled
-            .get_or_init(|| super::compile::Body::of(&clo.func.body));
-        let result = match body.run(self, &cx) {
-            Ok(()) => Ok(V::Undef),
-            Err(Ctl::Ret(v)) => Ok(v),
-            Err(e) => Err(e),
-        };
+        let result = super::compile::Body::of_func(&clo.func).call(self, &cx);
 
         if clo.func.is_async {
             return self.async_result(result);
@@ -651,8 +643,23 @@ impl<'p> Interp<'p> {
         result
     }
 
+    /// A call whose arguments the caller already wrote into `scope` (see `compile::call`).
+    pub(crate) fn run_body(&self, clo: &Closure, body: &super::compile::Body, this: V, scope: Rc<Scope>) -> R<V> {
+        let _depth = self.enter()?;
+        let cx = Cx {
+            scope,
+            this: match &clo.this {
+                Some(t) => t.clone(),
+                None => this,
+            },
+            home: clo.home.clone(),
+            class: None,
+        };
+        body.call(self, &cx)
+    }
+
     /// The scope a call of `func` runs in: a new one when it declares names, its closure's own when it declares none.
-    fn fn_scope(&self, func: &Func, env: &Rc<Scope>) -> Rc<Scope> {
+    pub(crate) fn fn_scope(&self, func: &Func, env: &Rc<Scope>) -> Rc<Scope> {
         match func.layout.get() {
             Some(l) if l.names.is_empty() => env.clone(),
             Some(l) => Scope::with_layout(env, l),
