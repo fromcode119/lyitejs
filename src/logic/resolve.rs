@@ -362,7 +362,7 @@ impl Resolver<'_> {
                 self.expr(key);
                 self.expr(v);
             }
-            E::Getter { key, func } => {
+            E::Getter { key, func } | E::Setter { key, func } => {
                 self.expr(key);
                 self.func(func);
             }

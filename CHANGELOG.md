@@ -13,6 +13,10 @@ What changed in each version of lyite.js, newest first.
   the time and memory.
 - A loaded program takes a third of the memory; large data the app imports is read only when a render first
   uses it.
+- More of what style libraries bundle translates: module variables that destructure a value, `var` that
+  belongs to its whole function, names read before the line that declares them, setters in object literals,
+  function expressions that call themselves by name, `String.raw` templates, and a package's ES module build
+  picked over a CommonJS wrapper.
 
 ## 0.1.0 · 6 December 2026
 

@@ -526,6 +526,12 @@ pub enum E {
         #[serde(rename = "fn")]
         func: Rc<Func>,
     },
+    #[serde(rename = "setter")]
+    Setter {
+        key: Box<E>,
+        #[serde(rename = "fn")]
+        func: Rc<Func>,
+    },
     #[serde(rename = "spread")]
     Spread { v: Box<E> },
     #[serde(rename = "fn")]

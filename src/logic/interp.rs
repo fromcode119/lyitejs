@@ -1279,7 +1279,7 @@ impl<'p> Interp<'p> {
                             let value = self.eval(v, cx)?;
                             o.set_own_rc(&k, value);
                         }
-                        E::Getter { key, func } => {
+                        E::Getter { key, func } | E::Setter { key, func } => {
                             let k = self.key(&self.eval(key, cx)?)?;
                             cx.scope.capture();
                             let clo = Closure {
@@ -1288,10 +1288,18 @@ impl<'p> Interp<'p> {
                                 this: None,
                                 home: None,
                             };
-                            o.0.borrow_mut().props.insert(
-                                k,
-                                Slot::Accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None),
-                            );
+                            let f = V::Obj(O::new(Kind::Func(Rc::new(clo)), None));
+                            // `get x()` and `set x(v)` of one literal make one property with both.
+                            let (mut get, mut set) = match o.0.borrow().props.get(&k) {
+                                Some(Slot::Accessor(g, s)) => (g.clone(), s.clone()),
+                                _ => (None, None),
+                            };
+                            if matches!(p, E::Getter { .. }) {
+                                get = Some(f);
+                            } else {
+                                set = Some(f);
+                            }
+                            o.0.borrow_mut().props.insert(k, Slot::Accessor(get, set));
                         }
                         E::Spread { v } => {
                             let src = self.eval(v, cx)?;
@@ -1334,7 +1342,7 @@ impl<'p> Interp<'p> {
             }
             E::Import { .. } => self.unsupported("import() of a module named at run time"),
             E::Ns { id } => Ok(self.namespace(id)),
-            E::Prop { .. } | E::Getter { .. } | E::Spread { .. } | E::Pattern { .. } => {
+            E::Prop { .. } | E::Getter { .. } | E::Setter { .. } | E::Spread { .. } | E::Pattern { .. } => {
                 self.unsupported("misplaced expression")
             }
         }
