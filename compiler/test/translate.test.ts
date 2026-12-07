@@ -169,6 +169,89 @@ test('a built bundle translates as its source does: compiled JSX, class names, f
   }
 });
 
+test('a module variable that destructures its value translates, each name read from the value once made', async () => {
+  const cli = path.join(here, '..', 'src', 'cli.ts');
+  const dir = fs.mkdtempSync(path.join(here, '.destructure-'));
+  try {
+    // What a style library's bundle writes at the top of a module: helpers taken out of what a call returns.
+    fs.writeFileSync(path.join(dir, 'helpers.mjs'), [
+      'let calls = 0;',
+      "export function helpers(name) { calls += 1; return { define: (v) => `${name}:${v}`, config: { size: 'md', tones: ['a', 'b', 'c'] }, made: () => calls }; }",
+      "export const { define: defineCard, config: { size: cardSize = 'lg', tones: [firstTone, , ...otherTones] }, missing = 'none', made, ...restOfCard } = helpers('card');",
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'app.mjs'), [
+      "import { jsxs } from 'react/jsx-runtime';",
+      "import { defineCard, cardSize, firstTone, otherTones, missing, made, restOfCard } from './helpers.mjs';",
+      "const [head, ...tail] = ['x', 'y', 'z'];",
+      "export function page(n) { return jsxs('p', { children: [defineCard(n), ' ', cardSize, ' ', firstTone, otherTones.join('+'), ' ', missing, ' ', made(), ' ', Object.keys(restOfCard).join(','), ' ', head, tail.length] }); }",
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { allowJs: true, module: 'esnext', moduleResolution: 'bundler', target: 'es2022' }, include: ['*.mjs'] }));
+    fs.writeFileSync(path.join(dir, 'build.json'), JSON.stringify({ tsconfig: 'tsconfig.json', entries: [{ file: 'app.mjs', export: 'page' }], out: 'out/program.json' }));
+    const log = execFileSync(process.execPath, [cli, 'build', path.join(dir, 'build.json')], { encoding: 'utf8' });
+    assert.doesNotMatch(log, /could not be translated/);
+    const { renderToString } = await import('react-dom/server');
+    const { page } = await import(pathToFileURL(path.join(dir, 'app.mjs')).href);
+    const expected = renderToString(page(5));
+    // The call ran once, however many names were taken out of what it returned.
+    assert.match(expected, /card:5.*none<!-- --> <!-- -->1<!-- -->/);
+    fs.writeFileSync(path.join(dir, 'expected.html'), expected);
+    fs.writeFileSync(path.join(dir, 'call.json'), JSON.stringify({ args: [5], env: {}, now: 0 }));
+    const out = execFileSync(LYITE, ['logic', path.join(dir, 'out', 'program.json'), 'page', path.join(dir, 'call.json'), path.join(dir, 'expected.html')], { encoding: 'utf8' });
+    assert.match(out, /^identical/, `${out}\nReact: ${expected}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a var belongs to its whole function, and a function may read a name declared below it', async () => {
+  const cli = path.join(here, '..', 'src', 'cli.ts');
+  const dir = fs.mkdtempSync(path.join(here, '.vars-'));
+  try {
+    // As library bundles write them: `var` inside blocks and loops, read after them and by closures made earlier.
+    fs.writeFileSync(path.join(dir, 'app.mjs'), [
+      "import { jsx } from 'react/jsx-runtime';",
+      'function make(flag) {',
+      '  var read = function () { return cache.size + (flag ? sheet : 0); };',
+      '  if (flag) { var sheet = 7; }',
+      '  for (var i = 0; i < 3; i++) { var last = i; }',
+      '  for (var key in { a: 1, b: 2 }) {}',
+      '  try { var inTry = 1; } catch (e) { var inCatch = 2; }',
+      '  var cache = { size: 40 };',
+      '  const later = () => early();',
+      '  const early = () => 2;',
+      "  return [read(), i, last, key, inTry, inCatch === undefined ? 'u' : inCatch, sheet === undefined ? 'u' : sheet, later(), more()].join(',');",
+      '}',
+      // A setter in an object literal, a function expression calling itself by its name, `String.raw` under a name
+      // of its own, and `require`, which an ES module does not have.
+      'const raw = String.raw;',
+      'let optional = 0;',
+      "try { optional = require('nothing').default; } catch (_a) { optional = 'none'; }",
+      'function more() {',
+      '  const box = { value: 1, get current() { return this.value; }, set current(v) { this.value = v * 10; } };',
+      '  box.current = 4;',
+      '  var count = function countDown(n) { return n <= 0 ? 0 : 1 + countDown(n - 1); };',
+      '  return [box.current, count(3), raw`a\\nb${box.value}c`, optional].join(\'|\');',
+      '}',
+      "export function page(flag) { return jsx('p', { children: make(flag) }); }",
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { allowJs: true, module: 'esnext', moduleResolution: 'bundler', target: 'es2022' }, include: ['*.mjs'] }));
+    fs.writeFileSync(path.join(dir, 'build.json'), JSON.stringify({ tsconfig: 'tsconfig.json', entries: [{ file: 'app.mjs', export: 'page' }], out: 'out/program.json' }));
+    const log = execFileSync(process.execPath, [cli, 'build', path.join(dir, 'build.json')], { encoding: 'utf8' });
+    assert.doesNotMatch(log, /could not be translated/);
+    const { renderToString } = await import('react-dom/server');
+    const { page } = await import(pathToFileURL(path.join(dir, 'app.mjs')).href);
+    for (const flag of [true, false]) {
+      const expected = renderToString(page(flag));
+      fs.writeFileSync(path.join(dir, 'expected.html'), expected);
+      fs.writeFileSync(path.join(dir, 'call.json'), JSON.stringify({ args: [flag], env: {}, now: 0 }));
+      const out = execFileSync(LYITE, ['logic', path.join(dir, 'out', 'program.json'), 'page', path.join(dir, 'call.json'), path.join(dir, 'expected.html')], { encoding: 'utf8' });
+      assert.match(out, /^identical/, `${out}\nReact: ${expected}`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('a program built against a prelude uses what the prelude exposes, translated once', async () => {
   const cli = path.join(here, '..', 'src', 'cli.ts');
   const dir = fs.mkdtempSync(path.join(here, '.prelude-'));
