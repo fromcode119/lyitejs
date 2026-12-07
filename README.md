@@ -184,6 +184,12 @@ lyite serve templates --listen unix:/run/site.sock
     `--write-token-file`. Without that flag pages are read-only.
   - An embedder adds its own answer shape (a document head, its JSON) with `ServeOptions::finish`, which receives
     the page and its HTML.
+- With `--program <program.json>`, a translated app is served at `POST /logic/<entry>` with
+  `{"args": [...], "now": <ms since 1970>}`, and the answer is what the entry returns: an element's HTML, a string
+  as it is, anything else as JSON. Its modules are evaluated by the first request and keep their state, as in a
+  Node process; `--program-env <env.json>` is what it reads as `process.env`. One thread runs the program, so
+  requests render one at a time. A render that does not finish within `--timeout` holds that thread, so the
+  process exits, for whoever started it to start it again. `/health` lists the program's entries.
 
 Run one process per site under its own user; a process with a small set of templates stays near 3 MB.
 
@@ -202,7 +208,7 @@ locale data your browser bundle uses. Add it as your own filter and check it wit
 lyite render <templates> <template> <data.json>
 lyite parity <templates> <template> <data.json> <expected.html>   # exit 1 and the first difference
 lyite bench  <templates> <template> <data.json> <runs>
-lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n]
+lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--program program.json]
 lyite page        <page dir> [data.json]                    # a compiled page's HTML
 lyite page-parity <page dir> <data.json> <expected.html>
 lyite page-bench  <page dir> <runs>

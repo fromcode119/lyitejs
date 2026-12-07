@@ -18,7 +18,7 @@ const USAGE: &str = "usage:
   lyite page-parity <page dir> <data.json> <expected.html>
   lyite page-bench  <page dir> <runs>
   lyite logic  <program.json> <entry> <call.json> [expected.html]
-  lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--write-token-file path]";
+  lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--write-token-file path] [--program program.json] [--program-env env.json]";
 
 fn render(dir: &str, template: &str, data_path: &str) -> Result<(lyite::Renderer, serde_json::Value, String), String> {
     let renderer = lyite::Renderer::builder()
@@ -292,6 +292,12 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                                 .filter(|m| *m <= 0o777)
                                 .ok_or("--socket-mode takes octal permission bits, like 666")?,
                         )
+                    }
+                    "--program" => options.program = Some(value()?.into()),
+                    "--program-env" => {
+                        let file = value()?;
+                        let text = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
+                        options.program_env = serde_json::from_str(&text).map_err(|e| format!("{file}: {e}"))?;
                     }
                     "--mount" => {
                         let mount = value()?;
