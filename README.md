@@ -120,6 +120,10 @@ lyite logic dist/program.json Page call.json expected.html  # or: identical / th
 Code that cannot be translated is listed with its file and line, and fails the build (`--allow-problems` writes
 the program anyway).
 
+The input can be the app's source or what its bundler built (`react/jsx-runtime` calls, class expressions, a
+module reading a file beside itself through `import.meta.url`): a server that holds only built files translates
+those. Files such a module reads are shipped in `program.data/files/`, and only they can be read.
+
 Large data the app imports, such as a dictionary in every language, is written beside the program in
 `program.data/`, and read only when a render first uses it. Deploy the two together. An app of 945 declarations
 holds about 14 MB once loaded; after rendering its first page the process is about 30 MB.

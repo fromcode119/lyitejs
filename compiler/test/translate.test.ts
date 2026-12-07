@@ -113,3 +113,50 @@ test('lyite-compile build writes large data beside the program, read only when a
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a built bundle translates as its source does: compiled JSX, class names, files beside a module', async () => {
+  const cli = path.join(here, '..', 'src', 'cli.ts');
+  const dir = fs.mkdtempSync(path.join(here, '.bundle-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'i18n'));
+    fs.writeFileSync(path.join(dir, 'i18n', 'en.json'), JSON.stringify({ hello: 'Hello', bye: 'Bye' }));
+    // What a bundler writes: `react/jsx-runtime` calls, a class expression that names itself in a static block,
+    // `super(...arguments)`, and a dictionary read from beside the module through a Proxy when first used.
+    fs.writeFileSync(path.join(dir, 'app.mjs'), [
+      "import { jsx, jsxs, Fragment } from 'react/jsx-runtime';",
+      "import { Component } from 'react';",
+      "import { readFileSync } from 'node:fs';",
+      'function lazyJson(url) {',
+      '  let value;',
+      "  const read = () => value ??= JSON.parse(readFileSync(new URL(url, import.meta.url), 'utf8'));",
+      '  return new Proxy({}, { get: (_, key) => Reflect.get(read(), key), ownKeys: () => Reflect.ownKeys(read()),',
+      '    getOwnPropertyDescriptor: (_, key) => ({ ...Reflect.getOwnPropertyDescriptor(read(), key), configurable: true }) });',
+      '}',
+      "const words = lazyJson('./i18n/en.json');",
+      'class Base extends Component { constructor(props) { super(props); this.base = props.n * 2; } }',
+      'const _Greeting = class _Greeting2 extends Base {',
+      '  static { this.registered = _Greeting2.register(); }',
+      "  static register() { return 'yes'; }",
+      '  constructor() { super(...arguments); this.extra = this.base + 1; }',
+      '  render() {',
+      "    return jsxs('p', { className: 'g', children: [words.hello, ' ', Object.keys(words).join(','), ' ', _Greeting2.registered, ' ', this.extra] });",
+      '  }',
+      '};',
+      "export function page(n) { return jsxs(Fragment, { children: [jsx(_Greeting, { n }), jsx('i', { children: n }, 'k')] }); }",
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { allowJs: true, module: 'esnext', moduleResolution: 'bundler', target: 'es2022' }, include: ['*.mjs'] }));
+    fs.writeFileSync(path.join(dir, 'build.json'), JSON.stringify({ tsconfig: 'tsconfig.json', entries: [{ file: 'app.mjs', export: 'page' }], out: 'out/program.json' }));
+    const log = execFileSync(process.execPath, [cli, 'build', path.join(dir, 'build.json')], { encoding: 'utf8' });
+    assert.doesNotMatch(log, /could not be translated/);
+    assert.ok(fs.existsSync(path.join(dir, 'out', 'program.data', 'files', 'i18n', 'en.json')), 'the dictionary ships with the program');
+    const { renderToString } = await import('react-dom/server');
+    const { page } = await import(pathToFileURL(path.join(dir, 'app.mjs')).href);
+    const expected = renderToString(page(5));
+    fs.writeFileSync(path.join(dir, 'expected.html'), expected);
+    fs.writeFileSync(path.join(dir, 'call.json'), JSON.stringify({ args: [5], env: {}, now: 0 }));
+    const out = execFileSync(LYITE, ['logic', path.join(dir, 'out', 'program.json'), 'page', path.join(dir, 'call.json'), path.join(dir, 'expected.html')], { encoding: 'utf8' });
+    assert.match(out, /^identical/, `${out}\nReact: ${expected}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

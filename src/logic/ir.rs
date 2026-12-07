@@ -34,12 +34,30 @@ pub struct Program {
     /// For each entry, the modules whose `effects` run before its first call, in evaluation order.
     #[serde(default)]
     pub boot: HashMap<String, Vec<String>>,
+    /// Where the build shipped the files the program's modules read beside themselves
+    /// (`readFileSync(new URL("./x.json", import.meta.url))`), relative to the program file.
+    #[serde(default, rename = "filesDir")]
+    pub files_dir: Option<String>,
     /// The directory of the program file, where data written beside it ([`Lit::file`]) is read from.
     #[serde(skip)]
     pub dir: Option<std::path::PathBuf>,
 }
 
 impl Program {
+    /// Reads a file a module shipped beside itself, by its path from the program's root. Nothing outside the
+    /// shipped files can be named: no absolute path, no `..`.
+    pub fn read_file(&self, path: &str) -> Result<String, String> {
+        let (Some(dir), Some(files)) = (self.dir.as_ref(), self.files_dir.as_ref()) else {
+            return Err(format!("{path}: this program ships no files"));
+        };
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+        if parts.is_empty() || parts.iter().any(|p| *p == ".." || p.contains('\\')) {
+            return Err(format!("{path}: not a file the program ships"));
+        }
+        let full = parts.iter().fold(dir.join(files), |d, p| d.join(p));
+        std::fs::read_to_string(&full).map_err(|_| format!("{path}: not a file the program ships"))
+    }
+
     /// Reads a data file written beside the program.
     pub fn read_data(&self, file: &str) -> Result<String, String> {
         let dir = self
@@ -118,6 +136,10 @@ pub struct Cls {
     /// Legacy (`experimentalDecorators`) decorators of the members, applied in this order once the class exists.
     #[serde(default, rename = "memberDecorators")]
     pub member_decorators: Box<[MemberDecorators]>,
+    /// A class expression's own name (`class B` in `const A = class B {}`), bound to the class in the scope it is
+    /// made in before its static parts run.
+    #[serde(default, rename = "selfName")]
+    pub self_name: Option<Rc<str>>,
     /// Legacy decorators of the class itself; one that returns a value replaces the class.
     #[serde(default)]
     pub decorators: Box<[E]>,

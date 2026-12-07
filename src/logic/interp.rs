@@ -51,6 +51,30 @@ fn num_binary(op: &[u8], x: f64, y: f64) -> Option<V> {
     })
 }
 
+/// How an expression that names something reads in the code (`a.b.c`), for an error that has to say which one.
+fn written(e: &E) -> Option<String> {
+    match e {
+        E::Var { n, .. } => Some(n.to_string()),
+        // A module value's id is `<file>#<name>@<n>`: the name is what the code wrote.
+        E::Ref { id, .. } => Some(
+            id.rsplit_once('#')
+                .map_or(&**id, |(_, n)| n.split('@').next().unwrap_or(n))
+                .to_string(),
+        ),
+        E::Global { n } | E::Host { n } | E::React { n } => Some(n.to_string()),
+        E::This => Some("this".into()),
+        E::Get { o, p, .. } => {
+            let base = written(o).unwrap_or_else(|| "(…)".into());
+            Some(match &**p {
+                E::Lit(Lit::Prim(V::Str(k))) => format!("{base}.{k}"),
+                p => format!("{base}[{}]", written(p).unwrap_or_else(|| "…".into())),
+            })
+        }
+        E::Call { f, .. } => Some(format!("{}(…)", written(f)?)),
+        _ => None,
+    }
+}
+
 /// What a function body runs with: its scope, `this`, where `super` looks, and the class being constructed.
 #[derive(Clone)]
 pub struct Cx {
@@ -367,6 +391,10 @@ impl<'p> Interp<'p> {
         if let Some(id) = register {
             self.set_global(id, class_v.clone());
         }
+        // A class expression's own name is bound before its static parts run, which may already use it.
+        if let Some(n) = &c.self_name {
+            cx.scope.declare(n, class_v.clone());
+        }
         let scx = Cx {
             scope: cx.scope.clone(),
             this: class_v.clone(),
@@ -488,6 +516,11 @@ impl<'p> Interp<'p> {
                 };
                 if data.parent.is_none() {
                     self.init_fields(&data, inst)?;
+                }
+                // A constructor has its `arguments` like any function: `super(...arguments)` passes them on.
+                if ctor.args {
+                    let list = V::Obj(O::new(Kind::Array(args.clone()), None));
+                    cx.scope.declare(&Rc::from("arguments"), list);
                 }
                 self.bind_params(&ctor.params, args, &cx)?;
                 match self.exec_body(&ctor.body, &cx) {
@@ -817,7 +850,7 @@ impl<'p> Interp<'p> {
             S::ForIn { pat, of, body, l } => {
                 let target = self.eval(of, cx)?;
                 let keys = match &target {
-                    V::Obj(o) => o.keys(),
+                    V::Obj(o) => self.own_keys(o)?,
                     V::Str(s) => (0..s.chars().count()).map(|i| Rc::from(i.to_string())).collect(),
                     _ => vec![],
                 };
@@ -1304,6 +1337,33 @@ impl<'p> Interp<'p> {
         }
     }
 
+    /// An object's own keys, in order. A Proxy answers through its `ownKeys` trap, or with its target's keys.
+    pub fn own_keys(&self, o: &O) -> R<Vec<Rc<str>>> {
+        let proxy = match &o.0.borrow().kind {
+            Kind::Proxy(t, h) => Some((t.clone(), h.clone())),
+            _ => None,
+        };
+        let Some((target, handler)) = proxy else {
+            return Ok(o.keys());
+        };
+        let trap = self.get_str(&handler, "ownKeys")?;
+        if trap.is_nullish() {
+            return match &target {
+                V::Obj(t) => self.own_keys(t),
+                _ => Ok(vec![]),
+            };
+        }
+        let list = self.call(&trap, handler, vec![target])?;
+        Ok(self
+            .iterate(&list)?
+            .into_iter()
+            .filter_map(|k| match k {
+                V::Str(s) => Some(s),
+                _ => None,
+            })
+            .collect())
+    }
+
     pub fn copy_props(&self, src: &V, into: &O) -> R<()> {
         match src {
             V::Obj(s) => {
@@ -1325,7 +1385,7 @@ impl<'p> Interp<'p> {
                         }
                     }
                 }
-                let keys = s.keys();
+                let keys = self.own_keys(s)?;
                 for k in keys {
                     // An own data property is copied as it is; anything else (a getter, an array item, a proxy) is read.
                     let own = match s.0.borrow().props.get(&k) {
@@ -1428,7 +1488,10 @@ impl<'p> Interp<'p> {
                         return Ok(None);
                     }
                     if !matches!(func, V::Obj(_)) {
-                        return self.type_error(format!("{}.{key} is not a function", self.describe(&base)));
+                        return self.type_error(format!(
+                            "{}.{key} is not a function",
+                            written(o).unwrap_or_else(|| self.describe(&base))
+                        ));
                     }
                     let args = self.args(a, cx)?;
                     return Ok(Some(self.call(&func, this, args)?));
@@ -1445,12 +1508,7 @@ impl<'p> Interp<'p> {
                     return Ok(None);
                 }
                 if !matches!(func, V::Obj(_)) {
-                    let what = match &**f {
-                        E::Var { n, .. } => n.to_string(),
-                        E::Ref { id, .. } => id.to_string(),
-                        E::Global { n } | E::Host { n } => n.to_string(),
-                        _ => self.describe(&func),
-                    };
+                    let what = written(f).unwrap_or_else(|| self.describe(&func));
                     return self.type_error(format!("{what} is not a function"));
                 }
                 let args = self.args(a, cx)?;
