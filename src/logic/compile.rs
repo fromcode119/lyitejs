@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 use super::interp::{num_binary, to_i32, to_u32, type_name, written, Callee, Ctl, Cx, Interp, R};
 use super::ir::{Func, Lay, Lit, Op, OpCode, Pat, TplPart, E, S};
+use super::regexp::Re;
 use super::value::{num_to_str, strict_eq, Kind, Resolved, Scope, Slot, O, V};
 
 pub type Ex = Box<dyn Fn(&Interp<'_>, &Cx) -> R<V>>;
@@ -495,6 +496,7 @@ impl Opd {
                 None => Opd::Ex(fallback(e)),
             },
             E::Lit(Lit::Prim(v)) => Opd::Lit(v.clone()),
+            E::Undef => Opd::Lit(V::Undef),
             E::This => Opd::This,
             E::Ref { id, g } => Opd::Ref(g, id),
             _ => Opd::Ex(expr(e)),
@@ -923,7 +925,23 @@ fn other(e: &'static E) -> Ex {
             })
         }
         E::Fn { func } => Box::new(move |it, cx| Ok(it.closure(func, cx))),
-        E::Regex { src, flags } => Box::new(move |it, _| it.regex_from(src, flags, true)),
+        // A literal makes a new object each time it runs, around the same compiled pattern: the pattern is kept here
+        // after the first, so later runs neither look it up nor copy its text.
+        E::Regex { src, flags } => {
+            let made: OnceCell<(Rc<Re>, Rc<str>, Rc<str>)> = OnceCell::new();
+            Box::new(move |it, _| {
+                if let Some((re, s, f)) = made.get() {
+                    return Ok(V::Obj(O::new(Kind::Regex(re.clone(), s.clone(), f.clone(), 0), None)));
+                }
+                let v = it.regex_from(src, flags, true)?;
+                if let V::Obj(o) = &v {
+                    if let Kind::Regex(re, s, f, _) = &o.0.borrow().kind {
+                        let _ = made.set((re.clone(), s.clone(), f.clone()));
+                    }
+                }
+                Ok(v)
+            })
+        }
         E::Tpl { parts } => {
             let text: usize = parts
                 .iter()
