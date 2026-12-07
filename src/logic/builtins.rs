@@ -925,7 +925,11 @@ impl<'p> Interp<'p> {
                         }
                     }
                 }
-                V::Obj(O::new(Kind::Map(m), None))
+                let o = O::new(Kind::Map(m), None);
+                if n == "WeakMap" {
+                    super::value::Heap::weak_container(&o);
+                }
+                V::Obj(o)
             }
             "Set" | "WeakSet" => {
                 let mut s: Vec<V> = Vec::new();
@@ -936,7 +940,11 @@ impl<'p> Interp<'p> {
                         }
                     }
                 }
-                V::Obj(O::new(Kind::Set(s), None))
+                let o = O::new(Kind::Set(s), None);
+                if n == "WeakSet" {
+                    super::value::Heap::weak_container(&o);
+                }
+                V::Obj(o)
             }
             "Date" => {
                 let t = match args.as_slice() {
