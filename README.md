@@ -186,7 +186,7 @@ lyite serve templates --listen unix:/run/site.sock
     the page and its HTML.
 - With `--program <program.json>`, a translated app is served at `POST /logic/<entry>` with
   `{"args": [...], "now": <ms since 1970>}`, and the answer is what the entry returns: an element's HTML, a string
-  as it is, anything else as JSON. Its modules are evaluated by the first request and keep their state, as in a
+  as it is, anything else as JSON; a render that throws is 500, with what it threw on standard error. Its modules are evaluated by the first request and keep their state, as in a
   Node process; `--program-env <env.json>` is what it reads as `process.env`. One thread runs the program, so
   requests render one at a time: one that waits longer than `--timeout` for its turn, or finds 64 already
   waiting, is answered 503 and not rendered. A render that runs longer than `--timeout` holds that thread, so the

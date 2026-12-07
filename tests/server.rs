@@ -235,7 +235,7 @@ fn runs_a_translated_program() {
     assert!(json.ends_with(r#"{"a":[1,"x"]}"#), "{json}");
     let thrown = post_to(&socket, "/logic/broken", r#"{"args":[{}]}"#);
     assert!(
-        thrown.starts_with("HTTP/1.1 500") && thrown.contains("x.nope is not a function"),
+        thrown.starts_with("HTTP/1.1 500") && thrown.ends_with("render failed"),
         "{thrown}"
     );
     assert!(post_to(&socket, "/logic/other", "{}").starts_with("HTTP/1.1 404"));
