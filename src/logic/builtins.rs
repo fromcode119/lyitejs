@@ -947,6 +947,7 @@ impl<'p> Interp<'p> {
             ("Symbol", "for") => Some("Symbol.for"),
             ("Reflect", "get") => Some("Reflect.get"),
             ("Reflect", "has") => Some("Reflect.has"),
+            ("Reflect", "getOwnPropertyDescriptor") => Some("Object.getOwnPropertyDescriptor"),
             ("Reflect", "ownKeys") => Some("Object.keys"),
             ("Reflect", "apply") => Some("Reflect.apply"),
             ("Reflect", "getPrototypeOf") => Some("Object.getPrototypeOf"),
@@ -1121,6 +1122,9 @@ impl<'p> Interp<'p> {
             "b.toString" => V::str(if this.truthy() { "true" } else { "false" }),
             "o.hasOwnProperty" => {
                 let k = self.key(&a(0))?;
+                if let Some(d) = self.proxy_own_descriptor(&this, &k)? {
+                    return Ok(V::Bool(!d.is_nullish()));
+                }
                 V::Bool(match &this {
                     V::Obj(o) => {
                         let d = o.0.borrow();
@@ -1343,6 +1347,9 @@ impl<'p> Interp<'p> {
             }
             "Object.getOwnPropertyDescriptor" => {
                 let k = self.key(&a(1))?;
+                if let Some(d) = self.proxy_own_descriptor(&a(0), &k)? {
+                    return Ok(d);
+                }
                 match a(0).obj().and_then(|o| o.own(&k)) {
                     Some(Slot::Data(v)) => {
                         let d = O::new(Kind::Plain, None);
@@ -1587,7 +1594,7 @@ impl<'p> Interp<'p> {
                 self.construct_native(name, args, None)?
             }
             "Reflect.get" => self.get(&a(0), &a(1))?,
-            "Reflect.has" => V::Bool(self.has(&a(0), &self.key(&a(1))?)),
+            "Reflect.has" => V::Bool(self.has_prop(&a(0), &self.key(&a(1))?)?),
             "Reflect.apply" => {
                 let list = self.iterate(&a(2))?;
                 return self.call(&a(0), a(1), list);
@@ -1709,7 +1716,7 @@ impl<'p> Interp<'p> {
                     Some(format!("[{open}{}{close}]", parts.join(&sep)))
                 } else {
                     let mut parts = Vec::new();
-                    for k in o.keys() {
+                    for k in self.own_keys(o)? {
                         if k.starts_with("@@") {
                             continue;
                         }
