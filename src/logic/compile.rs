@@ -2,14 +2,15 @@
 //! own work, worked out once, the first time the function is called. The tree walk in `interp` decides at every
 //! step what kind of node it is looking at, through one large function; here that is decided once.
 //!
-//! Only the forms a render runs most are made here. Every other form becomes a closure that hands its node to the
-//! tree walk, so the two always agree on what a program means.
+//! Each form does what the tree walk does for it, through the same helpers. A form not made here (a class, a JSX
+//! element, `import()`) becomes a closure that hands its node to the tree walk, so the two always agree.
 
+use std::cell::OnceCell;
 use std::rc::Rc;
 
-use super::interp::{num_binary, written, Callee, Ctl, Cx, Interp, R};
-use super::ir::{Func, Lay, Lit, OpCode, Pat, E, S};
-use super::value::{Kind, Resolved, Scope, Slot, O, V};
+use super::interp::{num_binary, to_i32, type_name, written, Callee, Ctl, Cx, Interp, R};
+use super::ir::{Func, Lay, Lit, OpCode, Pat, TplPart, E, S};
+use super::value::{strict_eq, Kind, Resolved, Scope, Slot, O, V};
 
 pub type Ex = Box<dyn Fn(&Interp<'_>, &Cx) -> R<V>>;
 type St = Box<dyn Fn(&Interp<'_>, &Cx) -> R<()>>;
@@ -83,11 +84,6 @@ impl Block {
     }
 }
 
-fn fallback_statement(s: &S) -> St {
-    let s = keep(s);
-    Box::new(move |it, cx| it.exec(s, cx))
-}
-
 fn statement(s: &S) -> St {
     match s {
         S::Let {
@@ -109,9 +105,10 @@ fn statement(s: &S) -> St {
                     }
                 });
             }
+            let bind = pattern(pat, true);
             Box::new(move |it, cx| {
                 let v = value(it, cx)?;
-                it.bind(pat, v, cx, true)
+                bind(it, cx, v)
             })
         }
         S::Ret { v } => {
@@ -173,8 +170,311 @@ fn statement(s: &S) -> St {
                 Ok(())
             })
         }
-        _ => fallback_statement(s),
+        S::While { c, body, l } => {
+            let c = expr(c);
+            let body = Block::of(body, l);
+            Box::new(move |it, cx| {
+                while c(it, cx)?.truthy() {
+                    match body.run(it, cx) {
+                        Err(Ctl::Brk(None)) => break,
+                        Err(Ctl::Cont(None)) => {}
+                        other => other?,
+                    }
+                }
+                Ok(())
+            })
+        }
+        S::Do { c, body, l } => {
+            let c = expr(c);
+            let body = Block::of(body, l);
+            Box::new(move |it, cx| {
+                loop {
+                    match body.run(it, cx) {
+                        Err(Ctl::Brk(None)) => break,
+                        Err(Ctl::Cont(None)) => {}
+                        other => other?,
+                    }
+                    if !c(it, cx)?.truthy() {
+                        break;
+                    }
+                }
+                Ok(())
+            })
+        }
+        S::ForOf { pat, of, body, l } => {
+            let of = expr(of);
+            let bind = pattern(pat, true);
+            let body = Body::of(body);
+            let l = keep(l);
+            Box::new(move |it, cx| {
+                let items = it.iterate(&of(it, cx)?)?;
+                for item in items {
+                    let inner = it.scoped(cx, l);
+                    let inner = inner.as_ref().unwrap_or(cx);
+                    bind(it, inner, item)?;
+                    match body.run(it, inner) {
+                        Err(Ctl::Brk(None)) => break,
+                        Err(Ctl::Cont(None)) => continue,
+                        other => other?,
+                    }
+                }
+                Ok(())
+            })
+        }
+        S::ForIn { pat, of, body, l } => {
+            let of = expr(of);
+            let bind = pattern(pat, true);
+            let body = Body::of(body);
+            let l = keep(l);
+            Box::new(move |it, cx| {
+                let target = of(it, cx)?;
+                let keys = match &target {
+                    V::Obj(o) => it.own_keys(o)?,
+                    V::Str(s) => (0..s.chars().count()).map(|i| Rc::from(i.to_string())).collect(),
+                    _ => vec![],
+                };
+                for k in keys {
+                    let inner = it.scoped(cx, l);
+                    let inner = inner.as_ref().unwrap_or(cx);
+                    bind(it, inner, V::Str(k))?;
+                    match body.run(it, inner) {
+                        Err(Ctl::Brk(None)) => break,
+                        Err(Ctl::Cont(None)) => continue,
+                        other => other?,
+                    }
+                }
+                Ok(())
+            })
+        }
+        S::Break { label } => {
+            let label = keep(label);
+            Box::new(move |_, _| Err(Ctl::Brk(label.clone())))
+        }
+        S::Continue { label } => {
+            let label = keep(label);
+            Box::new(move |_, _| Err(Ctl::Cont(label.clone())))
+        }
+        S::Throw { v } => {
+            let v = expr(v);
+            Box::new(move |it, cx| Err(Ctl::Throw(v(it, cx)?)))
+        }
+        S::Try {
+            body,
+            param,
+            handler,
+            fin,
+            lb,
+            lc,
+            lf,
+        } => {
+            let body = Block::of(body, lb);
+            let param = param.as_ref().map(|p| pattern(p, true));
+            let handler = handler.as_deref().map(Body::of);
+            let fin = fin.as_deref().map(|f| Block::of(f, lf));
+            let lc = keep(lc);
+            Box::new(move |it, cx| {
+                let mut result = body.run(it, cx);
+                if let (Err(Ctl::Throw(err)), Some(h)) = (&result, &handler) {
+                    // Code the translation cannot run is never swallowed by the app's own `catch`.
+                    if !it.is_unsupported(err) {
+                        let err = err.clone();
+                        let inner = it.scoped(cx, lc);
+                        let inner = inner.as_ref().unwrap_or(cx);
+                        if let Some(p) = &param {
+                            p(it, inner, err)?;
+                        }
+                        result = h.run(it, inner);
+                    }
+                }
+                if let Some(f) = &fin {
+                    f.run(it, cx)?;
+                }
+                result
+            })
+        }
+        S::Switch { v, cases, l } => {
+            let value = expr(v);
+            let tests: Box<[Option<Ex>]> = cases.iter().map(|c| c.test.as_ref().map(expr)).collect();
+            let bodies: Box<[Body]> = cases.iter().map(|c| Body::of(&c.body)).collect();
+            let default = cases.iter().position(|c| c.test.is_none());
+            let l = keep(l);
+            Box::new(move |it, cx| {
+                let value = value(it, cx)?;
+                let inner = it.scoped(cx, l);
+                let inner = inner.as_ref().unwrap_or(cx);
+                let mut start = None;
+                for (i, t) in tests.iter().enumerate() {
+                    if let Some(t) = t {
+                        if strict_eq(&t(it, inner)?, &value) {
+                            start = Some(i);
+                            break;
+                        }
+                    }
+                }
+                if let Some(start) = start.or(default) {
+                    for b in &bodies[start..] {
+                        match b.run(it, inner) {
+                            Err(Ctl::Brk(None)) => return Ok(()),
+                            other => other?,
+                        }
+                    }
+                }
+                Ok(())
+            })
+        }
+        S::Label { label, body } => {
+            let body = Body::of(body);
+            let label = keep(label);
+            Box::new(move |it, cx| match body.run(it, cx) {
+                Err(Ctl::Brk(Some(l))) if &l == label => Ok(()),
+                other => other,
+            })
+        }
     }
+}
+
+/// Binds a value to a pattern, as `Interp::bind` does, with the pattern's defaults made ready to run.
+type Bind = Box<dyn Fn(&Interp<'_>, &Cx, V) -> R<()>>;
+
+/// A part of a pattern: its default, then how it binds.
+type Item = (Option<Ex>, Bind);
+
+pub(crate) fn pattern(p: &Pat, declare: bool) -> Bind {
+    let p = keep(p);
+    match p {
+        Pat::Target { t } => Box::new(move |it, cx, v| it.assign_to(t, v, cx)),
+        Pat::Id { n, r } if declare => Box::new(move |_, cx, v| {
+            // The loader found the slot in this very scope: write it without searching the names.
+            match r.get() {
+                Some(r) if r.hops == 0 && Rc::ptr_eq(&cx.scope.layout, &r.layout) => {
+                    cx.scope.slots.borrow_mut()[r.slot as usize] = Some(v);
+                }
+                _ => cx.scope.declare(n, v),
+            }
+            Ok(())
+        }),
+        Pat::Id { n, r } => Box::new(move |it, cx, v| {
+            let done = match r.get() {
+                Some(r) => cx.scope.set_resolved(r, n, v),
+                None => cx.scope.assign(n, v),
+            };
+            if done {
+                Ok(())
+            } else {
+                Err(Ctl::Throw(it.error("ReferenceError", &format!("{n} is not defined"))))
+            }
+        }),
+        Pat::Obj { props, rest } => {
+            let parts: Box<[(Rc<str>, Item)]> = props
+                .iter()
+                .map(|p| (p.key.clone(), (p.def.as_ref().map(expr), pattern(&p.pat, declare))))
+                .collect();
+            let rest = rest.as_ref().map(|r| {
+                let taken: Box<[Rc<str>]> = props.iter().map(|p| p.key.clone()).collect();
+                (taken, rest_name(r, declare))
+            });
+            Box::new(move |it, cx, v| {
+                if v.is_nullish() {
+                    return it.type_error("Cannot destructure undefined or null");
+                }
+                for (key, (def, bind)) in parts.iter() {
+                    let found = match &v {
+                        V::Obj(o) => o.plain_get(key),
+                        _ => None,
+                    };
+                    let mut item = match found {
+                        Some(x) => x,
+                        None => it.get_str(&v, key)?,
+                    };
+                    if matches!(item, V::Undef) {
+                        if let Some(d) = def {
+                            item = d(it, cx)?;
+                        }
+                    }
+                    bind(it, cx, item)?;
+                }
+                if let Some((taken, bind)) = &rest {
+                    let out = O::new(Kind::Plain, None);
+                    if let V::Obj(o) = &v {
+                        for k in o.keys() {
+                            if !taken.contains(&k) {
+                                out.set_own(&k, it.get_str(&v, &k)?);
+                            }
+                        }
+                    }
+                    bind(it, cx, V::Obj(out))?;
+                }
+                Ok(())
+            })
+        }
+        Pat::Arr { items, rest } => {
+            let items: Box<[Option<Item>]> = items
+                .iter()
+                .map(|i| i.as_ref().map(|i| (i.def.as_ref().map(expr), pattern(&i.pat, declare))))
+                .collect();
+            let rest = rest.as_ref().map(|r| rest_name(r, declare));
+            Box::new(move |it, cx, v| {
+                let bind_item = |item: &Option<Item>, mut x: V| -> R<()> {
+                    if let Some((def, bind)) = item {
+                        if matches!(x, V::Undef) {
+                            if let Some(d) = def {
+                                x = d(it, cx)?;
+                            }
+                        }
+                        bind(it, cx, x)?;
+                    }
+                    Ok(())
+                };
+                // A short array, as `[key, value]` of `Object.entries`, is read in place.
+                if rest.is_none() {
+                    let direct = match &v {
+                        V::Obj(o) => match &o.0.borrow().kind {
+                            Kind::Array(list) => Some(
+                                (0..items.len())
+                                    .map(|i| list.get(i).cloned().unwrap_or(V::Undef))
+                                    .collect::<Vec<V>>(),
+                            ),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(values) = direct {
+                        for (item, x) in items.iter().zip(values) {
+                            bind_item(item, x)?;
+                        }
+                        return Ok(());
+                    }
+                }
+                let list = it.iterate(&v)?;
+                let mut values = list.into_iter();
+                for item in items.iter() {
+                    bind_item(item, values.next().unwrap_or(V::Undef))?;
+                }
+                if let Some(bind) = &rest {
+                    bind(it, cx, V::Obj(O::new(Kind::Array(values.collect()), None)))?;
+                }
+                Ok(())
+            })
+        }
+    }
+}
+
+/// The name a `...rest` of a pattern binds: by name, as `Interp::bind` binds it, since the loader does not place it.
+fn rest_name(n: &Rc<str>, declare: bool) -> Bind {
+    let n = n.clone();
+    if declare {
+        return Box::new(move |_, cx, v| {
+            cx.scope.declare(&n, v);
+            Ok(())
+        });
+    }
+    Box::new(move |it, cx, v| {
+        if cx.scope.assign(&n, v) {
+            Ok(())
+        } else {
+            Err(Ctl::Throw(it.error("ReferenceError", &format!("{n} is not defined"))))
+        }
+    })
 }
 
 fn fallback(e: &E) -> Ex {
@@ -187,6 +487,8 @@ enum Opd {
     Var(&'static E, &'static Rc<str>, &'static Resolved),
     Lit(V),
     This,
+    /// A module value, read from its place once it has been made.
+    Ref(&'static OnceCell<usize>, &'static str),
     Ex(Ex),
 }
 
@@ -200,6 +502,7 @@ impl Opd {
             },
             E::Lit(Lit::Prim(v)) => Opd::Lit(v.clone()),
             E::This => Opd::This,
+            E::Ref { id, g } => Opd::Ref(g, id),
             _ => Opd::Ex(expr(e)),
         }
     }
@@ -213,6 +516,14 @@ impl Opd {
             },
             Opd::Lit(v) => Ok(v.clone()),
             Opd::This => Ok(cx.this.clone()),
+            Opd::Ref(g, id) => {
+                if let Some(&i) = g.get() {
+                    if let Some(v) = &it.globals.borrow()[i] {
+                        return Ok(v.clone());
+                    }
+                }
+                it.global(id)
+            }
             Opd::Ex(f) => f(it, cx),
         }
     }
@@ -272,18 +583,62 @@ pub fn expr(e: &E) -> Ex {
         E::This => Box::new(|_, cx| Ok(cx.this.clone())),
         E::Undef => Box::new(|_, _| Ok(V::Undef)),
         E::Bin { op, a, b } => {
+            if let Some(test) = type_test(op.code, a, b) {
+                return test;
+            }
             let (a, b) = (Opd::of(a), Opd::of(b));
             let code = op.code;
+            if matches!(code, OpCode::StrictEq | OpCode::StrictNe) {
+                let ne = code == OpCode::StrictNe;
+                return Box::new(move |it, cx| {
+                    let l = a.get(it, cx)?;
+                    let r = b.get(it, cx)?;
+                    Ok(V::Bool(strict_eq(&l, &r) != ne))
+                });
+            }
             Box::new(move |it, cx| {
                 let l = a.get(it, cx)?;
                 let r = b.get(it, cx)?;
-                if let (V::Num(x), V::Num(y)) = (&l, &r) {
-                    if let Some(v) = num_binary(code, *x, *y) {
-                        return Ok(v);
+                match (&l, &r) {
+                    (V::Num(x), V::Num(y)) => {
+                        if let Some(v) = num_binary(code, *x, *y) {
+                            return Ok(v);
+                        }
                     }
+                    // Two strings joined: what `binary` does for them, without converting either.
+                    (V::Str(x), V::Str(y)) if code == OpCode::Add => {
+                        it.string_size(x.len() + y.len())?;
+                        let mut s = String::with_capacity(x.len() + y.len());
+                        s.push_str(x);
+                        s.push_str(y);
+                        return Ok(V::Str(Rc::from(s)));
+                    }
+                    _ => {}
                 }
                 it.binary(op, l, r)
             })
+        }
+        E::Un { op, a } if &**op == "typeof" => {
+            let a = TypeOf::of(a);
+            Box::new(move |it, cx| Ok(V::Str(type_name(a.get(it, cx)?))))
+        }
+        E::Un { op, a } if matches!(&**op, "-" | "+" | "~") => {
+            let a = Opd::of(a);
+            match &**op {
+                "-" => Box::new(move |it, cx| {
+                    Ok(V::Num(match a.get(it, cx)? {
+                        V::Num(n) => -n,
+                        v => -it.to_num(&v)?,
+                    }))
+                }),
+                "+" => Box::new(move |it, cx| {
+                    Ok(V::Num(match a.get(it, cx)? {
+                        V::Num(n) => n,
+                        v => it.to_num(&v)?,
+                    }))
+                }),
+                _ => Box::new(move |it, cx| Ok(V::Num(!(to_i32(it.to_num(&a.get(it, cx)?)?)) as f64))),
+            }
         }
         E::Logic { op, a, b } => {
             let (a, b) = (Opd::of(a), Opd::of(b));
@@ -318,7 +673,16 @@ pub fn expr(e: &E) -> Ex {
         }
         E::Update { op, prefix, t } => {
             let (E::Var { n, r }, Some(_)) = (&**t, t_resolved(t)) else {
-                return fallback(e);
+                // Any other place: read, converted to a number, and written back, as `eval_full` does.
+                let cur = expr(t);
+                let inc = op.code == OpCode::Inc;
+                let prefix = *prefix;
+                return Box::new(move |it, cx| {
+                    let old = it.to_num(&cur(it, cx)?)?;
+                    let new = if inc { old + 1.0 } else { old - 1.0 };
+                    it.assign_to(t, V::Num(new), cx)?;
+                    Ok(V::Num(if prefix { new } else { old }))
+                });
             };
             let inc = op.code == OpCode::Inc;
             let prefix = *prefix;
@@ -370,6 +734,29 @@ pub fn expr(e: &E) -> Ex {
                 Ok(v)
             })
         }
+        E::Assign { op, t, v } => {
+            let cur = Opd::of(t);
+            let value = expr(v);
+            let code = match &**op {
+                "&&=" => OpCode::And,
+                "||=" => OpCode::Or,
+                _ => OpCode::Nullish,
+            };
+            Box::new(move |it, cx| {
+                let c = cur.get(it, cx)?;
+                let keep = match code {
+                    OpCode::And => !c.truthy(),
+                    OpCode::Or => c.truthy(),
+                    _ => !c.is_nullish(),
+                };
+                if keep {
+                    return Ok(c);
+                }
+                let v = value(it, cx)?;
+                it.assign_to(t, v.clone(), cx)?;
+                Ok(v)
+            })
+        }
         E::Get {
             o,
             p,
@@ -405,6 +792,8 @@ pub fn expr(e: &E) -> Ex {
                 }
             }
         }
+        // Optional links, spread arguments, and callees the plain call below does not make: as `eval_chain` runs them.
+        E::Call { f, a, opt, chain } if *opt || *chain || !plain_call(f, a) => chain_value(e),
         E::Call {
             f,
             a,
@@ -486,7 +875,329 @@ pub fn expr(e: &E) -> Ex {
                 Ok(V::Obj(o))
             })
         }
+        _ => other(e),
+    }
+}
+
+/// The forms after the commonest ones: each as `eval_full` runs it.
+fn other(e: &'static E) -> Ex {
+    match e {
+        E::Get { .. } => chain_value(e),
+        E::Arr { items } => {
+            let items = Args::of(items);
+            Box::new(move |it, cx| Ok(V::Obj(O::new(Kind::Array(items.run(it, cx)?), None))))
+        }
+        E::Ref { .. } => {
+            let r = Opd::of(e);
+            Box::new(move |it, cx| r.get(it, cx))
+        }
+        E::Global { n } => match &**n {
+            "undefined" => Box::new(|_, _| Ok(V::Undef)),
+            _ => Box::new(move |it, _| Ok(it.global_value(n))),
+        },
+        E::Host { n } => Box::new(move |it, _| Ok(it.host_value(n))),
+        E::React { n } => Box::new(move |it, _| Ok(it.react_value(n))),
+        E::Seq { items } => {
+            let items: Box<[Ex]> = items.iter().map(expr).collect();
+            Box::new(move |it, cx| {
+                let mut last = V::Undef;
+                for i in items.iter() {
+                    last = i(it, cx)?;
+                }
+                Ok(last)
+            })
+        }
+        E::Fn { func } => Box::new(move |it, cx| Ok(it.closure(func, cx))),
+        E::Regex { src, flags } => Box::new(move |it, _| it.regex_from(src, flags, true)),
+        E::Tpl { parts } => {
+            let text: usize = parts
+                .iter()
+                .map(|p| match p {
+                    TplPart::Text(t) => t.len(),
+                    TplPart::Expr(_) => 0,
+                })
+                .sum();
+            let parts: Box<[Part]> = parts
+                .iter()
+                .map(|p| match p {
+                    TplPart::Text(t) => Part::Text(keep(t.as_str())),
+                    TplPart::Expr(e) => Part::Expr(Opd::of(e)),
+                })
+                .collect();
+            Box::new(move |it, cx| {
+                let mut out = String::with_capacity(text);
+                for p in parts.iter() {
+                    match p {
+                        Part::Text(t) => out.push_str(t),
+                        Part::Expr(e) => {
+                            match e.get(it, cx)? {
+                                V::Str(s) => out.push_str(&s),
+                                v => out.push_str(&it.to_str(&v)?),
+                            }
+                            it.string_size(out.len())?;
+                        }
+                    }
+                }
+                it.string_size(out.len())?;
+                Ok(V::Str(Rc::from(out)))
+            })
+        }
+        E::New { f, a } => {
+            let func = Opd::of(f);
+            let list = Args::of(a);
+            Box::new(move |it, cx| {
+                let fv = func.get(it, cx)?;
+                // Named as JavaScript names it (`Foo is not a constructor`), so the failing line can be found.
+                if !matches!(fv, V::Obj(_)) {
+                    let what = written(f).unwrap_or_else(|| it.describe(&fv));
+                    return it.type_error(format!("{what} is not a constructor"));
+                }
+                let args = list.run(it, cx)?;
+                it.construct(&fv, args)
+            })
+        }
+        E::Delete { t } => match &**t {
+            E::Get { o, p, .. } => {
+                let (o, p) = (Opd::of(o), Opd::of(p));
+                Box::new(move |it, cx| {
+                    let o = o.get(it, cx)?;
+                    let k = it.key(&p.get(it, cx)?)?;
+                    if let V::Obj(obj) = o {
+                        obj.0.borrow_mut().props.shift_remove(&k);
+                    }
+                    Ok(V::Bool(true))
+                })
+            }
+            _ => Box::new(|_, _| Ok(V::Bool(true))),
+        },
+        E::Await { v } => {
+            let v = expr(v);
+            Box::new(move |it, cx| {
+                let value = v(it, cx)?;
+                it.await_value(value)
+            })
+        }
         _ => fallback(e),
+    }
+}
+
+/// A part of a template literal.
+enum Part {
+    Text(&'static str),
+    Expr(Opd),
+}
+
+/// What `typeof` is asked about: a variable is looked up without failing when it was never declared.
+enum TypeOf {
+    Var(&'static Rc<str>, &'static OnceCell<Resolved>),
+    Opd(Opd),
+}
+
+impl TypeOf {
+    fn of(a: &E) -> TypeOf {
+        match keep(a) {
+            E::Var { n, r } => TypeOf::Var(n, r),
+            a => TypeOf::Opd(Opd::of(a)),
+        }
+    }
+
+    #[inline]
+    fn get(&self, it: &Interp<'_>, cx: &Cx) -> R<&'static str> {
+        Ok(match self {
+            TypeOf::Var(n, r) => {
+                let v = r
+                    .get()
+                    .map_or_else(|| cx.scope.lookup(n), |r| cx.scope.get_resolved(r, n));
+                v.as_ref().map_or("undefined", V::type_of)
+            }
+            TypeOf::Opd(a) => a.get(it, cx)?.type_of(),
+        })
+    }
+}
+
+/// `typeof x === "string"` and its kin: the answer compared with the name, without making the answer's string.
+fn type_test(code: OpCode, a: &E, b: &E) -> Option<Ex> {
+    if !matches!(code, OpCode::StrictEq | OpCode::StrictNe | OpCode::Eq | OpCode::Ne) {
+        return None;
+    }
+    let (arg, name) = match (a, b) {
+        (E::Un { op, a }, E::Lit(Lit::Prim(V::Str(s)))) | (E::Lit(Lit::Prim(V::Str(s))), E::Un { op, a })
+            if &**op == "typeof" =>
+        {
+            (a, s.clone())
+        }
+        _ => return None,
+    };
+    let arg = TypeOf::of(arg);
+    let ne = matches!(code, OpCode::StrictNe | OpCode::Ne);
+    Some(Box::new(move |it, cx| Ok(V::Bool((arg.get(it, cx)? == &*name) != ne))))
+}
+
+/// A list of arguments or array items, some of them spread.
+enum Arg {
+    One(Opd),
+    Spread(Opd),
+}
+
+struct Args(Box<[Arg]>);
+
+impl Args {
+    fn of(list: &[E]) -> Args {
+        Args(
+            list.iter()
+                .map(|a| match a {
+                    E::Spread { v } => Arg::Spread(Opd::of(v)),
+                    a => Arg::One(Opd::of(a)),
+                })
+                .collect(),
+        )
+    }
+
+    fn run(&self, it: &Interp<'_>, cx: &Cx) -> R<Vec<V>> {
+        let mut out = Vec::with_capacity(self.0.len());
+        for a in self.0.iter() {
+            match a {
+                Arg::One(x) => out.push(x.get(it, cx)?),
+                Arg::Spread(x) => out.extend(it.iterate(&x.get(it, cx)?)?),
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Whether a call is one the plain call branch of `expr` makes itself: no spread, and a callee that is a value or
+/// a method named in the code.
+fn plain_call(f: &E, a: &[E]) -> bool {
+    if a.iter().any(|a| matches!(a, E::Spread { .. })) {
+        return false;
+    }
+    match f {
+        E::Get {
+            o,
+            p,
+            opt: false,
+            chain: false,
+        } if !matches!(**o, E::Super) => literal_key(p).is_some(),
+        E::Get { .. } | E::Call { .. } | E::Super => false,
+        _ => true,
+    }
+}
+
+/// A link of a property chain: `None` when an optional link before it found a nullish value and the whole chain
+/// is `undefined`.
+type Ch = Box<dyn Fn(&Interp<'_>, &Cx) -> R<Option<V>>>;
+
+fn chain_value(e: &E) -> Ex {
+    let c = chain(e);
+    Box::new(move |it, cx| Ok(c(it, cx)?.unwrap_or(V::Undef)))
+}
+
+/// What a link reads from: the link before it, when that is part of the same chain, or any value.
+fn link_base(o: &E, chained: bool) -> Ch {
+    if chained && matches!(o, E::Get { .. } | E::Call { .. }) {
+        return chain(o);
+    }
+    let o = Opd::of(o);
+    Box::new(move |it, cx| o.get(it, cx).map(Some))
+}
+
+/// `Interp::eval_chain`, made ready to run.
+fn chain(e: &E) -> Ch {
+    let e = keep(e);
+    match e {
+        E::Get { o, p, opt, chain } => {
+            let base = link_base(o, *chain);
+            let key = Opd::of(p);
+            let opt = *opt;
+            if matches!(**o, E::Super) {
+                return Box::new(move |it, cx| {
+                    let Some(b) = base(it, cx)? else { return Ok(None) };
+                    if opt && b.is_nullish() {
+                        return Ok(None);
+                    }
+                    let k = it.key(&key.get(it, cx)?)?;
+                    Ok(Some(it.get_from(&b, &k, &cx.this)?))
+                });
+            }
+            Box::new(move |it, cx| {
+                let Some(b) = base(it, cx)? else { return Ok(None) };
+                if opt && b.is_nullish() {
+                    return Ok(None);
+                }
+                let k = key.get(it, cx)?;
+                if let (V::Obj(ob), V::Str(k)) = (&b, &k) {
+                    if let Some(v) = ob.plain_get(k) {
+                        return Ok(Some(v));
+                    }
+                }
+                Ok(Some(it.get(&b, &k)?))
+            })
+        }
+        E::Call { f, a, opt, chain } => {
+            let list = Args::of(a);
+            let opt = *opt;
+            // A method call keeps the object as `this`.
+            if let E::Get {
+                o,
+                p,
+                opt: gopt,
+                chain: gchain,
+            } = &**f
+            {
+                let base = link_base(o, *gchain);
+                let key = Opd::of(p);
+                let gopt = *gopt;
+                let is_super = matches!(**o, E::Super);
+                return Box::new(move |it, cx| {
+                    let Some(b) = base(it, cx)? else { return Ok(None) };
+                    if gopt && b.is_nullish() {
+                        return Ok(None);
+                    }
+                    let key = it.key(&key.get(it, cx)?)?;
+                    let this = if is_super { cx.this.clone() } else { b.clone() };
+                    let func = if is_super {
+                        it.get_from(&b, &key, &cx.this)?
+                    } else {
+                        match it.method(&b, &key)? {
+                            Callee::Value(v) => v,
+                            // A built-in method is called as it is, without a function object made for it.
+                            Callee::Native(n) => {
+                                let args = list.run(it, cx)?;
+                                return Ok(Some(it.call_native(n, this, args)?));
+                            }
+                        }
+                    };
+                    if opt && func.is_nullish() {
+                        return Ok(None);
+                    }
+                    if !matches!(func, V::Obj(_)) {
+                        return it.type_error(format!(
+                            "{}.{key} is not a function",
+                            written(o).unwrap_or_else(|| it.describe(&b))
+                        ));
+                    }
+                    let args = list.run(it, cx)?;
+                    Ok(Some(it.call(&func, this, args)?))
+                });
+            }
+            let func = link_base(f, *chain);
+            Box::new(move |it, cx| {
+                let Some(fv) = func(it, cx)? else { return Ok(None) };
+                if opt && fv.is_nullish() {
+                    return Ok(None);
+                }
+                if !matches!(fv, V::Obj(_)) {
+                    let what = written(f).unwrap_or_else(|| it.describe(&fv));
+                    return it.type_error(format!("{what} is not a function"));
+                }
+                let args = list.run(it, cx)?;
+                Ok(Some(it.call(&fv, V::Undef, args)?))
+            })
+        }
+        _ => {
+            let x = expr(e);
+            Box::new(move |it, cx| x(it, cx).map(Some))
+        }
     }
 }
 
