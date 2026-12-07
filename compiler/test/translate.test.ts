@@ -123,6 +123,8 @@ test('a built bundle translates as its source does: compiled JSX, class names, f
     // Files beside the module that it does not name stay behind, a dotfile above all.
     fs.writeFileSync(path.join(dir, '.env'), 'TOKEN=x');
     fs.writeFileSync(path.join(dir, 'i18n', 'de.json'), '{}');
+    fs.writeFileSync(path.join(path.dirname(dir), path.basename(dir) + '.secret.json'), '{}');
+    fs.symlinkSync(path.join(path.dirname(dir), path.basename(dir) + '.secret.json'), path.join(dir, 'i18n', 'out.json'));
     // What a bundler writes: `react/jsx-runtime` calls, a class expression that names itself in a static block,
     // `super(...arguments)`, and a dictionary read from beside the module through a Proxy when first used.
     fs.writeFileSync(path.join(dir, 'app.mjs'), [
@@ -136,6 +138,7 @@ test('a built bundle translates as its source does: compiled JSX, class names, f
       '    getOwnPropertyDescriptor: (_, key) => ({ ...Reflect.getOwnPropertyDescriptor(read(), key), configurable: true }) });',
       '}',
       "const words = lazyJson('./i18n/en.json');",
+      "const outside = './i18n/out.json';",
       'class Base extends Component { constructor(props) { super(props); this.base = props.n * 2; } }',
       'const _Greeting = class _Greeting2 extends Base {',
       '  static { this.registered = _Greeting2.register(); }',
@@ -162,5 +165,6 @@ test('a built bundle translates as its source does: compiled JSX, class names, f
     assert.match(out, /^identical/, `${out}\nReact: ${expected}`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir + '.secret.json', { force: true });
   }
 });

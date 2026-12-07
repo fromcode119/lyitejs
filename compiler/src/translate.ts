@@ -150,7 +150,11 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
         const parts = n.text.slice(2).split('/');
         const named = parts.length > 0 && parts.every((p) => p !== '' && !p.startsWith('.') && !p.includes('\\') && !p.includes(':'));
         const abs = path.join(dir, ...parts);
-        if (named && !/\.(m|c)?[jt]sx?$|\.map$/.test(abs) && !parts.includes('node_modules') && fs.statSync(abs, { throwIfNoEntry: false })?.isFile()) {
+        // A link is followed only when what it leads to is still inside the module's directory.
+        const real = fs.statSync(abs, { throwIfNoEntry: false })?.isFile() ? fs.realpathSync(abs) : '';
+        const rel = real && path.relative(fs.realpathSync(dir), real);
+        const inside = Boolean(rel) && !rel.split(path.sep).includes('..') && !path.isAbsolute(rel);
+        if (named && inside && !/\.(m|c)?[jt]sx?$|\.map$/.test(abs) && !parts.includes('node_modules')) {
           out.files![path.relative(root, abs).split(path.sep).join('/')] = abs;
         }
       }
