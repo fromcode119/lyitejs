@@ -6,7 +6,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::ir::{Cls, Func, Lay, Lit, OpCode, Pat, Program, TplPart, E, S};
-use super::value::{num_to_str, same_value_zero, strict_eq, ClassData, Closure, Data, Kind, Scope, Slot, O, V};
+use super::value::{
+    num_to_str, same_value_zero, strict_eq, ClassData, Closure, Data, Kind, PropCache, Scope, Slot, O, V,
+};
 
 pub enum Ctl {
     Throw(V),
@@ -334,6 +336,7 @@ impl<'p> Interp<'p> {
             parent: parent.clone(),
             prototype: prototype.clone(),
             name: Rc::from(name),
+            size: Cell::new(0),
         });
         let class_obj = O::new(Kind::Class(data), parent.as_ref().and_then(|p| p.obj().cloned()));
         let class_v = V::Obj(class_obj.clone());
@@ -346,7 +349,7 @@ impl<'p> Interp<'p> {
                 home: Some(prototype.clone()),
             };
             prototype.0.borrow_mut().props.insert(
-                Rc::from(m.as_str()),
+                super::props::intern(m),
                 Slot::Data(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))),
             );
         }
@@ -358,7 +361,7 @@ impl<'p> Interp<'p> {
                 home: Some(prototype.clone()),
             };
             prototype.0.borrow_mut().props.insert(
-                Rc::from(g.as_str()),
+                super::props::intern(g),
                 Slot::Accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None),
             );
         }
@@ -379,7 +382,7 @@ impl<'p> Interp<'p> {
                 home: Some(class_obj.clone()),
             };
             class_obj.0.borrow_mut().props.insert(
-                Rc::from(g.as_str()),
+                super::props::intern(g),
                 Slot::Accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None),
             );
         }
@@ -400,7 +403,7 @@ impl<'p> Interp<'p> {
                 home.0
                     .borrow_mut()
                     .props
-                    .insert(Rc::from(n.as_str()), Slot::Accessor(get, Some(set)));
+                    .insert(super::props::intern(n), Slot::Accessor(get, Some(set)));
             }
         }
         if let Some(id) = register {
@@ -480,16 +483,23 @@ impl<'p> Interp<'p> {
         let Some(o) = f.obj() else {
             return self.type_error("not a constructor");
         };
-        let kind_is_class = matches!(o.0.borrow().kind, Kind::Class(_));
-        if kind_is_class {
-            let proto = match self.get_str(f, "prototype")? {
-                V::Obj(p) => Some(p),
-                _ => None,
-            };
-            let inst = V::Obj(O::new(Kind::Plain, proto));
+        let class = match &o.0.borrow().kind {
+            Kind::Class(c) => Some(c.clone()),
+            _ => None,
+        };
+        if let Some(class) = class {
+            // A class's `prototype` is the one it was made with (`get_from` answers it the same way).
+            let props = super::props::Props::with_capacity(class.size.get() as usize);
+            let inst = O::plain(props, Some(class.prototype.clone()));
+            let inst = V::Obj(inst);
             return match self.init_instance(f, &inst, args)? {
                 Some(other) => Ok(other),
-                None => Ok(inst),
+                None => {
+                    if let V::Obj(i) = &inst {
+                        class.size.set(i.0.borrow().props.len() as u32);
+                    }
+                    Ok(inst)
+                }
             };
         }
         let native = match &o.0.borrow().kind {
@@ -538,7 +548,8 @@ impl<'p> Interp<'p> {
                     cx.scope.declare(&Rc::from("arguments"), list);
                 }
                 self.bind_params(&ctor.params, args, &cx)?;
-                match self.exec_body(&ctor.body, &cx) {
+                let body = ctor.compiled.get_or_init(|| super::compile::Body::of(&ctor.body));
+                match body.run(self, &cx) {
                     Ok(()) => Ok(None),
                     Err(Ctl::Ret(v)) => Ok(if matches!(v, V::Obj(_)) { Some(v) } else { None }),
                     Err(e) => Err(e),
@@ -557,6 +568,9 @@ impl<'p> Interp<'p> {
     }
 
     fn init_fields(&self, data: &ClassData, inst: &V) -> R<()> {
+        if data.cls.fields.is_empty() {
+            return Ok(());
+        }
         // Field initialisers declare nothing, so they run in the scope the class was made in.
         let cx = Cx {
             scope: data.env.clone(),
@@ -713,7 +727,15 @@ impl<'p> Interp<'p> {
                     return self.type_error("Cannot destructure undefined or null");
                 }
                 for p in props {
-                    let mut item = self.get_str(&v, &p.key)?;
+                    // A plain object's own or inherited data property is read in place.
+                    let plain = match &v {
+                        V::Obj(o) => o.plain_get(&p.key),
+                        _ => None,
+                    };
+                    let mut item = match plain {
+                        Some(item) => item,
+                        None => self.get_str(&v, &p.key)?,
+                    };
                     if matches!(item, V::Undef) {
                         if let Some(d) = &p.def {
                             item = self.eval(d, cx)?;
@@ -727,7 +749,11 @@ impl<'p> Interp<'p> {
                     if let V::Obj(o) = &v {
                         for k in o.keys() {
                             if !taken.contains(&&*k) {
-                                out.set_own(&k, self.get_str(&v, &k)?);
+                                let item = match o.plain_get(&k) {
+                                    Some(item) => item,
+                                    None => self.get_str(&v, &k)?,
+                                };
+                                out.set_own_rc(&k, item);
                             }
                         }
                     }
@@ -1416,6 +1442,11 @@ impl<'p> Interp<'p> {
     }
 
     pub fn copy_props(&self, src: &V, into: &O) -> R<()> {
+        self.copy_props_room(src, into, 0)
+    }
+
+    /// `copy_props` into an object that gets `room` more properties after these.
+    pub fn copy_props_room(&self, src: &V, into: &O, room: usize) -> R<()> {
         match src {
             V::Obj(s) => {
                 // Into a new object from a plain one holding only data and no index keys: the same table, copied
@@ -1431,9 +1462,15 @@ impl<'p> Interp<'p> {
                     if simple && !s.ptr_eq(into) {
                         let mut to = into.0.borrow_mut();
                         if to.props.is_empty() {
-                            to.props = from.props.clone();
-                            return Ok(());
+                            to.props = from.props.clone_with_room(room);
+                        } else {
+                            // The same keys in the same order `own_keys` would give, each set as the copy does.
+                            to.props.reserve(from.props.len() + room);
+                            for (k, v) in from.props.iter() {
+                                to.props.insert(k.clone(), v.clone());
+                            }
                         }
+                        return Ok(());
                     }
                 }
                 let keys = self.own_keys(s)?;
@@ -1584,7 +1621,7 @@ impl<'p> Interp<'p> {
             E::Get { o, p, .. } => {
                 let obj = self.eval(o, cx)?;
                 let key = self.key(&self.eval(p, cx)?)?;
-                self.set(&obj, &key, value)
+                self.set_rc(&obj, &key, value)
             }
             E::Pattern { pat } => self.bind(pat, value, cx, false),
             // A module-level `let`: initialised first, as the module would be before any function runs.
@@ -1959,30 +1996,38 @@ impl<'p> Interp<'p> {
                         _ => {}
                     }
                 }
-                let mut cur = Some(o.clone());
-                while let Some(c) = cur {
-                    let slot = c.own(key);
-                    match slot {
-                        Some(Slot::Data(v)) => return Ok(v),
-                        Some(Slot::Accessor(Some(g), _)) => return self.call(&g, receiver.clone(), vec![]),
-                        Some(Slot::Accessor(None, _)) => return Ok(V::Undef),
-                        None => {}
-                    }
-                    let next = c.0.borrow().proto.clone();
-                    if next.is_none() {
-                        // The end of the chain: what every object, function or array inherits.
-                        if let Some(n) = super::builtins::method_for(&V::Obj(c.clone()), key) {
-                            return Ok(V::Obj(O::new(Kind::Native(n, Some(receiver.clone())), None)));
+                let mut c = o.clone();
+                loop {
+                    // One borrow per object on the chain; only what is found is cloned.
+                    let next = {
+                        let d = c.0.borrow();
+                        match d.props.get(key) {
+                            Some(Slot::Data(v)) => return Ok(v.clone()),
+                            Some(Slot::Accessor(Some(g), _)) => {
+                                let g = g.clone();
+                                drop(d);
+                                return self.call(&g, receiver.clone(), vec![]);
+                            }
+                            Some(Slot::Accessor(None, _)) => return Ok(V::Undef),
+                            None => d.proto.clone(),
                         }
-                        if matches!(c.0.borrow().kind, Kind::Class(_)) {
-                            if let Some(n) = super::builtins::function_method(key) {
+                    };
+                    match next {
+                        Some(p) => c = p,
+                        None => {
+                            // The end of the chain: what every object, function or array inherits.
+                            if let Some(n) = super::builtins::method_for(&V::Obj(c.clone()), key) {
                                 return Ok(V::Obj(O::new(Kind::Native(n, Some(receiver.clone())), None)));
                             }
+                            if matches!(c.0.borrow().kind, Kind::Class(_)) {
+                                if let Some(n) = super::builtins::function_method(key) {
+                                    return Ok(V::Obj(O::new(Kind::Native(n, Some(receiver.clone())), None)));
+                                }
+                            }
+                            return Ok(V::Undef);
                         }
                     }
-                    cur = next;
                 }
-                Ok(V::Undef)
             }
         }
     }
@@ -2004,16 +2049,20 @@ impl<'p> Interp<'p> {
             V::Obj(o) if !special && !matches!(o.0.borrow().kind, Kind::Proxy(..) | Kind::Native(..)) => {
                 let mut cur = o.clone();
                 loop {
-                    let slot = cur.0.borrow().props.get(key).cloned();
-                    match slot {
-                        Some(Slot::Data(v)) => return Ok(Callee::Value(v)),
-                        Some(Slot::Accessor(Some(g), _)) => {
-                            return Ok(Callee::Value(self.call(&g, base.clone(), vec![])?))
+                    // One borrow per object on the chain; only what is found is cloned.
+                    let next = {
+                        let d = cur.0.borrow();
+                        match d.props.get(key) {
+                            Some(Slot::Data(v)) => return Ok(Callee::Value(v.clone())),
+                            Some(Slot::Accessor(Some(g), _)) => {
+                                let g = g.clone();
+                                drop(d);
+                                return Ok(Callee::Value(self.call(&g, base.clone(), vec![])?));
+                            }
+                            Some(Slot::Accessor(None, _)) => return Ok(Callee::Value(V::Undef)),
+                            None => d.proto.clone(),
                         }
-                        Some(Slot::Accessor(None, _)) => return Ok(Callee::Value(V::Undef)),
-                        None => {}
-                    }
-                    let next = cur.0.borrow().proto.clone();
+                    };
                     match next {
                         Some(p) => cur = p,
                         None => {
@@ -2033,6 +2082,20 @@ impl<'p> Interp<'p> {
             }
             _ => Ok(Callee::Value(self.get_str(base, key)?)),
         }
+    }
+
+    /// `method` at a place in the code that keeps a cache of where it found the method last time.
+    #[inline]
+    pub(crate) fn method_cached(&self, base: &V, key: &str, cache: &PropCache) -> R<Callee> {
+        if let V::Obj(o) = base {
+            if let Some(v) = o.cached_get(cache) {
+                return Ok(Callee::Value(v));
+            }
+            if let Some(v) = cache.get_and_fill(o, key) {
+                return Ok(Callee::Value(v));
+            }
+        }
+        self.method(base, key)
     }
 
     /// A Proxy's target and handler, when the value is one.
@@ -2095,6 +2158,15 @@ impl<'p> Interp<'p> {
     }
 
     pub fn set(&self, target: &V, key: &str, value: V) -> R<()> {
+        self.set_with(target, key, None, value)
+    }
+
+    /// `set` with a key the caller already holds, so a new property keeps it instead of allocating another.
+    pub fn set_rc(&self, target: &V, key: &Rc<str>, value: V) -> R<()> {
+        self.set_with(target, key, Some(key), value)
+    }
+
+    fn set_with(&self, target: &V, key: &str, held: Option<&Rc<str>>, value: V) -> R<()> {
         let V::Obj(o) = target else {
             if target.is_nullish() {
                 return self.type_error(format!(
@@ -2143,17 +2215,31 @@ impl<'p> Interp<'p> {
             }
         }
         // A setter on the prototype chain.
-        let mut cur = Some(o.clone());
-        while let Some(c) = cur {
-            if let Some(Slot::Accessor(_, set)) = c.own(key) {
-                return match set {
-                    Some(s) => self.call(&s, target.clone(), vec![value]).map(|_| ()),
-                    None => Ok(()),
-                };
-            }
-            cur = c.0.borrow().proto.clone();
+        let mut cur = o.clone();
+        loop {
+            let next = {
+                let d = cur.0.borrow();
+                if let Some(Slot::Accessor(_, set)) = d.props.get(key) {
+                    let set = set.clone();
+                    drop(d);
+                    return match set {
+                        Some(s) => self.call(&s, target.clone(), vec![value]).map(|_| ()),
+                        None => Ok(()),
+                    };
+                }
+                match &d.proto {
+                    Some(p) => p.clone(),
+                    None => break,
+                }
+            };
+            cur = next;
         }
-        o.set_own(key, value);
+        // Not an own property (that was written above) and no setter: a new one.
+        let key = match held {
+            Some(k) => k.clone(),
+            None => super::props::intern(key),
+        };
+        o.0.borrow_mut().props.push_new(key, Slot::Data(value));
         Ok(())
     }
 
