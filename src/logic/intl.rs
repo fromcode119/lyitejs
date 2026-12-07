@@ -235,19 +235,28 @@ impl Interp<'_> {
             (Locale::Bg, false, false, Some(Long), false) => BG_MONTHS[m].to_string(),
             (Locale::Bg, false, true, Some(Long), false) => format!("{d} {}", BG_MONTHS[m]),
             (Locale::Bg, false, true, Some(Short), false) => format!("{d}.{:02}", m + 1),
+            (Locale::Bg, false, false, Some(Long), true) => format!("{} {y} г.", BG_MONTHS[m]),
+            (Locale::Bg, true, true, Some(Long), true) => {
+                format!("{}, {d} {} {y} г.", BG_DAYS[p.weekday], BG_MONTHS[m])
+            }
             (Locale::EnUs, false, true, Some(Numeric), true) => format!("{}/{d}/{y}", m + 1),
             (Locale::EnUs, false, true, Some(Long), true) => format!("{} {d}, {y}", EN_MONTHS[m]),
             (Locale::EnUs, false, true, Some(Short), true) => format!("{} {d}, {y}", EN_US_SHORT[m]),
             (Locale::EnUs, true, true, Some(Long), false) => format!("{}, {} {d}", EN_DAYS[p.weekday], EN_MONTHS[m]),
             (Locale::EnUs, false, true, Some(Long), false) => format!("{} {d}", EN_MONTHS[m]),
             (Locale::EnUs, false, true, Some(Short), false) => format!("{} {d}", EN_US_SHORT[m]),
+            (Locale::EnUs, true, true, Some(Long), true) => {
+                format!("{}, {} {d}, {y}", EN_DAYS[p.weekday], EN_MONTHS[m])
+            }
             (Locale::EnGb, false, true, Some(Numeric), true) => format!("{d:02}/{:02}/{y}", m + 1),
             (Locale::EnGb, false, true, Some(Long), true) => format!("{d} {} {y}", EN_MONTHS[m]),
             (Locale::EnGb, false, true, Some(Short), true) => format!("{d} {} {y}", EN_GB_SHORT[m]),
             (Locale::EnGb, true, true, Some(Long), false) => format!("{} {d} {}", EN_DAYS[p.weekday], EN_MONTHS[m]),
             (Locale::EnGb, false, true, Some(Long), false) => format!("{d} {}", EN_MONTHS[m]),
             (Locale::EnGb, false, true, Some(Short), false) => format!("{d} {}", EN_GB_SHORT[m]),
+            (Locale::EnGb, true, true, Some(Long), true) => format!("{}, {d} {} {y}", EN_DAYS[p.weekday], EN_MONTHS[m]),
             (Locale::EnUs | Locale::EnGb, false, false, Some(Long), false) => EN_MONTHS[m].to_string(),
+            (Locale::EnUs | Locale::EnGb, false, false, Some(Long), true) => format!("{} {y}", EN_MONTHS[m]),
             _ => return self.unsupported("these date fields in a date written for a locale"),
         };
         Ok(text)
