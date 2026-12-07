@@ -252,6 +252,48 @@ test('a var belongs to its whole function, and a function may read a name declar
   }
 });
 
+test('a built-in method called with another this, and numbers written for a locale', async () => {
+  const cli = path.join(here, '..', 'src', 'cli.ts');
+  const dir = fs.mkdtempSync(path.join(here, '.methods-'));
+  try {
+    // Compiled object rest reads `{}.hasOwnProperty` and calls it on another object; an icon passes its props on so.
+    fs.writeFileSync(path.join(dir, 'app.mjs'), [
+      "import { jsx } from 'react/jsx-runtime';",
+      'function without(source, excluded) {',
+      '  var target = {};',
+      '  for (var key in source) if ({}.hasOwnProperty.call(source, key)) { if (-1 !== excluded.indexOf(key)) continue; target[key] = source[key]; }',
+      '  return target;',
+      '}',
+      'const slice = [].slice;',
+      'function numbers(locale) {',
+      '  return [1234.5, 12345.678, -9876.54321, 4.75, 0.05, -0.0001, 999.9996].map((x) => [',
+      '    x.toLocaleString(locale), x.toLocaleString(locale, { maximumFractionDigits: 1 }),',
+      '    x.toLocaleString(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 }), x.toFixed(2),',
+      "  ].join(' ')).join(' | ');",
+      '}',
+      'export function page(locale) {',
+      "  const props = without({ focusable: false, size: 1, className: 'icon' }, ['size']);",
+      "  return jsx('div', { children: [jsx('svg', props), slice.call([1, 2, 3], 1).join(','), Object.prototype.toString.bind([])(), numbers(locale)] });",
+      '}',
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { allowJs: true, module: 'esnext', moduleResolution: 'bundler', target: 'es2022' }, include: ['*.mjs'] }));
+    fs.writeFileSync(path.join(dir, 'build.json'), JSON.stringify({ tsconfig: 'tsconfig.json', entries: [{ file: 'app.mjs', export: 'page' }], out: 'out/program.json' }));
+    const log = execFileSync(process.execPath, [cli, 'build', path.join(dir, 'build.json')], { encoding: 'utf8' });
+    assert.doesNotMatch(log, /could not be translated/);
+    const { renderToString } = await import('react-dom/server');
+    const { page } = await import(pathToFileURL(path.join(dir, 'app.mjs')).href);
+    for (const locale of ['bg', 'en-US']) {
+      const expected = renderToString(page(locale));
+      fs.writeFileSync(path.join(dir, 'expected.html'), expected);
+      fs.writeFileSync(path.join(dir, 'call.json'), JSON.stringify({ args: [locale], env: {}, now: 0 }));
+      const out = execFileSync(LYITE, ['logic', path.join(dir, 'out', 'program.json'), 'page', path.join(dir, 'call.json'), path.join(dir, 'expected.html')], { encoding: 'utf8' });
+      assert.match(out, /^identical/, `${out}\nReact: ${expected}`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('a component library runs as in React: its modules\' top-level code, useId, and the built-ins it reaches for', async () => {
   const cli = path.join(here, '..', 'src', 'cli.ts');
   const dir = fs.mkdtempSync(path.join(here, '.library-'));

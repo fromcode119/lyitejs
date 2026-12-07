@@ -162,6 +162,15 @@ fn find(list: &'static [&'static str], key: &str) -> Option<&'static str> {
     })
 }
 
+/// Whether `name` is a built-in method read from a value: it keeps the value it was read from as `this`, which
+/// `call`, `apply` and `bind` replace, as they do for any method.
+fn is_method(name: &str) -> bool {
+    name == "b.toString"
+        || [STRING, NUMBER, ARRAY, OBJECT, FUNCTION, MAP, SET, REGEX, DATE]
+            .iter()
+            .any(|list| list.contains(&name))
+}
+
 /// The built-in method every function has under `key` (`call`, `apply`, `bind`, …), when it has one.
 pub fn function_method(key: &str) -> Option<&'static str> {
     find(FUNCTION, key)
@@ -500,8 +509,8 @@ pub fn to_fixed(x: f64, digits: usize) -> String {
     } else {
         format!("{}.{}", &s[..split], &s[split..])
     };
-    let zero = body.chars().all(|c| c == '0' || c == '.');
-    if x < 0.0 && !zero {
+    // A negative number keeps its sign even when it rounds to zero: `(-0.0001).toFixed(3)` is "-0.000".
+    if x < 0.0 {
         format!("-{body}")
     } else {
         body
@@ -520,6 +529,18 @@ fn group(int: &str, sep: &str) -> String {
 }
 
 impl<'p> Interp<'p> {
+    /// A built-in method without the value it was read from, so the `this` it is called with is the one used.
+    fn unbound(&self, f: &V) -> V {
+        if let V::Obj(o) = f {
+            if let Kind::Native(n, Some(_)) = &o.0.borrow().kind {
+                if is_method(n) {
+                    return V::Obj(O::new(Kind::Native(n, None), None));
+                }
+            }
+        }
+        f.clone()
+    }
+
     pub fn global_value(&self, n: &str) -> V {
         match n {
             "undefined" => V::Undef,
@@ -1017,7 +1038,7 @@ impl<'p> Interp<'p> {
             "f.call" => {
                 let mut rest = args.clone();
                 let t = if rest.is_empty() { V::Undef } else { rest.remove(0) };
-                return self.call(&this, t, rest);
+                return self.call(&self.unbound(&this), t, rest);
             }
             "f.apply" => {
                 let list = if a(1).is_nullish() {
@@ -1025,12 +1046,12 @@ impl<'p> Interp<'p> {
                 } else {
                     self.iterate(&a(1))?
                 };
-                return self.call(&this, a(0), list);
+                return self.call(&self.unbound(&this), a(0), list);
             }
             "f.bind" => {
                 let mut rest = args.clone();
                 let t = if rest.is_empty() { V::Undef } else { rest.remove(0) };
-                V::Obj(O::new(Kind::Bound(this, t, rest), None))
+                V::Obj(O::new(Kind::Bound(self.unbound(&this), t, rest), None))
             }
             "f.toString" => V::str("function () { [native code] }"),
             // `Function("return this")()`, the way older libraries find the global object; nothing else is compiled.
@@ -2068,22 +2089,71 @@ impl<'p> Interp<'p> {
                     V::Undef => "en-US".to_string(),
                     l => self.to_str(&l)?.to_string(),
                 };
-                if !a(1).is_nullish() {
-                    return self.unsupported("Number.prototype.toLocaleString with options");
-                }
-                let (group_sep, dec_sep) = match locale.as_str() {
-                    "en" | "en-US" | "en-GB" => (",", "."),
+                // Separators, and the fewest integer digits that are grouped: Bulgarian leaves 1234 whole.
+                let (group_sep, dec_sep, min_grouped) = match locale.split('-').next().unwrap_or("") {
+                    "en" => (",", ".", 4),
+                    "bg" => ("\u{a0}", ",", 5),
                     _ => return self.unsupported(format!("number formatting for locale {locale}")),
                 };
-                let fixed = to_fixed(x, 3);
+                let (mut min_frac, mut max_frac) = (0usize, 3usize);
+                let options = a(1);
+                if let V::Obj(o) = &options {
+                    for key in self.own_keys(o)? {
+                        let digits = |v: f64| (0.0..=100.0).contains(&v) && v.fract() == 0.0;
+                        let value = self.get_str(&options, &key)?;
+                        if matches!(value, V::Undef) {
+                            continue;
+                        }
+                        let v = self.to_num(&value)?;
+                        match &*key {
+                            "minimumFractionDigits" if digits(v) => min_frac = v as usize,
+                            "maximumFractionDigits" if digits(v) => max_frac = v as usize,
+                            _ => {
+                                return self
+                                    .unsupported(format!("Number.prototype.toLocaleString with the option {key}"));
+                            }
+                        }
+                    }
+                    let has = |k: &str| self.get_str(&options, k).map(|v| !matches!(v, V::Undef));
+                    if has("minimumFractionDigits")? && !has("maximumFractionDigits")? {
+                        max_frac = max_frac.max(min_frac);
+                    } else if !has("minimumFractionDigits")? {
+                        min_frac = min_frac.min(max_frac);
+                    }
+                    if min_frac > max_frac {
+                        return Err(Ctl::Throw(
+                            self.error("RangeError", "maximumFractionDigits value is out of range."),
+                        ));
+                    }
+                } else if !options.is_nullish() {
+                    return self.unsupported("Number.prototype.toLocaleString with options that are not an object");
+                }
+                if x.is_nan() {
+                    return Ok(V::str("NaN"));
+                }
+                if x.is_infinite() {
+                    return Ok(V::str(if x < 0.0 { "-∞" } else { "∞" }));
+                }
+                if x.abs() >= 1e21 {
+                    return self.unsupported("Number.prototype.toLocaleString of a number of 21 digits or more");
+                }
+                let fixed = to_fixed(x, max_frac);
                 let (int, frac) = fixed.split_once('.').unwrap_or((&fixed, ""));
-                let frac = frac.trim_end_matches('0');
-                let neg = int.starts_with('-');
+                let mut frac = frac.trim_end_matches('0').to_string();
+                while frac.len() < min_frac {
+                    frac.push('0');
+                }
+                let neg = x.is_sign_negative();
                 let digits = int.trim_start_matches('-');
-                let mut s = format!("{}{}", if neg { "-" } else { "" }, group(digits, group_sep));
+                let grouped = if digits.len() >= min_grouped {
+                    group(digits, group_sep)
+                } else {
+                    digits.to_string()
+                };
+                let mut s = format!("{}{}", if neg { "-" } else { "" }, grouped);
                 if !frac.is_empty() {
                     s.push_str(dec_sep);
-                    s.push_str(frac);
+                    s.push_str(&frac);
                 }
                 V::Str(Rc::from(s))
             }
