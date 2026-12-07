@@ -145,7 +145,7 @@ test('a built bundle translates as its source does: compiled JSX, class names, f
       "  static register() { return 'yes'; }",
       '  constructor() { super(...arguments); this.extra = this.base + 1; }',
       '  render() {',
-      "    return jsxs('p', { className: 'g', children: [words.hello, ' ', Object.keys(words).join(','), ' ', String('bye' in words), String('nope' in words), ' ', JSON.stringify(words), ' ', String(Object.prototype.hasOwnProperty.call(words, 'bye')), ' ', _Greeting2.registered, ' ', this.extra] });",
+      "    return jsxs('p', { className: 'g', children: [words.hello, ' ', Object.keys(words).join(','), ' ', String('bye' in words), String('nope' in words), ' ', JSON.stringify(words), ' ', String(Object.prototype.hasOwnProperty.call(words, 'bye')), ' ', _Greeting2.registered, ' ', Intl.getCanonicalLocales(['EN-gb', 'sh', 'eng', 'bh-IN']).join(','), ' ', new Intl.DisplayNames(['en'], { type: 'language', fallback: 'none' }).of('fil'), ' ', String(new Intl.DisplayNames('en', { type: 'language', fallback: 'none' }).of('qaa')), ' ', ['zh-TW', 'ar', 'sr', 'sr-ME', 'und-RU', 'en'].map((t) => new Intl.Locale(t).maximize().toString()).join(','), ' ', String(new Intl.Locale('fil-PH').script), ' ', this.extra] });",
       '  }',
       '};',
       "export function page(n) { return jsxs(Fragment, { children: [jsx(_Greeting, { n }), jsx('i', { children: n }, 'k')] }); }",
