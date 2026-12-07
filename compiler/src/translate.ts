@@ -136,19 +136,27 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   const queue: { id: string; decl: ts.Node }[] = [];
   const queued = new Set<string>();
   const root = path.resolve(options.root ?? path.dirname(path.resolve(options.tsconfig)));
-  // Every file beside a module that reads files relative to itself, except code and source maps: what such a
-  // module can read. Its own directory and those below it.
+  // What a module that reads files relative to itself can read: only the files it names. A string literal in
+  // that module of the form `./a/b.json` that is a file in its own directory or below it, not code, not a source
+  // map, and with no part starting with a dot (`.env`, `.git`). Nothing else beside it is shipped.
   const shipped = new Set<string>();
-  const shipFilesBeside = (moduleFile: string) => {
-    const dir = path.dirname(moduleFile);
-    if (shipped.has(dir)) return;
-    shipped.add(dir);
+  const shipFilesBeside = (sf: ts.SourceFile) => {
+    if (shipped.has(sf.fileName)) return;
+    shipped.add(sf.fileName);
+    const dir = path.dirname(sf.fileName);
     out.files ??= {};
-    for (const f of fs.readdirSync(dir, { recursive: true, withFileTypes: true })) {
-      if (!f.isFile() || /\.(m|c)?[jt]sx?$|\.map$/.test(f.name) || f.parentPath.split(path.sep).includes('node_modules')) continue;
-      const abs = path.join(f.parentPath, f.name);
-      out.files[path.relative(root, abs).split(path.sep).join('/')] = abs;
-    }
+    const visit = (n: ts.Node) => {
+      if ((ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) && n.text.startsWith('./')) {
+        const parts = n.text.slice(2).split('/');
+        const named = parts.length > 0 && parts.every((p) => p !== '' && !p.startsWith('.') && !p.includes('\\') && !p.includes(':'));
+        const abs = path.join(dir, ...parts);
+        if (named && !/\.(m|c)?[jt]sx?$|\.map$/.test(abs) && !parts.includes('node_modules') && fs.statSync(abs, { throwIfNoEntry: false })?.isFile()) {
+          out.files![path.relative(root, abs).split(path.sep).join('/')] = abs;
+        }
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(sf);
   };
 
   const where = (n: ts.Node) => { const sf = n.getSourceFile(); const p = sf.getLineAndCharacterOfPosition(n.getStart(sf)); return `${path.relative(root, sf.fileName)}:${p.line + 1}`; };
@@ -393,7 +401,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     // through it is shipped with the program.
     if (ts.isPropertyAccessExpression(n) && ts.isMetaProperty(n.expression) && n.expression.keywordToken === ts.SyntaxKind.ImportKeyword && n.name.text === 'url') {
       const file = n.getSourceFile().fileName;
-      shipFilesBeside(file);
+      shipFilesBeside(n.getSourceFile());
       return { k: 'lit', v: 'file:///' + path.relative(root, file).split(path.sep).map(encodeURIComponent).join('/') };
     }
     if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) return { k: 'lit', v: n.text };

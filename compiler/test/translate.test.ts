@@ -120,6 +120,9 @@ test('a built bundle translates as its source does: compiled JSX, class names, f
   try {
     fs.mkdirSync(path.join(dir, 'i18n'));
     fs.writeFileSync(path.join(dir, 'i18n', 'en.json'), JSON.stringify({ hello: 'Hello', bye: 'Bye' }));
+    // Files beside the module that it does not name stay behind, a dotfile above all.
+    fs.writeFileSync(path.join(dir, '.env'), 'TOKEN=x');
+    fs.writeFileSync(path.join(dir, 'i18n', 'de.json'), '{}');
     // What a bundler writes: `react/jsx-runtime` calls, a class expression that names itself in a static block,
     // `super(...arguments)`, and a dictionary read from beside the module through a Proxy when first used.
     fs.writeFileSync(path.join(dir, 'app.mjs'), [
@@ -149,6 +152,7 @@ test('a built bundle translates as its source does: compiled JSX, class names, f
     const log = execFileSync(process.execPath, [cli, 'build', path.join(dir, 'build.json')], { encoding: 'utf8' });
     assert.doesNotMatch(log, /could not be translated/);
     assert.ok(fs.existsSync(path.join(dir, 'out', 'program.data', 'files', 'i18n', 'en.json')), 'the dictionary ships with the program');
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'out', 'program.data', 'files'), { recursive: true }).sort(), ['i18n', 'i18n/en.json'], 'only the file the module names ships');
     const { renderToString } = await import('react-dom/server');
     const { page } = await import(pathToFileURL(path.join(dir, 'app.mjs')).href);
     const expected = renderToString(page(5));

@@ -50,12 +50,26 @@ impl Program {
         let (Some(dir), Some(files)) = (self.dir.as_ref(), self.files_dir.as_ref()) else {
             return Err(format!("{path}: this program ships no files"));
         };
+        let refused = || format!("{path}: not a file the program ships");
         let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
-        if parts.is_empty() || parts.iter().any(|p| *p == ".." || p.contains('\\')) {
-            return Err(format!("{path}: not a file the program ships"));
+        // Each part must be one plain name: no `..`, no drive or other prefix, no separator of another system.
+        let plain = |p: &&str| {
+            !p.contains(['\\', ':', '\0'])
+                && matches!(
+                    std::path::Path::new(p).components().collect::<Vec<_>>()[..],
+                    [std::path::Component::Normal(_)]
+                )
+        };
+        if parts.is_empty() || !parts.iter().all(plain) {
+            return Err(refused());
         }
-        let full = parts.iter().fold(dir.join(files), |d, p| d.join(p));
-        std::fs::read_to_string(&full).map_err(|_| format!("{path}: not a file the program ships"))
+        let base = dir.join(files).canonicalize().map_err(|_| refused())?;
+        let full = parts.iter().fold(base.clone(), |d, p| d.join(p)).canonicalize().map_err(|_| refused())?;
+        // A link inside the shipped files that points outside them is not followed.
+        if !full.starts_with(&base) {
+            return Err(refused());
+        }
+        std::fs::read_to_string(&full).map_err(|_| refused())
     }
 
     /// Reads a data file written beside the program.

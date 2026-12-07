@@ -290,6 +290,8 @@ fn read_file_sync_reads_only_the_files_shipped_with_the_program() {
     std::fs::create_dir_all(dir.join("p.data/files/m")).unwrap();
     std::fs::write(dir.join("p.data/files/m/a.json"), "shipped").unwrap();
     std::fs::write(dir.join("secret.txt"), "not shipped").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.join("secret.txt"), dir.join("p.data/files/m/link.json")).unwrap();
     let read = json!({ "k": "call", "f": { "k": "host", "n": "node:fs#readFileSync" }, "a": [{ "k": "var", "n": "x" }, { "k": "lit", "v": "utf8" }] });
     let p = json!({
         "version": 1, "filesDir": "p.data/files",
@@ -311,6 +313,8 @@ fn read_file_sync_reads_only_the_files_shipped_with_the_program() {
         "file:///m/../../secret.txt",
         "/etc/passwd",
         "file:///m/missing.json",
+        "file:///m/link.json",
+        "file:///C:/m/a.json",
     ] {
         let err = logic.render("f", &[json!(outside)], &host).unwrap_err();
         assert!(!err.contains("not shipped"), "{outside}: {err}");
