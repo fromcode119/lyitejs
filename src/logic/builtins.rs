@@ -516,6 +516,46 @@ fn from_units(u: &[u16]) -> V {
     V::Str(Rc::from(String::from_utf16_lossy(u)))
 }
 
+/// `@emotion/hash`: MurmurHash2 over each UTF-16 unit's low byte, written in base 36. Its JavaScript multiplies in
+/// halves and lets the bitwise operators reduce the sums to 32 bits, which is a wrapping 32-bit multiply.
+pub fn emotion_hash(s: &str) -> String {
+    const M: u32 = 0x5bd1_e995;
+    let units: Vec<u32> = s.encode_utf16().map(|u| u32::from(u) & 0xff).collect();
+    let mut h: u32 = 0;
+    let mut chunks = units.chunks_exact(4);
+    for c in &mut chunks {
+        let mut k = c[0] | (c[1] << 8) | (c[2] << 16) | (c[3] << 24);
+        k = k.wrapping_mul(M);
+        k ^= k >> 24;
+        h = k.wrapping_mul(M) ^ h.wrapping_mul(M);
+    }
+    let rest = chunks.remainder();
+    if rest.len() >= 3 {
+        h ^= rest[2] << 16;
+    }
+    if rest.len() >= 2 {
+        h ^= rest[1] << 8;
+    }
+    if !rest.is_empty() {
+        h ^= rest[0];
+        h = h.wrapping_mul(M);
+    }
+    h ^= h >> 13;
+    h = h.wrapping_mul(M);
+    h ^= h >> 15;
+    let mut n = h;
+    let mut out = Vec::new();
+    loop {
+        out.push(b"0123456789abcdefghijklmnopqrstuvwxyz"[(n % 36) as usize]);
+        n /= 36;
+        if n == 0 {
+            break;
+        }
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
+}
+
 /// JavaScript's `Number.prototype.toFixed`: the exact decimal expansion rounded half up.
 pub fn to_fixed(x: f64, digits: usize) -> String {
     if !x.is_finite() {
@@ -624,6 +664,7 @@ impl<'p> Interp<'p> {
             "parseFloat" => self.native("parseFloat"),
             "isNaN" => self.native("isNaN"),
             "isFinite" => self.native("isFinite"),
+            "@emotion/hash" => self.native("@emotion/hash"),
             _ => V::Undef,
         }
     }
@@ -1378,6 +1419,7 @@ impl<'p> Interp<'p> {
                         .unwrap_or(f64::NAN),
                 )
             }
+            "@emotion/hash" => V::str(&emotion_hash(&self.to_str(&a(0))?)),
             "parseInt" => {
                 let s = self.to_str(&a(0))?;
                 let mut t = s.trim();
