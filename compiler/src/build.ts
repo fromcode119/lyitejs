@@ -68,6 +68,32 @@ export function build(b: BuildFile): Built {
     entries: b.entries.map((e) => ({ file: e.file, name: e.export, as: e.as })),
   });
   fs.mkdirSync(path.dirname(b.out), { recursive: true });
-  fs.writeFileSync(b.out, JSON.stringify(program));
+  const files = dataFiles(b.out);
+  fs.rmSync(files.dir, { recursive: true, force: true });
+  fs.writeFileSync(b.out, JSON.stringify(program, files.replacer));
   return { program, out: b.out, ms: performance.now() - t0 };
+}
+
+/** Data this large is written to a file of its own beside the program, so a server holds it only once read. */
+const DATA_FILE_BYTES = 16 * 1024;
+
+/**
+ * Writes each large data literal (`{ k: 'lit', j }`) to `<program>.data/<n>.json` and leaves the program pointing
+ * at it: the server keeps nothing of it in memory until a render reads it, and most data, such as every language
+ * of a dictionary, is never read.
+ */
+function dataFiles(out: string): { dir: string; replacer: (key: string, value: unknown) => unknown } {
+  const dir = path.join(path.dirname(out), path.basename(out, path.extname(out)) + '.data');
+  let n = 0;
+  return {
+    dir,
+    replacer(_key, value) {
+      const lit = value as { k?: unknown; j?: unknown } | null;
+      if (lit === null || typeof lit !== 'object' || lit.k !== 'lit' || typeof lit.j !== 'string' || lit.j.length < DATA_FILE_BYTES) return value;
+      if (n === 0) fs.mkdirSync(dir, { recursive: true });
+      const file = `${n++}.json`;
+      fs.writeFileSync(path.join(dir, file), lit.j);
+      return { k: 'lit', file: path.basename(dir) + '/' + file };
+    },
+  };
 }

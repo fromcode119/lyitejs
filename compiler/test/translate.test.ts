@@ -79,3 +79,37 @@ test('lyite-compile build names what is wrong with a build file', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('lyite-compile build writes large data beside the program, read only when a render uses it', () => {
+  const cli = path.join(here, '..', 'src', 'cli.ts');
+  const dir = fs.mkdtempSync(path.join(here, '.build-data-'));
+  try {
+    const words = (lang: string) => Object.fromEntries(Array.from({ length: 2000 }, (_, i) => [`word${i}`, `${lang} ${i}`]));
+    fs.writeFileSync(path.join(dir, 'en.json'), JSON.stringify(words('en')));
+    fs.writeFileSync(path.join(dir, 'bg.json'), JSON.stringify(words('bg')));
+    fs.writeFileSync(path.join(dir, 'small.json'), JSON.stringify({ hello: 'world' }));
+    fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { jsx: 'react-jsx', module: 'esnext', moduleResolution: 'bundler', resolveJsonModule: true, strict: true }, include: ['*.tsx'] }));
+    fs.writeFileSync(path.join(dir, 'app.tsx'), [
+      "import en from './en.json';",
+      "import bg from './bg.json';",
+      "import small from './small.json';",
+      "export function page(lang: string, key: string) { const words: Record<string, string> = lang === 'bg' ? bg : en; return <p>{words[key]} {small.hello}</p>; }",
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'build.json'), JSON.stringify({ tsconfig: 'tsconfig.json', entries: [{ file: 'app.tsx', export: 'page' }], out: 'out/program.json' }));
+    execFileSync(process.execPath, [cli, 'build', path.join(dir, 'build.json')], { encoding: 'utf8' });
+    const text = fs.readFileSync(path.join(dir, 'out', 'program.json'), 'utf8');
+    // The two dictionaries are files of their own; the small one stays in the program.
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'out', 'program.data')).sort(), ['0.json', '1.json']);
+    assert.ok(!text.includes('en 1999') && !text.includes('bg 1999'), 'the dictionaries are not in the program');
+    assert.ok(text.includes('world'));
+    const call = path.join(dir, 'call.json');
+    fs.writeFileSync(call, JSON.stringify({ args: ['bg', 'word1999'], env: {}, now: 0 }));
+    assert.match(execFileSync(LYITE, ['logic', path.join(dir, 'out', 'program.json'), 'page', call], { encoding: 'utf8' }), /<p>bg 1999<!-- --> <!-- -->world<\/p>/);
+    // A new build replaces the files of the last one.
+    fs.writeFileSync(path.join(dir, 'out', 'program.data', '7.json'), '{}');
+    execFileSync(process.execPath, [cli, 'build', path.join(dir, 'build.json')], { encoding: 'utf8' });
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'out', 'program.data')).sort(), ['0.json', '1.json']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -120,10 +120,10 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         ("logic", [program, entry, call, rest @ ..]) if rest.len() <= 1 => {
-            // This thread runs the renders: it keeps their small blocks for reuse.
+            let logic = lyite::logic::Logic::from_file(program)?;
+            // This thread runs the renders: from here on it keeps their small blocks for reuse. Loading comes
+            // first, so what the loader frees goes back to the system instead.
             lyite::alloc::keep_freed_blocks();
-            let text = std::fs::read_to_string(program).map_err(|e| format!("{program}: {e}"))?;
-            let logic = lyite::logic::Logic::from_json(&text)?;
             let call_text = std::fs::read_to_string(call).map_err(|e| format!("{call}: {e}"))?;
             let call: serde_json::Value = serde_json::from_str(&call_text).map_err(|e| format!("{call}: {e}"))?;
             let args = call.get("args").and_then(|a| a.as_array()).cloned().unwrap_or_default();
@@ -166,11 +166,10 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         }
         // Many requests through one world, several times over, each compared with what it must render.
         ("logic-world", [program, entry, passes, pairs @ ..]) if !pairs.is_empty() && pairs.len() % 2 == 0 => {
-            // This thread runs the renders: it keeps their small blocks for reuse.
-            lyite::alloc::keep_freed_blocks();
             let passes: u32 = passes.parse().map_err(|_| "passes must be a number".to_string())?;
-            let text = std::fs::read_to_string(program).map_err(|e| format!("{program}: {e}"))?;
-            let logic = lyite::logic::Logic::from_json(&text)?;
+            let logic = lyite::logic::Logic::from_file(program)?;
+            // This thread runs the renders: from here on it keeps their small blocks for reuse.
+            lyite::alloc::keep_freed_blocks();
             let mut calls = Vec::new();
             for pair in pairs.chunks(2) {
                 let call: serde_json::Value =
