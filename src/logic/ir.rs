@@ -64,7 +64,11 @@ impl Program {
             return Err(refused());
         }
         let base = dir.join(files).canonicalize().map_err(|_| refused())?;
-        let full = parts.iter().fold(base.clone(), |d, p| d.join(p)).canonicalize().map_err(|_| refused())?;
+        let full = parts
+            .iter()
+            .fold(base.clone(), |d, p| d.join(p))
+            .canonicalize()
+            .map_err(|_| refused())?;
         // A link inside the shipped files that points outside them is not followed.
         if !full.starts_with(&base) {
             return Err(refused());
