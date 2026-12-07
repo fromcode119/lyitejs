@@ -103,10 +103,11 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   // A library that ships only type declarations is translated from the JavaScript it actually runs: the file its
   // package.json exports for `import`, resolved for the specifier the app imported it by.
   const libraryPrograms = new Map<string, ts.SourceFile>();
-  const libraryEntry = (specifier: string, fromFile: string): ts.SourceFile | null => {
+  // The file a library import resolves to, without reading it.
+  const libraryEntryFile = (specifier: string, fromFile: string): string | null => {
     const resolved = ts.resolveModuleName(specifier, fromFile, { ...optionsFor(fromFile), moduleResolution: ts.ModuleResolutionKind.Bundler, allowJs: true }, ts.sys).resolvedModule;
     if (!resolved) return null;
-    if (specifier.startsWith('.')) return libraryFile(resolved.resolvedFileName);
+    if (specifier.startsWith('.')) return resolved.resolvedFileName;
     // The package's own directory, not the nearest package.json: a subpath may carry a stub of its own
     // (`@emotion/react/jsx-runtime/package.json`), which names no exports and would hide the package's.
     const parts = specifier.split('/');
@@ -125,14 +126,18 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     if (stub && fs.existsSync(stub)) {
       const s = JSON.parse(fs.readFileSync(stub, 'utf8'));
       const file = s.module ?? s.main;
-      if (file) return libraryFile(path.resolve(path.dirname(stub), file));
+      if (file) return path.resolve(path.dirname(stub), file);
     }
     // The package's own ES module build first (`module`, as bundlers read it): an `import` entry is often a
     // wrapper that re-exports a CommonJS file, whose exports a translation cannot see. A list is tried in order.
     const pick = (e: any): string | undefined => typeof e === 'string' ? e : Array.isArray(e) ? e.map(pick).find(Boolean) : e && (pick(e.module) ?? pick(e.import) ?? pick(e.default) ?? pick(e.require) ?? pick(e.node));
     const exp = pkg.exports ? pick(typeof pkg.exports === 'string' || !Object.keys(pkg.exports).some((k) => k.startsWith('.')) ? (sub === '.' ? pkg.exports : undefined) : pkg.exports[sub]) : (sub === '.' ? (pkg.module ?? pkg.main) : sub);
     if (!exp) return null;
-    return libraryFile(path.resolve(dir, exp));
+    return path.resolve(dir, exp);
+  };
+  const libraryEntry = (specifier: string, fromFile: string): ts.SourceFile | null => {
+    const file = libraryEntryFile(specifier, fromFile);
+    return file ? libraryFile(file) : null;
   };
   const libraryFile = (file: string): ts.SourceFile => {
     if (!libraryPrograms.has(file)) {
@@ -899,7 +904,8 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   while (queue.length) { const { id, decl } = queue.shift()!; top(id, decl); }
   // A library's modules run their top-level statements when imported, like the app's own: a style library decides
   // there whether it runs in a browser (`if (!isBrowser) { withCache = ... }`). Every library file the program
-  // reached, and each one those import, dependencies first; translating their statements may reach more.
+  // reached, dependencies first; translating their statements may reach more. Files the program never reached are
+  // not opened: following every import of every library reads whole dependency trees.
   const libOrder: string[] = [];
   const libSeen = new Set<string>();
   const visitLib = (file: string) => {
@@ -912,8 +918,8 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     for (const st of sf.statements) {
       const spec = (ts.isImportDeclaration(st) || ts.isExportDeclaration(st)) && st.moduleSpecifier && ts.isStringLiteral(st.moduleSpecifier) ? st.moduleSpecifier.text : null;
       if (!spec || isNodeBuiltin(spec) || REACT_MODULES.has(spec) || linked(spec)) continue;
-      const target = libraryEntry(spec, file)?.fileName;
-      if (target && /\.(m|c)?js$/.test(target)) visitLib(target);
+      const target = libraryEntryFile(spec, file);
+      if (target && libraryPrograms.has(target)) visitLib(target);
     }
     // Most library files only declare: those need no checker and no translation here.
     const acts = sf.statements.some((st) => !(ts.isImportDeclaration(st) || ts.isExportDeclaration(st) || ts.isExportAssignment(st) || ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isVariableStatement(st) || ts.isEmptyStatement(st) || (ts.isExpressionStatement(st) && ts.isStringLiteral(st.expression))));
