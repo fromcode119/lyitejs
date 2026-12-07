@@ -40,9 +40,7 @@ impl Logic {
     }
 
     fn read(path: &std::path::Path, depth: usize) -> Result<ir::Program, String> {
-        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut program: ir::Program = serde_json::from_reader(std::io::BufReader::with_capacity(1 << 16, file))
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut program = ir::Program::load(path)?;
         let dir = path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
         if let Some(link) = program.link.take() {
             if depth >= 8 {

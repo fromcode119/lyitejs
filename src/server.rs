@@ -153,18 +153,40 @@ fn newest_stamp(options: &ServeOptions) -> SystemTime {
         .fold(newest_change(&options.templates), SystemTime::max)
 }
 
-/// One render asked of the program: the entry, its arguments, the clock, and where the answer goes.
+/// One render asked of the program: the entry, the request body as it arrived, and where the answer goes.
+///
+/// The body is parsed on the program's thread, not the connection's. That thread keeps the small blocks it
+/// frees for reuse (`alloc`), so a request parsed elsewhere and freed there added its tens of thousands of small
+/// blocks to the kept ones on every render, never to be asked for again: the process grew by megabytes a minute.
 struct Job {
     entry: String,
-    args: Vec<serde_json::Value>,
-    now: f64,
+    body: Vec<u8>,
     answer: mpsc::Sender<Progress>,
 }
 
-/// What the program's thread tells a waiting request: that its render has begun, then how it ended.
+/// What the program's thread tells a waiting request: that its render has begun, then how it ended, or that the
+/// body was not a request at all.
 enum Progress {
     Started,
     Done(Result<String, String>),
+    Rejected(String),
+}
+
+/// The arguments and the clock of a `POST /logic/<entry>` body, or why it is not one.
+fn logic_input(body: &[u8]) -> Result<(Vec<serde_json::Value>, f64), String> {
+    let input: serde_json::Value =
+        serde_json::from_slice(body).map_err(|error| format!("body is not JSON: {error}"))?;
+    let args = match input.get("args") {
+        None => Vec::new(),
+        Some(serde_json::Value::Array(args)) => args.clone(),
+        Some(_) => return Err("\"args\" must be an array".to_string()),
+    };
+    let now = input.get("now").and_then(|n| n.as_f64()).unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64() * 1e3)
+    });
+    Ok((args, now))
 }
 
 /// Requests waiting for the program's thread; one more is answered 503 at once.
@@ -203,9 +225,11 @@ impl Program {
                 for job in queue {
                     // A request that stopped waiting (it was answered 503) is not rendered.
                     if job.answer.send(Progress::Started).is_ok() {
-                        let _ = job
-                            .answer
-                            .send(Progress::Done(world.render(&job.entry, &job.args, job.now)));
+                        let answer = match logic_input(&job.body) {
+                            Ok((args, now)) => Progress::Done(world.render(&job.entry, &args, now)),
+                            Err(message) => Progress::Rejected(message),
+                        };
+                        let _ = job.answer.send(answer);
                     }
                 }
             })
@@ -232,25 +256,10 @@ fn route_logic(request: &Request, entry: &str, program: Option<&Program>, option
     if !program.entries.iter().any(|e| e == entry) {
         return Response::text(404, format!("{entry} is not an entry of the program"));
     }
-    let input: serde_json::Value = match serde_json::from_slice(&request.body) {
-        Ok(input) => input,
-        Err(error) => return Response::text(400, format!("body is not JSON: {error}")),
-    };
-    let args = match input.get("args") {
-        None => Vec::new(),
-        Some(serde_json::Value::Array(args)) => args.clone(),
-        Some(_) => return Response::text(400, "\"args\" must be an array"),
-    };
-    let now = input.get("now").and_then(|n| n.as_f64()).unwrap_or_else(|| {
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0.0, |d| d.as_secs_f64() * 1e3)
-    });
     let (answer, answered) = mpsc::channel();
     let job = Job {
         entry: entry.to_string(),
-        args,
-        now,
+        body: request.body.clone(),
         answer,
     };
     let stopped = || -> ! {
@@ -264,7 +273,7 @@ fn route_logic(request: &Request, entry: &str, program: Option<&Program>, option
     }
     match answered.recv_timeout(options.request_timeout) {
         Ok(Progress::Started) => {}
-        Ok(Progress::Done(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => stopped(),
+        Ok(Progress::Done(_) | Progress::Rejected(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => stopped(),
         // Dropping `answered` tells the thread to skip this request when its turn comes.
         Err(mpsc::RecvTimeoutError::Timeout) => return Response::text(503, "busy"),
     }
@@ -281,6 +290,7 @@ fn route_logic(request: &Request, entry: &str, program: Option<&Program>, option
             eprintln!("lyite: {entry}: {message}");
             Response::text(500, "render failed")
         }
+        Ok(Progress::Rejected(message)) => Response::text(400, message),
         Err(mpsc::RecvTimeoutError::Timeout) => {
             eprintln!(
                 "lyite: a render of {entry} did not finish in {:?}; exiting",
