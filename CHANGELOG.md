@@ -17,6 +17,9 @@ What changed in each version of lyite.js, newest first.
   belongs to its whole function, names read before the line that declares them, setters in object literals,
   function expressions that call themselves by name, `String.raw` templates, and a package's ES module build
   picked over a CommonJS wrapper.
+- A library's modules run their top-level code at start, as when they are imported. `useId` numbers ids by the
+  component's place in the tree, as React's server renderer does. `Function('return this')`, function `length`,
+  `Math.imul`, `Object.getOwnPropertyDescriptors`, classes that extend `Error`, and `ReferenceError`.
 
 ## 0.1.0 · 6 December 2026
 

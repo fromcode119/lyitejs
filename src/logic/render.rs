@@ -77,13 +77,83 @@ pub struct ReactState {
     /// The value of the `<select>` being rendered, for its options.
     select: RefCell<Vec<Mj>>,
     last_text: Cell<bool>,
-    id_counter: Cell<u32>,
+    /// Where the component being rendered sits in the tree, as React's server renderer numbers it for `useId`.
+    tree: RefCell<TreeContext>,
+    /// The `useId` calls the component being rendered has made.
+    local_ids: Cell<u32>,
     /// What React 19 writes before the rendered tree rather than in place.
     hoisted: RefCell<Hoisted>,
     /// Open `<svg>`, `<picture>` and `<noscript>` elements around the one being rendered.
     in_svg: Cell<u32>,
     in_picture: Cell<u32>,
     in_noscript: Cell<u32>,
+}
+
+/// A position in the tree, as React's server renderer encodes it (`ReactFizzTreeContext`): each array of children
+/// adds the child's index, in as many bits as the array's length needs, above a leading 1; bits that no longer fit
+/// in 30 are moved to `overflow`, written in base 32.
+#[derive(Clone)]
+pub struct TreeContext {
+    id: u32,
+    overflow: String,
+}
+
+impl Default for TreeContext {
+    fn default() -> Self {
+        TreeContext {
+            id: 1,
+            overflow: String::new(),
+        }
+    }
+}
+
+impl TreeContext {
+    fn bits(n: u32) -> u32 {
+        32 - n.leading_zeros()
+    }
+
+    /// The context of child `index` of `total`.
+    fn push(&self, total: u32, index: u32) -> TreeContext {
+        let mut base_length = Self::bits(self.id) - 1;
+        let mut base_id = self.id & !(1u32 << base_length);
+        let slot = index + 1;
+        let length = Self::bits(total) + base_length;
+        if length > 30 {
+            let overflow_bits = base_length - (base_length % 5);
+            let moved = radix32(base_id & ((1u32 << overflow_bits) - 1));
+            base_id >>= overflow_bits;
+            base_length -= overflow_bits;
+            return TreeContext {
+                id: (1u32 << (Self::bits(total) + base_length)) | (slot << base_length) | base_id,
+                overflow: format!("{moved}{}", self.overflow),
+            };
+        }
+        TreeContext {
+            id: (1u32 << length) | (slot << base_length) | base_id,
+            overflow: self.overflow.clone(),
+        }
+    }
+
+    /// The id `useId` writes here: the position without its leading bit, in base 32.
+    fn tree_id(&self) -> String {
+        let id = self.id & !(1u32 << (Self::bits(self.id) - 1));
+        format!("{}{}", radix32(id), self.overflow)
+    }
+}
+
+/// `n.toString(32)`.
+fn radix32(mut n: u32) -> String {
+    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuv";
+    if n == 0 {
+        return "0".into();
+    }
+    let mut out = Vec::new();
+    while n > 0 {
+        out.push(DIGITS[(n % 32) as usize]);
+        n /= 32;
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
 }
 
 /// React 19's hoistables and resources, flushed in the order its `writePreamble` uses.
@@ -594,10 +664,16 @@ impl<'p> Interp<'p> {
             | "React.noop"
             | "React.forceUpdate" => V::Undef,
             "React.useId" => {
-                // React 19.0 writes ids as `:R<n>:` from the tree position; only the first one is known to match.
-                let n = self.react.id_counter.get();
-                self.react.id_counter.set(n + 1);
-                return self.unsupported(format!("useId (#{n})"));
+                // React 19.0: `:R<position>:`, and `H<n>` after it for the component's second and later ids.
+                let n = self.react.local_ids.get();
+                self.react.local_ids.set(n + 1);
+                let mut id = format!(":R{}", self.react.tree.borrow().tree_id());
+                if n > 0 {
+                    id.push('H');
+                    id.push_str(&radix32(n));
+                }
+                id.push(':');
+                V::Str(Rc::from(id))
             }
             "React.useSyncExternalStore" => {
                 let get = if a(2).is_nullish() { a(1) } else { a(2) };
@@ -649,7 +725,10 @@ impl<'p> Interp<'p> {
         self.react.last_text.set(false);
         *self.react.hoisted.borrow_mut() = Hoisted::default();
         let mut out = String::new();
-        self.render_node(node, &mut out)?;
+        let outer = self.react.tree.replace(TreeContext::default());
+        let r = self.render_node(node, &mut out);
+        *self.react.tree.borrow_mut() = outer;
+        r?;
         let mut html = self.react.hoisted.borrow().preamble();
         html.push_str(&out);
         Ok(html)
@@ -864,10 +943,8 @@ impl<'p> Interp<'p> {
             }
             V::Obj(o) => {
                 if o.is_array() {
-                    for item in self.iterate(node)? {
-                        self.render_node(&item, out)?;
-                    }
-                    return Ok(());
+                    let items = self.iterate(node)?;
+                    return self.render_children(&items, out);
                 }
                 if let Some((ty, props)) = self.element_parts(node) {
                     return self.render_element(&ty, &props, out);
@@ -883,16 +960,45 @@ impl<'p> Interp<'p> {
                     }
                 }
                 if self.has(node, "@@Symbol.iterator") {
-                    for item in self.iterate(node)? {
-                        self.render_node(&item, out)?;
-                    }
-                    return Ok(());
+                    let items = self.iterate(node)?;
+                    return self.render_children(&items, out);
                 }
                 Err(Ctl::Throw(
                     self.error("Error", "Objects are not valid as a React child"),
                 ))
             }
         }
+    }
+
+    /// An array of children: each one at its own place in the tree, as React numbers it for `useId`.
+    fn render_children(&self, items: &[V], out: &mut String) -> R<()> {
+        let parent = self.react.tree.borrow().clone();
+        let total = items.len() as u32;
+        let mut r = Ok(());
+        for (i, item) in items.iter().enumerate() {
+            *self.react.tree.borrow_mut() = parent.push(total, i as u32);
+            r = self.render_node(item, out);
+            if r.is_err() {
+                break;
+            }
+        }
+        *self.react.tree.borrow_mut() = parent;
+        r
+    }
+
+    /// A function component: called with its hooks counted from zero, and when it used `useId`, what it renders
+    /// sits one level down, as React's `finishFunctionComponent` places it.
+    fn render_function(&self, f: &V, args: Vec<V>, out: &mut String) -> R<()> {
+        self.react.local_ids.set(0);
+        let child = self.call(f, V::Undef, args)?;
+        if self.react.local_ids.get() == 0 {
+            return self.render_node(&child, out);
+        }
+        let parent = self.react.tree.borrow().clone();
+        *self.react.tree.borrow_mut() = parent.push(1, 0);
+        let r = self.render_node(&child, out);
+        *self.react.tree.borrow_mut() = parent;
+        r
     }
 
     fn symbol_name(v: &V) -> Option<Rc<str>> {
@@ -935,10 +1041,7 @@ impl<'p> Interp<'p> {
                         r
                     }
                     2 => self.render_class(ty, props, out),
-                    3 => {
-                        let child = self.call(ty, V::Undef, vec![props.clone(), V::Undef])?;
-                        self.render_node(&child, out)
-                    }
+                    3 => self.render_function(ty, vec![props.clone(), V::Undef], out),
                     _ => {
                         let tag = self.get_str(ty, "$$typeof")?;
                         match Self::symbol_name(&tag).as_deref() {
@@ -949,12 +1052,11 @@ impl<'p> Interp<'p> {
                             Some("react.forward_ref") => {
                                 let render = self.get_str(ty, "render")?;
                                 let r = self.get_str(props, "ref")?;
-                                let child = self.call(
+                                self.render_function(
                                     &render,
-                                    V::Undef,
                                     vec![props.clone(), if r.is_nullish() { V::Null } else { r }],
-                                )?;
-                                self.render_node(&child, out)
+                                    out,
+                                )
                             }
                             Some("react.lazy") => {
                                 let inner = self.resolve_lazy(ty)?;

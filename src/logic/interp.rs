@@ -95,7 +95,7 @@ pub struct Interp<'p> {
     /// Module values, by `Program::global_index`; `None` until first read.
     globals: RefCell<Vec<Option<V>>>,
     busy: RefCell<HashSet<String, foldhash::fast::RandomState>>,
-    natives: RefCell<HashMap<&'static str, V, foldhash::fast::RandomState>>,
+    pub(crate) natives: RefCell<HashMap<&'static str, V, foldhash::fast::RandomState>>,
     pub root: Rc<Scope>,
     /// `process.env` as the host gives it.
     pub env: V,
@@ -1161,9 +1161,14 @@ impl<'p> Interp<'p> {
                 Ok(V::Undef)
             }
             E::New { f, a } => {
-                let f = self.eval(f, cx)?;
+                let fv = self.eval(f, cx)?;
+                // Named as JavaScript names it (`Foo is not a constructor`), so the failing line can be found.
+                if !matches!(fv, V::Obj(_)) {
+                    let what = written(f).unwrap_or_else(|| self.describe(&fv));
+                    return self.type_error(format!("{what} is not a constructor"));
+                }
                 let args = self.args(a, cx)?;
-                self.construct(&f, args)
+                self.construct(&fv, args)
             }
             E::Cond { c, t, e } => {
                 if self.eval(c, cx)?.truthy() {
@@ -1644,7 +1649,9 @@ impl<'p> Interp<'p> {
                     "Set" => matches!(d.kind, Kind::Set(_)),
                     "Date" => matches!(d.kind, Kind::Date(_)),
                     "RegExp" => matches!(d.kind, Kind::Regex(..)),
-                    "Error" | "TypeError" | "RangeError" => matches!(d.kind, Kind::Error),
+                    "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" => {
+                        matches!(d.kind, Kind::Error)
+                    }
                     "Object" => true,
                     "URL" => d.props.contains_key("@@href"),
                     "Promise" => matches!(d.kind, Kind::Promise(_)),
@@ -1861,6 +1868,11 @@ impl<'p> Interp<'p> {
                             if key == "name" && !d.props.contains_key("name") {
                                 return Ok(V::Str(c.name.clone()));
                             }
+                        }
+                        // A function's `length`: the parameters before the first with a default or the rest one.
+                        Kind::Func(c) if key == "length" && !d.props.contains_key("length") => {
+                            let n = c.func.params.iter().take_while(|p| p.def.is_none() && !p.rest).count();
+                            return Ok(V::Num(n as f64));
                         }
                         Kind::Func(_) if key == "prototype" => {
                             if let Some(Slot::Data(v)) = d.props.get("prototype") {

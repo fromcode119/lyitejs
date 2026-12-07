@@ -527,6 +527,7 @@ impl<'p> Interp<'p> {
             "Infinity" => V::Num(f64::INFINITY),
             "globalThis" => V::Obj(self.global_this.clone()),
             "Array" => self.native("Array"),
+            "Function" => self.native("Function"),
             "Object" => self.native("Object"),
             "String" => self.native("String"),
             "Number" => self.native("Number"),
@@ -543,6 +544,8 @@ impl<'p> Interp<'p> {
             "Error" => self.native("Error"),
             "TypeError" => self.native("TypeError"),
             "RangeError" => self.native("RangeError"),
+            "ReferenceError" => self.native("ReferenceError"),
+            "SyntaxError" => self.native("SyntaxError"),
             "Promise" => self.native("Promise"),
             "Reflect" => self.native("Reflect"),
             "Proxy" => self.native("Proxy"),
@@ -667,6 +670,29 @@ impl<'p> Interp<'p> {
         if n.starts_with("React") {
             return self.react_static(n, key);
         }
+        // The prototype of an error type, so a class can extend it (`class ColorError extends Error`); the
+        // constructor's `super(message)` sets the instance's message, name and stack.
+        if key == "prototype" {
+            let proto: Option<&'static str> = match n {
+                "Error" => Some("Error.prototype"),
+                "TypeError" => Some("TypeError.prototype"),
+                "RangeError" => Some("RangeError.prototype"),
+                "ReferenceError" => Some("ReferenceError.prototype"),
+                "SyntaxError" => Some("SyntaxError.prototype"),
+                _ => None,
+            };
+            if let Some(id) = proto {
+                if let Some(v) = self.natives.borrow().get(id) {
+                    return Ok(Some(v.clone()));
+                }
+                let p = O::new(Kind::Plain, None);
+                p.set_own("name", V::str(n));
+                p.set_own("message", V::str(""));
+                let v = V::Obj(p);
+                self.natives.borrow_mut().insert(id, v.clone());
+                return Ok(Some(v));
+            }
+        }
         let constant = match (n, key) {
             ("Math", "PI") => Some(c::PI),
             ("Math", "E") => Some(c::E),
@@ -702,6 +728,11 @@ impl<'p> Interp<'p> {
             ("Array", "from") => Some("Array.from"),
             ("Array", "of") => Some("Array.of"),
             ("Array", "prototype") => Some("Array.prototype"),
+            ("Function", "prototype") => Some("Function.prototype"),
+            ("Function.prototype", "call") => Some("f.call"),
+            ("Function.prototype", "apply") => Some("f.apply"),
+            ("Function.prototype", "bind") => Some("f.bind"),
+            ("Function.prototype", "toString") => Some("f.toString"),
             ("Object", "keys") => Some("Object.keys"),
             ("Object", "values") => Some("Object.values"),
             ("Object", "entries") => Some("Object.entries"),
@@ -716,6 +747,7 @@ impl<'p> Interp<'p> {
             ("Object", "defineProperty") => Some("Object.defineProperty"),
             ("Object", "getOwnPropertyNames") => Some("Object.keys"),
             ("Object", "getOwnPropertyDescriptor") => Some("Object.getOwnPropertyDescriptor"),
+            ("Object", "getOwnPropertyDescriptors") => Some("Object.getOwnPropertyDescriptors"),
             ("Object", "is") => Some("Object.is"),
             ("Object", "prototype") => Some("Object.prototype"),
             ("Object.prototype", "hasOwnProperty") => Some("o.hasOwnProperty"),
@@ -741,6 +773,9 @@ impl<'p> Interp<'p> {
                 "sqrt" => Some("Math.sqrt"),
                 "sign" => Some("Math.sign"),
                 "trunc" => Some("Math.trunc"),
+                "imul" => Some("Math.imul"),
+                "clz32" => Some("Math.clz32"),
+                "fround" => Some("Math.fround"),
                 "log" => Some("Math.log"),
                 "log10" => Some("Math.log10"),
                 "log2" => Some("Math.log2"),
@@ -787,7 +822,7 @@ impl<'p> Interp<'p> {
 
     pub fn init_native_instance(&self, n: &'static str, inst: &V, args: &[V]) -> R<()> {
         match n {
-            "Error" | "TypeError" | "RangeError" => {
+            "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" => {
                 let msg = match args.first() {
                     Some(m) if !matches!(m, V::Undef) => V::Str(self.to_str(m)?),
                     _ => V::str(""),
@@ -888,7 +923,7 @@ impl<'p> Interp<'p> {
                 };
                 self.regex_from(&src, &flags, trusted)?
             }
-            "Error" | "TypeError" | "RangeError" => {
+            "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" => {
                 let msg = match a(0) {
                     V::Undef => String::new(),
                     m => self.to_str(&m)?.to_string(),
@@ -998,6 +1033,19 @@ impl<'p> Interp<'p> {
                 V::Obj(O::new(Kind::Bound(this, t, rest), None))
             }
             "f.toString" => V::str("function () { [native code] }"),
+            // `Function("return this")()`, the way older libraries find the global object; nothing else is compiled.
+            "Function" => {
+                let body = match args.last() {
+                    Some(v) => self.to_str(v)?,
+                    None => Rc::from(""),
+                };
+                if body.trim().trim_end_matches(';') != "return this" || args.len() > 1 {
+                    return self.unsupported("the Function constructor compiling code");
+                }
+                let global = V::Obj(self.global_this.clone());
+                V::Obj(O::new(Kind::Bound(self.native("f.globalThis"), global, vec![]), None))
+            }
+            "f.globalThis" => this,
             "Array" => self.construct_native("Array", args, None)?,
             "Array.isArray" => V::Bool(a(0).obj().map(|o| o.is_array()).unwrap_or(false)),
             "Array.of" => self.array(args),
@@ -1156,6 +1204,21 @@ impl<'p> Interp<'p> {
                     None => V::Undef,
                 }
             }
+            // Each own property's descriptor, by key (what `Object.defineProperties` takes back).
+            "Object.getOwnPropertyDescriptors" => {
+                let out = O::new(Kind::Plain, None);
+                if let V::Obj(o) = &a(0) {
+                    for k in self.own_keys(o)? {
+                        let d = self.call_native(
+                            "Object.getOwnPropertyDescriptor",
+                            V::Undef,
+                            vec![a(0), V::Str(k.clone())],
+                        )?;
+                        out.set_own(&k, d);
+                    }
+                }
+                V::Obj(out)
+            }
             "Object.is" => V::Bool(match (&a(0), &a(1)) {
                 (V::Num(x), V::Num(y)) => {
                     (x.is_nan() && y.is_nan()) || (x == y && x.is_sign_negative() == y.is_sign_negative())
@@ -1279,6 +1342,10 @@ impl<'p> Interp<'p> {
                         }
                     }
                     "Math.trunc" => x.trunc(),
+                    // 32-bit integer arithmetic, as the string hashes of style libraries use it.
+                    "Math.imul" => super::interp::to_i32(x).wrapping_mul(super::interp::to_i32(y)) as f64,
+                    "Math.clz32" => (super::interp::to_i32(x) as u32).leading_zeros() as f64,
+                    "Math.fround" => x as f32 as f64,
                     "Math.log" => x.ln(),
                     "Math.log10" => x.log10(),
                     "Math.log2" => x.log2(),
@@ -1358,7 +1425,9 @@ impl<'p> Interp<'p> {
             "URL.canParse" => return self.url_can_parse(&args),
             "Symbol.for" => self.registered_symbol(&self.to_str(&a(0))?),
             "RegExp" => self.construct_native("RegExp", args, None)?,
-            "Error" | "TypeError" | "RangeError" => self.construct_native(name, args, None)?,
+            "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" => {
+                self.construct_native(name, args, None)?
+            }
             "Reflect.get" => self.get(&a(0), &a(1))?,
             "Reflect.has" => V::Bool(self.has(&a(0), &self.key(&a(1))?)),
             "Reflect.apply" => {
