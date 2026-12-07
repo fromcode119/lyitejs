@@ -20,6 +20,10 @@ What changed in each version of lyite.js, newest first.
 - A library's modules run their top-level code at start, as when they are imported. `useId` numbers ids by the
   component's place in the tree, as React's server renderer does. `Function('return this')`, function `length`,
   `Math.imul`, `Object.getOwnPropertyDescriptors`, classes that extend `Error`, and `ReferenceError`.
+- A built-in method read from a value and called with `call`, `apply` or `bind` uses the `this` it is given, as
+  compiled object rest does with `{}.hasOwnProperty.call`. `toLocaleString` writes numbers in Bulgarian as well as
+  English and takes `minimumFractionDigits` and `maximumFractionDigits`; `toFixed` keeps the sign of a negative
+  number that rounds to zero.
 
 ## 0.1.0 · 6 December 2026
 
