@@ -28,7 +28,7 @@ The first version on crates.io.
 - `lyite serve`: `POST /render`, `GET /health`, and `PUT /shared/<name>` to keep large values between renders.
 - Server limits: request deadlines, body size, connection count; `--socket-mode` so a server run as one user can
   be called by another.
-- `javascript:` URLs blocked in every attribute React blocks them in.
+- `javascript:` URLs blocked the way React blocks them.
 - Template directories mounted under a name prefix.
 - A report of what a render used: templates and tracked reads.
 - A missing template answers 404 at any include depth, and an error reports its whole chain.
