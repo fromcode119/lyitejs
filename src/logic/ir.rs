@@ -231,6 +231,9 @@ pub struct Func {
     pub args: bool,
     #[serde(skip)]
     pub layout: Lay,
+    /// The body made ready to run, the first time the function is called.
+    #[serde(skip)]
+    pub compiled: OnceCell<super::compile::Body>,
 }
 
 #[derive(Deserialize)]

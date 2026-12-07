@@ -85,6 +85,18 @@ impl Props {
         None
     }
 
+    /// Adds `key`, which the caller knows the object does not have yet (the distinct keys of an object literal).
+    pub fn push_new(&mut self, key: Rc<str>, value: Slot) {
+        let at = self.entries.len();
+        if let Some(index) = &mut self.index {
+            index.insert(key.clone(), at as u32);
+        }
+        self.entries.push((key, value));
+        if self.index.is_none() && self.entries.len() > SMALL {
+            self.build_index();
+        }
+    }
+
     /// Removes `key`; the keys after it keep their order.
     pub fn shift_remove(&mut self, key: &str) -> Option<Slot> {
         let i = self.find(key)?;

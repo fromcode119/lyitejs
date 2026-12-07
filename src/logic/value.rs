@@ -98,6 +98,8 @@ pub struct Scope {
     pub slots: RefCell<SmallVec<[Option<V>; 4]>>,
     /// Names the layout does not have, kept by name.
     pub extra: RefCell<Vec<(Rc<str>, V)>>,
+    /// Whether `extra` holds anything: read on every variable access that passes this scope.
+    pub has_extra: Cell<bool>,
     pub parent: Option<Rc<Scope>>,
     /// The last collection that found this scope reachable.
     pub mark: Cell<u32>,
@@ -120,6 +122,7 @@ impl Scope {
             layout,
             slots: RefCell::new(slots),
             extra: RefCell::new(Vec::new()),
+            has_extra: Cell::new(false),
             parent,
             mark: Cell::new(0),
             tracked: Cell::new(false),
@@ -163,6 +166,7 @@ impl Scope {
             slot.1 = value;
         } else {
             extra.push((name.clone(), value));
+            self.has_extra.set(true);
         }
     }
     /// A name declared in this scope itself, if its declaration has run.
@@ -214,7 +218,7 @@ impl Scope {
         let mut scope = self;
         for _ in 0..r.hops {
             // A name kept by name on the way could hide the one the loader found.
-            if !scope.extra.borrow().is_empty() {
+            if scope.has_extra.get() {
                 return None;
             }
             scope = scope.parent.as_deref()?;

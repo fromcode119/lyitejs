@@ -34,7 +34,7 @@ fn type_name(t: &str) -> Rc<str> {
 
 /// An operator on two numbers, as JavaScript computes it; `None` for one that is not simple arithmetic or comparison.
 #[inline]
-fn num_binary(op: OpCode, x: f64, y: f64) -> Option<V> {
+pub(crate) fn num_binary(op: OpCode, x: f64, y: f64) -> Option<V> {
     Some(match op {
         OpCode::Add => V::Num(x + y),
         OpCode::Sub => V::Num(x - y),
@@ -58,7 +58,7 @@ fn num_binary(op: OpCode, x: f64, y: f64) -> Option<V> {
 }
 
 /// How an expression that names something reads in the code (`a.b.c`), for an error that has to say which one.
-fn written(e: &E) -> Option<String> {
+pub(crate) fn written(e: &E) -> Option<String> {
     match e {
         E::Var { n, .. } => Some(n.to_string()),
         // A module value's id is `<file>#<name>@<n>`: the name is what the code wrote.
@@ -91,7 +91,7 @@ pub struct Cx {
 }
 
 /// What a method call calls: a value, or a built-in method by name.
-enum Callee {
+pub(crate) enum Callee {
     Value(V),
     Native(&'static str),
 }
@@ -102,7 +102,7 @@ type KeptUnits = (Rc<str>, Rc<[u16]>);
 pub struct Interp<'p> {
     pub prog: &'p Program,
     /// Module values, by `Program::global_index`; `None` until first read.
-    globals: RefCell<Vec<Option<V>>>,
+    pub(crate) globals: RefCell<Vec<Option<V>>>,
     busy: RefCell<HashSet<String, foldhash::fast::RandomState>>,
     pub(crate) natives: RefCell<HashMap<&'static str, V, foldhash::fast::RandomState>>,
     pub root: Rc<Scope>,
@@ -635,11 +635,16 @@ impl<'p> Interp<'p> {
             cx.scope.declare(&Rc::from("arguments"), list);
         }
         self.bind_params(&clo.func.params, args, &cx)?;
-        let result = match self.exec_body(&clo.func.body, &cx) {
+        let body = clo
+            .func
+            .compiled
+            .get_or_init(|| super::compile::Body::of(&clo.func.body));
+        let result = match body.run(self, &cx) {
             Ok(()) => Ok(V::Undef),
             Err(Ctl::Ret(v)) => Ok(v),
             Err(e) => Err(e),
         };
+
         if clo.func.is_async {
             return self.async_result(result);
         }
@@ -667,6 +672,15 @@ impl<'p> Interp<'p> {
             if matches!(v, V::Undef) {
                 if let Some(d) = &p.def {
                     v = self.eval(d, cx)?;
+                }
+            }
+            // A plain name the loader placed in this very scope: its slot, as `bind` would write it.
+            if let Pat::Id { r, .. } = &p.pat {
+                if let Some(r) = r.get() {
+                    if r.hops == 0 && Rc::ptr_eq(&cx.scope.layout, &r.layout) {
+                        cx.scope.slots.borrow_mut()[r.slot as usize] = Some(v);
+                        continue;
+                    }
                 }
             }
             self.bind(&p.pat, v, cx, true)?;
@@ -808,7 +822,7 @@ impl<'p> Interp<'p> {
 
     /// The context a block runs in: a new scope when it declares names, the enclosing one when it declares none.
     /// A block the loader did not lay out gets a scope that keeps its names by name.
-    fn scoped(&self, cx: &Cx, lay: &Lay) -> Option<Cx> {
+    pub(crate) fn scoped(&self, cx: &Cx, lay: &Lay) -> Option<Cx> {
         match lay.get() {
             Some(l) if l.names.is_empty() => None,
             Some(l) => Some(Cx {
@@ -827,7 +841,7 @@ impl<'p> Interp<'p> {
         self.exec_body(body, inner.as_ref().unwrap_or(cx))
     }
 
-    fn exec(&self, s: &S, cx: &Cx) -> R<()> {
+    pub(crate) fn exec(&self, s: &S, cx: &Cx) -> R<()> {
         match s {
             S::Let { pat, v } => {
                 if let (Pat::Id { .. }, E::Fn { func }) = (pat, v) {
@@ -1117,7 +1131,7 @@ impl<'p> Interp<'p> {
     }
 
     #[inline(never)]
-    fn eval_full(&self, e: &E, cx: &Cx) -> R<V> {
+    pub(crate) fn eval_full(&self, e: &E, cx: &Cx) -> R<V> {
         match e {
             // A primitive is shared by every world; an object belongs to this one, so no other world can change it.
             E::Lit(Lit::Prim(v)) => Ok(v.clone()),
@@ -1555,7 +1569,7 @@ impl<'p> Interp<'p> {
         }
     }
 
-    fn assign_to(&self, t: &E, value: V, cx: &Cx) -> R<()> {
+    pub(crate) fn assign_to(&self, t: &E, value: V, cx: &Cx) -> R<()> {
         match t {
             E::Var { n, r } => {
                 let done = match r.get() {
@@ -1975,7 +1989,7 @@ impl<'p> Interp<'p> {
 
     /// The function a method call uses, without making a bound copy for a built-in method: what `base[key]` reads,
     /// or the name of the built-in method it would read.
-    fn method(&self, base: &V, key: &str) -> R<Callee> {
+    pub(crate) fn method(&self, base: &V, key: &str) -> R<Callee> {
         // What `get_from` answers before the prototype chain (lengths, items, a proxy's trap, a function's
         // `prototype`, a built-in's statics) is left to it.
         let special = key.as_bytes().first().is_some_and(u8::is_ascii_digit)
