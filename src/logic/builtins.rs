@@ -10,7 +10,7 @@ use std::rc::Rc;
 use super::interp::{to_i32, utf16_cmp, Ctl, Interp, R};
 use super::value::{num_to_str, same_value_zero, strict_eq, Kind, Slot, O, V};
 
-const STRING: &[&str] = &[
+const STRING_LIST: &[&str] = &[
     "s.split",
     "s.trim",
     "s.trimStart",
@@ -45,14 +45,14 @@ const STRING: &[&str] = &[
     "s.toString",
     "s.valueOf",
 ];
-const NUMBER: &[&str] = &[
+const NUMBER_LIST: &[&str] = &[
     "n.toFixed",
     "n.toString",
     "n.toLocaleString",
     "n.toPrecision",
     "n.valueOf",
 ];
-const ARRAY: &[&str] = &[
+const ARRAY_LIST: &[&str] = &[
     "a.map",
     "a.filter",
     "a.forEach",
@@ -89,7 +89,7 @@ const ARRAY: &[&str] = &[
     "a.toReversed",
     "a.with",
 ];
-const OBJECT: &[&str] = &[
+const OBJECT_LIST: &[&str] = &[
     "o.hasOwnProperty",
     "o.toString",
     "o.valueOf",
@@ -97,8 +97,8 @@ const OBJECT: &[&str] = &[
     "o.propertyIsEnumerable",
     "o.toLocaleString",
 ];
-const FUNCTION: &[&str] = &["f.call", "f.apply", "f.bind", "f.toString"];
-const MAP: &[&str] = &[
+const FUNCTION_LIST: &[&str] = &["f.call", "f.apply", "f.bind", "f.toString"];
+const MAP_LIST: &[&str] = &[
     "map.get",
     "map.set",
     "map.has",
@@ -109,7 +109,7 @@ const MAP: &[&str] = &[
     "map.entries",
     "map.forEach",
 ];
-const SET: &[&str] = &[
+const SET_LIST: &[&str] = &[
     "set.add",
     "set.has",
     "set.delete",
@@ -119,8 +119,8 @@ const SET: &[&str] = &[
     "set.entries",
     "set.forEach",
 ];
-const REGEX: &[&str] = &["re.test", "re.exec", "re.toString"];
-const DATE: &[&str] = &[
+const REGEX_LIST: &[&str] = &["re.test", "re.exec", "re.toString"];
+const DATE_LIST: &[&str] = &[
     "d.getTime",
     "d.valueOf",
     "d.getFullYear",
@@ -155,35 +155,74 @@ const DATE: &[&str] = &[
     "d.setMilliseconds",
 ];
 
-fn find(list: &'static [&'static str], key: &str) -> Option<&'static str> {
-    // Every entry is `<prefix>.<method>`: match the method part without searching each name for the dot.
-    list.iter().copied().find(|n| {
-        n.len() > key.len()
-            && n.ends_with(key)
-            && n.as_bytes()[n.len() - key.len() - 1] == b'.'
-            && !n[..n.len() - key.len() - 1].contains('.')
-    })
+static STRING: Methods = Methods::new(STRING_LIST);
+static NUMBER: Methods = Methods::new(NUMBER_LIST);
+static ARRAY: Methods = Methods::new(ARRAY_LIST);
+static OBJECT: Methods = Methods::new(OBJECT_LIST);
+static FUNCTION: Methods = Methods::new(FUNCTION_LIST);
+static MAP: Methods = Methods::new(MAP_LIST);
+static SET: Methods = Methods::new(SET_LIST);
+static REGEX: Methods = Methods::new(REGEX_LIST);
+static DATE: Methods = Methods::new(DATE_LIST);
+
+/// A method list indexed by its method part: every entry is `<prefix>.<method>`, the prefix without a dot, and the
+/// first entry for a method is the one found, as a search of the list in order finds it.
+struct Methods {
+    list: &'static [&'static str],
+    index: std::sync::OnceLock<foldhash::HashMap<&'static str, &'static str>>,
+}
+
+impl Methods {
+    const fn new(list: &'static [&'static str]) -> Methods {
+        Methods {
+            list,
+            index: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+fn find(methods: &'static Methods, key: &str) -> Option<&'static str> {
+    let index = methods.index.get_or_init(|| {
+        let mut index = foldhash::HashMap::default();
+        for n in methods.list.iter().copied() {
+            if let Some(dot) = n.find('.') {
+                index.entry(&n[dot + 1..]).or_insert(n);
+            }
+        }
+        index
+    });
+    index.get(key).copied()
 }
 
 /// Whether `name` is a built-in method read from a value: it keeps the value it was read from as `this`, which
 /// `call`, `apply` and `bind` replace, as they do for any method.
 fn is_method(name: &str) -> bool {
     name == "b.toString"
-        || [STRING, NUMBER, ARRAY, OBJECT, FUNCTION, MAP, SET, REGEX, DATE]
-            .iter()
-            .any(|list| list.contains(&name))
+        || [
+            STRING_LIST,
+            NUMBER_LIST,
+            ARRAY_LIST,
+            OBJECT_LIST,
+            FUNCTION_LIST,
+            MAP_LIST,
+            SET_LIST,
+            REGEX_LIST,
+            DATE_LIST,
+        ]
+        .iter()
+        .any(|list| list.contains(&name))
 }
 
 /// The built-in method every function has under `key` (`call`, `apply`, `bind`, …), when it has one.
 pub fn function_method(key: &str) -> Option<&'static str> {
-    find(FUNCTION, key)
+    find(&FUNCTION, key)
 }
 
 /// The built-in method a value has under `key`, when it has one.
 pub fn method_for(v: &V, key: &str) -> Option<&'static str> {
     match v {
-        V::Str(_) => find(STRING, key),
-        V::Num(_) => find(NUMBER, key),
+        V::Str(_) => find(&STRING, key),
+        V::Num(_) => find(&NUMBER, key),
         V::Bool(_) => {
             if key == "toString" || key == "valueOf" {
                 Some("b.toString")
@@ -194,15 +233,15 @@ pub fn method_for(v: &V, key: &str) -> Option<&'static str> {
         V::Obj(o) => {
             let d = o.0.borrow();
             let own = match &d.kind {
-                Kind::Array(_) => find(ARRAY, key),
-                Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..) => find(FUNCTION, key),
-                Kind::Map(_) => find(MAP, key),
-                Kind::Set(_) => find(SET, key),
-                Kind::Regex(..) => find(REGEX, key),
-                Kind::Date(_) => find(DATE, key),
+                Kind::Array(_) => find(&ARRAY, key),
+                Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..) => find(&FUNCTION, key),
+                Kind::Map(_) => find(&MAP, key),
+                Kind::Set(_) => find(&SET, key),
+                Kind::Regex(..) => find(&REGEX, key),
+                Kind::Date(_) => find(&DATE, key),
                 _ => None,
             };
-            own.or_else(|| find(OBJECT, key))
+            own.or_else(|| find(&OBJECT, key))
         }
         _ => None,
     }
@@ -870,7 +909,7 @@ impl<'p> Interp<'p> {
             ("Promise", "any") => Some("Promise.any"),
             ("Promise", "prototype") => return Ok(Some(V::Obj(self.promise_prototype()))),
             ("Error", "captureStackTrace") => Some("console.log"),
-            ("Array.prototype", m) => find(ARRAY, m),
+            ("Array.prototype", m) => find(&ARRAY, m),
             _ => None,
         };
         Ok(full.map(|f| self.native(f)))
@@ -1010,7 +1049,10 @@ impl<'p> Interp<'p> {
 
     pub fn call_native(&self, name: &'static str, this: V, args: Vec<V>) -> R<V> {
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
-        let prefix = name.split('.').next().unwrap_or("");
+        let prefix = match name.as_bytes().iter().position(|&b| b == b'.') {
+            Some(dot) => &name[..dot],
+            None => name,
+        };
         match prefix {
             "s" => return self.string_method(name, &this, &args),
             "n" => return self.number_method(name, &this, &args),
