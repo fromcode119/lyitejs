@@ -94,7 +94,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   };
   const libraryFile = (file: string): ts.SourceFile => {
     if (!libraryPrograms.has(file)) {
-      const p = ts.createProgram({ rootNames: [file], options: { allowJs: true, noEmit: true, noResolve: true, target: ts.ScriptTarget.Latest } });
+      const p = ts.createProgram({ rootNames: [file], options: { allowJs: true, noEmit: true, noResolve: true, noLib: true, target: ts.ScriptTarget.Latest } });
       programs.push(p);
       libraryPrograms.set(file, p.getSourceFile(file)!);
     }
