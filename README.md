@@ -188,7 +188,8 @@ lyite serve templates --listen unix:/run/site.sock
   `{"args": [...], "now": <ms since 1970>}`, and the answer is what the entry returns: an element's HTML, a string
   as it is, anything else as JSON. Its modules are evaluated by the first request and keep their state, as in a
   Node process; `--program-env <env.json>` is what it reads as `process.env`. One thread runs the program, so
-  requests render one at a time. A render that does not finish within `--timeout` holds that thread, so the
+  requests render one at a time: one that waits longer than `--timeout` for its turn, or finds 64 already
+  waiting, is answered 503 and not rendered. A render that runs longer than `--timeout` holds that thread, so the
   process exits, for whoever started it to start it again. `/health` lists the program's entries.
 
 Run one process per site under its own user; a process with a small set of templates stays near 3 MB.

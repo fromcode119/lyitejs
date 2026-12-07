@@ -158,20 +158,29 @@ struct Job {
     entry: String,
     args: Vec<serde_json::Value>,
     now: f64,
-    answer: mpsc::Sender<Result<String, String>>,
+    answer: mpsc::Sender<Progress>,
 }
+
+/// What the program's thread tells a waiting request: that its render has begun, then how it ended.
+enum Progress {
+    Started,
+    Done(Result<String, String>),
+}
+
+/// Requests waiting for the program's thread; one more is answered 503 at once.
+const MAX_QUEUED: usize = 64;
 
 /// The translated program, run by a thread of its own. Its values are not shared between threads, so every
 /// render goes through that thread, one at a time, in one world that stays: modules are evaluated by the first
 /// render and keep their state, as in a Node process.
 struct Program {
-    jobs: mpsc::Sender<Job>,
+    jobs: mpsc::SyncSender<Job>,
     entries: Vec<String>,
 }
 
 impl Program {
     fn start(file: &Path, env: serde_json::Value) -> Result<Program, String> {
-        let (jobs, queue) = mpsc::channel::<Job>();
+        let (jobs, queue) = mpsc::sync_channel::<Job>(MAX_QUEUED);
         let (ready, started) = mpsc::channel::<Result<Vec<String>, String>>();
         let file = file.to_path_buf();
         std::thread::Builder::new()
@@ -188,9 +197,16 @@ impl Program {
                 // thread keeps the small blocks its renders free, for reuse.
                 crate::alloc::keep_freed_blocks();
                 let world = logic.world(&env);
-                let _ = ready.send(Ok(logic.entries().map(str::to_string).collect()));
+                let mut entries: Vec<String> = logic.entries().map(str::to_string).collect();
+                entries.sort();
+                let _ = ready.send(Ok(entries));
                 for job in queue {
-                    let _ = job.answer.send(world.render(&job.entry, &job.args, job.now));
+                    // A request that stopped waiting (it was answered 503) is not rendered.
+                    if job.answer.send(Progress::Started).is_ok() {
+                        let _ = job
+                            .answer
+                            .send(Progress::Done(world.render(&job.entry, &job.args, job.now)));
+                    }
                 }
             })
             .map_err(|e| format!("cannot start the program's thread: {e}"))?;
@@ -202,9 +218,10 @@ impl Program {
 }
 
 /// `POST /logic/<entry>` with `{"args": [...], "now": <ms since 1970>}` answers what the entry returns: the HTML
-/// of an element, a string as it is, anything else as JSON. A render that does not finish within the request
-/// timeout holds the only thread that renders, so the process then exits, for whoever started it to start it
-/// again; so does a program whose thread has stopped.
+/// of an element, a string as it is, anything else as JSON. Requests render one at a time: one that waits longer
+/// than the request timeout for its turn, or finds `MAX_QUEUED` already waiting, is answered 503 and not rendered.
+/// A render that runs longer than the timeout holds the only thread that renders, so the process then exits, for
+/// whoever started it to start it again; so does a program whose thread has stopped.
 fn route_logic(request: &Request, entry: &str, program: Option<&Program>, options: &ServeOptions) -> Response {
     let Some(program) = program else {
         return Response::text(404, "this server runs no program");
@@ -229,7 +246,6 @@ fn route_logic(request: &Request, entry: &str, program: Option<&Program>, option
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64() * 1e3)
     });
-    let started = Instant::now();
     let (answer, answered) = mpsc::channel();
     let job = Job {
         entry: entry.to_string(),
@@ -237,18 +253,34 @@ fn route_logic(request: &Request, entry: &str, program: Option<&Program>, option
         now,
         answer,
     };
-    if program.jobs.send(job).is_err() {
+    let stopped = || -> ! {
         eprintln!("lyite: the program's thread has stopped; exiting");
-        std::process::exit(1);
+        std::process::exit(1)
+    };
+    match program.jobs.try_send(job) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(_)) => return Response::text(503, "busy"),
+        Err(mpsc::TrySendError::Disconnected(_)) => stopped(),
     }
     match answered.recv_timeout(options.request_timeout) {
-        Ok(Ok(body)) => Response {
+        Ok(Progress::Started) => {}
+        Ok(Progress::Done(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => stopped(),
+        // Dropping `answered` tells the thread to skip this request when its turn comes.
+        Err(mpsc::RecvTimeoutError::Timeout) => return Response::text(503, "busy"),
+    }
+    let started = Instant::now();
+    match answered.recv_timeout(options.request_timeout) {
+        Ok(Progress::Done(Ok(body))) => Response {
             status: 200,
             kind: "text/plain; charset=utf-8",
             body,
             timing: Some(format!("{:.3}", started.elapsed().as_secs_f64() * 1e3)),
         },
-        Ok(Err(message)) => Response::text(500, message),
+        // What went wrong goes to the log of whoever runs the process, not to the client.
+        Ok(Progress::Done(Err(message))) => {
+            eprintln!("lyite: {entry}: {message}");
+            Response::text(500, "render failed")
+        }
         Err(mpsc::RecvTimeoutError::Timeout) => {
             eprintln!(
                 "lyite: a render of {entry} did not finish in {:?}; exiting",
@@ -256,10 +288,7 @@ fn route_logic(request: &Request, entry: &str, program: Option<&Program>, option
             );
             std::process::exit(1);
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            eprintln!("lyite: the program's thread has stopped; exiting");
-            std::process::exit(1);
-        }
+        Ok(Progress::Started) | Err(mpsc::RecvTimeoutError::Disconnected) => stopped(),
     }
 }
 
