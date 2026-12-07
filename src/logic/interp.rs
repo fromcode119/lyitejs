@@ -6,7 +6,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::ir::{Cls, Func, Lay, Lit, OpCode, Pat, Program, TplPart, E, S};
-use super::value::{num_to_str, same_value_zero, strict_eq, ClassData, Closure, Data, Kind, Scope, Slot, O, V};
+use super::value::{
+    num_to_str, same_value_zero, strict_eq, ClassData, Closure, Data, Kind, PropCache, Scope, Slot, O, V,
+};
 
 pub enum Ctl {
     Throw(V),
@@ -22,7 +24,7 @@ thread_local! {
 }
 
 /// The shared string for a `typeof` answer.
-fn type_name(t: &str) -> Rc<str> {
+pub(crate) fn type_name(t: &str) -> Rc<str> {
     TYPE_NAMES.with(|names| {
         names
             .iter()
@@ -34,7 +36,7 @@ fn type_name(t: &str) -> Rc<str> {
 
 /// An operator on two numbers, as JavaScript computes it; `None` for one that is not simple arithmetic or comparison.
 #[inline]
-fn num_binary(op: OpCode, x: f64, y: f64) -> Option<V> {
+pub(crate) fn num_binary(op: OpCode, x: f64, y: f64) -> Option<V> {
     Some(match op {
         OpCode::Add => V::Num(x + y),
         OpCode::Sub => V::Num(x - y),
@@ -58,7 +60,7 @@ fn num_binary(op: OpCode, x: f64, y: f64) -> Option<V> {
 }
 
 /// How an expression that names something reads in the code (`a.b.c`), for an error that has to say which one.
-fn written(e: &E) -> Option<String> {
+pub(crate) fn written(e: &E) -> Option<String> {
     match e {
         E::Var { n, .. } => Some(n.to_string()),
         // A module value's id is `<file>#<name>@<n>`: the name is what the code wrote.
@@ -91,7 +93,7 @@ pub struct Cx {
 }
 
 /// What a method call calls: a value, or a built-in method by name.
-enum Callee {
+pub(crate) enum Callee {
     Value(V),
     Native(&'static str),
 }
@@ -102,7 +104,7 @@ type KeptUnits = (Rc<str>, Rc<[u16]>);
 pub struct Interp<'p> {
     pub prog: &'p Program,
     /// Module values, by `Program::global_index`; `None` until first read.
-    globals: RefCell<Vec<Option<V>>>,
+    pub(crate) globals: RefCell<Vec<Option<V>>>,
     busy: RefCell<HashSet<String, foldhash::fast::RandomState>>,
     pub(crate) natives: RefCell<HashMap<&'static str, V, foldhash::fast::RandomState>>,
     pub root: Rc<Scope>,
@@ -334,6 +336,7 @@ impl<'p> Interp<'p> {
             parent: parent.clone(),
             prototype: prototype.clone(),
             name: Rc::from(name),
+            size: Cell::new(0),
         });
         let class_obj = O::new(Kind::Class(data), parent.as_ref().and_then(|p| p.obj().cloned()));
         let class_v = V::Obj(class_obj.clone());
@@ -346,7 +349,7 @@ impl<'p> Interp<'p> {
                 home: Some(prototype.clone()),
             };
             prototype.0.borrow_mut().props.insert(
-                Rc::from(m.as_str()),
+                super::props::intern(m),
                 Slot::Data(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))),
             );
         }
@@ -358,7 +361,7 @@ impl<'p> Interp<'p> {
                 home: Some(prototype.clone()),
             };
             prototype.0.borrow_mut().props.insert(
-                Rc::from(g.as_str()),
+                super::props::intern(g),
                 Slot::Accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None),
             );
         }
@@ -379,7 +382,7 @@ impl<'p> Interp<'p> {
                 home: Some(class_obj.clone()),
             };
             class_obj.0.borrow_mut().props.insert(
-                Rc::from(g.as_str()),
+                super::props::intern(g),
                 Slot::Accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None),
             );
         }
@@ -400,7 +403,7 @@ impl<'p> Interp<'p> {
                 home.0
                     .borrow_mut()
                     .props
-                    .insert(Rc::from(n.as_str()), Slot::Accessor(get, Some(set)));
+                    .insert(super::props::intern(n), Slot::Accessor(get, Some(set)));
             }
         }
         if let Some(id) = register {
@@ -480,16 +483,23 @@ impl<'p> Interp<'p> {
         let Some(o) = f.obj() else {
             return self.type_error("not a constructor");
         };
-        let kind_is_class = matches!(o.0.borrow().kind, Kind::Class(_));
-        if kind_is_class {
-            let proto = match self.get_str(f, "prototype")? {
-                V::Obj(p) => Some(p),
-                _ => None,
-            };
-            let inst = V::Obj(O::new(Kind::Plain, proto));
+        let class = match &o.0.borrow().kind {
+            Kind::Class(c) => Some(c.clone()),
+            _ => None,
+        };
+        if let Some(class) = class {
+            // A class's `prototype` is the one it was made with (`get_from` answers it the same way).
+            let props = super::props::Props::with_capacity(class.size.get() as usize);
+            let inst = O::plain(props, Some(class.prototype.clone()));
+            let inst = V::Obj(inst);
             return match self.init_instance(f, &inst, args)? {
                 Some(other) => Ok(other),
-                None => Ok(inst),
+                None => {
+                    if let V::Obj(i) = &inst {
+                        class.size.set(i.0.borrow().props.len() as u32);
+                    }
+                    Ok(inst)
+                }
             };
         }
         let native = match &o.0.borrow().kind {
@@ -538,7 +548,8 @@ impl<'p> Interp<'p> {
                     cx.scope.declare(&Rc::from("arguments"), list);
                 }
                 self.bind_params(&ctor.params, args, &cx)?;
-                match self.exec_body(&ctor.body, &cx) {
+                let body = super::compile::Body::of_func(ctor);
+                match body.run(self, &cx) {
                     Ok(()) => Ok(None),
                     Err(Ctl::Ret(v)) => Ok(if matches!(v, V::Obj(_)) { Some(v) } else { None }),
                     Err(e) => Err(e),
@@ -557,6 +568,9 @@ impl<'p> Interp<'p> {
     }
 
     fn init_fields(&self, data: &ClassData, inst: &V) -> R<()> {
+        if data.cls.fields.is_empty() {
+            return Ok(());
+        }
         // Field initialisers declare nothing, so they run in the scope the class was made in.
         let cx = Cx {
             scope: data.env.clone(),
@@ -590,35 +604,53 @@ impl<'p> Interp<'p> {
         let Some(o) = f.obj() else {
             return self.type_error(format!("{} is not a function", self.describe(f)));
         };
-        let kind = {
-            let d = o.0.borrow();
-            match &d.kind {
-                Kind::Func(c) => Ok(c.clone()),
-                Kind::Native(n, bound) => Err((Some(*n), bound.clone(), None)),
-                Kind::Bound(target, bthis, bargs) => {
-                    Err((None, Some(bthis.clone()), Some((target.clone(), bargs.clone()))))
-                }
-                Kind::Class(_) => return self.type_error("Class constructor cannot be invoked without 'new'"),
-                Kind::Proxy(t, _) => {
-                    let t = t.clone();
-                    drop(d);
-                    return self.call(&t, this, args);
-                }
-                _ => return self.type_error(format!("{} is not a function", self.describe(f))),
+        let d = o.0.borrow();
+        match &d.kind {
+            Kind::Func(c) => {
+                let c = c.clone();
+                drop(d);
+                self.run_closure(&c, this, args)
             }
-        };
-        match kind {
-            Ok(clo) => self.run_closure(&clo, this, args),
-            Err((Some(n), bound, _)) => self.call_native(n, bound.unwrap_or(this), args),
-            Err((None, Some(bthis), Some((target, mut bargs)))) => {
-                bargs.extend(args);
-                self.call(&target, bthis, bargs)
+            Kind::Native(n, bound) => {
+                let (n, this) = (*n, bound.clone().unwrap_or(this));
+                drop(d);
+                self.call_native(n, this, args)
             }
-            _ => self.type_error("not a function"),
+            Kind::Bound(target, bthis, bargs) => {
+                let (target, bthis, mut all) = (target.clone(), bthis.clone(), bargs.clone());
+                drop(d);
+                all.extend(args);
+                self.call(&target, bthis, all)
+            }
+            Kind::Class(_) => {
+                drop(d);
+                self.type_error("Class constructor cannot be invoked without 'new'")
+            }
+            Kind::Proxy(t, _) => {
+                let t = t.clone();
+                drop(d);
+                self.call(&t, this, args)
+            }
+            _ => {
+                drop(d);
+                self.type_error(format!("{} is not a function", self.describe(f)))
+            }
         }
     }
 
     pub fn run_closure(&self, clo: &Closure, this: V, args: Vec<V>) -> R<V> {
+        let body = super::compile::Body::of_func(&clo.func);
+        if let Some(slots) = body.plain_params() {
+            let scope = body.scope(self, &clo.func, &clo.env);
+            if !slots.is_empty() {
+                let mut args = args.into_iter();
+                let mut s = scope.slots.borrow_mut();
+                for &k in slots {
+                    s[k as usize] = Some(args.next().unwrap_or(V::Undef));
+                }
+            }
+            return self.run_body(clo, body, this, scope);
+        }
         let _depth = self.enter()?;
         if clo.func.gen {
             return self.unsupported("a generator function was called while rendering");
@@ -635,19 +667,33 @@ impl<'p> Interp<'p> {
             cx.scope.declare(&Rc::from("arguments"), list);
         }
         self.bind_params(&clo.func.params, args, &cx)?;
-        let result = match self.exec_body(&clo.func.body, &cx) {
-            Ok(()) => Ok(V::Undef),
-            Err(Ctl::Ret(v)) => Ok(v),
-            Err(e) => Err(e),
-        };
+        let result = body.call(self, &cx);
+
         if clo.func.is_async {
             return self.async_result(result);
         }
         result
     }
 
+    /// A call whose arguments the caller already wrote into `scope` (see `compile::call`).
+    pub(crate) fn run_body(&self, clo: &Closure, body: &super::compile::Body, this: V, scope: Rc<Scope>) -> R<V> {
+        let _depth = self.enter()?;
+        let cx = Cx {
+            scope,
+            this: match &clo.this {
+                Some(t) => t.clone(),
+                None => this,
+            },
+            home: clo.home.clone(),
+            class: None,
+        };
+        let result = body.call(self, &cx);
+        body.release_call(cx.scope, &clo.func);
+        result
+    }
+
     /// The scope a call of `func` runs in: a new one when it declares names, its closure's own when it declares none.
-    fn fn_scope(&self, func: &Func, env: &Rc<Scope>) -> Rc<Scope> {
+    pub(crate) fn fn_scope(&self, func: &Func, env: &Rc<Scope>) -> Rc<Scope> {
         match func.layout.get() {
             Some(l) if l.names.is_empty() => env.clone(),
             Some(l) => Scope::with_layout(env, l),
@@ -667,6 +713,15 @@ impl<'p> Interp<'p> {
             if matches!(v, V::Undef) {
                 if let Some(d) = &p.def {
                     v = self.eval(d, cx)?;
+                }
+            }
+            // A plain name the loader placed in this very scope: its slot, as `bind` would write it.
+            if let Pat::Id { r, .. } = &p.pat {
+                if let Some(r) = r.get() {
+                    if r.hops == 0 && Rc::ptr_eq(&cx.scope.layout, &r.layout) {
+                        cx.scope.slots.borrow_mut()[r.slot as usize] = Some(v);
+                        continue;
+                    }
                 }
             }
             self.bind(&p.pat, v, cx, true)?;
@@ -699,7 +754,15 @@ impl<'p> Interp<'p> {
                     return self.type_error("Cannot destructure undefined or null");
                 }
                 for p in props {
-                    let mut item = self.get_str(&v, &p.key)?;
+                    // A plain object's own or inherited data property is read in place.
+                    let plain = match &v {
+                        V::Obj(o) => o.plain_get(&p.key),
+                        _ => None,
+                    };
+                    let mut item = match plain {
+                        Some(item) => item,
+                        None => self.get_str(&v, &p.key)?,
+                    };
                     if matches!(item, V::Undef) {
                         if let Some(d) = &p.def {
                             item = self.eval(d, cx)?;
@@ -713,7 +776,11 @@ impl<'p> Interp<'p> {
                     if let V::Obj(o) = &v {
                         for k in o.keys() {
                             if !taken.contains(&&*k) {
-                                out.set_own(&k, self.get_str(&v, &k)?);
+                                let item = match o.plain_get(&k) {
+                                    Some(item) => item,
+                                    None => self.get_str(&v, &k)?,
+                                };
+                                out.set_own_rc(&k, item);
                             }
                         }
                     }
@@ -808,7 +875,7 @@ impl<'p> Interp<'p> {
 
     /// The context a block runs in: a new scope when it declares names, the enclosing one when it declares none.
     /// A block the loader did not lay out gets a scope that keeps its names by name.
-    fn scoped(&self, cx: &Cx, lay: &Lay) -> Option<Cx> {
+    pub(crate) fn scoped(&self, cx: &Cx, lay: &Lay) -> Option<Cx> {
         match lay.get() {
             Some(l) if l.names.is_empty() => None,
             Some(l) => Some(Cx {
@@ -827,7 +894,7 @@ impl<'p> Interp<'p> {
         self.exec_body(body, inner.as_ref().unwrap_or(cx))
     }
 
-    fn exec(&self, s: &S, cx: &Cx) -> R<()> {
+    pub(crate) fn exec(&self, s: &S, cx: &Cx) -> R<()> {
         match s {
             S::Let { pat, v } => {
                 if let (Pat::Id { .. }, E::Fn { func }) = (pat, v) {
@@ -1117,7 +1184,7 @@ impl<'p> Interp<'p> {
     }
 
     #[inline(never)]
-    fn eval_full(&self, e: &E, cx: &Cx) -> R<V> {
+    pub(crate) fn eval_full(&self, e: &E, cx: &Cx) -> R<V> {
         match e {
             // A primitive is shared by every world; an object belongs to this one, so no other world can change it.
             E::Lit(Lit::Prim(v)) => Ok(v.clone()),
@@ -1402,6 +1469,11 @@ impl<'p> Interp<'p> {
     }
 
     pub fn copy_props(&self, src: &V, into: &O) -> R<()> {
+        self.copy_props_room(src, into, 0)
+    }
+
+    /// `copy_props` into an object that gets `room` more properties after these.
+    pub fn copy_props_room(&self, src: &V, into: &O, room: usize) -> R<()> {
         match src {
             V::Obj(s) => {
                 // Into a new object from a plain one holding only data and no index keys: the same table, copied
@@ -1417,9 +1489,15 @@ impl<'p> Interp<'p> {
                     if simple && !s.ptr_eq(into) {
                         let mut to = into.0.borrow_mut();
                         if to.props.is_empty() {
-                            to.props = from.props.clone();
-                            return Ok(());
+                            to.props = from.props.clone_with_room(room);
+                        } else {
+                            // The same keys in the same order `own_keys` would give, each set as the copy does.
+                            to.props.reserve(from.props.len() + room);
+                            for (k, v) in from.props.iter() {
+                                to.props.insert(k.clone(), v.clone());
+                            }
                         }
+                        return Ok(());
                     }
                 }
                 let keys = self.own_keys(s)?;
@@ -1555,7 +1633,7 @@ impl<'p> Interp<'p> {
         }
     }
 
-    fn assign_to(&self, t: &E, value: V, cx: &Cx) -> R<()> {
+    pub(crate) fn assign_to(&self, t: &E, value: V, cx: &Cx) -> R<()> {
         match t {
             E::Var { n, r } => {
                 let done = match r.get() {
@@ -1570,7 +1648,7 @@ impl<'p> Interp<'p> {
             E::Get { o, p, .. } => {
                 let obj = self.eval(o, cx)?;
                 let key = self.key(&self.eval(p, cx)?)?;
-                self.set(&obj, &key, value)
+                self.set_rc(&obj, &key, value)
             }
             E::Pattern { pat } => self.bind(pat, value, cx, false),
             // A module-level `let`: initialised first, as the module would be before any function runs.
@@ -1945,37 +2023,45 @@ impl<'p> Interp<'p> {
                         _ => {}
                     }
                 }
-                let mut cur = Some(o.clone());
-                while let Some(c) = cur {
-                    let slot = c.own(key);
-                    match slot {
-                        Some(Slot::Data(v)) => return Ok(v),
-                        Some(Slot::Accessor(Some(g), _)) => return self.call(&g, receiver.clone(), vec![]),
-                        Some(Slot::Accessor(None, _)) => return Ok(V::Undef),
-                        None => {}
-                    }
-                    let next = c.0.borrow().proto.clone();
-                    if next.is_none() {
-                        // The end of the chain: what every object, function or array inherits.
-                        if let Some(n) = super::builtins::method_for(&V::Obj(c.clone()), key) {
-                            return Ok(V::Obj(O::new(Kind::Native(n, Some(receiver.clone())), None)));
+                let mut c = o.clone();
+                loop {
+                    // One borrow per object on the chain; only what is found is cloned.
+                    let next = {
+                        let d = c.0.borrow();
+                        match d.props.get(key) {
+                            Some(Slot::Data(v)) => return Ok(v.clone()),
+                            Some(Slot::Accessor(Some(g), _)) => {
+                                let g = g.clone();
+                                drop(d);
+                                return self.call(&g, receiver.clone(), vec![]);
+                            }
+                            Some(Slot::Accessor(None, _)) => return Ok(V::Undef),
+                            None => d.proto.clone(),
                         }
-                        if matches!(c.0.borrow().kind, Kind::Class(_)) {
-                            if let Some(n) = super::builtins::function_method(key) {
+                    };
+                    match next {
+                        Some(p) => c = p,
+                        None => {
+                            // The end of the chain: what every object, function or array inherits.
+                            if let Some(n) = super::builtins::method_for(&V::Obj(c.clone()), key) {
                                 return Ok(V::Obj(O::new(Kind::Native(n, Some(receiver.clone())), None)));
                             }
+                            if matches!(c.0.borrow().kind, Kind::Class(_)) {
+                                if let Some(n) = super::builtins::function_method(key) {
+                                    return Ok(V::Obj(O::new(Kind::Native(n, Some(receiver.clone())), None)));
+                                }
+                            }
+                            return Ok(V::Undef);
                         }
                     }
-                    cur = next;
                 }
-                Ok(V::Undef)
             }
         }
     }
 
     /// The function a method call uses, without making a bound copy for a built-in method: what `base[key]` reads,
     /// or the name of the built-in method it would read.
-    fn method(&self, base: &V, key: &str) -> R<Callee> {
+    pub(crate) fn method(&self, base: &V, key: &str) -> R<Callee> {
         // What `get_from` answers before the prototype chain (lengths, items, a proxy's trap, a function's
         // `prototype`, a built-in's statics) is left to it.
         let special = key.as_bytes().first().is_some_and(u8::is_ascii_digit)
@@ -1990,16 +2076,20 @@ impl<'p> Interp<'p> {
             V::Obj(o) if !special && !matches!(o.0.borrow().kind, Kind::Proxy(..) | Kind::Native(..)) => {
                 let mut cur = o.clone();
                 loop {
-                    let slot = cur.0.borrow().props.get(key).cloned();
-                    match slot {
-                        Some(Slot::Data(v)) => return Ok(Callee::Value(v)),
-                        Some(Slot::Accessor(Some(g), _)) => {
-                            return Ok(Callee::Value(self.call(&g, base.clone(), vec![])?))
+                    // One borrow per object on the chain; only what is found is cloned.
+                    let next = {
+                        let d = cur.0.borrow();
+                        match d.props.get(key) {
+                            Some(Slot::Data(v)) => return Ok(Callee::Value(v.clone())),
+                            Some(Slot::Accessor(Some(g), _)) => {
+                                let g = g.clone();
+                                drop(d);
+                                return Ok(Callee::Value(self.call(&g, base.clone(), vec![])?));
+                            }
+                            Some(Slot::Accessor(None, _)) => return Ok(Callee::Value(V::Undef)),
+                            None => d.proto.clone(),
                         }
-                        Some(Slot::Accessor(None, _)) => return Ok(Callee::Value(V::Undef)),
-                        None => {}
-                    }
-                    let next = cur.0.borrow().proto.clone();
+                    };
                     match next {
                         Some(p) => cur = p,
                         None => {
@@ -2019,6 +2109,20 @@ impl<'p> Interp<'p> {
             }
             _ => Ok(Callee::Value(self.get_str(base, key)?)),
         }
+    }
+
+    /// `method` at a place in the code that keeps a cache of where it found the method last time.
+    #[inline]
+    pub(crate) fn method_cached(&self, base: &V, key: &str, cache: &PropCache) -> R<Callee> {
+        if let V::Obj(o) = base {
+            if let Some(v) = o.cached_get(cache) {
+                return Ok(Callee::Value(v));
+            }
+            if let Some(v) = cache.get_and_fill(o, key) {
+                return Ok(Callee::Value(v));
+            }
+        }
+        self.method(base, key)
     }
 
     /// A Proxy's target and handler, when the value is one.
@@ -2081,6 +2185,15 @@ impl<'p> Interp<'p> {
     }
 
     pub fn set(&self, target: &V, key: &str, value: V) -> R<()> {
+        self.set_with(target, key, None, value)
+    }
+
+    /// `set` with a key the caller already holds, so a new property keeps it instead of allocating another.
+    pub fn set_rc(&self, target: &V, key: &Rc<str>, value: V) -> R<()> {
+        self.set_with(target, key, Some(key), value)
+    }
+
+    fn set_with(&self, target: &V, key: &str, held: Option<&Rc<str>>, value: V) -> R<()> {
         let V::Obj(o) = target else {
             if target.is_nullish() {
                 return self.type_error(format!(
@@ -2129,17 +2242,31 @@ impl<'p> Interp<'p> {
             }
         }
         // A setter on the prototype chain.
-        let mut cur = Some(o.clone());
-        while let Some(c) = cur {
-            if let Some(Slot::Accessor(_, set)) = c.own(key) {
-                return match set {
-                    Some(s) => self.call(&s, target.clone(), vec![value]).map(|_| ()),
-                    None => Ok(()),
-                };
-            }
-            cur = c.0.borrow().proto.clone();
+        let mut cur = o.clone();
+        loop {
+            let next = {
+                let d = cur.0.borrow();
+                if let Some(Slot::Accessor(_, set)) = d.props.get(key) {
+                    let set = set.clone();
+                    drop(d);
+                    return match set {
+                        Some(s) => self.call(&s, target.clone(), vec![value]).map(|_| ()),
+                        None => Ok(()),
+                    };
+                }
+                match &d.proto {
+                    Some(p) => p.clone(),
+                    None => break,
+                }
+            };
+            cur = next;
         }
-        o.set_own(key, value);
+        // Not an own property (that was written above) and no setter: a new one.
+        let key = match held {
+            Some(k) => k.clone(),
+            None => super::props::intern(key),
+        };
+        o.0.borrow_mut().props.push_new(key, Slot::Data(value));
         Ok(())
     }
 

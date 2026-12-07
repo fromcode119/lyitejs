@@ -3,6 +3,7 @@
 //! interpreter gives them JavaScript's meaning, as far as rendering code uses it.
 
 mod builtins;
+mod compile;
 mod gc;
 pub mod interp;
 mod intl;

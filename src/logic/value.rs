@@ -9,9 +9,13 @@ use smallvec::SmallVec;
 use std::rc::{Rc, Weak};
 
 use super::ir::{Cls, Func};
+use super::props::{Props, Shape};
 use crate::js_number;
 
+/// The tag takes a whole word: with a one-byte tag, a value moved right after it was made was read back as one
+/// wide load over several narrow stores, which stalls the processor; the size is the same either way.
 #[derive(Clone)]
+#[repr(u64)]
 pub enum V {
     Undef,
     Null,
@@ -26,7 +30,7 @@ pub struct O(pub Rc<RefCell<Data>>);
 
 pub struct Data {
     pub kind: Kind,
-    pub props: super::props::Props,
+    pub props: Props,
     pub proto: Option<O>,
     pub frozen: bool,
     /// The last collection that found this object reachable.
@@ -54,6 +58,8 @@ pub struct ClassData {
     pub parent: Option<V>,
     pub prototype: O,
     pub name: Rc<str>,
+    /// How many properties the last instance ended its constructor with: room made for them up front.
+    pub size: Cell<u32>,
 }
 
 pub enum Kind {
@@ -98,6 +104,8 @@ pub struct Scope {
     pub slots: RefCell<SmallVec<[Option<V>; 4]>>,
     /// Names the layout does not have, kept by name.
     pub extra: RefCell<Vec<(Rc<str>, V)>>,
+    /// Whether `extra` holds anything: read on every variable access that passes this scope.
+    pub has_extra: Cell<bool>,
     pub parent: Option<Rc<Scope>>,
     /// The last collection that found this scope reachable.
     pub mark: Cell<u32>,
@@ -115,15 +123,28 @@ pub struct Resolved {
 
 impl Scope {
     fn make(layout: Rc<Layout>, parent: Option<Rc<Scope>>) -> Rc<Scope> {
-        let slots = std::iter::repeat_with(|| None).take(layout.names.len()).collect();
-        Rc::new(Scope {
+        let n = layout.names.len();
+        let scope = Rc::new(Scope {
             layout,
-            slots: RefCell::new(slots),
+            slots: RefCell::new(SmallVec::new()),
             extra: RefCell::new(Vec::new()),
+            has_extra: Cell::new(false),
             parent,
             mark: Cell::new(0),
             tracked: Cell::new(false),
-        })
+        });
+        // Filled where it lies: slots made on the stack first and then moved were read back before their
+        // writes had landed, which stalls the processor on every call.
+        {
+            let mut slots = scope.slots.borrow_mut();
+            if n > 4 {
+                slots.reserve_exact(n);
+            }
+            for _ in 0..n {
+                slots.push(None);
+            }
+        }
+        scope
     }
     /// Hands this scope and the ones above it to the collector, because a closure or a class now keeps it: that
     /// is the only way a scope becomes part of a cycle (the closure is reachable from a variable of the scope).
@@ -137,6 +158,29 @@ impl Scope {
             Heap::scope(s);
             cur = s.parent.as_ref();
         }
+    }
+    /// A scope nothing else holds any more, emptied to be used again by the next call of the same function;
+    /// `None` when something still holds it (a closure made in it, the collector).
+    pub fn recycle(mut scope: Rc<Scope>) -> Option<Rc<Scope>> {
+        let s = Rc::get_mut(&mut scope)?;
+        for slot in s.slots.get_mut().iter_mut() {
+            *slot = None;
+        }
+        if s.has_extra.get() {
+            s.extra.get_mut().clear();
+            s.has_extra.set(false);
+        }
+        s.parent = None;
+        // No heap holds it (`get_mut` succeeded), so the next capture must register it again.
+        s.tracked.set(false);
+        Some(scope)
+    }
+    /// A recycled scope, placed under `parent`.
+    pub fn reuse(mut scope: Rc<Scope>, parent: &Rc<Scope>) -> Rc<Scope> {
+        if let Some(s) = Rc::get_mut(&mut scope) {
+            s.parent = Some(parent.clone());
+        }
+        scope
     }
     pub fn root() -> Rc<Scope> {
         Scope::make(DYNAMIC.with(Rc::clone), None)
@@ -163,6 +207,7 @@ impl Scope {
             slot.1 = value;
         } else {
             extra.push((name.clone(), value));
+            self.has_extra.set(true);
         }
     }
     /// A name declared in this scope itself, if its declaration has run.
@@ -214,7 +259,7 @@ impl Scope {
         let mut scope = self;
         for _ in 0..r.hops {
             // A name kept by name on the way could hide the one the loader found.
-            if !scope.extra.borrow().is_empty() {
+            if scope.has_extra.get() {
                 return None;
             }
             scope = scope.parent.as_deref()?;
@@ -225,25 +270,38 @@ impl Scope {
     /// the scope above (what JavaScript scoping gives this interpreter elsewhere).
     #[inline(always)]
     pub fn get_resolved(&self, r: &Resolved, name: &str) -> Option<V> {
-        match self.target(r) {
-            Some(t) => match &t.slots.borrow()[r.slot as usize] {
-                Some(v) => Some(v.clone()),
-                None => t.parent.as_deref().and_then(|p| p.lookup(name)),
-            },
-            None => self.lookup(name),
+        let Some(t) = self.target(r) else {
+            return self.lookup(name);
+        };
+        // SAFETY: the slots are read only for as long as it takes to clone one value, which runs no JavaScript
+        // and borrows no scope, so no `borrow_mut` can start while the reference is held. A `borrow_mut` already
+        // open makes this an `Err`, which then panics in `borrow` as it always did.
+        let found = match unsafe { t.slots.try_borrow_unguarded() } {
+            Ok(slots) => slots[r.slot as usize].clone(),
+            Err(_) => t.slots.borrow()[r.slot as usize].clone(),
+        };
+        match found {
+            Some(v) => Some(v),
+            None => t.parent.as_deref().and_then(|p| p.lookup(name)),
         }
     }
+    #[inline(always)]
     pub fn set_resolved(&self, r: &Resolved, name: &str, value: V) -> bool {
-        match self.target(r) {
-            Some(t) => {
-                let mut slots = t.slots.borrow_mut();
-                if slots[r.slot as usize].is_some() {
-                    slots[r.slot as usize] = Some(value);
-                    return true;
-                }
-                drop(slots);
-                t.parent.as_deref().is_some_and(|p| p.assign(name, value))
+        if let Some(t) = self.target(r) {
+            if let Some(slot) = &mut t.slots.borrow_mut()[r.slot as usize] {
+                *slot = value;
+                return true;
             }
+        }
+        self.set_by_name(r, name, value)
+    }
+    /// `set_resolved` when the slot cannot take the value: its declaration has not run, or the scopes on the way
+    /// are not the ones the loader expected.
+    #[cold]
+    #[inline(never)]
+    fn set_by_name(&self, r: &Resolved, name: &str, value: V) -> bool {
+        match self.target(r) {
+            Some(t) => t.parent.as_deref().is_some_and(|p| p.assign(name, value)),
             None => self.assign(name, value),
         }
     }
@@ -254,6 +312,20 @@ impl O {
         Heap::object(O(Rc::new(RefCell::new(Data {
             kind,
             props: Default::default(),
+            proto,
+            frozen: false,
+            mark: Cell::new(0),
+        }))))
+    }
+    /// A plain object with these properties.
+    pub fn with_props(props: Props) -> O {
+        O::plain(props, None)
+    }
+    /// A plain object with these properties and this prototype.
+    pub fn plain(props: Props, proto: Option<O>) -> O {
+        Heap::object(O(Rc::new(RefCell::new(Data {
+            kind: Kind::Plain,
+            props,
             proto,
             frozen: false,
             mark: Cell::new(0),
@@ -288,24 +360,50 @@ impl O {
             next = after;
         }
     }
+    /// `plain_get` through a cache kept at the place in the code that reads `key`: when this object has the shape
+    /// the cache saw, and the value was found on the object or on its prototype (which still has the shape it had
+    /// then), the value is read from where it was, without looking for the key. `None` when the cache does not
+    /// apply; the caller then reads through [`PropCache::get_and_fill`].
+    #[inline]
+    pub fn cached_get(&self, cache: &PropCache) -> Option<V> {
+        let d = self.0.borrow();
+        if d.props.shape_ptr() != cache.shape.get() || !cache.kind_ok(&d.kind) {
+            return None;
+        }
+        let i = cache.index.get() as usize;
+        let holder = cache.holder.get();
+        if holder.is_null() {
+            return match d.props.at(i) {
+                Some(Slot::Data(v)) => Some(v.clone()),
+                _ => None,
+            };
+        }
+        let p = d.proto.as_ref()?;
+        if Rc::as_ptr(&p.0) != holder {
+            return None;
+        }
+        let pd = p.0.borrow();
+        if pd.props.shape_ptr() != cache.holder_shape.get() {
+            return None;
+        }
+        match pd.props.at(i) {
+            Some(Slot::Data(v)) => Some(v.clone()),
+            _ => None,
+        }
+    }
     pub fn ptr_eq(&self, other: &O) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
     }
     /// `set_own` with a key the caller already holds, so a new one is not allocated.
     pub fn set_own_rc(&self, key: &Rc<str>, value: V) {
-        let mut d = self.0.borrow_mut();
-        if let Some(slot) = d.props.get_mut(key) {
-            *slot = Slot::Data(value);
-        } else {
-            d.props.insert(key.clone(), Slot::Data(value));
-        }
+        self.0.borrow_mut().props.insert(key.clone(), Slot::Data(value));
     }
     pub fn set_own(&self, key: &str, value: V) {
         let mut d = self.0.borrow_mut();
         if let Some(slot) = d.props.get_mut(key) {
             *slot = Slot::Data(value);
         } else {
-            d.props.insert(Rc::from(key), Slot::Data(value));
+            d.props.insert(super::props::intern(key), Slot::Data(value));
         }
     }
     pub fn own(&self, key: &str) -> Option<Slot> {
@@ -342,6 +440,121 @@ impl O {
         }
         ints.sort_by_key(|(n, _)| *n);
         ints.into_iter().map(|(_, k)| k).chain(rest).collect()
+    }
+}
+
+/// Where one place in the code last found the property it reads (see [`O::cached_get`]): on an object of shape
+/// `shape`, at `index` of that object, or of its prototype `holder` while that has shape `holder_shape`.
+///
+/// The addresses are compared; `keep` holds what they point at, so none of them can be freed and its memory reused
+/// by something else while the cache names it. A shape never changes (see `props::Shape`), so a shape at the same
+/// address always has the same keys.
+pub struct PropCache {
+    shape: Cell<*const Shape>,
+    holder: Cell<*const RefCell<Data>>,
+    holder_shape: Cell<*const Shape>,
+    index: Cell<u32>,
+    fills: Cell<u32>,
+    /// Only objects whose reads go straight to their properties for this key: plain objects, and functions and
+    /// classes when the key is not one they answer themselves (`length`, `name`, `prototype`).
+    functions: bool,
+    keep: RefCell<Kept>,
+}
+
+/// What a [`PropCache`] names, held so its address stays what it was; only ever dropped, never read.
+#[allow(dead_code)]
+struct Kept(Option<Rc<Shape>>, Option<Rc<Shape>>, Weak<RefCell<Data>>);
+
+/// How many times a cache is filled before its place in the code counts as seeing too many shapes to be worth it.
+const MAX_FILLS: u32 = 256;
+
+impl PropCache {
+    pub fn new(key: &str) -> PropCache {
+        let special = key.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            || matches!(key, "length" | "name" | "prototype" | "caller" | "arguments");
+        PropCache {
+            // A null shape is an object without keys; no index is ever found in one, so a new cache finds nothing.
+            shape: Cell::new(std::ptr::null()),
+            holder: Cell::new(std::ptr::null()),
+            holder_shape: Cell::new(std::ptr::null()),
+            index: Cell::new(u32::MAX),
+            fills: Cell::new(0),
+            functions: !special,
+            keep: RefCell::new(Kept(None, None, Weak::new())),
+        }
+    }
+
+    #[inline]
+    fn kind_ok(&self, kind: &Kind) -> bool {
+        match kind {
+            Kind::Plain => true,
+            Kind::Func(_) | Kind::Class(_) => self.functions,
+            _ => false,
+        }
+    }
+
+    /// `o.plain_get(key)`, remembering where the value was when it is a data property of `o` or of its prototype.
+    pub fn get_and_fill(&self, o: &O, key: &str) -> Option<V> {
+        // A place that keeps seeing objects of new shapes stops remembering: that only costs it.
+        let fills = self.fills.get();
+        if fills >= MAX_FILLS {
+            return o.plain_get(key);
+        }
+        let d = o.0.borrow();
+        if !matches!(d.kind, Kind::Plain) {
+            return None;
+        }
+        if let Some(i) = d.props.find(key) {
+            return match d.props.slot(i) {
+                Slot::Data(v) => {
+                    if let Some(shape) = d.props.shape() {
+                        self.fills.set(fills + 1);
+                        self.set(Some(shape), i, None);
+                    }
+                    Some(v.clone())
+                }
+                _ => None,
+            };
+        }
+        let p = d.proto.clone()?;
+        drop(d);
+        let pd = p.0.borrow();
+        if !matches!(pd.kind, Kind::Plain) {
+            return None;
+        }
+        match pd.props.find(key) {
+            Some(i) => match pd.props.slot(i) {
+                Slot::Data(v) => {
+                    let v = v.clone();
+                    // The receiver may have no keys (a null shape) but must not have keys of its own.
+                    let d = o.0.borrow();
+                    if let (Props::Shaped(own, _), Some(held)) = (&d.props, pd.props.shape()) {
+                        self.fills.set(fills + 1);
+                        self.set(own.as_ref(), i, Some((&p, Some(held))));
+                    }
+                    Some(v)
+                }
+                _ => None,
+            },
+            None => {
+                drop(pd);
+                p.plain_get(key)
+            }
+        }
+    }
+
+    fn set(&self, shape: Option<&Rc<Shape>>, index: usize, holder: Option<(&O, Option<&Rc<Shape>>)>) {
+        let ptr = |s: Option<&Rc<Shape>>| s.map_or(std::ptr::null(), Rc::as_ptr);
+        self.shape.set(ptr(shape));
+        self.index.set(index as u32);
+        self.holder
+            .set(holder.map_or(std::ptr::null(), |(h, _)| Rc::as_ptr(&h.0)));
+        self.holder_shape.set(ptr(holder.and_then(|(_, s)| s)));
+        *self.keep.borrow_mut() = Kept(
+            shape.cloned(),
+            holder.and_then(|(_, s)| s.cloned()),
+            holder.map_or_else(Weak::new, |(h, _)| Rc::downgrade(&h.0)),
+        );
     }
 }
 
@@ -409,7 +622,7 @@ impl V {
                 let o = O::new(Kind::Plain, None);
                 let props: Vec<(Rc<str>, Slot)> = map
                     .iter()
-                    .map(|(k, v)| (Rc::from(k.as_str()), Slot::Data(V::from_json(v))))
+                    .map(|(k, v)| (super::props::intern(k), Slot::Data(V::from_json(v))))
                     .collect();
                 o.0.borrow_mut().props.extend(props);
                 V::Obj(o)

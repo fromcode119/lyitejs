@@ -43,6 +43,11 @@ What changed in each version of lyite.js, newest first.
 - `Intl.getCanonicalLocales`, `Intl.DisplayNames` for language names in English, and `Intl.Locale` with
   `maximize()`, answering as ICU does from Unicode CLDR 48: three-letter language codes such as `fil` are known,
   and the likely script of a language (`ar` → Arab, `zh-TW` → Hant) is found.
+- A function body is made ready to run the first time it is called: each statement and expression becomes a
+  small closure, so the tree is not walked again on every call. Calls write plain parameters straight into their
+  slots and reuse a finished call's scope; objects built the same way share one shape, property names are
+  interned, and property reads and method lookups remember where they found the key. A large styled page renders
+  about 20% faster.
 - A component library that caches a theme per theme object kept every render's theme, so a server grew without
   bound.
 
