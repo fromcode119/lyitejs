@@ -28,8 +28,9 @@ What changed in each version of lyite.js, newest first.
   English, with the fields and styles pages use. Errors keep their type: `constructor`, `instanceof` between error
   types, and a class that extends one is written as one. Built-in functions have a `name`.
 - `WeakMap` and `WeakSet` hold their keys weakly in a long-lived world: an entry goes once its key is unreachable.
-- A class whose static fields, static blocks or decorators call something is made when its module runs, so a class
-  that registers itself is registered even when nothing else names it.
+- A class that registers itself from a static field or static block (`static registered = Registry.provide(Self)`)
+  is made when its module runs, even when nothing else names it. A generator is named as a problem instead of
+  stopping the translation.
 - A loop that reads a long string by index (`charCodeAt(i)`, `slice`, `length`) no longer converts the whole
   string at each step: a page whose style library parses its CSS this way renders about four times faster.
   A component library that caches a theme per theme object kept every render's theme, so a server grew without
