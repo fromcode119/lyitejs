@@ -218,6 +218,10 @@ pub struct Global {
 
 #[derive(Deserialize)]
 pub struct Func {
+    /// The body made ready to run, the first time the function is called. Declared first so it is dropped
+    /// before the nodes its closures point into.
+    #[serde(skip)]
+    pub compiled: OnceCell<super::compile::Body>,
     pub params: Box<[Param]>,
     pub body: Box<[S]>,
     #[serde(default)]
@@ -231,9 +235,6 @@ pub struct Func {
     pub args: bool,
     #[serde(skip)]
     pub layout: Lay,
-    /// The body made ready to run, the first time the function is called.
-    #[serde(skip)]
-    pub compiled: OnceCell<super::compile::Body>,
 }
 
 #[derive(Deserialize)]

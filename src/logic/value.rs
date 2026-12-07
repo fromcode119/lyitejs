@@ -171,6 +171,8 @@ impl Scope {
             s.has_extra.set(false);
         }
         s.parent = None;
+        // No heap holds it (`get_mut` succeeded), so the next capture must register it again.
+        s.tracked.set(false);
         Some(scope)
     }
     /// A recycled scope, placed under `parent`.
