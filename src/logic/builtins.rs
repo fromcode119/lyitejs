@@ -497,9 +497,17 @@ thread_local! {
 }
 
 fn utf16_index(s: &str, byte: usize) -> usize {
-    s[..byte].encode_utf16().count()
+    // Counted from the bytes without decoding: every byte that starts a character is one unit, and a character of
+    // four bytes is two (a surrogate pair). The loop has no branches, so it runs many bytes at a time.
+    s.as_bytes()[..byte]
+        .iter()
+        .map(|&b| usize::from(b & 0xc0 != 0x80) + usize::from(b >= 0xf0))
+        .sum()
 }
 fn byte_index(s: &str, unit: usize) -> usize {
+    if unit <= s.len() && s.as_bytes()[..unit].is_ascii() {
+        return unit;
+    }
     let mut count = 0;
     for (b, c) in s.char_indices() {
         if count >= unit {

@@ -143,10 +143,15 @@ impl World<'_> {
             self.interp.end_render();
             r
         };
+        result
+    }
+
+    /// Frees what renders left behind once the heap has doubled since the last collection. A server calls it
+    /// after it has answered, so no request waits for the collector.
+    pub fn collect_if_grown(&self) {
         if self.heap.len() > 2 * self.live.get() + 20_000 {
             self.collect();
         }
-        result
     }
 
     /// Frees everything no longer reachable from the world. Returns how many objects and scopes went.
