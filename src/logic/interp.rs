@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use super::ir::{Cls, Func, Lay, Lit, Pat, Program, TplPart, E, S};
+use super::ir::{Cls, Func, Lay, Lit, OpCode, Pat, Program, TplPart, E, S};
 use super::value::{num_to_str, same_value_zero, strict_eq, ClassData, Closure, Data, Kind, Scope, Slot, O, V};
 
 pub enum Ctl {
@@ -34,19 +34,25 @@ fn type_name(t: &str) -> Rc<str> {
 
 /// An operator on two numbers, as JavaScript computes it; `None` for one that is not simple arithmetic or comparison.
 #[inline]
-fn num_binary(op: &[u8], x: f64, y: f64) -> Option<V> {
+fn num_binary(op: OpCode, x: f64, y: f64) -> Option<V> {
     Some(match op {
-        b"+" => V::Num(x + y),
-        b"-" => V::Num(x - y),
-        b"*" => V::Num(x * y),
-        b"/" => V::Num(x / y),
-        b"%" => V::Num(x % y),
-        b"<" => V::Bool(x < y),
-        b">" => V::Bool(x > y),
-        b"<=" => V::Bool(x <= y),
-        b">=" => V::Bool(x >= y),
-        b"===" | b"==" => V::Bool(x == y),
-        b"!==" | b"!=" => V::Bool(x != y),
+        OpCode::Add => V::Num(x + y),
+        OpCode::Sub => V::Num(x - y),
+        OpCode::Mul => V::Num(x * y),
+        OpCode::Div => V::Num(x / y),
+        OpCode::Rem => V::Num(x % y),
+        OpCode::Lt => V::Bool(x < y),
+        OpCode::Gt => V::Bool(x > y),
+        OpCode::Le => V::Bool(x <= y),
+        OpCode::Ge => V::Bool(x >= y),
+        OpCode::StrictEq | OpCode::Eq => V::Bool(x == y),
+        OpCode::StrictNe | OpCode::Ne => V::Bool(x != y),
+        OpCode::BitAnd => V::Num((to_i32(x) & to_i32(y)) as f64),
+        OpCode::BitOr => V::Num((to_i32(x) | to_i32(y)) as f64),
+        OpCode::BitXor => V::Num((to_i32(x) ^ to_i32(y)) as f64),
+        OpCode::Shl => V::Num(to_i32(x).wrapping_shl(to_u32(y) & 31) as f64),
+        OpCode::Shr => V::Num((to_i32(x) >> (to_u32(y) & 31)) as f64),
+        OpCode::UShr => V::Num((to_u32(x) >> (to_u32(y) & 31)) as f64),
         _ => return None,
     })
 }
@@ -1036,7 +1042,7 @@ impl<'p> Interp<'p> {
                 let l = self.eval(a, cx)?;
                 let r = self.eval(b, cx)?;
                 if let (V::Num(x), V::Num(y)) = (&l, &r) {
-                    if let Some(v) = num_binary(op.as_bytes(), *x, *y) {
+                    if let Some(v) = num_binary(op.code, *x, *y) {
                         return Ok(v);
                     }
                 }
@@ -1047,7 +1053,7 @@ impl<'p> Interp<'p> {
                 if let E::Var { n, r: cell } = &**t {
                     if let Some(r) = cell.get() {
                         if let Some(V::Num(old)) = cx.scope.get_resolved(r, n) {
-                            let new = if &**op == "++" { old + 1.0 } else { old - 1.0 };
+                            let new = if op.code == OpCode::Inc { old + 1.0 } else { old - 1.0 };
                             if cx.scope.set_resolved(r, n, V::Num(new)) {
                                 return Ok(V::Num(if *prefix { new } else { old }));
                             }
@@ -1057,15 +1063,15 @@ impl<'p> Interp<'p> {
                 self.eval_full(e, cx)
             }
             E::Assign { op, t, v } if !matches!(&**op, "&&=" | "||=" | "??=") => {
-                let value = if &**op == "=" {
+                let value = if op.code == OpCode::Assign {
                     self.eval(v, cx)?
                 } else {
                     let cur = self.eval(t, cx)?;
                     let rhs = self.eval(v, cx)?;
                     let bop = &op[..op.len() - 1];
                     match (&cur, &rhs) {
-                        (V::Num(x), V::Num(y)) if num_binary(bop.as_bytes(), *x, *y).is_some() => {
-                            num_binary(bop.as_bytes(), *x, *y).unwrap()
+                        (V::Num(x), V::Num(y)) if num_binary(op.bin, *x, *y).is_some() => {
+                            num_binary(op.bin, *x, *y).unwrap()
                         }
                         _ => self.binary(bop, cur, rhs)?,
                     }
@@ -1076,9 +1082,9 @@ impl<'p> Interp<'p> {
             E::Get { .. } | E::Call { .. } => Ok(self.eval_chain(e, cx)?.unwrap_or(V::Undef)),
             E::Logic { op, a, b } => {
                 let left = self.eval(a, cx)?;
-                let use_left = match op.as_bytes() {
-                    b"&&" => !left.truthy(),
-                    b"||" => left.truthy(),
+                let use_left = match op.code {
+                    OpCode::And => !left.truthy(),
+                    OpCode::Or => left.truthy(),
                     _ => !left.is_nullish(),
                 };
                 if use_left {
@@ -1094,7 +1100,7 @@ impl<'p> Interp<'p> {
                     self.eval(e, cx)
                 }
             }
-            E::Un { op, a } if &**op == "!" => Ok(V::Bool(!self.eval(a, cx)?.truthy())),
+            E::Un { op, a } if op.code == OpCode::Not => Ok(V::Bool(!self.eval(a, cx)?.truthy())),
             E::Un { op, a } if &**op == "typeof" => {
                 let v = match &**a {
                     E::Var { n, r } => r

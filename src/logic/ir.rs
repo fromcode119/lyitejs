@@ -501,19 +501,19 @@ pub enum E {
     #[serde(rename = "cond")]
     Cond { c: Box<E>, t: Box<E>, e: Box<E> },
     #[serde(rename = "un")]
-    Un { op: Box<str>, a: Box<E> },
+    Un { op: Op, a: Box<E> },
     #[serde(rename = "update")]
-    Update { op: Box<str>, prefix: bool, t: Box<E> },
+    Update { op: Op, prefix: bool, t: Box<E> },
     #[serde(rename = "seq")]
     Seq { items: Box<[E]> },
     #[serde(rename = "delete")]
     Delete { t: Box<E> },
     #[serde(rename = "assign")]
-    Assign { op: Box<str>, t: Box<E>, v: Box<E> },
+    Assign { op: Op, t: Box<E>, v: Box<E> },
     #[serde(rename = "logic")]
-    Logic { op: Box<str>, a: Box<E>, b: Box<E> },
+    Logic { op: Op, a: Box<E>, b: Box<E> },
     #[serde(rename = "bin")]
-    Bin { op: Box<str>, a: Box<E>, b: Box<E> },
+    Bin { op: Op, a: Box<E>, b: Box<E> },
     #[serde(rename = "arr")]
     Arr { items: Box<[E]> },
     #[serde(rename = "obj")]
@@ -596,5 +596,110 @@ impl From<LitText> for Lit {
             (None, None) if l.v.is_object() || l.v.is_array() => Lit::Data(Box::new(l.v)),
             (None, None) => Lit::Prim(V::from_json(&l.v)),
         }
+    }
+}
+
+/// An operator as the program writes it, with a code worked out when the program is read: the interpreter
+/// branches on the code instead of comparing the text at every step. It reads as its text everywhere else.
+pub struct Op {
+    text: Box<str>,
+    /// The operator itself.
+    pub code: OpCode,
+    /// For a compound assignment (`+=`), the operator it applies; otherwise the operator itself.
+    pub bin: OpCode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OpCode {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    StrictEq,
+    StrictNe,
+    Eq,
+    Ne,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    UShr,
+    And,
+    Or,
+    Nullish,
+    Not,
+    Inc,
+    Dec,
+    Assign,
+    Other,
+}
+
+impl OpCode {
+    fn of(text: &str) -> OpCode {
+        match text {
+            "+" => OpCode::Add,
+            "-" => OpCode::Sub,
+            "*" => OpCode::Mul,
+            "/" => OpCode::Div,
+            "%" => OpCode::Rem,
+            "<" => OpCode::Lt,
+            ">" => OpCode::Gt,
+            "<=" => OpCode::Le,
+            ">=" => OpCode::Ge,
+            "===" => OpCode::StrictEq,
+            "!==" => OpCode::StrictNe,
+            "==" => OpCode::Eq,
+            "!=" => OpCode::Ne,
+            "&" => OpCode::BitAnd,
+            "|" => OpCode::BitOr,
+            "^" => OpCode::BitXor,
+            "<<" => OpCode::Shl,
+            ">>" => OpCode::Shr,
+            ">>>" => OpCode::UShr,
+            "&&" => OpCode::And,
+            "||" => OpCode::Or,
+            "??" => OpCode::Nullish,
+            "!" => OpCode::Not,
+            "++" => OpCode::Inc,
+            "--" => OpCode::Dec,
+            "=" => OpCode::Assign,
+            _ => OpCode::Other,
+        }
+    }
+}
+
+impl std::fmt::Display for Op {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::ops::Deref for Op {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl<'de> Deserialize<'de> for Op {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = <std::borrow::Cow<'de, str>>::deserialize(d)?;
+        let code = OpCode::of(&text);
+        // `<=`, `>=`, `==` and `!=` end in `=` but compare; only the others are compound assignments.
+        let bin = match text.strip_suffix('=') {
+            Some(base) if code == OpCode::Other && !base.is_empty() => OpCode::of(base),
+            _ => code,
+        };
+        Ok(Op {
+            text: text.into(),
+            code,
+            bin,
+        })
     }
 }
