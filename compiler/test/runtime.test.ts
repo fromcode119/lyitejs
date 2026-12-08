@@ -126,3 +126,59 @@ test('a default parameter reads the parameters before it; one after it, or itsel
   T(() => (function (a, b = 2) { if (a) { var c = a + b; } return c; })(1));
   `));
 });
+
+test('Map and Set iteration is live: added entries are visited, deleted ones skipped, clear() starts over', async () => {
+  await sameAsNode(checks(`
+  T(() => { const m = new Map([[1, 'a'], [2, 'b'], [3, 'c']]); const r = []; for (const [k] of m) { r.push(k); if (k === 1) { m.delete(2); m.set(4, 'd'); } } return r.join(); });
+  T(() => { const s = new Set([1, 2, 3]); const r = []; for (const k of s) { r.push(k); if (k === 1) s.delete(1); if (k === 2) s.add(5); } return r.join(); });
+  T(() => { const s = new Set([1, 2, 3]); const r = []; for (const k of s) { r.push(k); if (k === 2) { s.clear(); s.add(9); } } return r.join(); });
+  T(() => { const s = new Set([1, 2]); const it = s.values(); const r = [it.next().value]; s.delete(1); s.delete(2); s.add(3); r.push(it.next().value, it.next().done); s.add(4); r.push(it.next().done); return r.join(); });
+  T(() => { const m = new Map([[1, 1]]); const r = []; m.forEach((v, k) => { r.push(k); if (k < 5) m.set(k + 1, 0); }); return r.join(); });
+  T(() => { const s = new Set([1, 2, 3, 4]); const r = []; s.forEach((v) => { r.push(v); s.delete(v + 1); }); return r.join(); });
+  T(() => { const m = new Map([['a', 1], ['b', 2]]); const it = m.entries(); m.delete('a'); m.set('a', 3); return [...it].map(String).join('|'); });
+  T(() => { const s = new Set([1, 2, 3]); const it = s[Symbol.iterator](); it.next(); s.delete(1); return [...it].join(); });
+  T(() => { const s = new Set(['x']); const keys = s.keys(); const ents = s.entries(); return JSON.stringify([keys.next(), ents.next(), keys.next()]); });
+  T(() => { const m = new Map([[1, 2]]); return Object.prototype.toString.call(m.keys()) + [...m.values()]; });
+  T(() => { const s = new Set([1, 2, 3]); const r = []; for (const a of s) for (const b of s) { r.push('' + a + b); if (a === 1 && b === 1) s.delete(2); } return r.join(); });
+  `));
+});
+
+test('a promise resolved with a thenable or a promise adopts it in jobs of its own, in the order Node runs them', async () => {
+  await sameAsNode(`
+export function page() {
+  const log = [];
+  const p1 = Promise.resolve(1);
+  const p2 = new Promise((r) => r(p1));
+  p2.then(() => log.push('p2'));
+  p1.then(() => log.push('a')).then(() => log.push('b')).then(() => log.push('c')).then(() => log.push('d'));
+  const th = { then(r) { log.push('then called'); r(5); } };
+  const p3 = Promise.resolve().then(() => th);
+  p3.then((v) => log.push('p3 ' + v));
+  log.push('sync');
+  new Promise((r) => r({ then(ok) { log.push('thenable job'); ok(1); } }));
+  log.push('after');
+  const p4 = Promise.reject(new Error('x'));
+  const p5 = new Promise((r) => r(p4));
+  p5.catch(() => log.push('p5 rejected'));
+  p4.catch(() => log.push('p4 caught')).then(() => log.push('p4 then'));
+  const pp = Promise.resolve(2);
+  Object.defineProperty(pp, 'then', { get() { log.push('then read'); return Promise.prototype.then; } });
+  new Promise((r) => r(pp));
+  log.push('end');
+  let w = Promise.resolve();
+  for (let i = 0; i < 20; i++) w = w.then(() => {});
+  return w.then(() => log.join(', '));
+}
+`);
+});
+
+test('a resolving function is no constructor, has length 1 and no name', async () => {
+  await sameAsNode(checks(`
+  let res, rej;
+  new Promise((a, b) => { res = a; rej = b; });
+  T(() => [res.length, res.name, rej.length, rej.name].join());
+  T(() => new res());
+  T(() => new [].map());
+  T(() => new Math.max());
+  `));
+});

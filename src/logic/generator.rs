@@ -13,6 +13,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use super::collection::Part;
 use super::fiber::{Fiber, Suspender};
 use super::interp::{Ctl, Cx, Interp, R};
 use super::intrinsics::{put, FIXED, META, METHOD};
@@ -195,6 +196,7 @@ impl Gen {
         match &*self.list.borrow() {
             Some(Iter::Array(o, _)) => values.push(V::Obj(o.clone())),
             Some(Iter::List(rest)) => values.extend(rest.as_slice().iter().cloned()),
+            Some(Iter::Coll(c)) => values.push(V::Obj(c.of.clone())),
             Some(Iter::Obj { it, next, .. }) => values.extend([it.clone(), next.clone()]),
             None => {}
         }
@@ -331,6 +333,7 @@ impl Held {
         match i {
             Iter::Array(o, _) => self.hold_all(std::iter::once(V::Obj(o.clone()))),
             Iter::List(rest) => self.hold_all(rest.as_slice().iter().cloned()),
+            Iter::Coll(c) => self.hold_all(std::iter::once(V::Obj(c.of.clone()))),
             Iter::Obj { it, next, .. } => self.hold_all([it.clone(), next.clone()].into_iter()),
         }
     }
@@ -429,6 +432,8 @@ pub enum Iter {
     List(std::vec::IntoIter<V>),
     /// Any other iterator, through its `next`; `sync` marks one read by `for await` through its synchronous protocol.
     Obj { it: V, next: V, sync: bool },
+    /// A map's or a set's entries, read at a cursor as the loop goes (see `collection`).
+    Coll(super::collection::Cursor),
 }
 
 impl<'p> Interp<'p> {
@@ -1346,16 +1351,13 @@ impl<'p> Interp<'p> {
                     .into_iter(),
             )),
             V::Obj(o) => {
-                let list = match &o.0.borrow().kind {
+                let part = match &o.0.borrow().kind {
                     Kind::Array(_) => return Some(Iter::Array(o.clone(), 0)),
-                    Kind::Set(items) => items.clone(),
-                    Kind::Map(m) => m
-                        .iter()
-                        .map(|(k, v)| V::Obj(O::new(Kind::Array(vec![k.clone(), v.clone()]), None)))
-                        .collect(),
+                    Kind::Set(_) => Part::Values,
+                    Kind::Map(_) => Part::Entries,
                     _ => return None,
                 };
-                Some(Iter::List(list.into_iter()))
+                Some(Iter::Coll(self.cursor(o, part)))
             }
             _ => None,
         }
@@ -1630,6 +1632,7 @@ impl<'p> Interp<'p> {
                 Ok(v)
             }
             Iter::List(l) => Ok(l.next()),
+            Iter::Coll(c) => Ok(self.cursor_step(c)),
             Iter::Obj { it, next, .. } => {
                 // A built-in list's own iterator gives its next value without a result object to read.
                 if let Some(r) = self.list_step(it, next) {

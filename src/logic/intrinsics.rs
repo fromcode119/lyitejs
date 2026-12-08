@@ -121,6 +121,7 @@ pub fn native_length(name: &str) -> Option<u8> {
         "Promise.all" | "Promise.allSettled" | "Promise.any" | "Promise.race" | "Promise.reject"
         | "Promise.resolve" => 1,
         "promise.then" => 2,
+        "promise.resolve-fn" | "promise.reject-fn" => 1,
         "promise.catch" | "promise.finally" => 1,
         "Intl.getCanonicalLocales" | "Intl.NumberFormat.supportedLocalesOf" | "intl.nf.formatToParts" => 1,
         "Intl.NumberFormat" | "intl.nf.resolvedOptions" | "intl.nf.format.get" => 0,
@@ -172,7 +173,7 @@ pub fn native_length(name: &str) -> Option<u8> {
 }
 
 /// The name a built-in function has: the last part of its own (`a.map` is `map`).
-fn short_name(name: &'static str) -> &'static str {
+pub(crate) fn short_name(name: &'static str) -> &'static str {
     match name {
         "map.size" | "set.size" => "get size",
         "species" => "get [Symbol.species]",
@@ -189,6 +190,8 @@ fn short_name(name: &'static str) -> &'static str {
             _ => "get unicodeSets",
         },
         "sym.description" => "get description",
+        // The functions that resolve or reject a promise have no name.
+        "promise.resolve-fn" | "promise.reject-fn" => "",
         "re.@@Symbol.match" => "[Symbol.match]",
         "re.@@Symbol.matchAll" => "[Symbol.matchAll]",
         "re.@@Symbol.replace" => "[Symbol.replace]",

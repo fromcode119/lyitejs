@@ -149,6 +149,8 @@ pub struct Interp<'p> {
     pub(crate) patched: Cell<bool>,
     /// This interpreter's number, which its generators carry (see `generator::open_world`).
     pub(crate) world: usize,
+    /// The iterators open on maps and sets (see `collection`).
+    pub(crate) cursors: super::collection::Cursors,
 }
 
 impl Drop for Interp<'_> {
@@ -190,6 +192,7 @@ impl<'p> Interp<'p> {
             kept: RefCell::new(Vec::new()),
             patched: Cell::new(false),
             world: super::generator::open_world(),
+            cursors: Default::default(),
         }
     }
 

@@ -880,6 +880,9 @@ impl<'p> Interp<'p> {
                 return Ok(Some(V::Num(len as f64)));
             }
         }
+        if key == "name" && n.ends_with("-fn") {
+            return Ok(Some(V::str(super::intrinsics::short_name(n))));
+        }
         // A built-in function's name: `TypeError.name`, `[].push.name`.
         if key == "name" && !n.contains("prototype") {
             if let Some(name) = n
@@ -1173,6 +1176,16 @@ impl<'p> Interp<'p> {
             "Function" => return self.unsupported("new Function()"),
             _ => match self.construct_react_native(n, &args)? {
                 Some(v) => v,
+                // A method or a function inside the runtime (`[].map`, `Math.max`, a promise's resolve function) is
+                // no constructor: a constructor's own name starts with a capital (`Map`, `Intl.Locale`).
+                None if !n
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(n)
+                    .starts_with(|c: char| c.is_ascii_uppercase()) =>
+                {
+                    return self.type_error(format!("{} is not a constructor", n.rsplit('.').next().unwrap_or(n)))
+                }
                 None => return self.unsupported(format!("new {n}()")),
             },
         })
@@ -2816,19 +2829,21 @@ impl<'p> Interp<'p> {
                 Kind::Set(s) => Interp::includes(s, &a(0)),
                 _ => false,
             }),
-            "map.delete" | "set.delete" => V::Bool(match &mut o.0.borrow_mut().kind {
-                Kind::Map(m) => {
-                    let before = m.len();
-                    m.retain(|(k, _)| !same_value_zero(k, &a(0)));
-                    before != m.len()
+            "map.delete" | "set.delete" => {
+                let removed = match &mut o.0.borrow_mut().kind {
+                    Kind::Map(m) => m.iter().position(|(k, _)| same_value_zero(k, &a(0))).inspect(|&i| {
+                        m.remove(i);
+                    }),
+                    Kind::Set(s) => s.iter().position(|k| same_value_zero(k, &a(0))).inspect(|&i| {
+                        s.remove(i);
+                    }),
+                    _ => None,
+                };
+                if let Some(i) = removed {
+                    self.collection_removed(&o, i);
                 }
-                Kind::Set(s) => {
-                    let before = s.len();
-                    s.retain(|k| !same_value_zero(k, &a(0)));
-                    before != s.len()
-                }
-                _ => false,
-            }),
+                V::Bool(removed.is_some())
+            }
             "map.size" | "set.size" => match &o.0.borrow().kind {
                 Kind::Map(m) if name == "map.size" => V::Num(m.len() as f64),
                 Kind::Set(items) if name == "set.size" => V::Num(items.len() as f64),
@@ -2849,39 +2864,28 @@ impl<'p> Interp<'p> {
                     Kind::Set(s) => s.clear(),
                     _ => {}
                 }
+                self.collection_cleared(&o);
                 V::Undef
             }
             "map.keys" | "map.values" | "map.entries" | "set.keys" | "set.values" | "set.entries" => {
-                let pairs: Vec<(V, V)> = match &o.0.borrow().kind {
-                    Kind::Map(m) => m.clone(),
-                    Kind::Set(s) => s.iter().map(|v| (v.clone(), v.clone())).collect(),
-                    _ => vec![],
+                use super::collection::Part;
+                let part = match name.split('.').nth(1).unwrap() {
+                    "keys" => Part::Keys,
+                    "values" => Part::Values,
+                    _ => Part::Entries,
                 };
-                let out: Vec<V> = pairs
-                    .into_iter()
-                    .map(|(k, v)| match name.split('.').nth(1).unwrap() {
-                        "keys" => k,
-                        "values" => v,
-                        _ => self.array(vec![k, v]),
-                    })
-                    .collect();
                 let kind = if name.starts_with("map.") {
                     super::generator::ListKind::Map
                 } else {
                     super::generator::ListKind::Set
                 };
-                self.list_iter(kind, super::generator::Iter::List(out.into_iter()))
+                self.list_iter(kind, super::generator::Iter::Coll(self.cursor(&o, part)))
             }
             "map.forEach" | "set.forEach" => {
-                let pairs: Vec<(V, V)> = match &o.0.borrow().kind {
-                    Kind::Map(m) => m.clone(),
-                    Kind::Set(s) => s.iter().map(|v| (v.clone(), v.clone())).collect(),
-                    _ => vec![],
-                };
-                for (k, v) in pairs {
-                    self.call(&a(0), a(1), vec![v, k, this.clone()])?;
+                if !a(0).obj().is_some_and(O::is_callable) {
+                    return self.type_error(format!("{} is not a function", self.describe(&a(0))));
                 }
-                let _ = is_map;
+                self.collection_for_each(&o, &a(0), &a(1))?;
                 V::Undef
             }
             _ => return self.unsupported(name),

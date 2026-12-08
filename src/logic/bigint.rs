@@ -516,7 +516,11 @@ pub fn of(v: &V) -> Option<Rc<BigInt>> {
 /// key. A symbol is known by its key (`desc#n`, unique to each `Symbol()`), so the symbol a property key stands for
 /// can be made again from the key (`Reflect.ownKeys`, `Object.getOwnPropertySymbols`) and still be that symbol.
 pub fn same(x: &O, y: &O) -> bool {
-    match (&x.0.borrow().kind, &y.0.borrow().kind) {
+    // An object being changed (a map that holds itself as a key while `set` looks for one) is neither.
+    let (Ok(x), Ok(y)) = (x.0.try_borrow(), y.0.try_borrow()) else {
+        return false;
+    };
+    match (&x.kind, &y.kind) {
         (Kind::BigInt(a), Kind::BigInt(b)) => a == b,
         (Kind::Symbol(a), Kind::Symbol(b)) => a == b,
         _ => false,

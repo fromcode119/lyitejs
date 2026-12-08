@@ -4,6 +4,7 @@
 
 mod bigint;
 mod builtins;
+mod collection;
 mod compile;
 mod fiber;
 mod gc;
