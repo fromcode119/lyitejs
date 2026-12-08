@@ -706,7 +706,7 @@ impl<'p> Interp<'p> {
             Kind::Native(n, bound) => {
                 let (n, this) = (*n, bound.clone().unwrap_or(this));
                 drop(d);
-                self.call_native(n, this, args)
+                self.call_native(n, this, &args)
             }
             Kind::Bound(target, bthis, bargs) => {
                 let (target, bthis, mut all) = (target.clone(), bthis.clone(), bargs.clone());
@@ -1867,7 +1867,7 @@ impl<'p> Interp<'p> {
                             // A built-in method is called as it is, without a function object made for it.
                             Callee::Native(n) => {
                                 let args = self.args(a, cx)?;
-                                return Ok(Some(self.call_native(n, this, args)?));
+                                return Ok(Some(self.call_native(n, this, &args)?));
                             }
                         }
                     };
@@ -1941,10 +1941,7 @@ impl<'p> Interp<'p> {
                 if matches!(lp, V::Str(_)) || matches!(rp, V::Str(_)) {
                     let (a, b) = (self.to_str(&lp)?, self.to_str(&rp)?);
                     self.string_size(a.len() + b.len())?;
-                    let mut s = String::with_capacity(a.len() + b.len());
-                    s.push_str(&a);
-                    s.push_str(&b);
-                    V::Str(Rc::from(s))
+                    V::Str(super::value::concat(&a, &b))
                 } else {
                     V::Num(lp.num() + rp.num())
                 }
@@ -2590,7 +2587,7 @@ impl<'p> Interp<'p> {
             return Ok(Some(self.call_native(
                 "Object.getOwnPropertyDescriptor",
                 V::Undef,
-                vec![t, V::str(key)],
+                &[t, V::str(key)],
             )?));
         }
         Ok(Some(self.call(&trap, h, vec![t, V::str(key)])?))
@@ -2825,7 +2822,7 @@ impl<'p> Interp<'p> {
                 let d = o.0.borrow();
                 match &d.kind {
                     Kind::Array(items) => Ok(items.clone()),
-                    Kind::Set(items) => Ok(items.clone()),
+                    Kind::Set(items) => Ok(items.to_vec()),
                     Kind::Map(m) => Ok(m
                         .iter()
                         .map(|(k, v)| V::Obj(O::new(Kind::Array(vec![k.clone(), v.clone()]), None)))
@@ -2932,7 +2929,11 @@ impl<'p> Interp<'p> {
     /// A string's `length`: its UTF-16 units, which an ASCII string has one per byte.
     pub(crate) fn utf16_len(&self, s: &Rc<str>) -> usize {
         if s.len() < 64 {
-            return s.encode_utf16().count();
+            // One unit for each character's first byte, and a second for a character of four bytes.
+            return s
+                .bytes()
+                .map(|b| (b & 0xC0 != 0x80) as usize + (b >= 0xF0) as usize)
+                .sum();
         }
         self.units_of(s).len()
     }

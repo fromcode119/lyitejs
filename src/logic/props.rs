@@ -21,7 +21,7 @@ use foldhash::fast::RandomState;
 use super::value::Slot;
 
 /// Up to this many keys an object is searched without an index.
-const SMALL: usize = 8;
+const SMALL: usize = 16;
 
 /// Shapes with more keys than this are not shared: an object that large is a dictionary, built from data.
 const SHARED_KEYS: usize = 32;

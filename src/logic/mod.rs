@@ -27,6 +27,7 @@ mod regexp_syntax;
 pub mod registry;
 mod render;
 mod resolve;
+mod table;
 mod url;
 pub mod value;
 
@@ -186,6 +187,10 @@ pub enum Unrendered {
 /// collected after every render.
 const MIN_GROWTH: usize = 1024;
 
+/// The most renders one request takes: the first, and again while what it suspended on settled by its end (a
+/// lazy module that loads another lazy module takes one pass more).
+const SETTLE_PASSES: usize = 4;
+
 /// Values a world keeps at once; keeping one more forgets the one kept first.
 const MAX_KEPT: usize = 16;
 
@@ -232,8 +237,7 @@ impl World<'_> {
         now: f64,
     ) -> Result<String, Unrendered> {
         let _current = Heap::enter(&self.heap);
-        let values: Vec<V> = args.iter().map(V::from_json).collect();
-        self.render_values(entry, values, places, now)
+        self.render_settled(|| Ok((args.iter().map(V::from_json).collect(), places, now)), entry)
     }
 
     /// Renders a `POST /logic/<entry>` body (see [`json_in::request_from_slice`]), reading its arguments straight
@@ -242,32 +246,69 @@ impl World<'_> {
         let _current = Heap::enter(&self.heap);
         let request = json_in::request_from_slice(body).map_err(Unrendered::Rejected)?;
         let now = request.now.unwrap_or_else(now);
-        self.render_values(entry, request.args, &request.places, now)
+        let places = request.places;
+        let mut first = Some(request.args);
+        self.render_settled(
+            || {
+                let args = match first.take() {
+                    Some(args) => args,
+                    None => json_in::request_from_slice(body).map_err(Unrendered::Rejected)?.args,
+                };
+                Ok((args, &places[..], now))
+            },
+            entry,
+        )
+    }
+
+    /// Renders, and renders again while what the render suspended on has settled by its end, so the answer is
+    /// the whole page and not a Suspense fallback: the first render after a start loads the `React.lazy`
+    /// modules it meets, as a Node process that has served the page before has them loaded. Each pass reads the
+    /// arguments afresh, as a new request would give them.
+    fn render_settled<'a>(
+        &self,
+        mut request: impl FnMut() -> Result<(Vec<V>, &'a [Place], f64), Unrendered>,
+        entry: &str,
+    ) -> Result<String, Unrendered> {
+        let mut pass = 0;
+        loop {
+            let (values, places, now) = request()?;
+            let (r, settled) = self.render_values(entry, values, places, now);
+            pass += 1;
+            if !settled || pass >= SETTLE_PASSES || r.is_err() {
+                return r;
+            }
+        }
     }
 
     /// Renders with arguments already made into values, which belong to this world's heap; the heap is current.
-    fn render_values(&self, entry: &str, values: Vec<V>, places: &[Place], now: f64) -> Result<String, Unrendered> {
+    /// Also answers whether a promise the render suspended on has settled since (see [`World::render_settled`]).
+    fn render_values(
+        &self,
+        entry: &str,
+        values: Vec<V>,
+        places: &[Place],
+        now: f64,
+    ) -> (Result<String, Unrendered>, bool) {
         {
             let kept = self.interp.kept.borrow();
             for place in places {
                 let Some((_, v)) = kept.iter().find(|(n, _)| *n == place.name) else {
-                    return Err(Unrendered::NotKept(place.name.clone()));
+                    return (Err(Unrendered::NotKept(place.name.clone())), false);
                 };
                 match values.get(place.arg) {
                     Some(V::Obj(o)) if !o.is_array() => o.set_own(&place.key, v.clone()),
                     _ => {
-                        return Err(Unrendered::Failed(format!(
-                            "argument {} is not an object to place {} in",
-                            place.arg, place.name
-                        )))
+                        let message = format!("argument {} is not an object to place {} in", place.arg, place.name);
+                        return (Err(Unrendered::Failed(message)), false);
                     }
                 }
             }
         }
         self.interp.begin_render(now);
         let r = call_values(&self.interp, entry, values);
+        let settled = self.interp.react.suspension_settled();
         self.interp.end_render();
-        r.map_err(Unrendered::Failed)
+        (r.map_err(Unrendered::Failed), settled)
     }
 
     /// Frees what renders left behind once the heap has doubled since the last collection. A server calls it
