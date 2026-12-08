@@ -86,7 +86,7 @@ What is not there stops the render and names itself, so a page is never written 
 - In `Intl.NumberFormat`: units, scientific and engineering notation, and `formatRange`.
 - In `Intl.DisplayNames`: any locale but English, and types other than `language`.
 
-Collation reads ICU's own collation data, 3.4 MB, from `lyite-icu.dat`, which is not built into the binary: deploy it beside `lyite` (or name it in `LYITE_ICU_DATA`). Every process on a machine maps the same file, so they share its pages. Without it, `Intl.Collator` and `localeCompare` stop the render and name the file.
+Collation reads ICU's own collation data, 3.4 MB, from `lyite-icu.dat`, which is not built into the binary: deploy it beside `lyite` or in `data/` next to the binary's directory (`<dir>/../data/lyite-icu.dat`); `LYITE_ICU_DATA` names another place. Every process on a machine maps the same file, so they share its pages. Without it, `Intl.Collator` and `localeCompare` stop the render and name the file.
 
 ## Built files
 

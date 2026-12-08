@@ -1,7 +1,8 @@
 //! ICU's own binary data, for the services whose data is too large to build into the binary (collation): read from
 //! `lyite-icu.dat`, mapped into memory once, so every process on a machine shares its pages.
 //!
-//! The file is found at `LYITE_ICU_DATA` when that is set, otherwise beside the running binary. It holds the files
+//! The file is found at `LYITE_ICU_DATA` when that is set, otherwise beside the running binary
+//! (`<dir>/lyite-icu.dat`), otherwise in `data/` beside the binary's directory (`<dir>/../data/lyite-icu.dat`). It holds the files
 //! of ICU 78.3's data package as the production Node carries them (`coll/ucadata.icu`, `coll/<locale>.res`), in a
 //! small container: `LYICU078`, a count, then `(name offset, name length, data offset, data length)` for each file,
 //! little-endian. Its FNV-1a hash must be [`HASH`]; any other file is not used.
@@ -18,10 +19,25 @@ fn file() -> Result<&'static [u8], String> {
     FILE.get_or_init(|| {
         let path = match std::env::var_os("LYITE_ICU_DATA") {
             Some(p) => std::path::PathBuf::from(p),
-            None => std::env::current_exe()
-                .ok()
-                .and_then(|e| e.parent().map(|d| d.join("lyite-icu.dat")))
-                .ok_or("the directory of the running binary is not known")?,
+            None => {
+                let dir = std::env::current_exe()
+                    .ok()
+                    .and_then(|e| e.parent().map(std::path::Path::to_path_buf))
+                    .ok_or("the directory of the running binary is not known")?;
+                let beside = dir.join("lyite-icu.dat");
+                let data = dir.join("..").join("data").join("lyite-icu.dat");
+                if beside.exists() {
+                    beside
+                } else if data.exists() {
+                    data
+                } else {
+                    return Err(format!(
+                        "lyite-icu.dat is neither at {} nor at {}",
+                        beside.display(),
+                        data.display()
+                    ));
+                }
+            }
         };
         let bytes = map(&path).map_err(|e| format!("{} could not be read: {e}", path.display()))?;
         let mut h: u64 = 0xcbf29ce484222325;
