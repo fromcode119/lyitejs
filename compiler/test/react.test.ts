@@ -14,7 +14,10 @@ const LYITE = process.env.LYITE_BIN ?? path.join(here, '..', '..', 'target', 're
 const cli = path.join(here, '..', 'src', 'cli.ts');
 
 /** Translates `source` (an ES module exporting `page(arg)`) and checks lyite renders what React renders for each argument. */
-async function rendersAsReact(name: string, source: string[], args: unknown[] = [0]): Promise<void> {
+const rendersAsReact = (name: string, source: string[], args: unknown[] = [0]) => rendersAs(name, source, null, args);
+
+/** As [rendersAsReact], against `fixed` HTML instead of React's when it is given. */
+async function rendersAs(name: string, source: string[], fixed: string | null, args: unknown[] = [0]): Promise<void> {
   const dir = fs.mkdtempSync(path.join(here, `.react-${name}-`));
   try {
     fs.writeFileSync(path.join(dir, 'app.mjs'), source.join('\n'));
@@ -25,7 +28,7 @@ async function rendersAsReact(name: string, source: string[], args: unknown[] = 
     const { renderToString } = await import('react-dom/server');
     const { page } = await import(pathToFileURL(path.join(dir, 'app.mjs')).href);
     for (const arg of args) {
-      const expected = renderToString(page(arg));
+      const expected = fixed ?? renderToString(page(arg));
       fs.writeFileSync(path.join(dir, 'expected.html'), expected);
       fs.writeFileSync(path.join(dir, 'call.json'), JSON.stringify({ args: [arg], env: {}, now: 0 }));
       const out = execFileSync(LYITE, ['logic', path.join(dir, 'out', 'program.json'), 'page', path.join(dir, 'call.json'), path.join(dir, 'expected.html')], { encoding: 'utf8' });
@@ -136,10 +139,33 @@ test('the text of a script and a style is written unescaped, with only a closing
     '    jsx("style", { children: 5 }),',
     '    jsx("script", { children: "if (a < b && c > d) x(\'</script><Script>\');" }),',
     '    jsx("script", { children: ["not", "text"] }),',
-    '    jsx("svg", { children: jsx("style", { children: "a > b" }) }),',
     '  ] });',
     '}',
   ]));
+
+// Inside SVG or MathML a browser parses a script's or a style's text as markup. React writes it raw there as in HTML,
+// so text holding a tag places that element in the page; lyite escapes it there as any text, which the browser
+// reads as the same characters. The reference is React's own output with only that text escaped.
+test('inside svg and math, the text of a script or a style is escaped, so it cannot add an element', async () => {
+  const text = 'a > b </style><img src=x onerror=alert(1)> </script><img src=y onerror=alert(2)>';
+  const escaped = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#x27;');
+  const parts = ['svg', 'math'].flatMap((root) => ['style', 'script'].map((tag) => [root, tag]));
+  const { renderToString } = await import('react-dom/server');
+  const { createElement: h } = await import('react');
+  const expected = parts.map(([root, tag]) => {
+    const react = renderToString(h(root, null, h(tag, null, text)));
+    const prefix = `<${root}><${tag}>`;
+    assert.ok(react.startsWith(prefix), react);
+    return `${prefix}${escaped}</${tag}></${root}>`;
+  }).join('');
+  assert.doesNotMatch(expected, /<img/);
+  await rendersAs('foreign-raw-text', [
+    "import { jsx } from 'react/jsx-runtime';",
+    `const text = ${JSON.stringify(text)};`,
+    `const parts = ${JSON.stringify(parts)};`,
+    'export function page() { return parts.map(([root, tag], i) => jsx(root, { children: jsx(tag, { children: text }) }, i)); }',
+  ], expected);
+});
 
 test('an empty URL: a link keeps it, an object and an image drop it', () =>
   rendersAsReact('empty-url', [

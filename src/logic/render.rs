@@ -89,6 +89,8 @@ pub struct ReactState {
     hoisted: RefCell<Hoisted>,
     /// Open `<svg>`, `<picture>` and `<noscript>` elements around the one being rendered.
     in_svg: Cell<u32>,
+    /// Open `<math>` elements: with `<svg>`, where a browser parses a `<script>` or `<style>` as markup.
+    in_math: Cell<u32>,
     in_picture: Cell<u32>,
     in_noscript: Cell<u32>,
     /// The hooks of the function component being rendered, kept across the renders a state update during
@@ -215,6 +217,7 @@ impl ReactState {
         self.select.borrow_mut().clear();
         self.last_text.set(false);
         self.in_svg.set(0);
+        self.in_math.set(0);
         self.in_picture.set(0);
         self.in_noscript.set(0);
         self.hooks.borrow_mut().take();
@@ -615,12 +618,14 @@ impl<'p> Interp<'p> {
                     self.react.in_svg.replace(0),
                     self.react.in_picture.replace(0),
                     self.react.in_noscript.replace(0),
+                    self.react.in_math.replace(0),
                 );
                 let html = self.render_to_string(&a(0));
                 *self.react.hoisted.borrow_mut() = hoisted;
                 self.react.in_svg.set(scopes.0);
                 self.react.in_picture.set(scopes.1);
                 self.react.in_noscript.set(scopes.2);
+                self.react.in_math.set(scopes.3);
                 // A component that suspends outside any Suspense boundary: React's own error.
                 let html = match html {
                     Err(Ctl::Throw(e)) if self.is_suspension(&e) => {
@@ -1634,6 +1639,7 @@ impl<'p> Interp<'p> {
         }
         let scope = match tag {
             "svg" => Some(&self.react.in_svg),
+            "math" => Some(&self.react.in_math),
             "picture" => Some(&self.react.in_picture),
             "noscript" => Some(&self.react.in_noscript),
             _ => None,
@@ -1641,11 +1647,22 @@ impl<'p> Interp<'p> {
         if let Some(c) = scope {
             c.set(c.get() + 1);
         }
+        // Inside `<svg>` or `<math>` a browser parses a script's or a style's text as markup, so there it is
+        // escaped as any text is. React writes it raw there too, which lets text that holds a tag (`</style><img
+        // onerror=…>`) place that element in the page; the browser reads the escaped text as the same characters.
+        let foreign = self.react.in_svg.get() > 0 || self.react.in_math.get() > 0;
+        let raw = |text: &str, rest: &str, lower: &str, upper: &str| {
+            if foreign {
+                escape(text)
+            } else {
+                react::raw_text(text, rest, lower, upper)
+            }
+        };
         let result = match &children {
             // Raw text, as React writes it: a script's string, and a style's one child, with only a closing tag
             // that would end it early escaped.
             V::Str(s) if tag == "script" => {
-                out.push_str(&react::raw_text(s, "cript", "\\u0073", "\\u0053"));
+                out.push_str(&raw(s, "cript", "\\u0073", "\\u0053"));
                 Ok(())
             }
             _ if tag == "script" => Ok(()),
@@ -1662,7 +1679,7 @@ impl<'p> Interp<'p> {
                     other => other.clone(),
                 };
                 if !child.is_nullish() && !matches!(child.type_of(), "function" | "symbol") {
-                    out.push_str(&react::raw_text(&self.to_str(&child)?, "tyle", "\\73 ", "\\53 "));
+                    out.push_str(&raw(&self.to_str(&child)?, "tyle", "\\73 ", "\\53 "));
                 }
                 Ok(())
             }
