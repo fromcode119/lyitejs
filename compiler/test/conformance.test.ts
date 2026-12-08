@@ -64,6 +64,9 @@ test('a program that is not valid JavaScript is refused; a type error in a valid
     'cover-initializer.mjs': 'export const page = () => ({ a = 1 });',
     'label.mjs': 'export const page = () => { a: a: 1; };',
     'mixed-nullish.mjs': 'export const page = (a, b, c) => a || b ?? c;',
+    'static-await.mjs': 'class C { static { function await() {} } } export const page = () => C;',
+    'heritage-private.mjs': 'class C extends class { x = this.#f; } { #f; } export const page = () => C;',
+    'async-await-name.mjs': 'export const page = async function () { var await; };',
   };
   await inDir(invalid, (dir) => {
     for (const file of Object.keys(invalid)) {
@@ -78,7 +81,9 @@ test('a program that is not valid JavaScript is refused; a type error in a valid
     'typed.ts': "const n: number = 'not a number' as unknown as string; export function page() { return String(n).length; }",
     'app.mjs': [
       'class A { static *constructor() {} static get constructor() { return 1; } }',
-      'class B { static { (function await(await) {}); } }',
+      'class B { static { (function await(await) {}); (() => { function await() {} }); } }',
+      'L: var labelled = 1;',
+      'class D { static async constructor() {} }',
       'class C { #f() { return 42; } static g(o) { return o.#f(); } }',
       'export function page() { return [typeof A, typeof B, C.g(new C())].join(); }',
     ].join('\n'),

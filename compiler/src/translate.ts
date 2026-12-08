@@ -410,7 +410,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     if (d.code === 1127) return /^[\p{ID_Start}\p{ID_Continue}\u200c\u200d]/u.test(String.fromCodePoint(sf.text.codePointAt(d.start ?? 0) ?? 0));
     const at = nodeAt(sf, d.start ?? 0);
     if (!at) return false;
-    const up = (test: (n: ts.Node) => boolean): ts.Node | undefined => { for (let n: ts.Node | undefined = at; n; n = n.parent) if (test(n)) return n; return undefined; };
+    const up = (test: (n: ts.Node) => boolean, from: ts.Node = at): ts.Node | undefined => { for (let n: ts.Node | undefined = from; n; n = n.parent) if (test(n)) return n; return undefined; };
     if (d.code === 1344) {
       const labelled = up((n) => ts.isLabeledStatement(n));
       return !!labelled && ts.isLabeledStatement(labelled) && ts.isVariableStatement(labelled.statement) && isVar(labelled.statement.declarationList);
@@ -420,11 +420,20 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
       return !!member && !!ts.getCombinedModifierFlags(member as ts.Declaration) && (ts.getCombinedModifierFlags(member as ts.Declaration) & ts.ModifierFlags.Static) !== 0;
     }
     if (d.code === 1359 && at.getText(sf) === 'await') {
-      const boundary = up((n) => ts.isClassStaticBlockDeclaration(n) || (ts.isFunctionLike(n) && !ts.isArrowFunction(n)));
-      return !!boundary && !ts.isClassStaticBlockDeclaration(boundary);
+      // Only a plain function between the name and a static block makes `await` a name again there. A function
+      // declaration's own name belongs to the scope around it; a function expression's to the function.
+      const from = ts.isFunctionDeclaration(at.parent) && at.parent.name === at ? at.parent.parent : at;
+      const boundary = up((n) => ts.isClassStaticBlockDeclaration(n) || (ts.isFunctionLike(n) && !ts.isArrowFunction(n)), from);
+      const plain = !!boundary && !ts.isClassStaticBlockDeclaration(boundary) && !(ts.getCombinedModifierFlags(boundary as ts.Declaration) & ts.ModifierFlags.Async);
+      return plain && !!up((n) => ts.isClassStaticBlockDeclaration(n));
     }
+    // A class's own private names are not in scope in its `extends` clause.
     if (d.code === 1111 && ts.isPrivateIdentifier(at)) {
-      return !!up((n) => ts.isClassLike(n) && n.members.some((m) => !!m.name && ts.isPrivateIdentifier(m.name) && m.name.text === at.text));
+      for (let n: ts.Node = at; n.parent; n = n.parent) {
+        const c = n.parent;
+        if (ts.isClassLike(c) && !ts.isHeritageClause(n) && c.members.some((m) => !!m.name && ts.isPrivateIdentifier(m.name) && m.name.text === at.text)) return true;
+      }
+      return false;
     }
     return false;
   };
