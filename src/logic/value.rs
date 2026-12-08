@@ -829,6 +829,21 @@ pub fn strict_eq(a: &V, b: &V) -> bool {
     }
 }
 
+/// `x` and `y` joined, written straight into the memory of the shared string: one allocation and one copy,
+/// where building a `String` and making it shared takes two of each.
+pub fn concat(x: &str, y: &str) -> Rc<str> {
+    let mut joined: Rc<[std::mem::MaybeUninit<u8>]> = Rc::new_uninit_slice(x.len() + y.len());
+    let bytes = Rc::get_mut(&mut joined).expect("a new allocation has no other owner");
+    let (head, tail) = bytes.split_at_mut(x.len());
+    // SAFETY: `MaybeUninit<u8>` has the layout of `u8`; each half is exactly as long as the text copied into it.
+    unsafe {
+        std::ptr::copy_nonoverlapping(x.as_ptr(), head.as_mut_ptr().cast::<u8>(), x.len());
+        std::ptr::copy_nonoverlapping(y.as_ptr(), tail.as_mut_ptr().cast::<u8>(), y.len());
+    }
+    // SAFETY: every byte was written above, and two strings joined are UTF-8; `str` has the layout of `[u8]`.
+    unsafe { Rc::from_raw(Rc::into_raw(joined.assume_init()) as *const str) }
+}
+
 /// SameValueZero: `===` except NaN equals NaN (Map, Set, `includes`).
 pub fn same_value_zero(a: &V, b: &V) -> bool {
     match (a, b) {

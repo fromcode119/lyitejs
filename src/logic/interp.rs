@@ -1935,10 +1935,7 @@ impl<'p> Interp<'p> {
                 if matches!(lp, V::Str(_)) || matches!(rp, V::Str(_)) {
                     let (a, b) = (self.to_str(&lp)?, self.to_str(&rp)?);
                     self.string_size(a.len() + b.len())?;
-                    let mut s = String::with_capacity(a.len() + b.len());
-                    s.push_str(&a);
-                    s.push_str(&b);
-                    V::Str(Rc::from(s))
+                    V::Str(super::value::concat(&a, &b))
                 } else {
                     V::Num(lp.num() + rp.num())
                 }

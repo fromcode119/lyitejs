@@ -1589,10 +1589,7 @@ fn not_numbers(it: &Interp<'_>, op: &Op, l: V, r: V) -> R<V> {
 /// Two strings joined, as `binary` joins them for `+`.
 fn join(it: &Interp<'_>, x: &str, y: &str) -> R<V> {
     it.string_size(x.len() + y.len())?;
-    let mut s = String::with_capacity(x.len() + y.len());
-    s.push_str(x);
-    s.push_str(y);
-    Ok(V::Str(Rc::from(s)))
+    Ok(V::Str(super::value::concat(x, y)))
 }
 
 /// A number written into a string as `to_str` writes it; a whole number directly, without a string of its own.
