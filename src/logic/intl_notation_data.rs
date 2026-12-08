@@ -1,4 +1,4 @@
-//! Compact currency patterns and exponent separators of ICU 78 (CLDR 48, Unicode License v3) as Node 22 writes
+//! Compact currency patterns, exponent separators and range symbols of ICU 78 (CLDR 48, Unicode License v3) as Node 22 writes
 //! them. Regenerate rather than edit.
 //!
 //! Read back from `formatToParts` of a currency with a one-character symbol, written `¤`, in compact notation: for
@@ -402,4 +402,82 @@ pub static EXPONENT: [(&str, &str); 51] = [
     ("ur-IN", "×۱۰^"),
     ("uz-AF", "×۱۰^"),
     ("uz-Arab", "×۱۰^"),
+];
+
+/// The approximately sign of each locale whose sign is not its parent's (`~` at the top), sorted: read back from
+/// `formatRangeToParts` of two equal numbers.
+pub static APPROXIMATELY: [(&str, &str); 23] = [
+    ("be", "≈"),
+    ("bs", "≈"),
+    ("bs-Cyrl", "~"),
+    ("de", "≈"),
+    ("dsb", "≈"),
+    ("eo", "≈"),
+    ("et", "≈"),
+    ("fr", "≃"),
+    ("fr-CA", "≈"),
+    ("hsb", "≈"),
+    ("ja", "約"),
+    ("ka", "≈"),
+    ("lt", "∼"),
+    ("mk", "≈"),
+    ("nb", "ca."),
+    ("nn", "≈"),
+    ("no", "ca."),
+    ("rm", "≈"),
+    ("ru", "≈"),
+    ("sq", "≈"),
+    ("wo", "-"),
+    ("yo", "dáàṣì"),
+    ("yo-BJ", "dáàshì"),
+];
+
+/// The text between the ends of a range of each locale whose text is not its parent's (`–` at the top), sorted:
+/// read back from `formatRangeToParts` of 3 and 5, before ICU adds any space around it.
+pub static RANGE: [(&str, &str); 45] = [
+    ("bg", " – "),
+    ("bs", " – "),
+    ("bs-Cyrl", "–"),
+    ("ca", "-"),
+    ("da", "-"),
+    ("es", "-"),
+    ("et", "‒"),
+    ("eu", "-"),
+    ("fil", "-"),
+    ("fy", "-"),
+    ("gu", "-"),
+    ("hr", " – "),
+    ("it", "-"),
+    ("ja", "～"),
+    ("jv", " – "),
+    ("ka", "-"),
+    ("kea", " – "),
+    ("ko", "~"),
+    ("lij", "-"),
+    ("mk", " – "),
+    ("ml", "-"),
+    ("my", " - "),
+    ("nl", "-"),
+    ("oc-ES", "-"),
+    ("pt-AO", " - "),
+    ("pt-CH", " - "),
+    ("pt-CV", " - "),
+    ("pt-GQ", " - "),
+    ("pt-GW", " - "),
+    ("pt-LU", " - "),
+    ("pt-MO", " - "),
+    ("pt-MZ", " - "),
+    ("pt-PT", " - "),
+    ("pt-ST", " - "),
+    ("pt-TL", " - "),
+    ("ro", " - "),
+    ("sk", " – "),
+    ("sq", "-"),
+    ("th", "-"),
+    ("to", "—"),
+    ("tt", "-"),
+    ("vec", "-"),
+    ("vi", "-"),
+    ("yue", "-"),
+    ("zh", "-"),
 ];

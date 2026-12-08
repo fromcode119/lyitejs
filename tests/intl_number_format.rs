@@ -68,6 +68,21 @@ fn run(p: &Logic, args: Value) -> String {
     }
 }
 
+/// `x[i + 2] ? undefined : x[i + 1] ? x[i] : Number(x[i])`: an end of a range, `u` in the fixture when undefined.
+fn range_end(i: usize) -> Value {
+    json!({ "k": "cond", "c": x(i + 2), "t": { "k": "undef" },
+        "e": { "k": "cond", "c": x(i + 1), "t": x(i), "e": call(global("Number"), vec![x(i)]) } })
+}
+
+/// An end of a range as the program takes it: the value, whether it is a string, whether it is undefined.
+fn range_args(n: &Value) -> (Value, bool, bool) {
+    if n.as_str() == Some("u") {
+        return (json!(null), false, true);
+    }
+    let (v, text) = number(n);
+    (v, text, false)
+}
+
 fn number(n: &Value) -> (Value, bool) {
     let text = n.as_str().unwrap_or_default();
     match text.strip_prefix("s:") {
@@ -91,6 +106,11 @@ fn intl_number_format_writes_compact_and_scientific_notation_as_node_does() {
     compare("intl-number-format-notation.jsonl");
 }
 
+#[test]
+fn intl_number_format_writes_ranges_as_node_does() {
+    compare("intl-number-format-range.jsonl");
+}
+
 /// Makes every call a fixture records again and compares what it gives with what Node gave.
 fn compare(fixture: &str) {
     let text = std::fs::read_to_string(format!("{}/tests/fixtures/{fixture}", env!("CARGO_MANIFEST_DIR"))).unwrap();
@@ -101,6 +121,14 @@ fn compare(fixture: &str) {
     let supported = program(stringify(call(
         get(get(global("Intl"), "NumberFormat"), "supportedLocalesOf"),
         vec![arg(0)],
+    )));
+    let range = program(call(
+        get(number_format(), "formatRange"),
+        vec![range_end(2), range_end(5)],
+    ));
+    let range_parts = program(stringify(call(
+        get(number_format(), "formatRangeToParts"),
+        vec![range_end(2), range_end(5)],
     )));
     let to_locale = program(call(get(value(), "toLocaleString"), vec![arg(0), arg(1)]));
     let (mut checked, mut wrong) = (0, Vec::new());
@@ -145,6 +173,16 @@ fn compare(fixture: &str) {
                 &case["r"],
                 format!("resolvedOptions {l} {o}"),
             );
+        } else if case.get("g").is_some() || case.get("q").is_some() {
+            let p = if case.get("g").is_some() { &range } else { &range_parts };
+            let pairs = case["n"].as_array().cloned().unwrap_or_default();
+            let expected = case["r"].as_array().cloned().unwrap_or_default();
+            for (pair, e) in pairs.iter().zip(&expected) {
+                let (a, at, au) = range_args(&pair[0]);
+                let (b, bt, bu) = range_args(&pair[1]);
+                let got = run(p, json!([l, o, a, at, au, b, bt, bu]));
+                check(got, e, format!("range {l} {o} {pair}"));
+            }
         } else if case.get("e").is_some() {
             check(run(&make, json!([l, o])), &case["r"], format!("new {l} {o}"));
         } else if case.get("s").is_some() {

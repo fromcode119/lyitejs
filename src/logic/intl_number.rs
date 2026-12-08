@@ -489,6 +489,22 @@ impl Locale {
             .unwrap_or("E")
     }
 
+    /// The sign of an approximate number: `~`, `≈`, `約`.
+    fn approximately_symbol(&self) -> &'static str {
+        chain(self.tag)
+            .into_iter()
+            .find_map(|t| find(&super::intl_notation_data::APPROXIMATELY, t))
+            .unwrap_or("~")
+    }
+
+    /// The text between the ends of a range: `–`, `～`, ` – `.
+    fn range_symbol(&self) -> &'static str {
+        chain(self.tag)
+            .into_iter()
+            .find_map(|t| find(&super::intl_notation_data::RANGE, t))
+            .unwrap_or("–")
+    }
+
     fn currency_compact(&self) -> &[Compact] {
         self.currency_compact.get_or_init(|| currency_compact_forms(self.tag))
     }
@@ -1122,6 +1138,7 @@ pub struct Format {
     pub unit_width: super::intl_unit::Width,
 }
 
+#[derive(Clone)]
 pub struct Part {
     pub kind: &'static str,
     pub text: String,
@@ -1197,6 +1214,173 @@ impl Format {
     }
 
     pub fn format(&self, loc: &Locale, x: &Num) -> Result<Formatted, Unsupported> {
+        let mut f = self.format_with(loc, x, false, None)?;
+        f.parts = join_names(std::mem::take(&mut f.parts));
+        Ok(f)
+    }
+
+    /// A range, as ICU's NumberRangeFormatter writes it for V8 (collapse `auto`, identity fallback
+    /// `approximately`): each part with the end it comes from, `startRange`, `endRange` or `shared`.
+    pub fn format_range(&self, loc: &Locale, a: &Num, b: &Num) -> Result<Vec<(Part, &'static str)>, Unsupported> {
+        // A unit pattern with no number (`متر`, one meter) is not the range's: the number is written as `other`
+        // would write it, and the range's own form goes around both.
+        let side = |x: &Num| -> Result<Formatted, Unsupported> {
+            let f = self.format_with(loc, x, false, None)?;
+            if f.core.0 < f.core.1 {
+                return Ok(f);
+            }
+            let mut g = self.format_with(loc, x, false, Some(Plural::Other))?;
+            g.form = f.form;
+            Ok(g)
+        };
+        let first = side(a)?;
+        let second = side(b)?;
+        if first.misplaced.is_some() || second.misplaced.is_some() {
+            return Err("a range of currency names ICU writes with a misplaced digit");
+        }
+        if first.core.0 == first.core.1 || second.core.0 == second.core.1 {
+            return Err("a range of a unit whose pattern has no number");
+        }
+        let same = |x: &[Part], y: &[Part]| {
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.kind == q.kind && p.text == q.text)
+        };
+        let points = |x: &[Part]| x.iter().map(|p| p.text.chars().count()).sum::<usize>();
+        let (p1, p2) = (first.pieces(), second.pieces());
+        let inner =
+            |c: &[Part]| -> Vec<Part> { c.iter().filter(|p| p.kind.starts_with("exponent")).cloned().collect() };
+        // The affixes as ICU compares them, before it puts its currency spacing in.
+        let unspaced = |x: &[Part], spaced: bool, at_end: bool| -> Vec<Part> {
+            let mut v = x.to_vec();
+            let edge = if at_end { v.last_mut() } else { v.first_mut() };
+            if let Some(p) = edge.filter(|p| spaced && p.kind == "literal") {
+                if at_end {
+                    p.text.pop();
+                } else {
+                    p.text.remove(0);
+                }
+            }
+            v.retain(|p| !p.text.is_empty());
+            v
+        };
+        let middle_same = same(
+            &unspaced(p1.1, first.spaced.0, true),
+            &unspaced(p2.1, second.spaced.0, true),
+        ) && same(
+            &unspaced(p1.3, first.spaced.1, false),
+            &unspaced(p2.3, second.spaced.1, false),
+        );
+        // Equal after rounding, with every affix equal: one number, approximately.
+        if middle_same && same(p1.0, p2.0) && same(p1.4, p2.4) && same(p1.2, p2.2) {
+            let parts = join_names(self.format_with(loc, a, true, None)?.parts);
+            return Ok(parts.into_iter().map(|p| (p, "shared")).collect());
+        }
+        // The unit or currency name is always written once, in the form the range takes; the affixes of the pattern
+        // once only when equal and more than one character; the exponent never.
+        let collapse_middle = middle_same && points(p1.1) + points(p1.3) > 1;
+        let repeat = !inner(p1.2).is_empty() || (!collapse_middle && points(p1.1) + points(p1.3) > 0);
+        let mut separator = loc.range_symbol().to_string();
+        if repeat {
+            // ICU's pattern white space, which a thin space is not.
+            let white = |c: char| {
+                matches!(
+                    c,
+                    '\t'..='\r' | ' ' | '\u{85}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
+                )
+            };
+            if !separator.starts_with(white) {
+                separator.insert(0, ' ');
+            }
+            if !separator.ends_with(white) {
+                separator.push(' ');
+            }
+        }
+        let outer_of = |f: &Formatted| -> (Vec<Part>, Vec<Part>) {
+            let p = f.pieces();
+            (p.0.to_vec(), p.4.to_vec())
+        };
+        let (outer_before, outer_after) = match (first.form, second.form) {
+            (Some(x), Some(y)) => {
+                let form = plural_range(loc.tag, x, y);
+                if form == y {
+                    outer_of(&second)
+                } else if form == x {
+                    outer_of(&first)
+                } else {
+                    outer_of(&self.format_with(loc, b, false, Some(form))?)
+                }
+            }
+            _ => outer_of(&second),
+        };
+        // The parts, and where each end's span is in characters: V8 takes a part's source from the span it lies
+        // wholly in. ICU puts its currency spacing into affixes written once after it has measured the spans, so
+        // a space it puts before the first number moves the text but not the spans (`USD 3.00–5.00`).
+        let mut out: Vec<Part> = Vec::new();
+        let mut spans = [(0usize, 0usize); 2];
+        let length = |out: &[Part]| out.iter().map(|p| p.text.chars().count()).sum::<usize>();
+        let separator = Part {
+            kind: "literal",
+            text: separator,
+        };
+        out.extend_from_slice(&outer_before);
+        if collapse_middle {
+            out.extend_from_slice(p1.1);
+            let shift = usize::from(first.spaced.0);
+            spans[0].0 = length(&out) - shift;
+            out.extend_from_slice(p1.2);
+            spans[0].1 = length(&out) - shift;
+            out.push(separator);
+            spans[1].0 = length(&out) - shift;
+            out.extend_from_slice(p2.2);
+            spans[1].1 = length(&out) - shift;
+            out.extend_from_slice(p2.3);
+        } else {
+            spans[0].0 = length(&out);
+            out.extend_from_slice(&[p1.1, p1.2, p1.3].concat());
+            spans[0].1 = length(&out);
+            out.push(separator);
+            spans[1].0 = length(&out);
+            out.extend_from_slice(&[p2.1, p2.2, p2.3].concat());
+            spans[1].1 = length(&out);
+        }
+        out.extend_from_slice(&outer_after);
+        let mut merged: Vec<Part> = Vec::new();
+        for p in out {
+            match merged.last_mut() {
+                // Literal text next to literal text is one part, and a symbol next to the name it was split from.
+                Some(last) if last.kind == p.kind && matches!(p.kind, "literal" | "currency") => {
+                    last.text.push_str(&p.text)
+                }
+                _ => merged.push(p),
+            }
+        }
+        let mut at = 0;
+        Ok(merged
+            .into_iter()
+            .map(|p| {
+                let (from, to) = (at, at + p.text.chars().count());
+                at = to;
+                let inside = |(a, b): (usize, usize)| a <= from && to <= b;
+                let source = if inside(spans[0]) {
+                    "startRange"
+                } else if inside(spans[1]) {
+                    "endRange"
+                } else {
+                    "shared"
+                };
+                (p, source)
+            })
+            .collect())
+    }
+
+    /// A number written approximately (`~5`, the sign where a sign goes), or with a unit's or currency name's plural
+    /// form given rather than its own, as a range needs.
+    fn format_with(
+        &self,
+        loc: &Locale,
+        x: &Num,
+        approximately: bool,
+        form: Option<Plural>,
+    ) -> Result<Formatted, Unsupported> {
         let cur = match (&self.currency, self.style) {
             (Some(c), Style::Currency) => Some(currency(loc.tag, c)),
             (None, Style::Currency) => return Err("a currency format without a currency"),
@@ -1461,9 +1645,11 @@ impl Format {
             }
         }
         let mut name = None;
+        let mut outer_form = None;
         let pattern: Pair = match &cur {
             Some(c) if name_display => {
-                let p = given_category();
+                let p = form.unwrap_or_else(given_category);
+                outer_form = Some(p);
                 let names = c.names.as_ref().ok_or("names of a currency no longer in use")?;
                 name = Some(
                     names
@@ -1496,7 +1682,9 @@ impl Format {
             None => loc.patterns[kind],
         };
         let mut chosen: String = match sign {
-            None => pattern[0].to_string(),
+            None if !approximately => pattern[0].to_string(),
+            None if pattern[1].contains('-') => pattern[1].to_string(),
+            None => format!("{}{}", loc.patterns[0][1].split('#').next().unwrap_or("-"), pattern[0]),
             Some(false) => pattern[1].to_string(),
             Some(true) if pattern[1].contains('-') => pattern[1].to_string(),
             // A pattern whose negative has no sign gets the whole sign symbol before it, marks included: `‎+؜0`.
@@ -1508,9 +1696,9 @@ impl Format {
             // The whole pattern, with its own negative after `~` or `-` before it.
             let (positive, negative) = c.split_once('~').unwrap_or((c, ""));
             chosen = match sign {
-                None => positive.to_string(),
-                Some(_) if !negative.is_empty() => negative.to_string(),
-                Some(_) => format!("-{positive}"),
+                None if !approximately => positive.to_string(),
+                _ if !negative.is_empty() => negative.to_string(),
+                _ => format!("-{positive}"),
             };
         } else if let Some(c) = compact_pattern {
             chosen = match c.strip_prefix('~') {
@@ -1542,7 +1730,9 @@ impl Format {
             }
         };
         let tokens: Vec<char> = chosen.chars().collect();
-        let (mut i, mut last_digit_part, mut spaced_before) = (0, None, false);
+        let (mut i, mut last_digit_part, mut spaced_before, mut spaced_after) = (0, None, false, false);
+        // Where the number's own parts are, and how many parts of a unit's or currency name's pattern go around.
+        let (mut core, mut outer, mut name_at) = ((0, 0), (0, 0), None);
         while i < tokens.len() {
             match tokens[i] {
                 '#' => {
@@ -1554,7 +1744,9 @@ impl Format {
                         }
                     }
                     flush(&mut parts, &mut literal);
+                    core.0 = parts.len();
                     parts.append(&mut number);
+                    core.1 = parts.len();
                     last_digit_part = Some(parts.len() - 1);
                     if let (Some(s), Some('¤')) = (symbol_text, tokens.get(i + 1)) {
                         if s.chars().next().is_some_and(|c| !symbol_or_space(c)) && digit(number_last) {
@@ -1562,15 +1754,45 @@ impl Format {
                                 return Err("a currency name after a number with a space ICU adds");
                             }
                             literal.push('\u{a0}');
+                            spaced_after = true;
                         }
                     }
                 }
                 '-' => {
+                    // The marks of the locale's sign are the sign's: the approximately sign goes before them, and
+                    // without a sign they go with it (`~‎-5`, `~5`).
+                    let negative = loc.patterns[0][1];
+                    let (marks_before, marks_after) = negative[..negative.find('#').unwrap_or(0)]
+                        .split_once('-')
+                        .unwrap_or(("", ""));
+                    let own_marks = approximately && !marks_before.is_empty() && literal.ends_with(marks_before);
+                    if own_marks {
+                        literal.truncate(literal.len() - marks_before.len());
+                    }
                     flush(&mut parts, &mut literal);
-                    parts.push(Part {
-                        kind: sign_kind,
-                        text: sign_text.into(),
-                    });
+                    if approximately {
+                        parts.push(Part {
+                            kind: "approximatelySign",
+                            text: loc.approximately_symbol().into(),
+                        });
+                        if sign.is_some() && own_marks {
+                            literal.push_str(marks_before);
+                            flush(&mut parts, &mut literal);
+                        }
+                        if sign.is_none() && !marks_after.is_empty() {
+                            let rest: String = tokens[i + 1..].iter().collect();
+                            if rest.starts_with(marks_after) {
+                                i += marks_after.chars().count();
+                            }
+                        }
+                    }
+                    // A `-` in a pattern with no sign shown is text of the pattern (`biliãu-ita`).
+                    if sign.is_some() || !approximately {
+                        parts.push(Part {
+                            kind: sign_kind,
+                            text: sign_text.into(),
+                        });
+                    }
                 }
                 '%' if self.style == Style::Percent || percent_unit => {
                     flush(&mut parts, &mut literal);
@@ -1588,6 +1810,7 @@ impl Format {
                 }
                 'N' if name.is_some() => {
                     flush(&mut parts, &mut literal);
+                    name_at = Some(parts.len());
                     parts.push(Part {
                         kind: "currency",
                         text: name.unwrap_or_default().into(),
@@ -1622,7 +1845,8 @@ impl Format {
             };
             let forms = super::intl_unit::patterns(&loc.tag.replace('-', "_"), unit, width)
                 .map_err(|_| "a unit ICU's unit data does not name here")?;
-            let p = given_category();
+            let p = form.unwrap_or_else(given_category);
+            outer_form = Some(p);
             let pattern = forms
                 .iter()
                 .find(|f| f.0 == p)
@@ -1630,25 +1854,39 @@ impl Format {
                 .map(|f| f.1.as_str())
                 .ok_or("a unit pattern")?;
             // A pattern with no number (`متران`, two meters) is written instead of the number.
-            let all = match pattern.split_once("{0}") {
+            let (all, before, middle) = match pattern.split_once("{0}") {
                 Some((before, after)) => {
                     let mut all = unit_affix(before);
+                    let before = all.len();
+                    let middle = parts.len();
                     all.append(&mut parts);
                     all.extend(unit_affix(after));
-                    all
+                    (all, before, middle)
                 }
                 None => {
                     parts.clear();
-                    unit_affix(pattern)
+                    core = (0, 0);
+                    (unit_affix(pattern), 0, 0)
                 }
             };
-            // Literal text next to literal text is one part.
+            // Literal text next to literal text is one part; `at` is where each part went.
+            let mut at = Vec::with_capacity(all.len());
             for part in all {
                 match parts.last_mut() {
                     Some(last) if last.kind == "literal" && part.kind == "literal" => last.text.push_str(&part.text),
                     _ => parts.push(part),
                 }
+                at.push(parts.len() - 1);
             }
+            if core.1 > core.0 {
+                core = (at[before + core.0], at[before + core.1 - 1] + 1);
+            }
+            let prefix = if before > 0 { at[before - 1] + 1 } else { 0 };
+            let suffix = match middle {
+                0 => parts.len(),
+                m => parts.len() - (at[before + m - 1] + 1),
+            };
+            outer = (prefix, suffix);
         }
         // ICU writes a currency name after a symbol it spaces with the number's last character moved to the end:
         // `-ADP 1.234.567, Andorra Pezetası5`. Its parts are no longer the number's, so only the text is kept.
@@ -1657,7 +1895,52 @@ impl Format {
         } else {
             None
         };
-        Ok(Formatted { parts, misplaced })
+        // A currency name and the text between it and the number go around the rest, as ICU's long name does.
+        if name_display && core.1 > core.0 {
+            // The name, not a symbol the pattern also writes (`JP¥ 3 Japanese yen`).
+            match name_at {
+                Some(n) if n >= core.1 => {
+                    // A name CLDR writes after the symbol (`3 JP¥ ienes japoneses`) is one part, but the symbol is
+                    // the pattern's: it is split here and joined again when written.
+                    let lead = symbol_text.map(|s| format!("{s} "));
+                    let start = match lead
+                        .as_deref()
+                        .and_then(|l| parts[n].text.strip_prefix(l).map(|r| (l, r)))
+                    {
+                        Some((l, rest)) => {
+                            let rest = Part {
+                                kind: "currency",
+                                text: format!(" {rest}"),
+                            };
+                            parts[n].text = l.trim_end().into();
+                            parts.insert(n + 1, rest);
+                            n + 1
+                        }
+                        None => parts[core.1..n]
+                            .iter()
+                            .rposition(|p| p.kind != "literal")
+                            .map_or(core.1, |k| core.1 + k + 1),
+                    };
+                    outer = (0, parts.len() - start);
+                }
+                Some(n) => {
+                    let end = parts[n + 1..core.0]
+                        .iter()
+                        .position(|p| p.kind != "literal")
+                        .map_or(core.0, |k| n + 1 + k);
+                    outer = (end, 0);
+                }
+                None => {}
+            }
+        }
+        Ok(Formatted {
+            parts,
+            misplaced,
+            core,
+            outer,
+            form: outer_form,
+            spaced: (spaced_before, spaced_after),
+        })
     }
 }
 
@@ -1690,13 +1973,38 @@ fn unit_affix(text: &str) -> Vec<Part> {
     out
 }
 
+/// A format's parts in the five pieces a range compares.
+type Pieces<'a> = (&'a [Part], &'a [Part], &'a [Part], &'a [Part], &'a [Part]);
+
 /// What a format wrote: its parts, and the part whose last character ICU writes at the very end instead.
 pub struct Formatted {
     pub parts: Vec<Part>,
     pub misplaced: Option<usize>,
+    /// Where the number's own parts are (digits, separators, exponent), as indexes into `parts`.
+    core: (usize, usize),
+    /// How many parts at the start and at the end a unit's or currency name's pattern wrote.
+    outer: (usize, usize),
+    /// The plural form of the unit or currency name written, if one was.
+    form: Option<Plural>,
+    /// Whether ICU's currency spacing put a space before the number and after it.
+    spaced: (bool, bool),
 }
 
 impl Formatted {
+    /// The parts in five pieces: a unit's or currency name's text before, the pattern's affixes before, the number,
+    /// the affixes after, and the unit's text after.
+    fn pieces(&self) -> Pieces<'_> {
+        let p = &self.parts[..];
+        let end = p.len() - self.outer.1;
+        (
+            &p[..self.outer.0],
+            &p[self.outer.0..self.core.0],
+            &p[self.core.0..self.core.1],
+            &p[self.core.1..end],
+            &p[end..],
+        )
+    }
+
     pub fn text(mut self) -> String {
         let moved = self
             .misplaced
@@ -1720,6 +2028,18 @@ fn is_digit(c: char) -> bool {
     let re = RE.get_or_init(|| regex::Regex::new(r"^\p{Nd}$").unwrap());
     let mut buf = [0u8; 4];
     re.is_match(c.encode_utf8(&mut buf))
+}
+
+/// Parts with a currency symbol and the name split from it (`JP¥`, ` ienes japoneses`) joined again.
+fn join_names(parts: Vec<Part>) -> Vec<Part> {
+    let mut out: Vec<Part> = Vec::with_capacity(parts.len());
+    for p in parts {
+        match out.last_mut() {
+            Some(last) if last.kind == "currency" && p.kind == "currency" => last.text.push_str(&p.text),
+            _ => out.push(p),
+        }
+    }
+    out
 }
 
 #[cfg(test)]

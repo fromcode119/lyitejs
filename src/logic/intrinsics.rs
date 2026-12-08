@@ -130,7 +130,7 @@ pub fn native_length(name: &str) -> Option<u8> {
         "promise.catch" | "promise.finally" => 1,
         "Intl.getCanonicalLocales" | "Intl.NumberFormat.supportedLocalesOf" | "intl.nf.formatToParts" => 1,
         "Intl.NumberFormat" | "intl.nf.resolvedOptions" | "intl.nf.format.get" => 0,
-        "intl.nf.formatRange" => 2,
+        "intl.nf.formatRange" | "intl.nf.formatRangeToParts" => 2,
         "intl.nf.format" => 1,
         "Intl.DateTimeFormat.supportedLocalesOf" | "intl.dtf.formatToParts" => 1,
         "Intl.DateTimeFormat" | "intl.dtf.resolvedOptions" | "intl.dtf.format.get" => 0,
@@ -648,7 +648,12 @@ impl Interp<'_> {
                 put(o, "formatToParts", self.native("intl.nf.formatToParts"), METHOD);
                 put(o, "resolvedOptions", self.native("intl.nf.resolvedOptions"), METHOD);
                 put(o, "formatRange", self.native("intl.nf.formatRange"), METHOD);
-                put(o, "formatRangeToParts", self.native("intl.nf.formatRange"), METHOD);
+                put(
+                    o,
+                    "formatRangeToParts",
+                    self.native("intl.nf.formatRangeToParts"),
+                    METHOD,
+                );
                 put(
                     o,
                     "@@Symbol.toStringTag",

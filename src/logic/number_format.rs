@@ -1,6 +1,6 @@
 //! `Intl.NumberFormat` and `Number.prototype.toLocaleString`: options read and checked as ECMA-402 and V8 read them,
-//! numbers written by `intl_number`. What it cannot write as Node does (formatRange, a numbering system other than
-//! the locale's) is reported as not translatable rather than written differently.
+//! numbers and ranges written by `intl_number`. What it cannot write as Node does (a numbering system other than the
+//! locale's) is reported as not translatable rather than written differently.
 
 use super::interp::{Ctl, Interp, R};
 use super::intl::{invalid_tag_message, parse_tag, Parsed};
@@ -488,6 +488,10 @@ impl Interp<'_> {
 
     /// The mathematical value `format` takes: numbers as they are, strings read exactly as decimals.
     fn nf_value(&self, v: &V) -> R<Num> {
+        // A BigInt is written exactly, digit for digit.
+        if let Some(b) = super::bigint::of(v) {
+            return Ok(Num::from_decimal_text(&b.to_string_radix(10)).unwrap_or(Num::NaN));
+        }
         Ok(match v {
             V::Num(n) => Num::from_f64(*n),
             V::Str(s) => match Num::from_decimal_text(s) {
@@ -578,7 +582,35 @@ impl Interp<'_> {
                 let r = self.nf_of(this, "resolvedOptions")?;
                 Ok(V::Obj(self.nf_resolved_options(&r)))
             }
-            _ => self.unsupported("Intl.NumberFormat.prototype.formatRange"),
+            "intl.nf.formatRange" | "intl.nf.formatRangeToParts" => {
+                let r = self.nf_of(this, &name[8..])?;
+                for (v, end) in [(a(0), "start"), (a(1), "end")] {
+                    if matches!(v, V::Undef) {
+                        return self.type_error(format!("Invalid {end} : undefined"));
+                    }
+                }
+                let x = self.nf_value(&a(0))?;
+                let y = self.nf_value(&a(1))?;
+                for (n, v, end) in [(&x, a(0), "start"), (&y, a(1), "end")] {
+                    if matches!(n, Num::NaN) {
+                        let text = self.to_str(&v)?;
+                        return self.nf_range_error(&format!("Invalid {end} : {text}"));
+                    }
+                }
+                let locale = engine::locale(r.locale);
+                let parts = match r.format.format_range(&locale, &x, &y) {
+                    Ok(parts) => parts,
+                    Err(what) => return self.unsupported(format!("Intl.NumberFormat: {what}")),
+                };
+                self.string_size(parts.iter().map(|p| p.0.text.len()).sum())?;
+                if name == "intl.nf.formatRange" {
+                    return Ok(V::Str(Rc::from(
+                        parts.iter().map(|p| p.0.text.as_str()).collect::<String>(),
+                    )));
+                }
+                Ok(self.parts_array(parts.iter().map(|p| (p.0.kind, p.0.text.as_str(), Some(p.1))).collect()))
+            }
+            _ => self.unsupported(format!("Intl.NumberFormat.prototype.{name}")),
         }
     }
 
