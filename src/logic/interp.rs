@@ -147,6 +147,10 @@ pub struct Interp<'p> {
     pub kept: RefCell<Vec<(String, V)>>,
     /// Whether the program has changed a built-in prototype (see `intrinsics`).
     pub(crate) patched: Cell<bool>,
+    /// How many times a built-in prototype has been changed.
+    pub(crate) proto_epoch: Cell<u64>,
+    /// The `proto_epoch` at which `RegExp.prototype` was last found to be the built-in one.
+    pub(crate) regexp_checked: Cell<u64>,
     /// This interpreter's number, which its generators carry (see `generator::open_world`).
     pub(crate) world: usize,
     /// The iterators open on maps and sets (see `collection`).
@@ -191,6 +195,8 @@ impl<'p> Interp<'p> {
             units: RefCell::new(Vec::new()),
             kept: RefCell::new(Vec::new()),
             patched: Cell::new(false),
+            proto_epoch: Cell::new(0),
+            regexp_checked: Cell::new(0),
             world: super::generator::open_world(),
             cursors: Default::default(),
         }
@@ -2364,7 +2370,7 @@ impl<'p> Interp<'p> {
                         // properties that could stand for a flag.
                         Kind::Regex(_, src, flags, last) if !d.props.contains_key(key) => {
                             if key == "lastIndex" {
-                                return Ok(last.clone());
+                                return Ok(last.value());
                             }
                             if !self.patched.get() {
                                 if key == "flags" && !d.props.is_empty() {
@@ -2742,7 +2748,7 @@ impl<'p> Interp<'p> {
             if matches!(d.kind, Kind::Regex(..)) && !d.props.contains_key(key) {
                 if key == "lastIndex" {
                     if let Kind::Regex(_, _, _, last) = &mut d.kind {
-                        *last = value;
+                        *last = super::value::LastIndex::new(value);
                     }
                     return Ok(());
                 }

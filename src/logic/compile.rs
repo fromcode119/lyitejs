@@ -1431,7 +1431,7 @@ fn other(e: &'static E) -> Ex {
             Box::new(move |it, _| {
                 if let Some((re, s, f)) = made.get() {
                     return Ok(V::Obj(O::new(
-                        Kind::Regex(re.clone(), s.clone(), f.clone(), V::Num(0.0)),
+                        Kind::Regex(re.clone(), s.clone(), f.clone(), super::value::LastIndex::At(0)),
                         None,
                     )));
                 }
