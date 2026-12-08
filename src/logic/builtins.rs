@@ -153,6 +153,14 @@ const DATE_LIST: &[&str] = &[
     "d.setMinutes",
     "d.setSeconds",
     "d.setMilliseconds",
+    "d.getUTCMilliseconds",
+    "d.setUTCFullYear",
+    "d.setUTCMonth",
+    "d.setUTCDate",
+    "d.setUTCHours",
+    "d.setUTCMinutes",
+    "d.setUTCSeconds",
+    "d.setUTCMilliseconds",
 ];
 
 static STRING: Methods = Methods::new(STRING_LIST);
@@ -299,6 +307,7 @@ pub fn kind_method(kind: &Kind, key: &str) -> Option<&'static str> {
         Kind::Set(_) => find(&SET, key),
         Kind::Regex(..) => find(&REGEX, key),
         Kind::Date(_) => find(&DATE, key),
+        Kind::BigInt(_) => return super::bigint::method(key),
         _ => None,
     };
     own.or_else(|| find(&OBJECT, key))
@@ -700,6 +709,7 @@ impl<'p> Interp<'p> {
             "WeakMap" => self.native("WeakMap"),
             "WeakSet" => self.native("WeakSet"),
             "Symbol" => self.native("Symbol"),
+            "BigInt" => self.native("BigInt"),
             "Error" => self.native("Error"),
             "TypeError" => self.native("TypeError"),
             "RangeError" => self.native("RangeError"),
@@ -770,6 +780,11 @@ impl<'p> Interp<'p> {
     pub fn host_value(&self, n: &str) -> V {
         match n {
             "queueMicrotask" => self.native("queueMicrotask"),
+            "structuredClone" => self.native("structuredClone"),
+            "Request" => self.native("Request"),
+            "Headers" => self.native("Headers"),
+            // For `instanceof Response`, which nothing made here is; a program cannot make one.
+            "Response" => self.native("Response"),
             "node:fs#readFileSync" | "fs#readFileSync" => self.native("fs.readFileSync"),
             "process" => {
                 let p = O::new(Kind::Plain, None);
@@ -842,6 +857,9 @@ impl<'p> Interp<'p> {
         use std::f64::consts as c;
         if n.starts_with("React") {
             return self.react_static(n, key);
+        }
+        if matches!(n, "Request" | "Headers") && key == "prototype" {
+            return Ok(Some(V::Obj(self.host_prototype(n))));
         }
         // The prototype of an error type, so a class can extend it (`class ColorError extends Error`); the
         // constructor's `super(message)` sets the instance's message, name and stack.
@@ -959,6 +977,8 @@ impl<'p> Interp<'p> {
             ("Date", "parse") => Some("Date.parse"),
             ("Date", "UTC") => Some("Date.UTC"),
             ("Symbol", "for") => Some("Symbol.for"),
+            ("BigInt", "asIntN") => Some("BigInt.asIntN"),
+            ("BigInt", "asUintN") => Some("BigInt.asUintN"),
             ("Intl", "getCanonicalLocales") => Some("Intl.getCanonicalLocales"),
             ("Intl", "DisplayNames") => Some("Intl.DisplayNames"),
             ("Intl", "Locale") => Some("Intl.Locale"),
@@ -1163,8 +1183,12 @@ impl<'p> Interp<'p> {
                 V::Obj(O::new(Kind::Proxy(a(0), a(1)), None))
             }
             "URL" | "URLSearchParams" => self.construct_url(n, &args)?,
+            "Request" => self.construct_request(&args)?,
+            "Headers" => self.construct_headers(&a(0))?,
+            "Response" => return self.unsupported("new Response()"),
             "Promise" => self.construct_promise(&args)?,
             "Symbol" => return self.type_error("Symbol is not a constructor"),
+            "BigInt" => return self.type_error("BigInt is not a constructor"),
             "String" => {
                 let s = if args.is_empty() {
                     V::str("")
@@ -1174,7 +1198,7 @@ impl<'p> Interp<'p> {
                 V::Obj(O::new(Kind::Prim(s), None))
             }
             "Number" => {
-                let x = if args.is_empty() { 0.0 } else { self.to_num(&a(0))? };
+                let x = if args.is_empty() { 0.0 } else { self.number_of(&a(0))? };
                 V::Obj(O::new(Kind::Prim(V::Num(x)), None))
             }
             "Boolean" => V::Obj(O::new(Kind::Prim(V::Bool(a(0).truthy())), None)),
@@ -1200,10 +1224,14 @@ impl<'p> Interp<'p> {
             "d" => return self.date_method(name, &this, &args),
             "re" if !name.starts_with("re.get.") => return self.regex_method(name, &this, &args),
             "React" | "ReactDOM" | "hook" => return self.react_native(name, &this, &args),
+            "structuredClone" | "Request" | "Headers" | "Response" | "headers" | "signal" => {
+                return self.host_native(name, &this, &args)
+            }
             "url" | "usp" => return self.url_method(name, &this, &args),
             "fs" => return self.fs_native(name, &args),
             "intl" => return self.intl_method(name, &this, &args),
             "promise" | "Promise" | "queueMicrotask" => return self.promise_native(name, &this, &args),
+            "bigint" | "BigInt" => return self.bigint_native(name, &this, &args),
             "Object" | "Reflect" | "o" | "species" | "re" => {
                 if let Some(v) = self.object_native(name, &this, &args)? {
                     return Ok(v);
@@ -1435,7 +1463,7 @@ impl<'p> Interp<'p> {
                     .filter_map(|v| char::from_u32(v.num() as u32))
                     .collect::<String>(),
             )),
-            "Number" => V::Num(if args.is_empty() { 0.0 } else { self.to_num(&a(0))? }),
+            "Number" => V::Num(if args.is_empty() { 0.0 } else { self.number_of(&a(0))? }),
             "Number.isFinite" => V::Bool(matches!(a(0), V::Num(n) if n.is_finite())),
             "Number.isNaN" => V::Bool(matches!(a(0), V::Num(n) if n.is_nan())),
             "Number.isInteger" => V::Bool(matches!(a(0), V::Num(n) if n.is_finite() && n.fract() == 0.0)),
@@ -1742,6 +1770,14 @@ impl<'p> Interp<'p> {
                 }
                 if v.type_of() == "function" || matches!(o.0.borrow().kind, Kind::Symbol(_)) {
                     return Ok(None);
+                }
+                let big = match &o.0.borrow().kind {
+                    Kind::BigInt(_) => true,
+                    Kind::Prim(p) => super::bigint::is_bigint(p),
+                    _ => false,
+                };
+                if big {
+                    return self.type_error("Do not know how to serialize a BigInt");
                 }
                 // A string, number or boolean in an object is written as its value.
                 let prim = match &o.0.borrow().kind {
@@ -2996,7 +3032,7 @@ impl<'p> Interp<'p> {
             "d.getHours" | "d.getUTCHours" => V::Num(field(3)),
             "d.getMinutes" | "d.getUTCMinutes" => V::Num(field(4)),
             "d.getSeconds" | "d.getUTCSeconds" => V::Num(field(5)),
-            "d.getMilliseconds" => V::Num(field(6)),
+            "d.getMilliseconds" | "d.getUTCMilliseconds" => V::Num(field(6)),
             "d.getDay" | "d.getUTCDay" => V::Num(if t.is_nan() { f64::NAN } else { weekday(t) as f64 }),
             "d.getTimezoneOffset" => V::Num(0.0),
             "d.toISOString" | "d.toJSON" => {
@@ -3031,69 +3067,38 @@ impl<'p> Interp<'p> {
                 return self.locale_date(parts, wants, &a(0), &a(1));
             }
             "d.setTime" => set(n(0)?),
-            "d.setFullYear" => set(make_time(
-                n(0)?,
-                field(1),
-                field(2),
-                field(3),
-                field(4),
-                field(5),
-                field(6),
-            )),
-            "d.setMonth" => set(make_time(
-                field(0),
-                n(0)?,
-                field(2),
-                field(3),
-                field(4),
-                field(5),
-                field(6),
-            )),
-            "d.setDate" => set(make_time(
-                field(0),
-                field(1),
-                n(0)?,
-                field(3),
-                field(4),
-                field(5),
-                field(6),
-            )),
-            "d.setHours" => set(make_time(
-                field(0),
-                field(1),
-                field(2),
-                n(0)?,
-                if args.len() > 1 { n(1)? } else { field(4) },
-                if args.len() > 2 { n(2)? } else { field(5) },
-                if args.len() > 3 { n(3)? } else { field(6) },
-            )),
-            "d.setMinutes" => set(make_time(
-                field(0),
-                field(1),
-                field(2),
-                field(3),
-                n(0)?,
-                field(5),
-                field(6),
-            )),
-            "d.setSeconds" => set(make_time(
-                field(0),
-                field(1),
-                field(2),
-                field(3),
-                field(4),
-                n(0)?,
-                field(6),
-            )),
-            "d.setMilliseconds" => set(make_time(
-                field(0),
-                field(1),
-                field(2),
-                field(3),
-                field(4),
-                field(5),
-                n(0)?,
-            )),
+            // The time zone is UTC, so each setter and its UTC form are one: the field it names and the optional
+            // ones after it, from the arguments given (`setUTCFullYear(2026, 2, 14)`), the rest from the date.
+            _ if name.starts_with("d.set") => {
+                let (first, count) = match name.trim_start_matches("d.set").trim_start_matches("UTC") {
+                    "FullYear" => (0, 3),
+                    "Month" => (1, 2),
+                    "Date" => (2, 1),
+                    "Hours" => (3, 4),
+                    "Minutes" => (4, 3),
+                    "Seconds" => (5, 2),
+                    "Milliseconds" => (6, 1),
+                    _ => return self.unsupported(format!("Date.prototype.{}", &name[2..])),
+                };
+                // Only `setFullYear` gives an invalid date a value, starting from time zero.
+                let base = if t.is_nan() && first == 0 { 0.0 } else { t };
+                let mut f = [f64::NAN; 7];
+                if !base.is_nan() {
+                    let c = civil(base);
+                    f = [c.0, c.1, c.2, c.3, c.4, c.5, c.6].map(|x| x as f64);
+                }
+                for i in 0..count {
+                    if i == 0 || i < args.len() {
+                        f[first + i] = n(i)?.trunc();
+                    }
+                }
+                let nt = make_time(f[0], f[1], f[2], f[3], f[4], f[5], f[6]);
+                set(if base.is_nan() || nt.abs() > 8.64e15 {
+                    f64::NAN
+                } else {
+                    nt
+                })
+            }
             _ => return self.unsupported(format!("Date.prototype.{}", &name[2..])),
         })
     }

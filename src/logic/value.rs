@@ -164,6 +164,8 @@ pub enum Kind {
     Date(f64),
     Element,
     Symbol(Rc<str>),
+    /// A BigInt (`123n`): a primitive, held as a frozen object as a symbol is (see `bigint.rs`).
+    BigInt(Rc<super::bigint::BigInt>),
     Proxy(V, V),
     Context,
     Error,
@@ -703,7 +705,8 @@ impl V {
             V::Bool(b) => *b,
             V::Num(n) => *n != 0.0 && !n.is_nan(),
             V::Str(s) => !s.is_empty(),
-            V::Obj(_) => true,
+            // Every object is truthy but `0n`, which is a primitive here held as one.
+            V::Obj(o) => !matches!(&o.0.borrow().kind, Kind::BigInt(b) if b.is_zero()),
         }
     }
     pub fn obj(&self) -> Option<&O> {
@@ -722,6 +725,7 @@ impl V {
             V::Obj(o) => match &o.0.borrow().kind {
                 Kind::Func(_) | Kind::Native(..) | Kind::Bound(..) | Kind::Class(_) => "function",
                 Kind::Symbol(_) => "symbol",
+                Kind::BigInt(_) => "bigint",
                 Kind::Proxy(t, _) => t.type_of(),
                 Kind::Builtin("Function.prototype") => "function",
                 _ => "object",
@@ -799,7 +803,7 @@ pub fn strict_eq(a: &V, b: &V) -> bool {
         (V::Bool(x), V::Bool(y)) => x == y,
         (V::Num(x), V::Num(y)) => x == y,
         (V::Str(x), V::Str(y)) => x == y,
-        (V::Obj(x), V::Obj(y)) => x.ptr_eq(y),
+        (V::Obj(x), V::Obj(y)) => x.ptr_eq(y) || super::bigint::same(x, y),
         _ => false,
     }
 }

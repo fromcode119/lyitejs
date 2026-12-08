@@ -31,6 +31,7 @@ pub fn is_builtin_object(name: &str) -> bool {
             | "Number.prototype"
             | "Boolean.prototype"
             | "Symbol.prototype"
+            | "BigInt.prototype"
             | "Map.prototype"
             | "Set.prototype"
             | "WeakMap.prototype"
@@ -68,6 +69,8 @@ pub fn native_length(name: &str) -> Option<u8> {
         "Date" | "Date.UTC" => 7,
         "Symbol" | "Map" | "Set" | "WeakMap" | "WeakSet" | "URLSearchParams" => 0,
         "Iterator" | "Iterator.concat" => 0,
+        "BigInt" => 1,
+        "BigInt.asIntN" | "BigInt.asUintN" => 2,
         "Iterator.from" | "GeneratorFunction" | "AsyncGeneratorFunction" => 1,
         "parseInt" => 2,
         "parseFloat" | "isNaN" | "isFinite" | "encodeURIComponent" | "encodeURI" | "decodeURIComponent"
@@ -229,9 +232,9 @@ impl Desc {
     }
 }
 
-/// Whether `v` is an object in the language's sense: a symbol is a primitive.
+/// Whether `v` is an object in the language's sense: a symbol or a BigInt is a primitive.
 pub fn is_object(v: &V) -> bool {
-    matches!(v, V::Obj(o) if !matches!(o.0.borrow().kind, Kind::Symbol(_)))
+    matches!(v, V::Obj(o) if !matches!(o.0.borrow().kind, Kind::Symbol(_) | Kind::BigInt(_)))
 }
 
 /// An accessor's function, or `None` for `undefined`.
@@ -307,6 +310,7 @@ impl Interp<'_> {
                     put(o, k, V::Num(x), FIXED);
                 }
             }
+            "BigInt" => self.ctor(o, "BigInt.prototype", &["BigInt.asIntN", "BigInt.asUintN"]),
             "Symbol" => {
                 self.ctor(o, "Symbol.prototype", &["Symbol.for"]);
                 for k in [
@@ -392,6 +396,15 @@ impl Interp<'_> {
             "Number.prototype" => self.proto_members(o, "Number", Some("Object.prototype"), b.number),
             "Boolean.prototype" => {
                 self.proto_members(o, "Boolean", Some("Object.prototype"), &["b.toString", "b.valueOf"])
+            }
+            "BigInt.prototype" => {
+                self.proto_members(
+                    o,
+                    "BigInt",
+                    Some("Object.prototype"),
+                    &["bigint.toString", "bigint.valueOf"],
+                );
+                put(o, "@@Symbol.toStringTag", V::str("BigInt"), NO_ENUM | NO_WRITE);
             }
             "Symbol.prototype" => {
                 self.proto_members(o, "Symbol", Some("Object.prototype"), &["sym.toString", "sym.valueOf"]);
@@ -561,6 +574,8 @@ impl Interp<'_> {
             Kind::Regex(..) => "RegExp.prototype",
             Kind::Date(_) => "Date.prototype",
             Kind::Symbol(_) => "Symbol.prototype",
+            Kind::BigInt(_) => "BigInt.prototype",
+            Kind::Prim(v) if super::bigint::is_bigint(v) => "BigInt.prototype",
             Kind::Prim(V::Str(_)) => "String.prototype",
             Kind::Prim(V::Num(_)) => "Number.prototype",
             Kind::Prim(V::Bool(_)) => "Boolean.prototype",
@@ -1351,6 +1366,10 @@ impl Interp<'_> {
     /// `ToObject`: a primitive in its wrapper.
     pub(crate) fn to_object(&self, v: &V) -> R<O> {
         match v {
+            v @ V::Obj(_) if super::bigint::is_bigint(v) => Ok(O::new(
+                Kind::Prim(v.clone()),
+                self.native("BigInt.prototype").obj().cloned(),
+            )),
             V::Obj(o) => Ok(o.clone()),
             V::Undef | V::Null => self.type_error("Cannot convert undefined or null to object"),
             p => Ok(O::new(Kind::Prim(p.clone()), None)),

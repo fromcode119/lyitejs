@@ -13,6 +13,13 @@ What changed in each version of lyite.js, newest first.
 - A call that reaches a member a built-in value does not have stops the render naming it
   (`String.prototype.isWellFormed is not implemented in lyite`) instead of a `TypeError` the app could catch and
   render a fallback for.
+- Server rendering matches React 19 where its own server tests and real libraries found a difference: a state
+  update during render renders the component again until it settles; React is one complete object however it is
+  reached (`React.version`, `{ ...React }`, a CommonJS `require('react')` in a bundle); `<select multiple>` with
+  an array value; custom elements' attributes; an empty `href` or `data`; the text of `<script>` and `<style>`;
+  children given as an iterable object; `cloneElement` of any object. `structuredClone`, `Request` and `Headers`
+  are there for code that renders on a server, and so are the UTC setters of `Date`; a date used as a number is
+  its time.
 - Generators run: `function*`, generator methods, `yield` anywhere an expression can stand, `yield*`, and
   `return()`/`throw()` with the body's `finally` blocks. Each body runs on a small stack of its own that it stops
   and continues on, so code that makes no generator pays nothing for them. `async` generators and `for await`

@@ -279,6 +279,15 @@ impl<'p> Interp<'p> {
             return Ok(v);
         }
         if !self.busy.borrow_mut().insert(id.to_string()) {
+            let hoisted = self
+                .prog
+                .globals
+                .get(id)
+                .and_then(|g| g.get(self.prog).ok())
+                .is_some_and(|g| g.is_var);
+            if hoisted {
+                return Ok(V::Undef);
+            }
             return Err(Ctl::Throw(
                 self.error("ReferenceError", &format!("{id} is used before it is initialised")),
             ));
@@ -810,21 +819,30 @@ impl<'p> Interp<'p> {
                     return Err(Ctl::Throw(self.error("ReferenceError", &format!("{n} is not defined"))));
                 }
             }
-            Pat::Obj { props, rest } => {
+            Pat::Obj { props, rest, rp } => {
                 if v.is_nullish() {
                     return self.type_error("Cannot destructure undefined or null");
                 }
                 let _held = self.held.hold(&v);
+                let mut taken: Vec<Rc<str>> = Vec::with_capacity(props.len());
                 for p in props {
+                    let key = match &p.computed {
+                        Some(k) => {
+                            let k = self.eval(k, cx)?;
+                            self.key(&k)?
+                        }
+                        None => p.key.clone(),
+                    };
                     // A plain object's own or inherited data property is read in place.
                     let plain = match &v {
-                        V::Obj(o) => o.plain_get(&p.key),
+                        V::Obj(o) => o.plain_get(&key),
                         _ => None,
                     };
                     let mut item = match plain {
                         Some(item) => item,
-                        None => self.get_str(&v, &p.key)?,
+                        None => self.get_str(&v, &key)?,
                     };
+                    taken.push(key);
                     if matches!(item, V::Undef) {
                         if let Some(d) = &p.def {
                             item = self.eval(d, cx)?;
@@ -832,12 +850,11 @@ impl<'p> Interp<'p> {
                     }
                     self.bind(&p.pat, item, cx, declare)?;
                 }
-                if let Some(r) = rest {
-                    let taken: Vec<&str> = props.iter().map(|p| &*p.key).collect();
+                if rest.is_some() || rp.is_some() {
                     let out = O::new(Kind::Plain, None);
                     if let V::Obj(o) = &v {
                         for k in o.keys() {
-                            if !taken.contains(&&*k) {
+                            if !taken.contains(&k) {
                                 let item = match o.plain_get(&k) {
                                     Some(item) => item,
                                     None => self.get_str(&v, &k)?,
@@ -846,15 +863,7 @@ impl<'p> Interp<'p> {
                             }
                         }
                     }
-                    self.bind(
-                        &Pat::Id {
-                            n: r.clone(),
-                            r: Default::default(),
-                        },
-                        V::Obj(out),
-                        cx,
-                        declare,
-                    )?;
+                    self.bind_rest(rest, rp, V::Obj(out), cx, declare)?;
                 }
             }
             Pat::Arr { items, rest, rp } => {
@@ -931,6 +940,23 @@ impl<'p> Interp<'p> {
             }
         }
         Ok(())
+    }
+
+    /// Binds what a pattern's `...rest` collected: to its name, or to the pattern or place it is.
+    fn bind_rest(&self, name: &Option<Rc<str>>, pat: &Option<Box<Pat>>, v: V, cx: &Cx, declare: bool) -> R<()> {
+        match (name, pat) {
+            (Some(n), _) => self.bind(
+                &Pat::Id {
+                    n: n.clone(),
+                    r: Default::default(),
+                },
+                v,
+                cx,
+                declare,
+            ),
+            (None, Some(p)) => self.bind(p, v, cx, declare),
+            (None, None) => Ok(()),
+        }
     }
 
     // ---- statements ------------------------------------------------------------------------------------------
@@ -1383,17 +1409,19 @@ impl<'p> Interp<'p> {
                 let v = self.eval(a, cx)?;
                 Ok(match &**op {
                     "!" => V::Bool(!v.truthy()),
-                    "-" => V::Num(-self.to_num(&v)?),
+                    "-" => self.negate(&v)?,
                     "+" => V::Num(self.to_num(&v)?),
-                    "~" => V::Num(!(to_i32(self.to_num(&v)?)) as f64),
+                    "~" => match self.bigint_not(&v) {
+                        Some(b) => b,
+                        None => V::Num(!(to_i32(self.to_num(&v)?)) as f64),
+                    },
                     _ => return self.unsupported(format!("operator {op}")),
                 })
             }
             E::Update { op, prefix, t } => {
-                let old = self.to_num(&self.eval(t, cx)?)?;
-                let new = if &**op == "++" { old + 1.0 } else { old - 1.0 };
-                self.assign_to(t, V::Num(new), cx)?;
-                Ok(V::Num(if *prefix { new } else { old }))
+                let (old, new) = self.step(&self.eval(t, cx)?, &**op == "++")?;
+                self.assign_to(t, new.clone(), cx)?;
+                Ok(if *prefix { new } else { old })
             }
             E::Seq { items } => {
                 let mut last = V::Undef;
@@ -1451,6 +1479,25 @@ impl<'p> Interp<'p> {
                 let l = self.eval(a, cx)?;
                 let r = self.eval(b, cx)?;
                 self.binary(op, l, r)
+            }
+            E::Chain { op, items } => {
+                let Some((first, rest)) = items.split_first() else {
+                    return Ok(V::Undef);
+                };
+                let mut left = self.eval(first, cx)?;
+                for item in rest {
+                    left = match op.code {
+                        OpCode::And if !left.truthy() => return Ok(left),
+                        OpCode::Or if left.truthy() => return Ok(left),
+                        OpCode::Nullish if !left.is_nullish() => return Ok(left),
+                        OpCode::And | OpCode::Or | OpCode::Nullish => self.eval(item, cx)?,
+                        _ => {
+                            let right = self.eval(item, cx)?;
+                            self.binary(op, left, right)?
+                        }
+                    };
+                }
+                Ok(left)
             }
             E::Arr { items } => {
                 let mut out = Vec::with_capacity(items.len());
@@ -1512,6 +1559,24 @@ impl<'p> Interp<'p> {
             E::Class { cls } => self.class(cls, cx, cls.name.as_deref().unwrap_or(""), None),
             E::El { ty, props, children } => self.element(ty, props, children, cx),
             E::Regex { src, flags } => self.regex_from(src, flags, true),
+            E::BigInt { v, parsed } => {
+                let b = match parsed.get() {
+                    Some(b) => b.clone(),
+                    None => {
+                        // A literal too large to hold is refused as `BigInt("…")` refuses one.
+                        let b = super::bigint::BigInt::parse(v, 10).map_err(|e| {
+                            let kind = if e == super::bigint::NotBigInt::TooLarge {
+                                "RangeError"
+                            } else {
+                                "SyntaxError"
+                            };
+                            Ctl::Throw(self.error(kind, &format!("{v} is not a BigInt literal lyite can hold")))
+                        })?;
+                        parsed.get_or_init(|| Rc::new(b)).clone()
+                    }
+                };
+                Ok(super::bigint::value((*b).clone()))
+            }
             E::Tpl { parts } => {
                 let mut out = String::new();
                 for p in parts {
@@ -1821,6 +1886,9 @@ impl<'p> Interp<'p> {
 
     // ---- operators -------------------------------------------------------------------------------------------
     pub fn binary(&self, op: &str, l: V, r: V) -> R<V> {
+        if let Some(v) = self.bigint_binary(op, &l, &r)? {
+            return Ok(v);
+        }
         Ok(match op {
             "+" => {
                 let lp = self.to_primitive(&l)?;
@@ -1915,7 +1983,14 @@ impl<'p> Interp<'p> {
                         "Object" => true,
                         "URL" => d.props.contains_key("@@href"),
                         "Promise" => matches!(d.kind, Kind::Promise(_)),
+                        // A primitive in an object: `new Number(1)`, `Object('a')`, `Object(1n)`.
+                        "Number" => matches!(d.kind, Kind::Prim(V::Num(_))),
+                        "String" => matches!(d.kind, Kind::Prim(V::Str(_))),
+                        "Boolean" => matches!(d.kind, Kind::Prim(V::Bool(_))),
+                        "BigInt" => matches!(&d.kind, Kind::Prim(p) if super::bigint::is_bigint(p)),
                         "URLSearchParams" => d.props.contains_key("@@list"),
+                        "Request" => d.props.contains_key("@@request"),
+                        "Headers" => d.props.contains_key("@@headers"),
                         "Function" => matches!(
                             d.kind,
                             Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..)
@@ -1940,6 +2015,9 @@ impl<'p> Interp<'p> {
     // ---- conversions -----------------------------------------------------------------------------------------
     pub fn to_primitive(&self, v: &V) -> R<V> {
         let V::Obj(o) = v else { return Ok(v.clone()) };
+        if super::bigint::is_bigint(v) {
+            return Ok(v.clone());
+        }
         let is_date = matches!(o.0.borrow().kind, Kind::Date(_));
         if is_date {
             return Ok(V::Str(self.to_str(v)?));
@@ -2007,7 +2085,17 @@ impl<'p> Interp<'p> {
     }
 
     pub fn to_num(&self, v: &V) -> R<f64> {
+        if super::bigint::is_bigint(v) {
+            return Err(Ctl::Throw(
+                self.error("TypeError", "Cannot convert a BigInt value to a number"),
+            ));
+        }
         match v {
+            // A number is asked of a date first, so it gives its time, not its text (`+date`, `new Date(date)`).
+            V::Obj(o) if matches!(o.0.borrow().kind, Kind::Date(_)) => match o.0.borrow().kind {
+                Kind::Date(t) => Ok(t),
+                _ => Ok(f64::NAN),
+            },
             V::Obj(o) if matches!(o.0.borrow().kind, Kind::Symbol(_)) => {
                 self.type_error("Cannot convert a Symbol value to a number")
             }
@@ -2044,6 +2132,9 @@ impl<'p> Interp<'p> {
             V::Num(n) => Rc::from(num_to_str(*n)),
             V::Str(s) => s.clone(),
             V::Obj(o) => {
+                if let Some(b) = super::bigint::of(v) {
+                    return Ok(Rc::from(b.to_string_radix(10)));
+                }
                 if let Some(f) = self.user_method(o, "toString") {
                     let r = self.call(&f, v.clone(), vec![])?;
                     if !matches!(r, V::Obj(_)) {

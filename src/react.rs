@@ -622,6 +622,9 @@ pub fn select_value(select_props: &Value) -> Value {
 /// `option` and `textarea`. For an `option`, `selected` is the enclosing select's value (see
 /// [`select_value`]) and `label` is the option's text, used when the option has no `value`.
 pub fn element_attrs(props: &Value, tag: &str, selected: Option<&Value>, label: Option<&str>) -> String {
+    if is_custom_element(tag) {
+        return custom_element_attrs(props);
+    }
     let deferred = deferred_props(tag);
     let mut out = String::new();
     let Ok(keys) = props.try_iter() else { return out };
@@ -631,7 +634,23 @@ pub fn element_attrs(props: &Value, tag: &str, selected: Option<&Value>, label: 
         if is_nothing(&value) || deferred.contains(&name.as_str()) {
             continue;
         }
-        push_attribute(&mut out, &name, &value);
+        match (tag, name.as_str()) {
+            // An empty link is still a link to the page itself.
+            ("a", "href") if value.as_str() == Some("") => push(&mut out, "href", ""),
+            // An `<object>` with no data loads nothing.
+            ("object", "data") => {
+                let url = js_string(&value);
+                if !url.is_empty() {
+                    let url = if is_javascript_url(&url) {
+                        BLOCKED_URL.to_string()
+                    } else {
+                        url
+                    };
+                    push(&mut out, "data", &escape(&url));
+                }
+            }
+            _ => push_attribute(&mut out, &name, &value),
+        }
     }
     match tag {
         "input" | "button" | "form" => {
@@ -673,6 +692,98 @@ pub fn element_attrs(props: &Value, tag: &str, selected: Option<&Value>, label: 
             }
         }
         _ => {}
+    }
+    out
+}
+
+/// The text of a `<script>` or `<style>` as React writes it: unescaped, except that `<s` + `rest` (`cript`, `tyle`)
+/// in any case, after `<` or `</`, has its `s` written as `lower` (or `upper` for `S`), so the text cannot close
+/// the element.
+pub fn raw_text(text: &str, rest: &str, lower: &str, upper: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let at = if bytes.get(i + 1) == Some(&b'/') { i + 2 } else { i + 1 };
+            let s = bytes.get(at).copied();
+            let tail = bytes.get(at + 1..at + 1 + rest.len());
+            if matches!(s, Some(b's' | b'S')) && tail.is_some_and(|t| t.eq_ignore_ascii_case(rest.as_bytes())) {
+                out.push_str(&text[last..at]);
+                out.push_str(if s == Some(b's') { lower } else { upper });
+                last = at + 1;
+                i = at + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// Whether React writes `tag` as a custom element: a name with a `-`, except the SVG and MathML elements whose
+/// names have one.
+pub fn is_custom_element(tag: &str) -> bool {
+    tag.contains('-')
+        && !matches!(
+            tag,
+            "annotation-xml"
+                | "color-profile"
+                | "font-face"
+                | "font-face-src"
+                | "font-face-uri"
+                | "font-face-format"
+                | "font-face-name"
+                | "missing-glyph"
+        )
+}
+
+/// The attributes of a custom element (see [`is_custom_element`]): every prop under its own name, `true` as an empty
+/// value, and nothing for `false` or an object; only `className` and `style` are translated.
+fn custom_element_attrs(props: &Value) -> String {
+    let mut out = String::new();
+    let Ok(keys) = props.try_iter() else { return out };
+    for key in keys {
+        let name = js_string(&key);
+        let value = props.get_item(&key).unwrap_or(Value::UNDEFINED);
+        if is_nothing(&value) {
+            continue;
+        }
+        match name.as_str() {
+            "style" => {
+                let declarations = css(&value);
+                if !declarations.is_empty() {
+                    push(&mut out, "style", &declarations);
+                }
+            }
+            "children"
+            | "dangerouslySetInnerHTML"
+            | "suppressContentEditableWarning"
+            | "suppressHydrationWarning"
+            | "ref"
+            | "key" => {}
+            _ if !is_attribute_name_safe(&name) => {}
+            _ => {
+                let attr = if name == "className" { "class" } else { name.as_str() };
+                match value.kind() {
+                    ValueKind::Bool if value.is_true() => push(&mut out, attr, ""),
+                    ValueKind::Bool | ValueKind::Seq | ValueKind::Map | ValueKind::Iterable => {}
+                    _ => {
+                        // As for any element, data never places a `javascript:` URL in the page.
+                        let text = js_string(&value);
+                        let lower = attr.to_ascii_lowercase();
+                        let text = if URL_ATTRIBUTES.contains(&lower.as_str()) && is_javascript_url(&text) {
+                            BLOCKED_URL.to_string()
+                        } else {
+                            text
+                        };
+                        push(&mut out, attr, &escape(&text));
+                    }
+                }
+            }
+        }
     }
     out
 }

@@ -63,12 +63,15 @@ fn add(out: &mut Vec<Rc<str>>, n: &Rc<str>) {
 fn pat_names(p: &Pat, out: &mut Vec<Rc<str>>) {
     match p {
         Pat::Id { n, .. } => add(out, n),
-        Pat::Obj { props, rest } => {
+        Pat::Obj { props, rest, rp } => {
             for pp in props {
                 pat_names(&pp.pat, out);
             }
             if let Some(r) = rest {
                 add(out, r);
+            }
+            if let Some(p) = rp {
+                pat_names(p, out);
             }
         }
         Pat::Arr { items, rest, rp } => {
@@ -192,12 +195,18 @@ impl Resolver<'_> {
     fn pat(&mut self, p: &Pat) {
         match p {
             Pat::Id { n, r } => self.resolve(n, r),
-            Pat::Obj { props, .. } => {
+            Pat::Obj { props, rp, .. } => {
                 for pp in props {
+                    if let Some(k) = &pp.computed {
+                        self.expr(k);
+                    }
                     self.pat(&pp.pat);
                     if let Some(d) = &pp.def {
                         self.expr(d);
                     }
+                }
+                if let Some(p) = rp {
+                    self.pat(p);
                 }
             }
             Pat::Arr { items, rp, .. } => {
@@ -330,6 +339,7 @@ impl Resolver<'_> {
             | E::Global { .. }
             | E::Host { .. }
             | E::React { .. }
+            | E::BigInt { .. }
             | E::Regex { .. }
             | E::Ns { .. } => {}
             E::Var { n, r } => self.resolve(n, r),
@@ -354,7 +364,7 @@ impl Resolver<'_> {
             }
             E::Un { a, .. } => self.expr(a),
             E::Update { t, .. } | E::Delete { t } => self.expr(t),
-            E::Seq { items } | E::Arr { items } => self.exprs(items),
+            E::Seq { items } | E::Arr { items } | E::Chain { items, .. } => self.exprs(items),
             E::Assign { t, v, .. } => {
                 self.expr(t);
                 self.expr(v);
