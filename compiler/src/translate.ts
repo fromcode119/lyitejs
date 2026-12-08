@@ -120,7 +120,14 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   const rootNames = [...new Set([...config.fileNames, ...projects.flatMap((p) => p.config.fileNames), ...options.entries.map((e) => path.resolve(e.file)), ...exposeFiles.map((x) => x.file)])];
   const host = ts.createCompilerHost({ ...config.options, noEmit: true, allowJs: true });
   // What the prelude exposes is not resolved: the prelude already holds it.
-  host.resolveModuleNames = (names, containingFile) => names.map((name) => (linked(name) ? undefined : ts.resolveModuleName(name, containingFile, { ...optionsFor(containingFile), allowJs: true, resolveJsonModule: true }, ts.sys).resolvedModule));
+  // Nor is a library's type declaration: the library is translated from the JavaScript it ships (see
+  // `libraryExport`), and its types, often megabytes of them (an icon set declares every icon), are never read.
+  // React's are: its names are known by where they are declared.
+  host.resolveModuleNames = (names, containingFile) => names.map((name) => {
+    if (linked(name)) return undefined;
+    const r = ts.resolveModuleName(name, containingFile, { ...optionsFor(containingFile), allowJs: true, resolveJsonModule: true }, ts.sys).resolvedModule;
+    return r && r.isExternalLibraryImport && /\.d\.[mc]?ts$/.test(r.resolvedFileName) && !REACT_MODULES.has(name) && !/[\\/]node_modules[\\/]@types[\\/]react/.test(r.resolvedFileName) ? undefined : r;
+  });
   const program = ts.createProgram({ rootNames, options: { ...config.options, noEmit: true, allowJs: true, resolveJsonModule: true }, host });
   const checkers = new Map<string, ts.TypeChecker>();
   const programs: ts.Program[] = [program];
@@ -234,6 +241,20 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     const file = libraryEntryFile(specifier, fromFile);
     return file ? libraryFile(file) : null;
   };
+  // Library files read as one program. A file that is not a module (a script, whose declarations are global) is
+  // left to a program of its own, so that no file sees another's names.
+  const libraryFiles = (files: string[]): void => {
+    const todo = [...new Set(files)].filter((f) => !libraryPrograms.has(f) && /\.(m|c)?jsx?$/.test(f));
+    if (todo.length < 2) return;
+    const options = { allowJs: true, noEmit: true, noResolve: true, noLib: true, types: [], target: ts.ScriptTarget.Latest };
+    const host = ts.createCompilerHost(options);
+    let p = ts.createProgram({ rootNames: todo, options, host });
+    const modules = todo.filter((f) => { const sf = p.getSourceFile(f); return sf !== undefined && ts.isExternalModule(sf); });
+    if (modules.length < 2) return;
+    if (modules.length !== todo.length) p = ts.createProgram({ rootNames: modules, options, host, oldProgram: p });
+    programs.push(p);
+    for (const f of modules) libraryPrograms.set(f, p.getSourceFile(f)!);
+  };
   const libraryFile = (file: string): ts.SourceFile => {
     if (!libraryPrograms.has(file)) {
       const p = ts.createProgram({ rootNames: [file], options: { allowJs: true, noEmit: true, noResolve: true, noLib: true, types: [], target: ts.ScriptTarget.Latest } });
@@ -305,6 +326,9 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     const id = path.relative(root, sf.fileName);
     if (out.modules[id]) return { k: 'ns', id };
     out.modules[id] = {};
+    // The modules it re-exports from are read together: a package of a thousand icons is one program, not a
+    // thousand, each with a checker of its own.
+    libraryFiles(sf.statements.flatMap((st) => (ts.isExportDeclaration(st) && st.moduleSpecifier && ts.isStringLiteral(st.moduleSpecifier) ? [libraryEntryFile(st.moduleSpecifier.text, sf.fileName)] : [])).filter((f): f is string => f !== null));
     const exports: Record<string, Expr> = {};
     for (const name of libraryExportNames(sf, new Set())) exports[name] = libraryExport(sf.fileName, sf.fileName, name, at);
     out.modules[id] = exports;
