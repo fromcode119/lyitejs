@@ -17,4 +17,4 @@ Only files ending in `.html .htm .svg .xml .txt .jinja .j2` are loaded as templa
 
 ## Intl formatting
 
-Locale-aware `Intl` number and date formatting is not part of lyite.js, because the result depends on the locale data your browser bundle uses. Add it as your own filter and check it with `lyite parity`.
+Locale-aware `Intl` number and date formatting is not part of lyite.js templates, because the result depends on the locale data your browser bundle uses. Add it as your own filter and check it with `lyite parity`. A translated app has `Intl` as Node 22 writes it: see [Translated apps](translated-apps.md#intl).
