@@ -918,7 +918,7 @@ impl Interp<'_> {
                 }
                 // Held as a weak set holds its values: the collector drops it once nothing else reaches it.
                 let proto = proto.or_else(|| self.native("WeakRef.prototype").obj().cloned());
-                let o = O::new(Kind::Set(vec![target]), proto);
+                let o = O::new(Kind::Set(super::table::Table::from_entries([target])), proto);
                 super::value::Heap::weak_container(&o);
                 V::Obj(o)
             }
@@ -1225,7 +1225,7 @@ impl Interp<'_> {
             }
             "wr.deref" => match this.obj().map(|o| (o.0.borrow().proto.clone(), o.clone())) {
                 Some((Some(p), o)) if self.inherits_weakref(&p) => match &o.0.borrow().kind {
-                    Kind::Set(items) => items.first().cloned().unwrap_or(V::Undef),
+                    Kind::Set(items) => items.iter().next().cloned().unwrap_or(V::Undef),
                     _ => V::Undef,
                 },
                 _ => return self.type_error("WeakRef.prototype.deref called on an incompatible receiver"),

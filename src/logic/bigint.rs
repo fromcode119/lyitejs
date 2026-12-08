@@ -28,7 +28,7 @@ pub enum NotBigInt {
 
 /// An integer of any size: a sign and the magnitude, least significant limb first, with no zero limb at the top.
 /// Zero has no limbs and is never negative.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BigInt {
     neg: bool,
     mag: Vec<u32>,

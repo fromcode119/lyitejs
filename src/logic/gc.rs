@@ -57,7 +57,8 @@ impl Interp<'_> {
                     push_object(&mut values, p, epoch);
                 }
                 match &d.kind {
-                    Kind::Array(items) | Kind::Set(items) => items.iter().for_each(|v| push(&mut values, v, epoch)),
+                    Kind::Array(items) => items.iter().for_each(|v| push(&mut values, v, epoch)),
+                    Kind::Set(items) => items.iter().for_each(|v| push(&mut values, v, epoch)),
                     Kind::Map(pairs) => pairs.iter().for_each(|(k, v)| {
                         push(&mut values, k, epoch);
                         push(&mut values, v, epoch);
@@ -113,7 +114,7 @@ impl Interp<'_> {
             // An entry whose key is now reached keeps its value; marking that may reach more keys.
             for w in &reached_weak {
                 if let Kind::Map(pairs) = &w.0.borrow().kind {
-                    for (k, v) in pairs {
+                    for (k, v) in pairs.iter() {
                         if reached(k, epoch) && !reached(v, epoch) {
                             values.push(v.clone());
                         }
@@ -131,6 +132,9 @@ impl Interp<'_> {
                 Kind::Set(items) => items.iter().map(|k| reached(k, epoch)).collect(),
                 _ => continue,
             };
+            if keep.iter().all(|&k| k) {
+                continue;
+            }
             let mut keep = keep.into_iter();
             match &mut w.0.borrow_mut().kind {
                 Kind::Map(pairs) => pairs.retain(|_| keep.next().unwrap_or(true)),
