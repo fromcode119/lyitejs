@@ -15,6 +15,9 @@ pub enum Ctl {
     Ret(V),
     Brk(Option<String>),
     Cont(Option<String>),
+    /// A generator nothing can reach any more is unwinding its stopped body: every frame gives up what it holds
+    /// and passes this on. No `catch` takes it and no `finally` runs, as a generator never continued runs neither.
+    Abandon,
 }
 pub type R<T> = Result<T, Ctl>;
 
@@ -124,18 +127,19 @@ pub struct Interp<'p> {
     /// Objects `JSON.stringify` is inside of, to refuse a cycle as JavaScript does.
     pub visiting: RefCell<Vec<O>>,
     pub jobs: super::promise::Jobs,
-    namespaces: RefCell<HashMap<String, V, foldhash::fast::RandomState>>,
+    pub(crate) namespaces: RefCell<HashMap<String, V, foldhash::fast::RandomState>>,
     evaluated: RefCell<HashSet<String, foldhash::fast::RandomState>>,
     /// Where the native stack stood when this render began, to measure how much of it the render uses.
     pub(crate) stack_base: Cell<usize>,
     /// The generators whose bodies are running, innermost last: a `yield` stops the last one.
     /// `None` marks an `async` function called from one, whose `await`s are its own.
     pub(crate) running: RefCell<Vec<Option<Rc<super::generator::Gen>>>>,
-    /// Whether this world has made a generator: only then does a collection look for one still unfinished.
-    pub(crate) made_generator: Cell<bool>,
+    /// What the running generator's body holds that no scope does (see `generator::Held`): swapped into and out
+    /// of the generator as it starts and stops, so the collector reaches it while the body is stopped.
+    pub(crate) held: super::generator::Held,
     pub react: super::render::ReactState,
     /// Object and array literals, made once per world as a module would hold them (see `E::Lit`).
-    lits: RefCell<HashMap<usize, V, foldhash::fast::RandomState>>,
+    pub(crate) lits: RefCell<HashMap<usize, V, foldhash::fast::RandomState>>,
     /// The UTF-16 units of the strings last read by index, so a loop over a long string
     /// (`charCodeAt(i)`, `slice`, `length`) does not convert the whole string at every step.
     units: RefCell<Vec<KeptUnits>>,
@@ -143,6 +147,14 @@ pub struct Interp<'p> {
     pub kept: RefCell<Vec<(String, V)>>,
     /// Whether the program has changed a built-in prototype (see `intrinsics`).
     pub(crate) patched: Cell<bool>,
+    /// This interpreter's number, which its generators carry (see `generator::open_world`).
+    pub(crate) world: usize,
+}
+
+impl Drop for Interp<'_> {
+    fn drop(&mut self) {
+        self.close_world();
+    }
 }
 
 impl<'p> Interp<'p> {
@@ -171,12 +183,13 @@ impl<'p> Interp<'p> {
             evaluated: RefCell::new(HashSet::default()),
             stack_base: Cell::new(0),
             running: RefCell::new(Vec::new()),
-            made_generator: Cell::new(false),
+            held: Default::default(),
             react: Default::default(),
             lits: RefCell::new(HashMap::default()),
             units: RefCell::new(Vec::new()),
             kept: RefCell::new(Vec::new()),
             patched: Cell::new(false),
+            world: super::generator::open_world(),
         }
     }
 
@@ -729,11 +742,15 @@ impl<'p> Interp<'p> {
         if clo.func.is_async {
             // Inside a generator's body, the `await`s of an `async` function it calls are the function's own.
             let inside = !self.running.borrow().is_empty();
-            if inside {
+            let held = if inside {
                 self.running.borrow_mut().push(None);
-            }
+                Some(self.held.pause())
+            } else {
+                None
+            };
             let result = body.call(self, &cx);
-            if inside {
+            if let Some(held) = held {
+                self.held.unpause(held);
                 self.running.borrow_mut().pop();
             }
             return self.async_result(result);
@@ -822,6 +839,7 @@ impl<'p> Interp<'p> {
                 if v.is_nullish() {
                     return self.type_error("Cannot destructure undefined or null");
                 }
+                let _held = self.held.hold(&v);
                 let mut taken: Vec<Rc<str>> = Vec::with_capacity(props.len());
                 for p in props {
                     let key = match &p.computed {
@@ -1027,7 +1045,7 @@ impl<'p> Interp<'p> {
             S::Block { body, l } => self.block(body, l, cx),
             S::ForOf { pat, of, body, l, aw } => {
                 let of = self.eval(of, cx)?;
-                self.for_of(&of, *aw, label, |item| {
+                self.for_of(&of, *aw, label, &cx.scope, |item| {
                     let inner = self.scoped(cx, l);
                     let inner = inner.as_ref().unwrap_or(cx);
                     self.bind(pat, item, inner, true)?;
@@ -1036,6 +1054,7 @@ impl<'p> Interp<'p> {
             }
             S::ForIn { pat, of, body, l } => {
                 let target = self.eval(of, cx)?;
+                let _held = self.held.hold(&target);
                 for k in self.for_in_keys(&target)? {
                     if !self.for_in_has(&target, &k) {
                         continue;
@@ -1128,13 +1147,19 @@ impl<'p> Interp<'p> {
                         result = self.exec_body(h, inner);
                     }
                 }
-                if let Some(f) = fin {
+                if let (Some(f), false) = (fin, matches!(result, Err(Ctl::Abandon))) {
+                    // What the `try` ends with waits while the `finally` runs, which may stop a generator.
+                    let _held = match &result {
+                        Err(Ctl::Throw(v) | Ctl::Ret(v)) => Some(self.held.hold(v)),
+                        _ => None,
+                    };
                     self.block(f, lf, cx)?;
                 }
                 result
             }
             S::Switch { v, cases, l } => {
                 let value = self.eval(v, cx)?;
+                let _held = self.held.hold(&value);
                 let inner = self.scoped(cx, l);
                 let inner = inner.as_ref().unwrap_or(cx);
                 let mut start = None;
@@ -1200,8 +1225,22 @@ impl<'p> Interp<'p> {
             }
             E::Lit(Lit::Prim(v)) => Ok(v.clone()),
             E::This => Ok(cx.this.clone()),
+            _ if self.held.here(self.depth.get()) => self.eval_held(e, cx),
             _ => self.eval_inner(e, cx),
         }
+    }
+
+    /// An operand of an expression a generator's body may stop in (see `generator::Held`): what it works out is
+    /// kept until the expression it is part of ends, so the collector reaches it while the body is stopped.
+    #[inline(never)]
+    fn eval_held(&self, e: &E, cx: &Cx) -> R<V> {
+        let mark = self.held.mark();
+        let r = self.eval_inner(e, cx);
+        self.held.truncate(mark);
+        if let Ok(v @ V::Obj(_)) = &r {
+            self.held.push(v.clone());
+        }
+        r
     }
 
     #[inline(never)]
@@ -1495,6 +1534,8 @@ impl<'p> Interp<'p> {
             }
             E::Obj { props } => {
                 let o = O::new(Kind::Plain, None);
+                let o_v = V::Obj(o.clone());
+                let _held = self.held.hold(&o_v);
                 if !matches!(props.first(), Some(E::Spread { .. })) {
                     o.0.borrow_mut().props.reserve(props.len());
                 }

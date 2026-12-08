@@ -105,9 +105,15 @@ impl Body {
     /// The body of `func`, made the first time it is called.
     #[inline]
     pub fn of_func(func: &Func) -> &Body {
-        func.compiled.get_or_init(|| Body {
-            params: plain_params(func),
-            ..Body::of(&func.body)
+        func.compiled.get_or_init(|| {
+            // In a generator's body, an expression that may stop it keeps its operands (see `held`).
+            let outer = GENERATOR.with(|g| g.replace(func.gen));
+            let body = Body {
+                params: plain_params(func),
+                ..Body::of(&func.body)
+            };
+            GENERATOR.with(|g| g.set(outer));
+            body
         })
     }
 
@@ -466,7 +472,7 @@ fn statement_at(s: &S, label: Option<&'static str>) -> St {
             let aw = *aw;
             Box::new(move |it, cx| {
                 let of = of(it, cx)?;
-                it.for_of(&of, aw, label, |item| {
+                it.for_of(&of, aw, label, &cx.scope, |item| {
                     let inner = pass.enter(it, cx);
                     let flow = bind(it, inner.as_ref().unwrap_or(cx), item)
                         .and_then(|()| body.run(it, inner.as_ref().unwrap_or(cx)));
@@ -482,6 +488,7 @@ fn statement_at(s: &S, label: Option<&'static str>) -> St {
             let pass = Pass::of(l);
             Box::new(move |it, cx| {
                 let target = of(it, cx)?;
+                let _held = it.held.hold(&target);
                 for k in it.for_in_keys(&target)? {
                     if !it.for_in_has(&target, &k) {
                         continue;
@@ -539,7 +546,12 @@ fn statement_at(s: &S, label: Option<&'static str>) -> St {
                         result = h.run(it, inner);
                     }
                 }
-                if let Some(f) = &fin {
+                if let (Some(f), false) = (&fin, matches!(result, Err(Ctl::Abandon))) {
+                    // What the `try` ends with waits while the `finally` runs, which may stop a generator.
+                    let _held = match &result {
+                        Err(Ctl::Throw(v) | Ctl::Ret(v)) => Some(it.held.hold(v)),
+                        _ => None,
+                    };
                     f.run(it, cx)?;
                 }
                 result
@@ -553,6 +565,7 @@ fn statement_at(s: &S, label: Option<&'static str>) -> St {
             let l = keep(l);
             Box::new(move |it, cx| {
                 let value = value(it, cx)?;
+                let _held = it.held.hold(&value);
                 let inner = it.scoped(cx, l);
                 let inner = inner.as_ref().unwrap_or(cx);
                 let mut start = None;
@@ -668,6 +681,7 @@ pub(crate) fn pattern(p: &Pat, declare: bool) -> Bind {
                 if v.is_nullish() {
                     return it.type_error("Cannot destructure undefined or null");
                 }
+                let _held = it.held.hold(&v);
                 // The names taken so far, which a `...rest` leaves out: known up front unless some are computed.
                 let mut taken: Vec<Rc<str>> = Vec::new();
                 for (name, computed, (def, bind)) in parts.iter() {
@@ -811,6 +825,87 @@ fn rest_name(n: &Rc<str>, declare: bool) -> Bind {
     })
 }
 
+thread_local! {
+    /// Whether the body being made is a generator's.
+    static GENERATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether `e`, in a generator's body, may stop it: it holds a `yield`, or an `await` (which stops an `async`
+/// generator's body). A function written inside it is its own body and does not count; a class may hold either
+/// in a computed key or its `extends`, and counts.
+fn suspends(e: &E) -> bool {
+    let any = |list: &[E]| list.iter().any(suspends);
+    match e {
+        E::Yield { .. } | E::Await { .. } | E::Class { .. } => true,
+        E::Fn { .. }
+        | E::Lit { .. }
+        | E::Undef
+        | E::Untranslated { .. }
+        | E::This
+        | E::Super
+        | E::Global { .. }
+        | E::Host { .. }
+        | E::React { .. }
+        | E::Regex { .. }
+        | E::BigInt { .. }
+        | E::Ns { .. }
+        | E::Var { .. }
+        | E::Ref { .. } => false,
+        E::Get { o, p, .. } => suspends(o) || suspends(p),
+        E::Call { f, a, .. } | E::New { f, a } => suspends(f) || any(a),
+        E::SuperCall { a } => any(a),
+        E::Cond { c, t, e } => suspends(c) || suspends(t) || suspends(e),
+        E::Un { a, .. } => suspends(a),
+        E::Update { t, .. } | E::Delete { t } => suspends(t),
+        E::Seq { items } | E::Arr { items } | E::Chain { items, .. } => any(items),
+        E::Assign { t, v, .. } => suspends(t) || suspends(v),
+        E::Logic { a, b, .. } | E::Bin { a, b, .. } => suspends(a) || suspends(b),
+        E::Obj { props } => any(props),
+        E::Prop { key, v } => suspends(key) || suspends(v),
+        E::Getter { key, .. } | E::Setter { key, .. } => suspends(key),
+        E::Spread { v } => suspends(v),
+        E::El { ty, props, children } => suspends(ty) || any(props) || any(children),
+        E::Tpl { parts } => parts.iter().any(|p| matches!(p, TplPart::Expr(e) if suspends(e))),
+        E::Import { a, ns } => any(a) || ns.as_deref().is_some_and(suspends),
+        E::Pattern { pat } => pat_suspends(pat),
+    }
+}
+
+fn pat_suspends(p: &Pat) -> bool {
+    match p {
+        Pat::Id { .. } => false,
+        Pat::Target { t } => suspends(t),
+        Pat::Obj { props, .. } => props.iter().any(|p| {
+            p.computed.as_ref().is_some_and(suspends) || p.def.as_ref().is_some_and(suspends) || pat_suspends(&p.pat)
+        }),
+        Pat::Arr { items, rp, .. } => {
+            items
+                .iter()
+                .flatten()
+                .any(|i| i.def.as_ref().is_some_and(suspends) || pat_suspends(&i.pat))
+                || rp.as_deref().is_some_and(pat_suspends)
+        }
+    }
+}
+
+/// An expression a generator's body may stop in, evaluated so that every operand it has worked out is kept where
+/// the collector reaches it while the body is stopped (see `generator::Held`).
+fn held(e: &E) -> Ex {
+    let e = keep(e);
+    Box::new(move |it, cx| {
+        let region = it.held.begin(it.depth.get(), &cx.scope);
+        let r = it.eval(e, cx);
+        it.held.end(region);
+        r
+    })
+}
+
+/// Whether `e` is compiled as [`held`]: in a generator's body, when it may stop it.
+#[inline]
+fn is_held(e: &E) -> bool {
+    GENERATOR.with(|g| g.get()) && suspends(e)
+}
+
 fn fallback(e: &E) -> Ex {
     let e = keep(e);
     Box::new(move |it, cx| it.eval(e, cx))
@@ -940,6 +1035,9 @@ fn literal_key(p: &E) -> Option<Rc<str>> {
 
 pub fn expr(e: &E) -> Ex {
     let e = keep(e);
+    if is_held(e) {
+        return held(e);
+    }
     match e {
         E::Var { n, r } => match r.get() {
             Some(r) => var(e, n, r),
@@ -1394,6 +1492,10 @@ type Test = Box<dyn Fn(&Interp<'_>, &Cx) -> R<bool>>;
 
 fn test(e: &E) -> Test {
     let e = keep(e);
+    if is_held(e) {
+        let x = held(e);
+        return Box::new(move |it, cx| Ok(x(it, cx)?.truthy()));
+    }
     match e {
         E::Un { op, a } if op.code == OpCode::Not => {
             let a = test(a);

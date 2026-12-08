@@ -481,3 +481,70 @@ fn emotion_hash_runs_natively_with_the_library_s_results() {
         );
     }
 }
+
+/// A program the compiler made from JavaScript: `json` is its output, kept as it was written.
+fn compiled(json: &str) -> Logic {
+    Logic::from_json(json).unwrap()
+}
+
+#[test]
+fn a_generator_stopped_between_renders_keeps_what_its_frames_hold_through_a_collection() {
+    // function* g() {
+    //   for (const x of [{ v: 1 }, { v: 2 }]) { const o = { a: { v: 10 }, b: yield x.v }; yield o.a.v + o.b; }
+    //   const pair = [{ k: 'left' }, yield 'mid'];
+    //   yield pair[0].k + pair[1];
+    //   yield ((a, b) => a.k + b)({ k: 'arg' }, yield 'mid2');
+    //   try { return { r: 'ret' }; } finally { yield 'fin'; }
+    // }
+    // const it = g();
+    // export function f(x) { const r = it.next(x); const garbage = { r }; garbage.self = garbage;
+    //   return JSON.stringify(r.done ? r.value.r : r.value); }
+    let logic = compiled(TEMPS);
+    let world = logic.world(&json!({}));
+    let steps = [
+        (json!(null), "1"),
+        (json!(5), "15"),
+        (json!(null), "2"),
+        (json!(7), "17"),
+        (json!(null), "\"mid\""),
+        (json!("R"), "\"leftR\""),
+        (json!(null), "\"mid2\""),
+        (json!("S"), "\"argS\""),
+        (json!(null), "\"fin\""),
+        (json!(null), "\"ret\""),
+    ];
+    // Each step stops the body with something only its frames hold: the array a `for...of` reads, an object
+    // literal half made, an array literal's first item, a call's first argument, what a `finally` returns after.
+    for (arg, expected) in steps {
+        world.collect();
+        assert_eq!(world.render("f", &[arg], 0.0).unwrap(), expected);
+    }
+}
+
+#[test]
+fn a_generator_that_never_finishes_does_not_stop_collection() {
+    // function* ids() { let n = 0; while (true) { const tag = { n }; yield `${tag.n}`; n = tag.n + 1; } }
+    // const seq = ids();
+    // export function f() { const id = seq.next().value; const a = { id }; a.self = a; const g = () => g; return id; }
+    let logic = compiled(FOREVER);
+    let world = logic.world(&json!({}));
+    assert_eq!(world.render("f", &[], 0.0).unwrap(), "0");
+    world.collect();
+    let kept = world.heap_size();
+    for i in 1..=2000 {
+        assert_eq!(world.render("f", &[], 0.0).unwrap(), i.to_string());
+        if i % 100 == 0 {
+            world.collect();
+            // The generator's scope and what its stopped body holds stay; two thousand renders' cycles do not.
+            assert!(
+                world.heap_size() <= kept + 4,
+                "{} objects and scopes left after {i} renders, {kept} after one",
+                world.heap_size()
+            );
+        }
+    }
+}
+
+const TEMPS: &str = r#"{"version":1,"entries":{"f":"app.mjs#f@336"},"globals":{"app.mjs#f@336":{"fn":{"params":[{"pat":{"k":"id","n":"x"},"rest":false}],"body":[{"k":"let","pat":{"k":"id","n":"r"},"v":{"k":"call","f":{"k":"get","o":{"k":"ref","id":"app.mjs#it@326"},"p":{"k":"lit","v":"next"},"opt":false,"chain":false},"a":[{"k":"var","n":"x"}],"opt":false,"chain":false}},{"k":"let","pat":{"k":"id","n":"garbage"},"v":{"k":"obj","props":[{"k":"prop","key":{"k":"lit","v":"r"},"v":{"k":"var","n":"r"}}]}},{"k":"expr","v":{"k":"assign","op":"=","t":{"k":"get","o":{"k":"var","n":"garbage"},"p":{"k":"lit","v":"self"},"opt":false,"chain":false},"v":{"k":"var","n":"garbage"}}},{"k":"ret","v":{"k":"call","f":{"k":"get","o":{"k":"global","n":"JSON"},"p":{"k":"lit","v":"stringify"},"opt":false,"chain":false},"a":[{"k":"cond","c":{"k":"get","o":{"k":"var","n":"r"},"p":{"k":"lit","v":"done"},"opt":false,"chain":false},"t":{"k":"get","o":{"k":"get","o":{"k":"var","n":"r"},"p":{"k":"lit","v":"value"},"opt":false,"chain":false},"p":{"k":"lit","v":"r"},"opt":false,"chain":false},"e":{"k":"get","o":{"k":"var","n":"r"},"p":{"k":"lit","v":"value"},"opt":false,"chain":false}}],"opt":false,"chain":false}}],"arrow":false,"name":"f"}},"app.mjs#it@326":{"init":{"k":"call","f":{"k":"ref","id":"app.mjs#g@0"},"a":[],"opt":false,"chain":false}},"app.mjs#g@0":{"fn":{"params":[],"body":[{"k":"for-of","pat":{"k":"id","n":"x"},"of":{"k":"arr","items":[{"k":"obj","props":[{"k":"prop","key":{"k":"lit","v":"v"},"v":{"k":"lit","v":1}}]},{"k":"obj","props":[{"k":"prop","key":{"k":"lit","v":"v"},"v":{"k":"lit","v":2}}]}]},"body":[{"k":"let","pat":{"k":"id","n":"o"},"v":{"k":"obj","props":[{"k":"prop","key":{"k":"lit","v":"a"},"v":{"k":"obj","props":[{"k":"prop","key":{"k":"lit","v":"v"},"v":{"k":"lit","v":10}}]}},{"k":"prop","key":{"k":"lit","v":"b"},"v":{"k":"yield","v":{"k":"get","o":{"k":"var","n":"x"},"p":{"k":"lit","v":"v"},"opt":false,"chain":false}}}]}},{"k":"expr","v":{"k":"yield","v":{"k":"bin","op":"+","a":{"k":"get","o":{"k":"get","o":{"k":"var","n":"o"},"p":{"k":"lit","v":"a"},"opt":false,"chain":false},"p":{"k":"lit","v":"v"},"opt":false,"chain":false},"b":{"k":"get","o":{"k":"var","n":"o"},"p":{"k":"lit","v":"b"},"opt":false,"chain":false}}}}]},{"k":"let","pat":{"k":"id","n":"pair"},"v":{"k":"arr","items":[{"k":"obj","props":[{"k":"prop","key":{"k":"lit","v":"k"},"v":{"k":"lit","v":"left"}}]},{"k":"yield","v":{"k":"lit","v":"mid"}}]}},{"k":"expr","v":{"k":"yield","v":{"k":"bin","op":"+","a":{"k":"get","o":{"k":"get","o":{"k":"var","n":"pair"},"p":{"k":"lit","v":0},"opt":false,"chain":false},"p":{"k":"lit","v":"k"},"opt":false,"chain":false},"b":{"k":"get","o":{"k":"var","n":"pair"},"p":{"k":"lit","v":1},"opt":false,"chain":false}}}},{"k":"expr","v":{"k":"yield","v":{"k":"call","f":{"k":"fn","fn":{"params":[{"pat":{"k":"id","n":"a"},"rest":false},{"pat":{"k":"id","n":"b"},"rest":false}],"body":[{"k":"ret","v":{"k":"bin","op":"+","a":{"k":"get","o":{"k":"var","n":"a"},"p":{"k":"lit","v":"k"},"opt":false,"chain":false},"b":{"k":"var","n":"b"}}}],"arrow":true}},"a":[{"k":"obj","props":[{"k":"prop","key":{"k":"lit","v":"k"},"v":{"k":"lit","v":"arg"}}]},{"k":"yield","v":{"k":"lit","v":"mid2"}}],"opt":false,"chain":false}}},{"k":"try","body":[{"k":"ret","v":{"k":"obj","props":[{"k":"prop","key":{"k":"lit","v":"r"},"v":{"k":"lit","v":"ret"}}]}}],"fin":[{"k":"expr","v":{"k":"yield","v":{"k":"lit","v":"fin"}}}]}],"arrow":false,"gen":true,"name":"g"}}},"modules":{},"inits":{},"effects":{"app.mjs":[]},"boot":{"f":[]},"problems":[]}"#;
+
+const FOREVER: &str = r#"{"version":1,"entries":{"f":"app.mjs#f@119"},"globals":{"app.mjs#f@119":{"fn":{"params":[],"body":[{"k":"let","pat":{"k":"id","n":"id"},"v":{"k":"get","o":{"k":"call","f":{"k":"get","o":{"k":"ref","id":"app.mjs#seq@106"},"p":{"k":"lit","v":"next"},"opt":false,"chain":false},"a":[],"opt":false,"chain":false},"p":{"k":"lit","v":"value"},"opt":false,"chain":false}},{"k":"let","pat":{"k":"id","n":"a"},"v":{"k":"obj","props":[{"k":"prop","key":{"k":"lit","v":"id"},"v":{"k":"var","n":"id"}}]}},{"k":"expr","v":{"k":"assign","op":"=","t":{"k":"get","o":{"k":"var","n":"a"},"p":{"k":"lit","v":"self"},"opt":false,"chain":false},"v":{"k":"var","n":"a"}}},{"k":"let","pat":{"k":"id","n":"g"},"v":{"k":"fn","fn":{"params":[],"body":[{"k":"ret","v":{"k":"var","n":"g"}}],"arrow":true,"name":"g"}}},{"k":"ret","v":{"k":"var","n":"id"}}],"arrow":false,"name":"f"}},"app.mjs#seq@106":{"init":{"k":"call","f":{"k":"ref","id":"app.mjs#ids@0"},"a":[],"opt":false,"chain":false}},"app.mjs#ids@0":{"fn":{"params":[],"body":[{"k":"let","pat":{"k":"id","n":"n"},"v":{"k":"lit","v":0}},{"k":"while","c":{"k":"lit","v":true},"body":[{"k":"let","pat":{"k":"id","n":"tag"},"v":{"k":"obj","props":[{"k":"prop","key":{"k":"lit","v":"n"},"v":{"k":"var","n":"n"}}]}},{"k":"expr","v":{"k":"yield","v":{"k":"tpl","parts":["",{"k":"get","o":{"k":"var","n":"tag"},"p":{"k":"lit","v":"n"},"opt":false,"chain":false},""]}}},{"k":"expr","v":{"k":"assign","op":"=","t":{"k":"var","n":"n"},"v":{"k":"bin","op":"+","a":{"k":"get","o":{"k":"var","n":"tag"},"p":{"k":"lit","v":"n"},"opt":false,"chain":false},"b":{"k":"lit","v":1}}}}]}],"arrow":false,"gen":true,"name":"ids"}}},"modules":{},"inits":{},"effects":{"app.mjs":[]},"boot":{"f":[]},"problems":[]}"#;
