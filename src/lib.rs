@@ -241,7 +241,10 @@ impl Renderer {
             .into_iter()
             .map(|(key, value)| (key, Arc::new(frozen::Frozen::from_value(&value))))
             .collect();
-        self.render_report_frozen(template, data, shared, track)
+        let report = self.render_report_frozen(template, data, shared, track);
+        // The values made for this render are gone: so are the strings only they shared.
+        frozen::forget_unused();
+        report
     }
 
     /// As [`Renderer::render_report_with`], with the shared values kept as [`frozen::Frozen`]: templates read

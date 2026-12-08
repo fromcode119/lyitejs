@@ -1,10 +1,12 @@
 //! `Intl.NumberFormat` and `Number.prototype.toLocaleString`: options read and checked as ECMA-402 and V8 read them,
-//! numbers written by `intl_number`. What it cannot write as Node does (units, scientific notation, rounding modes
-//! other than the default) is reported as not translatable rather than written differently.
+//! numbers written by `intl_number`. What it cannot write as Node does (units, scientific notation) is reported as
+//! not translatable rather than written differently.
 
 use super::interp::{Ctl, Interp, R};
 use super::intl::{invalid_tag_message, parse_tag, Parsed};
-use super::intl_number::{self as engine, Display, Format, Grouping, Notation, Num, RoundingType, SignDisplay, Style};
+use super::intl_number::{
+    self as engine, Display, Format, Grouping, Notation, Num, RoundingMode, RoundingType, SignDisplay, Style,
+};
 use super::value::{Kind, O, V};
 use std::rc::Rc;
 
@@ -18,7 +20,7 @@ impl Resolved {
     fn encode(&self) -> String {
         let f = &self.format;
         format!(
-            "{} {:?} {} {:?} {} {} {} {} {} {} {:?} {} {:?} {:?} {:?}",
+            "{} {:?} {} {:?} {} {} {} {} {} {} {:?} {} {:?} {:?} {:?} {} {}",
             self.locale,
             f.style,
             f.currency.as_deref().unwrap_or("-"),
@@ -33,7 +35,9 @@ impl Resolved {
             f.strip_if_integer,
             f.grouping,
             f.notation,
-            f.sign
+            f.sign,
+            f.mode.name(),
+            f.increment
         )
     }
 
@@ -87,9 +91,36 @@ impl Resolved {
                     "Negative" => SignDisplay::Negative,
                     _ => SignDisplay::Auto,
                 },
+                mode: RoundingMode::named(p.get(15)?)?,
+                increment: p.get(16)?.parse().ok()?,
             },
         })
+        .filter(|r| digits_in_range(&r.format))
     }
+}
+
+/// Whether digit options are ones the constructor can resolve to: integers 1 to 21, fractions up to 100,
+/// significant digits up to 21 and an increment of at most 5000.
+pub(super) fn digits_in_range(f: &Format) -> bool {
+    (1..=21).contains(&f.min_int)
+        && f.min_frac <= f.max_frac
+        && f.max_frac <= 100
+        && f.min_sig <= f.max_sig
+        && f.max_sig <= 21
+        && (1..=5000).contains(&f.increment)
+}
+
+/// The digit options of `SetNumberFormatDigitOptions`, resolved.
+pub(super) struct Digits {
+    pub min_int: usize,
+    pub min_frac: usize,
+    pub max_frac: usize,
+    pub min_sig: usize,
+    pub max_sig: usize,
+    pub rounding: RoundingType,
+    pub mode: RoundingMode,
+    pub increment: u32,
+    pub strip_if_integer: bool,
 }
 
 const ROUNDING_INCREMENTS: [f64; 15] = [
@@ -239,96 +270,13 @@ impl Interp<'_> {
                 notation.unwrap_or_default()
             ));
         }
-        // SetNumberFormatDigitOptions.
-        let min_int = self
-            .nf_number(
-                &self.get_str(&options, "minimumIntegerDigits")?,
-                "minimumIntegerDigits",
-                1.0,
-                21.0,
-                Some(1),
-            )?
-            .unwrap_or(1);
-        let mnfd = self.get_str(&options, "minimumFractionDigits")?;
-        let mxfd = self.get_str(&options, "maximumFractionDigits")?;
-        let mnsd = self.get_str(&options, "minimumSignificantDigits")?;
-        let mxsd = self.get_str(&options, "maximumSignificantDigits")?;
-        let increment = self.get_str(&options, "roundingIncrement")?;
-        if !matches!(increment, V::Undef) {
-            let n = self.to_num(&increment)?;
-            if n.is_nan() || !(1.0..=5000.0).contains(&n) || !ROUNDING_INCREMENTS.contains(&n.floor()) {
-                return self.nf_range_error("roundingIncrement value is out of range.");
-            }
-            if n.floor() != 1.0 {
-                return self.unsupported("Intl.NumberFormat with a rounding increment");
-            }
-        }
-        let modes = [
-            "ceil",
-            "floor",
-            "expand",
-            "trunc",
-            "halfCeil",
-            "halfFloor",
-            "halfExpand",
-            "halfTrunc",
-            "halfEven",
-        ];
-        if let Some(mode) = self.nf_option(&options, "roundingMode", &modes)? {
-            if &*mode != "halfExpand" {
-                return self.unsupported(format!("Intl.NumberFormat with roundingMode {mode}"));
-            }
-        }
-        let priority = self.nf_option(
+        let digits = self.digit_options(
             &options,
-            "roundingPriority",
-            &["auto", "morePrecision", "lessPrecision"],
+            default_min_frac,
+            default_max_frac,
+            compact,
+            "Intl.NumberFormat",
         )?;
-        let trailing = self.nf_option(&options, "trailingZeroDisplay", &["auto", "stripIfInteger"])?;
-        let has_sd = !matches!(mnsd, V::Undef) || !matches!(mxsd, V::Undef);
-        let has_fd = !matches!(mnfd, V::Undef) || !matches!(mxfd, V::Undef);
-        let auto = matches!(priority.as_deref(), None | Some("auto"));
-        let (mut need_sd, mut need_fd) = (true, true);
-        if auto {
-            need_sd = has_sd;
-            if need_sd || (!has_fd && compact) {
-                need_fd = false;
-            }
-        }
-        let (mut min_sig, mut max_sig) = (1, 21);
-        if need_sd && has_sd {
-            min_sig = self
-                .nf_number(&mnsd, "minimumSignificantDigits", 1.0, 21.0, Some(1))?
-                .unwrap_or(1);
-            max_sig = self
-                .nf_number(&mxsd, "maximumSignificantDigits", min_sig as f64, 21.0, Some(21))?
-                .unwrap_or(21);
-        }
-        let (mut min_frac, mut max_frac) = (default_min_frac, default_max_frac);
-        if need_fd && has_fd {
-            let lo = self.nf_number(&mnfd, "minimumFractionDigits", 0.0, 100.0, None)?;
-            let hi = self.nf_number(&mxfd, "maximumFractionDigits", 0.0, 100.0, None)?;
-            match (lo, hi) {
-                (None, Some(h)) => (min_frac, max_frac) = (default_min_frac.min(h), h),
-                (Some(l), None) => (min_frac, max_frac) = (l, default_max_frac.max(l)),
-                (Some(l), Some(h)) if l > h => {
-                    return self.nf_range_error("maximumFractionDigits value is out of range.")
-                }
-                (Some(l), Some(h)) => (min_frac, max_frac) = (l, h),
-                (None, None) => {}
-            }
-        }
-        let rounding = if !need_sd && !need_fd {
-            (min_frac, max_frac, min_sig, max_sig) = (0, 0, 1, 2);
-            RoundingType::MorePrecision
-        } else {
-            match priority.as_deref() {
-                Some("morePrecision") => RoundingType::MorePrecision,
-                Some("lessPrecision") => RoundingType::LessPrecision,
-                _ if has_sd => RoundingType::Significant,
-                _ => RoundingType::Fraction,
-            }
-        };
         let compact_display = self.nf_option(&options, "compactDisplay", &["short", "long"])?;
         let grouping_value = self.get_str(&options, "useGrouping")?;
         let default_grouping = if compact { Grouping::Min2 } else { Grouping::Auto };
@@ -382,13 +330,15 @@ impl Interp<'_> {
                     _ => Display::Symbol,
                 },
                 accounting: sign_kind.as_deref() == Some("accounting"),
-                min_int,
-                min_frac,
-                max_frac,
-                min_sig,
-                max_sig,
-                rounding,
-                strip_if_integer: trailing.as_deref() == Some("stripIfInteger"),
+                min_int: digits.min_int,
+                min_frac: digits.min_frac,
+                max_frac: digits.max_frac,
+                min_sig: digits.min_sig,
+                max_sig: digits.max_sig,
+                rounding: digits.rounding,
+                mode: digits.mode,
+                increment: digits.increment,
+                strip_if_integer: digits.strip_if_integer,
                 grouping,
                 notation,
                 sign,
@@ -396,14 +346,119 @@ impl Interp<'_> {
         })
     }
 
+    /// `SetNumberFormatDigitOptions` as V8 reads it, for `Intl.NumberFormat` and `Intl.PluralRules`.
+    pub(super) fn digit_options(
+        &self,
+        options: &V,
+        default_min_frac: usize,
+        default_max_frac: usize,
+        compact: bool,
+        service: &str,
+    ) -> R<Digits> {
+        let min_int = self
+            .nf_number(
+                &self.get_str(options, "minimumIntegerDigits")?,
+                "minimumIntegerDigits",
+                1.0,
+                21.0,
+                Some(1),
+            )?
+            .unwrap_or(1);
+        let mnfd = self.get_str(options, "minimumFractionDigits")?;
+        let mxfd = self.get_str(options, "maximumFractionDigits")?;
+        let mnsd = self.get_str(options, "minimumSignificantDigits")?;
+        let mxsd = self.get_str(options, "maximumSignificantDigits")?;
+        let increment_value = self.get_str(options, "roundingIncrement")?;
+        let mut increment = 1;
+        if !matches!(increment_value, V::Undef) {
+            let n = self.to_num(&increment_value)?;
+            if n.is_nan() || !(1.0..=5000.0).contains(&n) || !ROUNDING_INCREMENTS.contains(&n.floor()) {
+                return self.nf_range_error("roundingIncrement value is out of range.");
+            }
+            increment = n.floor() as u32;
+        }
+        let mode = self.dtf_option(options, "roundingMode", &RoundingMode::NAMES, service)?;
+        let mode = mode
+            .as_deref()
+            .and_then(RoundingMode::named)
+            .unwrap_or(RoundingMode::HalfExpand);
+        let priority = self.dtf_option(
+            options,
+            "roundingPriority",
+            &["auto", "morePrecision", "lessPrecision"],
+            service,
+        )?;
+        let trailing = self.dtf_option(options, "trailingZeroDisplay", &["auto", "stripIfInteger"], service)?;
+        let has_sd = !matches!(mnsd, V::Undef) || !matches!(mxsd, V::Undef);
+        let has_fd = !matches!(mnfd, V::Undef) || !matches!(mxfd, V::Undef);
+        let auto = matches!(priority.as_deref(), None | Some("auto"));
+        let (mut need_sd, mut need_fd) = (true, true);
+        if auto {
+            need_sd = has_sd;
+            if need_sd || (!has_fd && compact) {
+                need_fd = false;
+            }
+        }
+        let (mut min_sig, mut max_sig) = (1, 21);
+        if need_sd && has_sd {
+            min_sig = self
+                .nf_number(&mnsd, "minimumSignificantDigits", 1.0, 21.0, Some(1))?
+                .unwrap_or(1);
+            max_sig = self
+                .nf_number(&mxsd, "maximumSignificantDigits", min_sig as f64, 21.0, Some(21))?
+                .unwrap_or(21);
+        }
+        let (mut min_frac, mut max_frac) = (default_min_frac, default_max_frac);
+        if need_fd && has_fd {
+            let lo = self.nf_number(&mnfd, "minimumFractionDigits", 0.0, 100.0, None)?;
+            let hi = self.nf_number(&mxfd, "maximumFractionDigits", 0.0, 100.0, None)?;
+            match (lo, hi) {
+                (None, Some(h)) => (min_frac, max_frac) = (default_min_frac.min(h), h),
+                (Some(l), None) => (min_frac, max_frac) = (l, default_max_frac.max(l)),
+                (Some(l), Some(h)) if l > h => {
+                    return self.nf_range_error("maximumFractionDigits value is out of range.")
+                }
+                (Some(l), Some(h)) => (min_frac, max_frac) = (l, h),
+                (None, None) => {}
+            }
+        }
+        let rounding = if !need_sd && !need_fd {
+            (min_frac, max_frac, min_sig, max_sig) = (0, 0, 1, 2);
+            RoundingType::MorePrecision
+        } else {
+            match priority.as_deref() {
+                Some("morePrecision") => RoundingType::MorePrecision,
+                Some("lessPrecision") => RoundingType::LessPrecision,
+                _ if has_sd => RoundingType::Significant,
+                _ => RoundingType::Fraction,
+            }
+        };
+        if increment != 1 {
+            if rounding != RoundingType::Fraction {
+                return self.type_error("RoundingType is not fractionDigits");
+            }
+            if max_frac != min_frac {
+                return self.nf_range_error("maximumFractionDigits value is out of range.");
+            }
+        }
+        Ok(Digits {
+            min_int,
+            min_frac,
+            max_frac,
+            min_sig,
+            max_sig,
+            rounding,
+            mode,
+            increment,
+            strip_if_integer: trailing.as_deref() == Some("stripIfInteger"),
+        })
+    }
+
     /// `new Intl.NumberFormat(locales, options)`, and the same called without `new`.
     pub fn construct_number_format(&self, args: &[V]) -> R<V> {
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
         let resolved = self.nf_resolve(&a(0), &a(1))?;
-        let proto = self.native("Intl.NumberFormat.prototype").obj().cloned();
-        let o = O::new(Kind::Plain, proto);
-        o.set_own("@@nf", V::str(&resolved.encode()));
-        Ok(V::Obj(o))
+        Ok(self.intl_object("Intl.NumberFormat", "Intl.NumberFormat.prototype", resolved.encode()))
     }
 
     /// The mathematical value `format` takes: numbers as they are, strings read exactly as decimals.
@@ -457,17 +512,8 @@ impl Interp<'_> {
     }
 
     fn nf_of(&self, this: &V, method: &str) -> R<Resolved> {
-        let text = match this {
-            V::Obj(o) => o.own("@@nf"),
-            _ => None,
-        };
-        let Some(super::value::Slot::Data(V::Str(text))) = text else {
-            return self.type_error(format!(
-                "Method Intl.NumberFormat.prototype.{method} called on incompatible receiver {}",
-                self.describe(this)
-            ));
-        };
-        match Resolved::decode(&text) {
+        let state = self.intl_state(this, "Intl.NumberFormat", method)?;
+        match Resolved::decode(&state.state) {
             Some(r) => Ok(r),
             None => self.type_error("incompatible receiver"),
         }
@@ -478,16 +524,8 @@ impl Interp<'_> {
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
         match name {
             "intl.nf.format.get" => {
-                self.nf_of(this, "format")?;
-                if let V::Obj(o) = this {
-                    if let Some(super::value::Slot::Data(f)) = o.own("@@format") {
-                        return Ok(f);
-                    }
-                    let f = V::Obj(O::new(Kind::Native("intl.nf.format", Some(this.clone())), None));
-                    o.set_own("@@format", f.clone());
-                    return Ok(f);
-                }
-                self.type_error("incompatible receiver")
+                let state = self.intl_state(this, "Intl.NumberFormat", "format")?;
+                Ok(self.intl_bound_format(this, &state, "intl.nf.format"))
             }
             "intl.nf.format" => {
                 let r = self.nf_of(this, "format")?;
@@ -593,8 +631,8 @@ impl Interp<'_> {
                 SignDisplay::Negative => "negative",
             }),
         );
-        o.set_own("roundingIncrement", num(1));
-        o.set_own("roundingMode", V::str("halfExpand"));
+        o.set_own("roundingIncrement", num(f.increment as usize));
+        o.set_own("roundingMode", V::str(f.mode.name()));
         o.set_own(
             "roundingPriority",
             V::str(match f.rounding {

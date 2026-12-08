@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex};
 const SHARE_UP_TO: usize = 1024;
 /// An object with more keys than this keeps its keys in order too, so a key is found by halving.
 const LINEAR_UP_TO: usize = 12;
+/// At most this many strings are shared; past it a string is kept on its own, so the pool cannot grow without end.
+const POOL_UP_TO: usize = 1 << 20;
 
 static POOL: Mutex<Option<HashSet<Arc<str>>>> = Mutex::new(None);
 
@@ -30,7 +32,9 @@ fn share(text: &str) -> Arc<str> {
         Some(found) => found.clone(),
         None => {
             let made: Arc<str> = Arc::from(text);
-            pool.insert(made.clone());
+            if pool.len() < POOL_UP_TO {
+                pool.insert(made.clone());
+            }
             made
         }
     }
@@ -194,9 +198,14 @@ pub struct Frozen {
 impl Frozen {
     /// Reads JSON text.
     pub fn from_slice(text: &[u8]) -> Result<Frozen, serde_json::Error> {
-        Ok(Frozen {
-            root: serde_json::from_slice(text)?,
-        })
+        match serde_json::from_slice(text) {
+            Ok(root) => Ok(Frozen { root }),
+            Err(error) => {
+                // What the failed read had shared is held by nothing now.
+                forget_unused();
+                Err(error)
+            }
+        }
     }
 
     /// The same JSON as a `serde_json::Value`.
@@ -329,6 +338,14 @@ mod tests {
         };
         assert!(matches!(&table.entries[table.find("k5").unwrap()].1, Node::Str(s) if &**s == "again"));
         assert!(table.find("k100").is_none());
+    }
+
+    #[test]
+    fn a_body_that_is_not_json_leaves_nothing_shared() {
+        let pooled = |text: &str| POOL.lock().unwrap().as_ref().is_some_and(|pool| pool.contains(text));
+        assert!(Frozen::from_slice(br#"{"never-kept-key-1":"never-kept-value-1","x":"#).is_err());
+        assert!(!pooled("never-kept-key-1"));
+        assert!(!pooled("never-kept-value-1"));
     }
 
     #[test]

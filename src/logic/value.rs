@@ -204,6 +204,27 @@ pub enum Kind {
     Builtin(&'static str),
     /// A primitive in an object (`new String("a")`, `Object(1)`).
     Prim(V),
+    /// An `Intl` object (`Intl.DateTimeFormat`, `Intl.PluralRules`…) and its resolved state, which no property
+    /// reaches, so a script can neither read nor forge it.
+    Intl(Rc<IntlState>),
+}
+
+/// The internal slots of an `Intl` object: which service made it, its resolved options as that service encodes
+/// them, and the bound `format` function once it has been read.
+pub struct IntlState {
+    pub service: &'static str,
+    pub state: Rc<str>,
+    pub format: RefCell<Option<V>>,
+}
+
+impl IntlState {
+    pub fn new(service: &'static str, state: impl Into<Rc<str>>) -> Rc<IntlState> {
+        Rc::new(IntlState {
+            service,
+            state: state.into(),
+            format: RefCell::new(None),
+        })
+    }
 }
 
 /// The names a scope declares, worked out once when the program is loaded (see `resolve.rs`): each has a slot.
@@ -577,6 +598,13 @@ impl O {
     }
     pub fn own(&self, key: &str) -> Option<Slot> {
         self.0.borrow().props.get(key).cloned()
+    }
+    /// The state of an `Intl` object made by `service`, or `None` for any other object.
+    pub fn intl(&self, service: &str) -> Option<Rc<IntlState>> {
+        match &self.0.borrow().kind {
+            Kind::Intl(s) if s.service == service => Some(s.clone()),
+            _ => None,
+        }
     }
     pub fn is_array(&self) -> bool {
         matches!(self.0.borrow().kind, Kind::Array(_))
