@@ -423,29 +423,29 @@ impl UTrie {
             pos += 1;
             if unit == u {
                 let mut node = self.at(pos);
-                let result;
-                if node & K_VALUE_IS_FINAL != 0 {
-                    result = Step::FinalValue;
+                let result = if node & K_VALUE_IS_FINAL != 0 {
+                    Step::FinalValue
                 } else {
                     pos += 1;
-                    let delta;
-                    if node < K_MIN_TWO_UNIT_VALUE_LEAD {
-                        delta = node as usize;
+                    let delta = if node < K_MIN_TWO_UNIT_VALUE_LEAD {
+                        node as usize
                     } else if node < K_THREE_UNIT_VALUE_LEAD {
-                        delta = (((node - K_MIN_TWO_UNIT_VALUE_LEAD) as usize) << 16) | self.at(pos) as usize;
+                        let d = (((node - K_MIN_TWO_UNIT_VALUE_LEAD) as usize) << 16) | self.at(pos) as usize;
                         pos += 1;
+                        d
                     } else {
-                        delta = ((self.at(pos) as usize) << 16) | self.at(pos + 1) as usize;
+                        let d = ((self.at(pos) as usize) << 16) | self.at(pos + 1) as usize;
                         pos += 2;
-                    }
+                        d
+                    };
                     pos += delta;
                     node = self.at(pos);
-                    result = if node >= K_MIN_VALUE_LEAD {
+                    if node >= K_MIN_VALUE_LEAD {
                         value_result(node)
                     } else {
                         Step::NoValue
-                    };
-                }
+                    }
+                };
                 self.pos = Some(pos);
                 return result;
             }
