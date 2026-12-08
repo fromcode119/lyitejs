@@ -8,7 +8,7 @@
 
 use std::rc::Rc;
 
-use super::ir::{Cls, Func, Global, Lay, Pat, Program, TplPart, E, S};
+use super::ir::{Cls, Func, Global, Lay, Param, Pat, Program, TplPart, E, S};
 use super::lazy::Context;
 use super::value::{Layout, Resolved};
 
@@ -67,7 +67,7 @@ struct Resolver {
 }
 
 /// Lays out a function when it is first used: its parameters and body, inside the scopes it was found in.
-pub fn func(f: &Func, body: &[S], context: Option<Rc<Context>>) {
+pub fn func(f: &Func, params: &[Param], body: &[S], context: Option<Rc<Context>>) {
     let (stack, index) = match context {
         Some(c) => (c.stack.clone(), c.index.clone()),
         None => (Vec::new(), Rc::default()),
@@ -77,7 +77,7 @@ pub fn func(f: &Func, body: &[S], context: Option<Rc<Context>>) {
         index,
         context: None,
     };
-    r.func_now(f, body);
+    r.func_now(f, params, body);
 }
 
 fn add(out: &mut Vec<Rc<str>>, n: &Rc<str>) {
@@ -179,17 +179,17 @@ impl Resolver {
         f.set_context(Some(context));
     }
 
-    fn func_now(&mut self, f: &Func, body: &[S]) {
+    fn func_now(&mut self, f: &Func, params: &[Param], body: &[S]) {
         let mut names = Vec::new();
         if f.args {
             names.push(Rc::from("arguments"));
         }
-        for p in &f.params {
+        for p in params {
             pat_names(&p.pat, &mut names);
         }
         body_names(body, &mut names);
         self.scope(&f.layout, names, |r| {
-            for p in &f.params {
+            for p in params {
                 r.pat(&p.pat);
                 if let Some(d) = &p.def {
                     r.expr(d);

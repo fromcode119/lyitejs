@@ -113,7 +113,7 @@ impl Body {
                 ..Body::of(func.body())
             };
             GENERATOR.with(|g| g.set(outer));
-            body
+            Box::new(body)
         })
     }
 
@@ -192,15 +192,15 @@ fn plain_params(func: &Func) -> Option<Params> {
         return None;
     }
     let layout = func.layout().get()?;
-    let mut slots = Vec::with_capacity(func.params.len());
+    let mut slots = Vec::with_capacity(func.params().len());
     let mut rest = None;
     let mut defaults = Vec::new();
-    for (i, p) in func.params.iter().enumerate() {
+    for (i, p) in func.params().iter().enumerate() {
         let Pat::Id { r, .. } = &p.pat else { return None };
         let slot = r.get().filter(|r| r.hops == 0 && Rc::ptr_eq(&r.layout, layout))?.slot;
         if p.rest {
             // Only the last parameter can be a rest one, and it has no default.
-            if i + 1 != func.params.len() || p.def.is_some() {
+            if i + 1 != func.params().len() || p.def.is_some() {
                 return None;
             }
             rest = Some(slot);

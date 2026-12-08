@@ -622,7 +622,7 @@ impl<'p> Interp<'p> {
                     let list = V::Obj(O::new(Kind::Array(args.clone()), None));
                     cx.scope.declare(&Rc::from("arguments"), list);
                 }
-                self.bind_params(&ctor.params, args, &cx)?;
+                self.bind_params(ctor.params(), args, &cx)?;
                 let body = super::compile::Body::of_func(ctor);
                 let replaced = || match cx.scope.lookup(DERIVED_THIS) {
                     Some(V::Obj(o)) if !matches!(inst, V::Obj(i) if i.ptr_eq(&o)) => Some(V::Obj(o)),
@@ -756,7 +756,7 @@ impl<'p> Interp<'p> {
             let list = V::Obj(O::new(Kind::Array(args.clone()), None));
             cx.scope.declare(&Rc::from("arguments"), list);
         }
-        self.bind_params(&clo.func.params, args, &cx)?;
+        self.bind_params(clo.func.params(), args, &cx)?;
         if clo.func.is_async {
             // Inside a generator's body, the `await`s of an `async` function it calls are the function's own.
             let inside = !self.running.borrow().is_empty();
@@ -2382,7 +2382,7 @@ impl<'p> Interp<'p> {
                             }
                             if key == "length" && !d.props.contains_key("length") && !gone {
                                 let n = c.cls.ctor.as_ref().map_or(0, |f| {
-                                    f.params.iter().take_while(|p| p.def.is_none() && !p.rest).count()
+                                    f.params().iter().take_while(|p| p.def.is_none() && !p.rest).count()
                                 });
                                 return Ok(V::Num(n as f64));
                             }
@@ -2391,7 +2391,7 @@ impl<'p> Interp<'p> {
                         Kind::Func(c) if (key == "length" || key == "name") && !d.props.contains_key(key) => {
                             if d.attrs.is_none() {
                                 return Ok(if key == "length" {
-                                    let n = c.func.params.iter().take_while(|p| p.def.is_none() && !p.rest).count();
+                                    let n = c.func.params().iter().take_while(|p| p.def.is_none() && !p.rest).count();
                                     V::Num(n as f64)
                                 } else {
                                     V::Str(c.func.name.clone().unwrap_or_else(|| Rc::from("")))

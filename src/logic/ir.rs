@@ -7,7 +7,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::lazy::{self, Context, LazyBody};
+use super::lazy::{self, Context, Lazy};
 use super::value::{Layout, Resolved, V};
 
 /// The layout of a scope, filled in by the loader (`resolve.rs`); empty means no scope is made there.
@@ -266,9 +266,9 @@ pub struct Func {
     /// The body made ready to run, the first time the function is called. Declared first so it is dropped
     /// before the nodes its closures point into.
     #[serde(skip)]
-    pub compiled: OnceCell<super::compile::Body>,
-    pub params: Box<[Param]>,
-    body: LazyBody,
+    pub compiled: OnceCell<Box<super::compile::Body>>,
+    params: Lazy<Box<[Param]>>,
+    body: Lazy<Box<[S]>>,
     #[serde(default)]
     pub arrow: bool,
     #[serde(default, rename = "async")]
@@ -286,12 +286,22 @@ pub struct Func {
     pub method: bool,
     #[serde(skip)]
     pub(super) layout: Lay,
+    #[serde(skip)]
+    laid_out: std::cell::Cell<bool>,
+    #[serde(skip)]
+    context: std::cell::Cell<Option<Rc<Context>>>,
 }
 
 impl Func {
+    /// The parameters, read the first time they are asked for. Their places are worked out when the function is
+    /// laid out ([`Func::layout`]), which a call does before it binds them.
+    pub fn params(&self) -> &[Param] {
+        self.params.get()
+    }
+
     /// The statements of the body, read the first time they are asked for.
     pub fn body(&self) -> &[S] {
-        self.force()
+        self.force().1
     }
 
     /// The layout of the scope a call makes, `None` for a function not laid out.
@@ -300,19 +310,19 @@ impl Func {
         &self.layout
     }
 
-    /// Reads the body and lays out the function's scope, once: the first call, or the first time anything needs
-    /// to know what the function declares.
-    fn force(&self) -> &[S] {
-        let body = self.body.get();
-        if !self.body.laid_out.replace(true) {
-            super::resolve::func(self, body, self.body.context.take());
+    /// Reads the parameters and the body and lays out the function's scope, once: the first call, or the first time
+    /// anything needs to know what the function declares.
+    fn force(&self) -> (&[Param], &[S]) {
+        let (params, body) = (self.params.get(), self.body.get());
+        if !self.laid_out.replace(true) {
+            super::resolve::func(self, params, body, self.context.take());
         }
-        body
+        (params, body)
     }
 
     /// Records the scopes around the function; it is laid out when it is first used.
     pub fn set_context(&self, ctx: Option<Rc<Context>>) {
-        self.body.context.set(ctx);
+        self.context.set(ctx);
     }
 }
 
