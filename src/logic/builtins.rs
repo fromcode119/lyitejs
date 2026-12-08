@@ -153,6 +153,14 @@ const DATE_LIST: &[&str] = &[
     "d.setMinutes",
     "d.setSeconds",
     "d.setMilliseconds",
+    "d.getUTCMilliseconds",
+    "d.setUTCFullYear",
+    "d.setUTCMonth",
+    "d.setUTCDate",
+    "d.setUTCHours",
+    "d.setUTCMinutes",
+    "d.setUTCSeconds",
+    "d.setUTCMilliseconds",
 ];
 
 static STRING: Methods = Methods::new(STRING_LIST);
@@ -376,6 +384,10 @@ fn parse_date(s: &str) -> f64 {
     let Some(c) = re.captures(s.trim()) else {
         return f64::NAN;
     };
+    // The year zero has one form: `-000000` is not a date.
+    if c.get(1).is_some_and(|y| y.as_str() == "-000000") {
+        return f64::NAN;
+    }
     // An hours-only offset (`+00`, as Postgres writes it) is read by the legacy form with a space, not by ISO's `T`.
     if c.get(4).is_some_and(|t| t.as_str() == "T") && c.get(9).is_some_and(|z| z.as_str().len() == 3) {
         return f64::NAN;
@@ -456,6 +468,8 @@ pub fn js_regex(src: &str, flags: &str) -> Result<String, String> {
                 'b' if !in_class => out.push_str("(?-u:\\b)"),
                 'B' if !in_class => out.push_str("(?-u:\\B)"),
                 '/' => out.push('/'),
+                // `\0` not followed by a digit is the NUL character, in a class as outside one.
+                '0' if !chars.get(i + 2).is_some_and(|c| c.is_ascii_digit()) => out.push_str("\\x{0}"),
                 '1'..='9' if !in_class => return Err(format!("back-reference in /{src}/")),
                 'u' if chars.get(i + 2) == Some(&'{') => {
                     let end = chars[i..]
@@ -2991,7 +3005,7 @@ impl<'p> Interp<'p> {
             "d.getHours" | "d.getUTCHours" => V::Num(field(3)),
             "d.getMinutes" | "d.getUTCMinutes" => V::Num(field(4)),
             "d.getSeconds" | "d.getUTCSeconds" => V::Num(field(5)),
-            "d.getMilliseconds" => V::Num(field(6)),
+            "d.getMilliseconds" | "d.getUTCMilliseconds" => V::Num(field(6)),
             "d.getDay" | "d.getUTCDay" => V::Num(if t.is_nan() { f64::NAN } else { weekday(t) as f64 }),
             "d.getTimezoneOffset" => V::Num(0.0),
             "d.toISOString" | "d.toJSON" => {
@@ -3026,69 +3040,46 @@ impl<'p> Interp<'p> {
                 return self.locale_date(parts, wants, &a(0), &a(1));
             }
             "d.setTime" => set(n(0)?),
-            "d.setFullYear" => set(make_time(
-                n(0)?,
-                field(1),
-                field(2),
-                field(3),
-                field(4),
-                field(5),
-                field(6),
-            )),
-            "d.setMonth" => set(make_time(
-                field(0),
-                n(0)?,
-                field(2),
-                field(3),
-                field(4),
-                field(5),
-                field(6),
-            )),
-            "d.setDate" => set(make_time(
-                field(0),
-                field(1),
-                n(0)?,
-                field(3),
-                field(4),
-                field(5),
-                field(6),
-            )),
-            "d.setHours" => set(make_time(
-                field(0),
-                field(1),
-                field(2),
-                n(0)?,
-                if args.len() > 1 { n(1)? } else { field(4) },
-                if args.len() > 2 { n(2)? } else { field(5) },
-                if args.len() > 3 { n(3)? } else { field(6) },
-            )),
-            "d.setMinutes" => set(make_time(
-                field(0),
-                field(1),
-                field(2),
-                field(3),
-                n(0)?,
-                field(5),
-                field(6),
-            )),
-            "d.setSeconds" => set(make_time(
-                field(0),
-                field(1),
-                field(2),
-                field(3),
-                field(4),
-                n(0)?,
-                field(6),
-            )),
-            "d.setMilliseconds" => set(make_time(
-                field(0),
-                field(1),
-                field(2),
-                field(3),
-                field(4),
-                field(5),
-                n(0)?,
-            )),
+            // The runtime's time zone is UTC: each setter and its UTC form are the same. A setter takes its field
+            // and, optionally, the ones below it (`setHours(h, m, s, ms)`, `setFullYear(y, m, d)`).
+            _ if name.starts_with("d.set") => {
+                let (first, most) = match name.strip_prefix("d.set").unwrap_or("").trim_start_matches("UTC") {
+                    "FullYear" => (0, 3),
+                    "Month" => (1, 2),
+                    "Date" => (2, 1),
+                    "Hours" => (3, 4),
+                    "Minutes" => (4, 3),
+                    "Seconds" => (5, 2),
+                    "Milliseconds" => (6, 1),
+                    _ => return self.unsupported(format!("Date.prototype.{}", &name[2..])),
+                };
+                let given = args.len().clamp(1, most);
+                let mut values = Vec::with_capacity(given);
+                for i in 0..given {
+                    values.push(n(i)?);
+                }
+                // A date that is not a time is set only by its year, from the start of the epoch.
+                if t.is_nan() && first != 0 {
+                    return Ok(V::Num(f64::NAN));
+                }
+                let base = |i: usize| {
+                    if t.is_nan() {
+                        [1970.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0][i]
+                    } else {
+                        field(i)
+                    }
+                };
+                let f: Vec<f64> = (0..7)
+                    .map(|i| {
+                        if i >= first && i < first + given {
+                            values[i - first]
+                        } else {
+                            base(i)
+                        }
+                    })
+                    .collect();
+                set(make_time(f[0], f[1], f[2], f[3], f[4], f[5], f[6]))
+            }
             _ => return self.unsupported(format!("Date.prototype.{}", &name[2..])),
         })
     }

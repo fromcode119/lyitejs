@@ -240,6 +240,9 @@ pub struct Func {
     /// The function's `name`: its own, or the one of the variable or key it is assigned to where it is written.
     #[serde(default)]
     pub name: Option<Rc<str>>,
+    /// A method or accessor (`{ m() {} }`, a class's `get x()`): no constructor, so it has no `prototype`.
+    #[serde(default)]
+    pub method: bool,
     #[serde(skip)]
     pub layout: Lay,
 }

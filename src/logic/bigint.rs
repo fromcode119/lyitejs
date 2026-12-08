@@ -554,7 +554,12 @@ impl Interp<'_> {
     /// An operator with a BigInt on either side, or `None` when neither is one (the caller goes on as for
     /// numbers). Mixing a BigInt with a number in arithmetic is a `TypeError`, as in JavaScript.
     pub(crate) fn bigint_binary(&self, op: &str, l: &V, r: &V) -> R<Option<V>> {
-        if !(is_bigint(l) || is_bigint(r)) {
+        // `Object(1n)` takes part as the BigInt it holds.
+        let held = |v: &V| match v {
+            V::Obj(o) => matches!(&o.0.borrow().kind, Kind::Prim(p) if is_bigint(p)),
+            _ => false,
+        };
+        if !(is_bigint(l) || is_bigint(r) || held(l) || held(r)) {
             return Ok(None);
         }
         match op {
@@ -564,7 +569,7 @@ impl Interp<'_> {
                 return Ok(Some(V::Bool(eq == (op == "=="))));
             }
             "<" | ">" | "<=" | ">=" => {
-                let (lp, rp) = (self.to_primitive(l)?, self.to_primitive(r)?);
+                let (lp, rp) = (self.to_primitive_number(l)?, self.to_primitive_number(r)?);
                 let ord = self.bigint_order(&lp, &rp)?;
                 return Ok(Some(V::Bool(match (op, ord) {
                     (_, None) => false,
@@ -576,7 +581,12 @@ impl Interp<'_> {
             }
             _ => {}
         }
-        let (lp, rp) = (self.to_primitive(l)?, self.to_primitive(r)?);
+        // `+` asks for a primitive with no hint, every other operator for a number.
+        let (lp, rp) = if op == "+" {
+            (self.to_primitive(l)?, self.to_primitive(r)?)
+        } else {
+            (self.to_primitive_number(l)?, self.to_primitive_number(r)?)
+        };
         // A string on either side of `+` joins: the BigInt is written as its digits.
         if op == "+" && (matches!(lp, V::Str(_)) || matches!(rp, V::Str(_))) {
             return Ok(None);

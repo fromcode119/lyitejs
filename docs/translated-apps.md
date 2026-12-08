@@ -67,7 +67,7 @@ As a safety net, a call the translation could not see that reaches a member a bu
 
 The input can be the app's source or what its bundler built (`react/jsx-runtime` calls, class expressions, a module reading a file beside itself through `import.meta.url`): a server that holds only built files translates those. Files such a module reads are shipped in `program.data/files/`, and only they can be read.
 
-Packages are read as Node and bundlers read them: from the `node_modules` above the importer, through `exports` (patterns included), `module` or `main`, following re-exports into other packages. A CommonJS module (`module.exports`, `require`) runs once, when first read, and its `module.exports` is its default export, as Node imports it. A `require` made by `createRequire(import.meta.url)`, as a server bundle's banner makes one, knows the modules the file names with a literal.
+Packages are read as Node and bundlers read them: from the `node_modules` above the importer, through `exports` (patterns included), `module` or `main`, following re-exports into other packages. A package's own `#name` imports are read from its `imports`; where a condition names a Node-only file, `default` is taken first, as the runtime has no Node built-ins. A CommonJS module (`module.exports`, `require`) runs once, when first read, and its `module.exports` is its default export, as Node imports it. A `require` made by `createRequire(import.meta.url)`, as a server bundle's banner makes one, knows the modules the file names with a literal.
 
 ## A prelude for shared code
 

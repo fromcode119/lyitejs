@@ -173,6 +173,43 @@ test('destructuring with computed names and rest elements that are patterns or p
   }, async (dir) => { await sameAsReact(dir, ['a']); });
 });
 
+test('an object a parent constructor returns is `this` after super(), for the constructor, its arrows and its fields', async () => {
+  await inDir({
+    'app.mjs': [
+      "import { jsxs } from 'react/jsx-runtime';",
+      '// A callable instance, as unified makes its processor.',
+      'class CallableInstance {',
+      '  constructor(property) {',
+      '    const proto = this.constructor.prototype;',
+      '    const value = proto[property];',
+      '    const apply = function (...a) { return value.apply(apply, a); };',
+      '    Object.setPrototypeOf(apply, proto);',
+      '    return apply;',
+      '  }',
+      '}',
+      'class Processor extends CallableInstance {',
+      "  tag = 'f:' + typeof this;",
+      "  constructor() { super('copy'); this.attachers = [1, 2]; const count = () => this.attachers.length; this.n = count(); }",
+      "  copy() { return 'copied ' + this.attachers.length + ' ' + this.n; }",
+      '}',
+      'class Plain extends Processor {}',
+      '// unified writes its parent as a plain function, not a class.',
+      'const Callable = function (property) { const value = this.constructor.prototype[property]; const apply = function () { return value.apply(apply, arguments); }; Object.setPrototypeOf(apply, this.constructor.prototype); return apply; };',
+      "class Unified extends Callable { constructor() { super('copy'); this.ready = true; } copy() { return 'unified ' + this.ready; } }",
+      'function Counter(n) { this.n = n; }',
+      'class Counted extends Counter { constructor() { super(3); this.m = this.n * 2; } }',
+      'class Other { constructor() { return { x: 1 }; } }',
+      'class Sub extends Other { constructor() { const r = super(); this.y = r === this; } }',
+      'class Kept extends Other { constructor() { super(); return undefined; } }',
+      'export function page() {',
+      '  const p = new Processor(), q = new Plain(), s = new Sub();',
+      "  const parts = [typeof p, p(), p instanceof Processor, p.tag, typeof q, q(), q.tag, JSON.stringify(s), s instanceof Sub, JSON.stringify(new Kept()), new Unified()(), typeof new Unified(), new Counted().m, new Counted() instanceof Counter];",
+      "  return jsxs('p', { children: parts.join(' ') });",
+      '}',
+    ].join('\n'),
+  }, async (dir) => { await sameAsReact(dir); });
+});
+
 test('a tagged template gets its strings, frozen and the same array every time the place runs', async () => {
   await inDir({
     'app.mjs': [
@@ -199,6 +236,23 @@ test('a lone surrogate in a string is named where it is written, and the rest of
     assert.equal(lyite(dir, program, 'page'), 'fine');
     assert.match(lyite(dir, program, 'bad'), /FAILED.*lone UTF-16 surrogate/);
   });
+});
+
+test('a date as a number is its time, and its UTC setters take the fields below theirs', async () => {
+  await inDir({
+    'app.mjs': [
+      "import { jsxs } from 'react/jsx-runtime';",
+      'const at = () => new Date(Date.UTC(2026, 2, 14, 12, 30, 15, 250));',
+      'const set = (f) => { const d = at(); const r = f(d); return d.toISOString() + "=" + r; };',
+      'export function page() {',
+      '  const parts = [+at(), Number(at()) - at(), at() - new Date(0), String(at() > new Date(0)), String(at() <= new Date(0)), at().getUTCMilliseconds(),',
+      '    set((d) => d.setUTCFullYear(2025, 0, 4)), set((d) => d.setUTCFullYear(2024)), set((d) => d.setUTCMonth(5, 30)), set((d) => d.setUTCDate(1)),',
+      '    set((d) => d.setUTCHours(0, 0, 0, 0)), set((d) => d.setUTCMinutes(61, 2)), set((d) => d.setUTCSeconds(5, 999)), set((d) => d.setUTCMilliseconds(1)),',
+      '    String(new Date(NaN).setUTCMonth(1)), new Date(NaN).setUTCFullYear(2020), at() + 0 === at().toString() + "0"];',
+      "  return jsxs('p', { children: parts.join(' ') });",
+      '}',
+    ].join('\n'),
+  }, async (dir) => { await sameAsReact(dir); });
 });
 
 test('a var read in its own initialiser is undefined, and a long run of one operator loads and evaluates in order', async () => {

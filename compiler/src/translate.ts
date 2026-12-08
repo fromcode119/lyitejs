@@ -40,7 +40,7 @@ export type Program = {
 
 /** What a program built against a prelude takes from it: the prelude's `exposed`, `modules` and `exposedBoot`. */
 export type Link = Required<Pick<Program, 'exposed' | 'exposedBoot'>> & Pick<Program, 'modules'>;
-type Fn = { params: Param[]; body: Stmt[]; arrow?: boolean; name?: string; args?: boolean };
+type Fn = { params: Param[]; body: Stmt[]; arrow?: boolean; name?: string; args?: boolean; method?: boolean };
 type Param = { pat: Pattern; def?: Expr; rest?: boolean };
 type PatternProp = { key?: string; ck?: Expr; pat: Pattern; def?: Expr };
 type Pattern = { k: 'id'; n: string } | { k: 'target'; t: Expr } | { k: 'obj'; props: PatternProp[]; rest?: string; rp?: Pattern } | { k: 'arr'; items: ({ pat: Pattern; def?: Expr } | null)[]; rest?: string; rp?: Pattern };
@@ -75,6 +75,17 @@ function readsArguments(f: ts.FunctionLikeDeclaration): boolean {
 const EARLY_ERRORS = new Set([1005, 1009, 1013, 1014, 1029, 1030, 1031, 1042, 1044, 1048, 1049, 1053, 1054, 1089, 1090, 1091, 1097, 1100, 1101, 1102, 1104, 1105, 1106, 1107, 1111, 1113, 1114, 1115, 1116, 1123, 1155, 1156, 1162, 1171, 1172, 1174, 1182, 1184, 1186, 1188, 1189, 1190, 1191, 1193, 1197, 1200, 1210, 1211, 1214, 1215, 1248, 1255, 1258, 1262, 1308, 1312, 1325, 1341, 1344, 1358, 1359, 1368, 1450, 1451, 1473, 1474, 2451, 2462, 2480, 2492, 2501, 2528, 2566, 2633, 2752, 2753, 2852, 5076, 17000, 17012, 18006, 18007, 18012, 18013, 18016, 18038, 18041]);
 
 const NODE_BUILTINS = new Set(['fs', 'path', 'url', 'module', 'crypto', 'os', 'util', 'stream', 'events', 'http', 'https', 'zlib', 'child_process', 'worker_threads', 'buffer', 'assert', 'net', 'tls', 'vm', 'perf_hooks', 'async_hooks', 'process', 'readline', 'querystring', 'string_decoder', 'timers', 'dns']);
+/** The variable a derived class's constructor holds its `this` in (the runtime names it too). */
+const DERIVED_THIS = 'this%';
+/** `this` read as that variable, up to the functions that have a `this` of their own. */
+const thisAsVariable = <T,>(v: T): T => {
+  if (Array.isArray(v)) return v.map(thisAsVariable) as T;
+  if (!v || typeof v !== 'object') return v;
+  const o = v as Record<string, unknown>;
+  if (o.k === 'this') return { k: 'var', n: DERIVED_THIS } as T;
+  if (o.k === 'class' || (Array.isArray(o.params) && Array.isArray(o.body) && !o.arrow)) return v;
+  return Object.fromEntries(Object.entries(o).map(([k, x]) => [k, thisAsVariable(x)])) as T;
+};
 const GLOBALS = new Set(['Proxy', 'Array', 'Function', 'Object', 'String', 'Number', 'Boolean', 'Math', 'JSON', 'Date', 'RegExp', 'Map', 'Set', 'Symbol', 'Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError', 'EvalError', 'URIError', 'AggregateError', 'Promise', 'Iterator', 'Reflect', 'Intl', 'URL', 'URLSearchParams', 'encodeURIComponent', 'decodeURIComponent', 'encodeURI', 'decodeURI', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'undefined', 'NaN', 'Infinity', 'globalThis', 'console', 'WeakMap', 'WeakSet', 'BigInt']);
 
 /**
@@ -122,12 +133,31 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   // and index files a bundler tries. A package is looked up in the `node_modules` directories above the importer
   // (not where TypeScript found its types: `@types/stylis` is not `stylis`), and its file taken from `exports`
   // (patterns included), a subpath's own package.json, `module` or `main`.
+  // The file an `exports` or `imports` entry names: the ES module build first (`module`, as bundlers read it), as an
+  // `import` entry is often a wrapper that re-exports a CommonJS file. A list is tried in order; `types` is never code.
+  const pickCondition = (e: any): string | undefined => typeof e === 'string' ? e : Array.isArray(e) ? e.map(pickCondition).find(Boolean) : e && (pickCondition(e.module) ?? pickCondition(e.import) ?? pickCondition(e.default) ?? pickCondition(e.require) ?? pickCondition(e.node));
   const libraryEntryFile = (specifier: string, fromFile: string): string | null => {
     if (specifier.startsWith('.') || path.isAbsolute(specifier)) {
       const found = codeFile(path.resolve(path.dirname(fromFile), specifier));
       if (found) return found;
       const resolved = ts.resolveModuleName(specifier, fromFile, { ...optionsFor(fromFile), moduleResolution: ts.ModuleResolutionKind.Bundler, allowJs: true }, ts.sys).resolvedModule;
       return resolved ? jsBeside(resolved.resolvedFileName) : null;
+    }
+    // `#name`: the package's own subpath imports (`"imports"` in the package.json above the importer), read with
+    // the conditions of `exports`, where `default` comes before `node`: the runtime has no Node built-ins.
+    if (specifier.startsWith('#')) {
+      let dir = path.dirname(fromFile);
+      while (dir !== path.dirname(dir) && !fs.existsSync(path.join(dir, 'package.json'))) dir = path.dirname(dir);
+      const own = fs.existsSync(path.join(dir, 'package.json')) ? JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).imports : undefined;
+      if (!own) return null;
+      let target: string | undefined;
+      if (Object.hasOwn(own, specifier)) target = pickCondition(own[specifier]);
+      else {
+        const match = Object.keys(own).filter((k) => k.includes('*') && specifier.startsWith(k.slice(0, k.indexOf('*'))) && specifier.endsWith(k.slice(k.indexOf('*') + 1))).sort((a, b) => b.length - a.length)[0];
+        if (match) target = pickCondition(own[match])?.split('*').join(specifier.slice(match.indexOf('*'), specifier.length - (match.length - match.indexOf('*') - 1)));
+      }
+      if (!target) return null;
+      return target.startsWith('.') ? codeFile(path.resolve(dir, target)) ?? jsBeside(path.resolve(dir, target)) : libraryEntryFile(target, path.join(dir, 'package.json'));
     }
     const parts = specifier.split('/');
     const name = parts.slice(0, specifier.startsWith('@') ? 2 : 1).join('/');
@@ -142,9 +172,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
       const file = st.module ?? st.main;
       if (file) return codeFile(path.resolve(path.dirname(stub), file));
     }
-    // The package's own ES module build first (`module`, as bundlers read it): an `import` entry is often a
-    // wrapper that re-exports a CommonJS file. A list is tried in order; `types` is never code.
-    const pick = (e: any): string | undefined => typeof e === 'string' ? e : Array.isArray(e) ? e.map(pick).find(Boolean) : e && (pick(e.module) ?? pick(e.import) ?? pick(e.default) ?? pick(e.require) ?? pick(e.node));
+    const pick = pickCondition;
     let exp: string | undefined;
     if (pkg.exports) {
       const conditionsOnly = typeof pkg.exports === 'string' || Array.isArray(pkg.exports) || !Object.keys(pkg.exports).some((k) => k.startsWith('.'));
@@ -655,7 +683,16 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     // Stylesheets and other assets: imported for their effect on the page, with nothing to read on the server.
     if (!/\.(m|c)?[jt]sx?$/.test(file)) return { k: 'ns', id };
     const sf = programs.map((p) => p.getSourceFile(file)).find(Boolean);
-    if (!sf) return problem(at, `module ${id} is not in the TypeScript program`);
+    if (!sf) {
+      // A module of a library that only another file of the library imports (`import * as c from './constructs.js'`):
+      // read as libraries are, from the JavaScript it ships.
+      if (fs.existsSync(file) && !/\.d\.[mc]?ts$/.test(file)) {
+        delete out.modules[id];
+        const lib = libraryFile(file);
+        return isCommonJs(lib) ? cjsExports(lib) : libraryNamespace(lib, at);
+      }
+      return problem(at, `module ${id} is not in the TypeScript program`);
+    }
     translatedFiles.add(sf);
     const c = chk(sf);
     const sym = c.getSymbolAtLocation(sf);
@@ -1072,9 +1109,10 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     if (ts.isPropertyAssignment(p)) return { k: 'prop', key: propName(p.name, L), v: expr(p.initializer, L) };
     if (ts.isShorthandPropertyAssignment(p)) return { k: 'prop', key: { k: 'lit', v: p.name.text }, v: resolveOrLocal(p.name, L) };
     if (ts.isSpreadAssignment(p)) return { k: 'spread', v: expr(p.expression, L) };
-    if (ts.isMethodDeclaration(p)) return { k: 'prop', key: propName(p.name, L), v: { k: 'fn', fn: fn(p, L, false) } };
-    if (ts.isGetAccessorDeclaration(p)) return { k: 'getter', key: propName(p.name, L), fn: fn(p, L, false) };
-    if (ts.isSetAccessorDeclaration(p)) return { k: 'setter', key: propName(p.name, L), fn: fn(p, L, false) };
+    // A method or accessor is no constructor: it has no `prototype`, and `new` refuses it.
+    if (ts.isMethodDeclaration(p)) return { k: 'prop', key: propName(p.name, L), v: { k: 'fn', fn: { ...fn(p, L, false), method: true } } };
+    if (ts.isGetAccessorDeclaration(p)) return { k: 'getter', key: propName(p.name, L), fn: { ...fn(p, L, false), method: true } };
+    if (ts.isSetAccessorDeclaration(p)) return { k: 'setter', key: propName(p.name, L), fn: { ...fn(p, L, false), method: true } };
     return problem(p, 'object member');
   };
   const resolveOrLocal = (id: ts.Identifier, L: Set<string>[]): Expr => {
@@ -1314,6 +1352,9 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
         const assigns: Stmt[] = m.parameters.filter((p) => ts.getCombinedModifierFlags(p) & (ts.ModifierFlags.Public | ts.ModifierFlags.Private | ts.ModifierFlags.Protected | ts.ModifierFlags.Readonly)).map((p) => ({ k: 'expr', v: { k: 'assign', op: '=', t: { k: 'get', o: { k: 'this' }, p: { k: 'lit', v: (p.name as ts.Identifier).text } }, v: { k: 'var', n: (p.name as ts.Identifier).text } } }));
         const superAt = f.body.findIndex((s) => s.k === 'expr' && (s.v as Expr).k === 'super-call');
         f.body.splice(superAt + 1, 0, ...assigns);
+        // In a derived class, `this` is what `super(...)` gives: the parent's constructor may return another object,
+        // which then is `this` for the rest of the constructor. It is held in a variable `super()` assigns.
+        if (n.heritageClauses?.some((h) => h.token === ts.SyntaxKind.ExtendsKeyword)) f.body = [{ k: 'let', pat: { k: 'id', n: DERIVED_THIS }, v: { k: 'this' } } as Stmt, ...thisAsVariable(f.body)];
         c.ctor = f;
       } else if (ts.isPropertyDeclaration(m)) {
         if (m.modifiers?.some((x) => x.kind === ts.SyntaxKind.DeclareKeyword)) continue;
@@ -1321,11 +1362,11 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
         (isStatic ? c.staticFields : c.fields).push({ n: name, v });
       } else if (ts.isMethodDeclaration(m)) {
         if (!m.body) continue;
-        (isStatic ? c.statics : c.methods)[name] = { ...fn(m, L, false), name };
+        (isStatic ? c.statics : c.methods)[name] = { ...fn(m, L, false), name, method: true };
       } else if (ts.isGetAccessorDeclaration(m)) {
-        (isStatic ? c.staticGetters : c.getters)[name] = fn(m, L, false);
+        (isStatic ? c.staticGetters : c.getters)[name] = { ...fn(m, L, false), method: true };
       } else if (ts.isSetAccessorDeclaration(m)) {
-        if (m.body) (isStatic ? (c.staticSetters ??= {}) : (c.setters ??= {}))[name] = fn(m, L, false);
+        if (m.body) (isStatic ? (c.staticSetters ??= {}) : (c.setters ??= {}))[name] = { ...fn(m, L, false), method: true };
       } else if (ts.isIndexSignatureDeclaration(m) || ts.isSemicolonClassElement(m)) {
         // Index signatures are types.
       } else if (ts.isClassStaticBlockDeclaration(m)) {

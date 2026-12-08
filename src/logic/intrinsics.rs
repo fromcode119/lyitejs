@@ -43,6 +43,7 @@ pub fn is_builtin_object(name: &str) -> bool {
             | "Reflect"
             | "Intl"
             | "Intl.NumberFormat.prototype"
+            | "Intl.Locale.prototype"
             | "console"
     )
 }
@@ -495,6 +496,23 @@ impl Interp<'_> {
                 "Intl.NumberFormat.prototype",
                 &["Intl.NumberFormat.supportedLocalesOf"],
             ),
+            "Intl.Locale" => put(o, "prototype", self.native("Intl.Locale.prototype"), FIXED),
+            "Intl.Locale.prototype" => {
+                o.0.borrow_mut().proto = self.native("Object.prototype").obj().cloned();
+                put(o, "constructor", self.native("Intl.Locale"), METHOD);
+                for key in ["baseName", "language", "region", "script"] {
+                    let getter: &'static str = match key {
+                        "baseName" => "intl.locale.baseName",
+                        "language" => "intl.locale.language",
+                        "region" => "intl.locale.region",
+                        _ => "intl.locale.script",
+                    };
+                    self.getter(o, key, getter);
+                }
+                put(o, "maximize", self.native("intl.locale.maximize"), METHOD);
+                put(o, "toString", self.native("intl.locale.toString"), METHOD);
+                put(o, "@@Symbol.toStringTag", V::str("Intl.Locale"), NO_ENUM | NO_WRITE);
+            }
             "Intl.NumberFormat.prototype" => {
                 o.0.borrow_mut().proto = self.native("Object.prototype").obj().cloned();
                 put(o, "constructor", self.native("Intl.NumberFormat"), METHOD);
@@ -764,7 +782,7 @@ impl Interp<'_> {
         // A function's `prototype` is made when it is first read.
         let unmade = key == "prototype" && {
             let d = o.0.borrow();
-            matches!(&d.kind, Kind::Func(c) if !c.func.arrow && !c.func.is_async && !c.func.gen)
+            matches!(&d.kind, Kind::Func(c) if !c.func.arrow && !c.func.method && !c.func.is_async && !c.func.gen)
                 && !d.props.contains_key("prototype")
                 && d.stored_attr("prototype") & GONE == 0
         };

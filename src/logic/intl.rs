@@ -293,7 +293,7 @@ use super::interp::Ctl;
 use super::intl_data::{
     ALIASES, ALIASES_IN_TAG, LIKELY, NAMES, REGION_ALIASES, REGION_SCRIPT, SCRIPT_REGION, UND_REGION, UND_SCRIPT,
 };
-use super::value::{Kind, Slot, O};
+use super::value::{Kind, O};
 use std::rc::Rc;
 
 /// A language tag split into its parts, each in its canonical case.
@@ -559,22 +559,7 @@ impl Interp<'_> {
                 return self.unsupported("new Intl.Locale() with options");
             }
             let tag = self.tag_of_as(&a(0), true)?;
-            let proto = self.cached_proto("Intl.Locale.prototype", |p| {
-                for key in ["language", "script", "region", "baseName"] {
-                    let getter = match key {
-                        "language" => self.native("intl.locale.language"),
-                        "script" => self.native("intl.locale.script"),
-                        "region" => self.native("intl.locale.region"),
-                        _ => self.native("intl.locale.baseName"),
-                    };
-                    p.0.borrow_mut()
-                        .props
-                        .insert(Rc::from(key), Slot::Accessor(Some(getter), None));
-                }
-                p.set_own("maximize", self.native("intl.locale.maximize"));
-                p.set_own("toString", self.native("intl.locale.toString"));
-            });
-            let o = O::new(Kind::Plain, Some(proto));
+            let o = O::new(Kind::Plain, self.native("Intl.Locale.prototype").obj().cloned());
             o.set_own("@@tag", V::str(&tag.to_string()));
             return Ok(V::Obj(o));
         }

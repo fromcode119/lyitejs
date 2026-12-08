@@ -84,6 +84,9 @@ pub(crate) fn written(e: &E) -> Option<String> {
 }
 
 /// What a function body runs with: its scope, `this`, where `super` looks, and the class being constructed.
+/// The variable a derived class's constructor holds its `this` in, as the translator names it.
+const DERIVED_THIS: &str = "this%";
+
 #[derive(Clone)]
 pub struct Cx {
     pub scope: Rc<Scope>,
@@ -542,7 +545,9 @@ impl<'p> Interp<'p> {
         }
         let native = match &o.0.borrow().kind {
             Kind::Native(n, _) => Some(*n),
-            Kind::Func(c) if c.func.gen => return self.type_error("not a constructor"),
+            Kind::Func(c) if c.func.gen || c.func.arrow || c.func.method => {
+                return self.type_error("not a constructor")
+            }
             Kind::Func(_) => None,
             // `new` of a bound function constructs the function it calls, with the bound arguments first.
             Kind::Bound(t, _, bargs) => {
@@ -567,13 +572,19 @@ impl<'p> Interp<'p> {
     /// object, which then replaces the instance.
     fn init_instance(&self, class: &V, inst: &V, args: Vec<V>) -> R<Option<V>> {
         let data = match &class.obj().unwrap().0.borrow().kind {
-            Kind::Class(d) => d.clone(),
+            Kind::Class(d) => Some(d.clone()),
             Kind::Native(n, _) => {
                 let n = *n;
                 self.init_native_instance(n, inst, &args)?;
                 return Ok(None);
             }
+            Kind::Func(_) | Kind::Bound(..) => None,
             _ => return Ok(None),
+        };
+        // A class may extend a plain function: it runs on the instance, and an object it returns replaces it.
+        let Some(data) = data else {
+            let r = self.call(class, inst.clone(), args)?;
+            return Ok(if matches!(r, V::Obj(_)) { Some(r) } else { None });
         };
         match &data.cls.ctor {
             Some(ctor) => {
@@ -594,15 +605,20 @@ impl<'p> Interp<'p> {
                 }
                 self.bind_params(&ctor.params, args, &cx)?;
                 let body = super::compile::Body::of_func(ctor);
+                let replaced = || match cx.scope.lookup(DERIVED_THIS) {
+                    Some(V::Obj(o)) if !matches!(inst, V::Obj(i) if i.ptr_eq(&o)) => Some(V::Obj(o)),
+                    _ => None,
+                };
                 match body.run(self, &cx) {
-                    Ok(()) => Ok(None),
-                    Err(Ctl::Ret(v)) => Ok(if matches!(v, V::Obj(_)) { Some(v) } else { None }),
+                    Ok(()) => Ok(replaced()),
+                    Err(Ctl::Ret(v)) => Ok(if matches!(v, V::Obj(_)) { Some(v) } else { replaced() }),
                     Err(e) => Err(e),
                 }
             }
             None => {
                 if let Some(parent) = &data.parent {
                     if let Some(other) = self.init_instance(parent, inst, args)? {
+                        self.init_fields(&data, &other)?;
                         return Ok(Some(other));
                     }
                 }
@@ -1335,11 +1351,17 @@ impl<'p> Interp<'p> {
                     Kind::Class(d) => d.clone(),
                     _ => return self.type_error("super() outside a class"),
                 };
+                // A derived constructor holds its `this` in a variable: the parent's constructor may return another
+                // object, which is `this` from here on, and the value `super(...)` gives.
+                let mut this = cx.scope.lookup(DERIVED_THIS).unwrap_or_else(|| cx.this.clone());
                 if let Some(parent) = &data.parent {
-                    self.init_instance(parent, &cx.this, args)?;
+                    if let Some(other) = self.init_instance(parent, &this, args)? {
+                        cx.scope.assign(DERIVED_THIS, other.clone());
+                        this = other;
+                    }
                 }
-                self.init_fields(&data, &cx.this)?;
-                Ok(V::Undef)
+                self.init_fields(&data, &this)?;
+                Ok(this)
             }
             E::New { f, a } => {
                 let fv = self.eval(f, cx)?;
@@ -1873,8 +1895,8 @@ impl<'p> Interp<'p> {
             "==" => V::Bool(self.loose_eq(&l, &r)?),
             "!=" => V::Bool(!self.loose_eq(&l, &r)?),
             "<" | ">" | "<=" | ">=" => {
-                let lp = self.to_primitive(&l)?;
-                let rp = self.to_primitive(&r)?;
+                let lp = self.to_primitive_number(&l)?;
+                let rp = self.to_primitive_number(&r)?;
                 let ord = if let (V::Str(a), V::Str(b)) = (&lp, &rp) {
                     Some(utf16_cmp(a, b))
                 } else {
@@ -1970,6 +1992,16 @@ impl<'p> Interp<'p> {
     }
 
     // ---- conversions -----------------------------------------------------------------------------------------
+    /// A value as a primitive with the number hint, as `<` and `Number()` ask for it: a date gives its time.
+    pub fn to_primitive_number(&self, v: &V) -> R<V> {
+        if let V::Obj(o) = v {
+            if !self.patched.get() && matches!(o.0.borrow().kind, Kind::Date(_)) {
+                return Ok(V::Num(v.num()));
+            }
+        }
+        self.to_primitive(v)
+    }
+
     pub fn to_primitive(&self, v: &V) -> R<V> {
         let V::Obj(o) = v else { return Ok(v.clone()) };
         if super::bigint::is_bigint(v) {
@@ -2052,7 +2084,7 @@ impl<'p> Interp<'p> {
                 self.type_error("Cannot convert a Symbol value to a number")
             }
             V::Obj(_) => {
-                let p = self.to_primitive(v)?;
+                let p = self.to_primitive_number(v)?;
                 if matches!(&p, V::Obj(o) if matches!(o.0.borrow().kind, Kind::Symbol(_))) {
                     return self.type_error("Cannot convert a Symbol value to a number");
                 }
@@ -2294,7 +2326,7 @@ impl<'p> Interp<'p> {
                             if let Some(Slot::Data(v)) = d.props.get("prototype") {
                                 return Ok(v.clone());
                             }
-                            if c.func.arrow || d.stored_attr("prototype") & super::value::GONE != 0 {
+                            if c.func.arrow || c.func.method || d.stored_attr("prototype") & super::value::GONE != 0 {
                                 drop(d);
                                 return self.get_from_chain(o, key, receiver);
                             }
