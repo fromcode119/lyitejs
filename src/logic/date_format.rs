@@ -370,10 +370,29 @@ impl Interp<'_> {
 
     /// `CanonicalizeLocaleList`, keeping each tag's Unicode extension keywords.
     pub(super) fn dtf_requested(&self, locales: &V) -> R<Vec<Requested>> {
+        // `CanonicalizeLocaleList`: a string or an `Intl.Locale` is one locale; anything else is read as an
+        // array-like object, so a number or a boolean asks for none.
         let items = match locales {
             V::Undef => vec![],
+            V::Null => return self.type_error("Cannot convert undefined or null to object"),
             V::Str(_) => vec![locales.clone()],
-            other => self.iterate(other)?,
+            V::Obj(o) if o.intl("Intl.Locale").is_some() => vec![locales.clone()],
+            V::Obj(_) => {
+                let len = self.to_num(&self.get_str(locales, "length")?)?;
+                let len = if len.is_nan() || len <= 0.0 { 0.0 } else { len.trunc() };
+                if len > (1u64 << 32) as f64 {
+                    return self.unsupported("a list of more than 2³² locales");
+                }
+                let mut items = Vec::new();
+                for k in 0..len as u64 {
+                    let key = k.to_string();
+                    if self.has_prop(locales, &key)? {
+                        items.push(self.get_str(locales, &key)?);
+                    }
+                }
+                items
+            }
+            _ => vec![],
         };
         let mut out: Vec<Requested> = Vec::new();
         for item in &items {
@@ -407,6 +426,12 @@ impl Interp<'_> {
                     return self.dtf_range_error(&format!("Invalid language tag: {}", text.to_ascii_lowercase()));
                 }
                 if parts.iter().any(|p| p.len() == 1) {
+                    // The singleton after `-u-`: an empty `u` extension, a second `u`, or what follows ill-formed.
+                    let at = parts.iter().position(|p| p.len() == 1).unwrap_or(0);
+                    let after_u = &parts[at..];
+                    if at == 0 || after_u.first() == Some(&"u") || !super::intl::valid_extensions(after_u) {
+                        return self.dtf_range_error(&invalid_tag_message(&text));
+                    }
                     return self.unsupported(format!("the locale {text}, which has an extension"));
                 }
                 let mut i = 0;
@@ -445,6 +470,10 @@ impl Interp<'_> {
     /// `Intl.DateTimeFormat.supportedLocalesOf(locales, options)`.
     pub fn dtf_supported_locales(&self, locales: &V, options: &V) -> R<V> {
         let requested = self.dtf_requested(locales)?;
+        // `CoerceOptionsToObject`: `undefined` is no options, `null` cannot be an object.
+        if matches!(options, V::Null) {
+            return self.type_error("Intl.DateTimeFormat.supportedLocalesOf called on null or undefined");
+        }
         if !options.is_nullish() {
             self.dtf_option(options, "localeMatcher", &["lookup", "best fit"], "Intl.DateTimeFormat")?;
         }

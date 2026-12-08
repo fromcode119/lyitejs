@@ -146,6 +146,10 @@ impl Interp<'_> {
     /// `Intl.RelativeTimeFormat.supportedLocalesOf(locales, options)`.
     pub fn rtf_supported_locales(&self, locales: &V, options: &V) -> R<V> {
         let requested = self.dtf_requested(locales)?;
+        // `CoerceOptionsToObject`: `undefined` is no options, `null` cannot be an object.
+        if matches!(options, V::Null) {
+            return self.type_error("Intl.RelativeTimeFormat.supportedLocalesOf called on null or undefined");
+        }
         if !options.is_nullish() {
             self.dtf_option(options, "localeMatcher", &["lookup", "best fit"], SERVICE)?;
         }

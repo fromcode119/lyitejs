@@ -222,6 +222,10 @@ impl Interp<'_> {
     /// `Intl.Collator.supportedLocalesOf(locales, options)`.
     pub fn collator_supported_locales(&self, locales: &V, options: &V) -> R<V> {
         let requested = self.dtf_requested(locales)?;
+        // `CoerceOptionsToObject`: `undefined` is no options, `null` cannot be an object.
+        if matches!(options, V::Null) {
+            return self.type_error("Intl.Collator.supportedLocalesOf called on null or undefined");
+        }
         if !options.is_nullish() {
             let options = V::Obj(self.to_object(options)?);
             self.dtf_option(&options, "localeMatcher", &["lookup", "best fit"], SERVICE)?;

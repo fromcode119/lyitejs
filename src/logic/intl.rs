@@ -106,7 +106,7 @@ pub fn parse_tag_as(text: &str, locale: bool) -> Parsed {
             return Parsed::Invalid;
         }
         if p.len() == 1 {
-            return if p.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return if valid_extensions(&rest[i + k..]) {
                 Parsed::Extension
             } else {
                 Parsed::Invalid
@@ -206,6 +206,39 @@ pub fn maximize(tag: &Tag) -> Option<Tag> {
 /// The English name `Intl.DisplayNames` gives a bare language code, if it names one.
 pub fn language_name(code: &str) -> Option<&'static str> {
     find(NAMES, code)
+}
+
+/// Whether the subtags from a tag's first singleton are extensions and private use as BCP 47 writes them: each
+/// singleton once, followed by subtags of two to eight letters or digits, and `x` last, with subtags of one to eight.
+pub fn valid_extensions(subtags: &[&str]) -> bool {
+    let alnum = |p: &str, n: std::ops::RangeInclusive<usize>| {
+        n.contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric())
+    };
+    let mut seen: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < subtags.len() {
+        let s = subtags[i].to_ascii_lowercase();
+        if !alnum(&s, 1..=1) || seen.contains(&s.as_bytes()[0]) {
+            return false;
+        }
+        seen.push(s.as_bytes()[0]);
+        let private = s == "x";
+        let start = i + 1;
+        i = start;
+        while i < subtags.len()
+            && (if private {
+                alnum(subtags[i], 1..=8)
+            } else {
+                alnum(subtags[i], 2..=8)
+            })
+        {
+            i += 1;
+        }
+        if i == start || (private && i < subtags.len()) {
+            return false;
+        }
+    }
+    true
 }
 
 /// What V8 says of a list's tag that is not one: a tag cut off after a dash or a singleton is "invalid", anything
