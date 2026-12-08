@@ -5,7 +5,7 @@
 //! lyite page        <page dir> [data.json]
 //! lyite page-parity <page dir> <data.json> <expected.html>
 //! lyite page-bench  <page dir> <runs>
-//! lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--write-token-file path]
+//! lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--max-shared-bytes n] [--write-token-file path]
 
 use lyite::server::{serve, ServeOptions};
 use std::process::ExitCode;
@@ -20,7 +20,7 @@ const USAGE: &str = "usage:
   lyite page-bench  <page dir> <runs>
   lyite logic  <program.json> <entry> <call.json> [expected.html]
   lyite builtins <candidates.json|->
-  lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--write-token-file path] [--program program.json] [--program-env env.json]";
+  lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--max-shared-bytes n] [--write-token-file path] [--program program.json] [--program-env env.json]";
 
 fn render(dir: &str, template: &str, data_path: &str) -> Result<(lyite::Renderer, serde_json::Value, String), String> {
     let renderer = lyite::Renderer::builder()
@@ -276,6 +276,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         ("serve", [dir, rest @ ..]) => {
+            lyite::alloc::return_memory_to_system();
             let mut options = ServeOptions {
                 templates: dir.into(),
                 ..ServeOptions::default()
@@ -299,6 +300,10 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                         let file = value()?;
                         let token = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
                         options.write_token = Some(token.trim().to_string());
+                    }
+                    "--max-shared-bytes" => {
+                        options.max_shared_bytes =
+                            value()?.parse().map_err(|_| "--max-shared-bytes must be a number")?
                     }
                     "--max-results" => {
                         options.max_results = value()?.parse().map_err(|_| "--max-results must be a number")?
