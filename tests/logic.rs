@@ -244,6 +244,23 @@ fn a_world_keeps_module_state_and_frees_what_each_render_leaves_behind() {
 }
 
 #[test]
+fn what_reference_counting_frees_leaves_the_heap_at_once() {
+    // function f(x) { return { inner: { n: x.n } }.inner.n; }
+    let x = json!({ "k": "var", "n": "x" });
+    let get = |o: Value, p: &str| json!({ "k": "get", "o": o, "p": { "k": "lit", "v": p } });
+    let obj = |key: &str, v: Value| json!({ "k": "obj", "props": [{ "k": "prop", "key": { "k": "lit", "v": key }, "v": v }] });
+    let logic = program(get(get(obj("inner", obj("n", get(x, "n"))), "inner"), "n"));
+    let world = logic.world(&json!({}));
+    world.render("f", &[json!({ "n": 1 })], 0.0).unwrap();
+    let size = world.heap_size();
+    for i in 0..200 {
+        assert_eq!(world.render("f", &[json!({ "n": i })], 0.0).unwrap(), i.to_string());
+    }
+    // No collection ran: the objects each render made and dropped are not counted, so the heap has not grown.
+    assert_eq!(world.heap_size(), size);
+}
+
+#[test]
 fn a_kept_value_is_placed_into_an_argument_and_survives_collection() {
     // function f(x) { return x.words.hello + " " + x.name; }
     let x = json!({ "k": "var", "n": "x" });
@@ -294,6 +311,10 @@ fn a_weak_map_keeps_an_entry_only_while_its_key_is_reachable() {
     });
     let logic = Logic::from_json(&p.to_string()).unwrap();
     let world = logic.world(&json!({}));
+    // What one render leaves: the module's values and the built-in objects it read.
+    assert_eq!(world.render("f", &[], 0.0).unwrap(), "7");
+    world.collect();
+    let kept = world.heap_size();
     for _ in 0..50 {
         assert_eq!(world.render("f", &[], 0.0).unwrap(), "7");
     }
@@ -301,7 +322,11 @@ fn a_weak_map_keeps_an_entry_only_while_its_key_is_reachable() {
     // The entry under a key the module keeps stays; fifty entries under keys nothing else holds do not.
     assert_eq!(world.render("f", &[], 0.0).unwrap(), "7");
     world.collect();
-    assert!(world.heap_size() < 20, "{} objects and scopes left", world.heap_size());
+    assert!(
+        world.heap_size() <= kept + 2,
+        "{} objects and scopes left, {kept} after one render",
+        world.heap_size()
+    );
 }
 
 #[test]

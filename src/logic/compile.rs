@@ -458,25 +458,21 @@ fn statement_at(s: &S, label: Option<&'static str>) -> St {
                 Ok(())
             })
         }
-        S::ForOf { pat, of, body, l } => {
+        S::ForOf { pat, of, body, l, aw } => {
             let of = expr(of);
             let bind = pattern(pat, true);
             let body = Body::of(body);
             let pass = Pass::of(l);
+            let aw = *aw;
             Box::new(move |it, cx| {
-                let items = it.iterate(&of(it, cx)?)?;
-                for item in items {
+                let of = of(it, cx)?;
+                it.for_of(&of, aw, label, |item| {
                     let inner = pass.enter(it, cx);
                     let flow = bind(it, inner.as_ref().unwrap_or(cx), item)
                         .and_then(|()| body.run(it, inner.as_ref().unwrap_or(cx)));
                     pass.leave(inner);
-                    match flow {
-                        Err(Ctl::Brk(None)) => break,
-                        Err(Ctl::Cont(l)) if continues(&l, label) => continue,
-                        other => other?,
-                    }
-                }
-                Ok(())
+                    flow
+                })
             })
         }
         S::ForIn { pat, of, body, l } => {
@@ -649,7 +645,7 @@ pub(crate) fn pattern(p: &Pat, declare: bool) -> Bind {
                 Err(Ctl::Throw(it.error("ReferenceError", &format!("{n} is not defined"))))
             }
         }),
-        Pat::Obj { props, rest, rest_pat } => {
+        Pat::Obj { props, rest, rp } => {
             let parts: Box<[PatPart]> = props
                 .iter()
                 .map(|p| {
@@ -662,7 +658,7 @@ pub(crate) fn pattern(p: &Pat, declare: bool) -> Bind {
                 })
                 .collect();
             let computed_keys = props.iter().any(|p| p.computed.is_some());
-            let rest = match (rest, rest_pat) {
+            let rest = match (rest, rp) {
                 (Some(r), _) => Some(rest_name(r, declare)),
                 (None, Some(p)) => Some(pattern(p, declare)),
                 (None, None) => None,
@@ -715,15 +711,16 @@ pub(crate) fn pattern(p: &Pat, declare: bool) -> Bind {
                 Ok(())
             })
         }
-        Pat::Arr { items, rest, rest_pat } => {
+        Pat::Arr { items, rest, rp } => {
+            let pats: Box<[Option<&'static Pat>]> = items.iter().map(|i| i.as_ref().map(|i| keep(&i.pat))).collect();
+            let rest_pat: Option<&'static Pat> = rp.as_deref().map(keep);
             let items: Box<[Option<Item>]> = items
                 .iter()
                 .map(|i| i.as_ref().map(|i| (i.def.as_ref().map(expr), pattern(&i.pat, declare))))
                 .collect();
-            let rest = match (rest, rest_pat) {
-                (Some(r), _) => Some(rest_name(r, declare)),
-                (None, Some(p)) => Some(pattern(p, declare)),
-                (None, None) => None,
+            let rest = match rp {
+                Some(p) => Some(pattern(p, declare)),
+                None => rest.as_ref().map(|r| rest_name(r, declare)),
             };
             Box::new(move |it, cx, v| {
                 let bind_item = |item: &Option<Item>, mut x: V| -> R<()> {
@@ -757,15 +754,40 @@ pub(crate) fn pattern(p: &Pat, declare: bool) -> Bind {
                         return Ok(());
                     }
                 }
-                let list = it.iterate(&v)?;
-                let mut values = list.into_iter();
-                for item in items.iter() {
-                    bind_item(item, values.next().unwrap_or(V::Undef))?;
-                }
-                if let Some(bind) = &rest {
-                    bind(it, cx, V::Obj(O::new(Kind::Array(values.collect()), None)))?;
-                }
-                Ok(())
+                it.destructure(
+                    &v,
+                    items.len(),
+                    rest.is_some(),
+                    |i, fetch| {
+                        // A place (`o[k]`) is worked out before the value is read, as JavaScript does.
+                        let place = match pats[i] {
+                            Some(p) => it.target_place(p, cx)?,
+                            None => None,
+                        };
+                        let x = fetch()?;
+                        match (place, &items[i]) {
+                            (Some((o, k)), Some((def, _))) => {
+                                let x = match (def, &x) {
+                                    (Some(d), V::Undef) => d(it, cx)?,
+                                    _ => x,
+                                };
+                                it.set_rc(&o, &k, x)
+                            }
+                            _ => bind_item(&items[i], x),
+                        }
+                    },
+                    |collect| {
+                        let place = match rest_pat {
+                            Some(p) => it.target_place(p, cx)?,
+                            None => None,
+                        };
+                        match (&rest, place) {
+                            (_, Some((o, k))) => it.set_rc(&o, &k, V::Obj(O::new(Kind::Array(collect()?), None))),
+                            (Some(bind), None) => bind(it, cx, V::Obj(O::new(Kind::Array(collect()?), None))),
+                            (None, None) => Ok(()),
+                        }
+                    },
+                )
             })
         }
     }
@@ -1350,13 +1372,7 @@ fn other(e: &'static E) -> Ex {
                 Box::new(move |it, cx| {
                     let o = o.get(it, cx)?;
                     let k = it.key(&p.get(it, cx)?)?;
-                    if let V::Obj(obj) = o {
-                        let mut d = obj.0.borrow_mut();
-                        if d.props.shift_remove(&k).is_some() {
-                            d.set_hidden(&k, false);
-                        }
-                    }
-                    Ok(V::Bool(true))
+                    it.delete_value(&o, &k)
                 })
             }
             _ => Box::new(|_, _| Ok(V::Bool(true))),
@@ -1365,7 +1381,7 @@ fn other(e: &'static E) -> Ex {
             let v = expr(v);
             Box::new(move |it, cx| {
                 let value = v(it, cx)?;
-                it.await_value(value)
+                it.await_any(value)
             })
         }
         _ => fallback(e),

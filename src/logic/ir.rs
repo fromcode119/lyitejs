@@ -237,6 +237,9 @@ pub struct Func {
     /// Whether the function reads `arguments`, so the list is made only for one that does.
     #[serde(default)]
     pub args: bool,
+    /// The function's `name`: its own, or the one of the variable or key it is assigned to where it is written.
+    #[serde(default)]
+    pub name: Option<Rc<str>>,
     #[serde(skip)]
     pub layout: Lay,
 }
@@ -287,6 +290,9 @@ pub struct Cls {
     /// made in before its static parts run.
     #[serde(default, rename = "selfName")]
     pub self_name: Option<Rc<str>>,
+    /// The class's `name`: its own, or the variable's it is assigned to where it is written.
+    #[serde(default)]
+    pub name: Option<Rc<str>>,
     /// Legacy decorators of the class itself; one that returns a value replaces the class.
     #[serde(default)]
     pub decorators: Box<[E]>,
@@ -318,16 +324,16 @@ pub enum Pat {
         props: Box<[PatProp]>,
         rest: Option<Rc<str>>,
         /// A `...rest` that is not a plain name: a place in an assignment (`({ ...o.p } = v)`).
-        #[serde(default, rename = "restPat")]
-        rest_pat: Option<Box<Pat>>,
+        #[serde(default)]
+        rp: Option<Box<Pat>>,
     },
     #[serde(rename = "arr")]
     Arr {
         items: Box<[Option<PatItem>]>,
         rest: Option<Rc<str>>,
-        /// A `...rest` that is itself a pattern (`[...[a, b]]`) or a place in an assignment (`[...o.p] = v`).
-        #[serde(default, rename = "restPat")]
-        rest_pat: Option<Box<Pat>>,
+        /// A rest element that is itself a pattern or a place (`[a, ...[b, c]]`, `[...o.list] = xs`).
+        #[serde(default)]
+        rp: Option<Box<Pat>>,
     },
     /// In a destructuring assignment, any assignable place: `[a[i], a[j]] = [a[j], a[i]]`.
     #[serde(rename = "target")]
@@ -402,6 +408,9 @@ pub enum S {
         body: Box<[S]>,
         #[serde(skip)]
         l: Lay,
+        /// `for await`: each step's result, and each value of a synchronous iterator, is awaited.
+        #[serde(default, rename = "await")]
+        aw: bool,
     },
     #[serde(rename = "for-in")]
     ForIn {
@@ -589,6 +598,13 @@ pub enum E {
     Tpl { parts: Box<[TplPart]> },
     #[serde(rename = "await")]
     Await { v: Box<E> },
+    /// `yield v`, or with `d` `yield* v`, inside a generator's body.
+    #[serde(rename = "yield")]
+    Yield {
+        v: Option<Box<E>>,
+        #[serde(default)]
+        d: bool,
+    },
     #[serde(rename = "import")]
     Import { a: Box<[E]>, ns: Option<Box<E>> },
     #[serde(rename = "ns")]
