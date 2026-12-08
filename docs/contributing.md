@@ -24,6 +24,16 @@ $ cargo build --release --locked
 - Add the props and children to `tests/fixtures/react-rules`, and React's output beside them.
 - Run `cargo test`: the case fails until lyite.js writes the same bytes.
 
+## Measure JavaScript conformance
+
+`compiler/src/test262.ts` runs the official ECMAScript suite, [Test262](https://github.com/tc39/test262), through the compiler and `lyite logic`, one process per test. [Conformance](conformance.md) is its last report: the pass rate per area and every failing test, grouped by cause. Rebuild it after a change to the executor or the translator:
+
+```terminal
+$ git clone --depth 1 https://github.com/tc39/test262 /tmp/test262
+$ node compiler/src/test262.ts run /tmp/test262 --out /tmp/t262 [--only built-ins/String,language/statements/class]
+$ node compiler/src/test262.ts report /tmp/t262/results.jsonl /tmp/test262 docs/conformance.md
+```
+
 ## Change the documentation
 
 The pages of the documentation are the files in `docs/`, and the changelog is `CHANGELOG.md`. A pull request that changes what lyite.js does changes them in the same pull request.
