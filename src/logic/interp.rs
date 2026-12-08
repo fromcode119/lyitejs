@@ -2407,6 +2407,7 @@ impl<'p> Interp<'p> {
             frozen: false,
             mark: Cell::new(0),
             hidden: None,
+            slot: Cell::new(super::value::NO_SLOT),
         }
     }
 }
