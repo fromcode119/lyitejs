@@ -119,6 +119,7 @@ const SET_LIST: &[&str] = &[
     "set.forEach",
 ];
 const REGEX_LIST: &[&str] = &["re.test", "re.exec", "re.toString"];
+const SYMBOL_LIST: &[&str] = &["sym.toString", "sym.valueOf"];
 const DATE_LIST: &[&str] = &[
     "d.getTime",
     "d.valueOf",
@@ -163,6 +164,34 @@ static MAP: Methods = Methods::new(MAP_LIST);
 static SET: Methods = Methods::new(SET_LIST);
 static REGEX: Methods = Methods::new(REGEX_LIST);
 static DATE: Methods = Methods::new(DATE_LIST);
+static SYMBOL: Methods = Methods::new(SYMBOL_LIST);
+
+/// The method lists of the built-in prototypes, as `builtins` names their members (`a.map`).
+pub struct Lists {
+    pub string: &'static [&'static str],
+    pub number: &'static [&'static str],
+    pub array: &'static [&'static str],
+    pub object: &'static [&'static str],
+    pub function: &'static [&'static str],
+    pub map: &'static [&'static str],
+    pub set: &'static [&'static str],
+    pub regex: &'static [&'static str],
+    pub date: &'static [&'static str],
+}
+
+pub fn lists() -> Lists {
+    Lists {
+        string: STRING_LIST,
+        number: NUMBER_LIST,
+        array: ARRAY_LIST,
+        object: OBJECT_LIST,
+        function: FUNCTION_LIST,
+        map: MAP_LIST,
+        set: SET_LIST,
+        regex: REGEX_LIST,
+        date: DATE_LIST,
+    }
+}
 
 /// A method list indexed by its method part: every entry is `<prefix>.<method>`, the prefix without a dot, and the
 /// first entry for a method is the one found, as a search of the list in order finds it.
@@ -222,7 +251,7 @@ fn find(methods: &'static Methods, key: &str) -> Option<&'static str> {
 /// Whether `name` is a built-in method read from a value: it keeps the value it was read from as `this`, which
 /// `call`, `apply` and `bind` replace, as they do for any method.
 fn is_method(name: &str) -> bool {
-    name == "b.toString"
+    matches!(name, "b.toString" | "b.valueOf")
         || [
             STRING_LIST,
             NUMBER_LIST,
@@ -233,43 +262,44 @@ fn is_method(name: &str) -> bool {
             SET_LIST,
             REGEX_LIST,
             DATE_LIST,
+            SYMBOL_LIST,
         ]
         .iter()
         .any(|list| list.contains(&name))
 }
 
-/// The built-in method every function has under `key` (`call`, `apply`, `bind`, …), when it has one.
-pub fn function_method(key: &str) -> Option<&'static str> {
-    find(&FUNCTION, key)
-}
-
 /// The built-in method a value has under `key`, when it has one.
 pub fn method_for(v: &V, key: &str) -> Option<&'static str> {
     match v {
-        V::Str(_) => find(&STRING, key),
-        V::Num(_) => find(&NUMBER, key),
-        V::Bool(_) => {
-            if key == "toString" || key == "valueOf" {
-                Some("b.toString")
-            } else {
-                None
-            }
-        }
-        V::Obj(o) => {
-            let d = o.0.borrow();
-            let own = match &d.kind {
-                Kind::Array(_) => find(&ARRAY, key),
-                Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..) => find(&FUNCTION, key),
-                Kind::Map(_) => find(&MAP, key),
-                Kind::Set(_) => find(&SET, key),
-                Kind::Regex(..) => find(&REGEX, key),
-                Kind::Date(_) => find(&DATE, key),
-                _ => None,
-            };
-            own.or_else(|| find(&OBJECT, key))
-        }
+        V::Str(_) => find(&STRING, key).or_else(|| find(&OBJECT, key)),
+        V::Num(_) => find(&NUMBER, key).or_else(|| find(&OBJECT, key)),
+        V::Bool(_) => match key {
+            "toString" => Some("b.toString"),
+            "valueOf" => Some("b.valueOf"),
+            _ => find(&OBJECT, key),
+        },
+        V::Obj(o) => kind_method(&o.0.borrow().kind, key),
         _ => None,
     }
+}
+
+/// The built-in method an object of this kind has under `key`, when it has one.
+#[inline]
+pub fn kind_method(kind: &Kind, key: &str) -> Option<&'static str> {
+    let own = match kind {
+        Kind::Prim(p) => return method_for(p, key),
+        Kind::Symbol(_) => find(&SYMBOL, key),
+        // Their own prototype chains hold their members.
+        Kind::Builtin(_) => return None,
+        Kind::Array(_) => find(&ARRAY, key),
+        Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..) => find(&FUNCTION, key),
+        Kind::Map(_) => find(&MAP, key),
+        Kind::Set(_) => find(&SET, key),
+        Kind::Regex(..) => find(&REGEX, key),
+        Kind::Date(_) => find(&DATE, key),
+        _ => None,
+    };
+    own.or_else(|| find(&OBJECT, key))
 }
 
 pub fn date_to_string(t: f64) -> String {
@@ -684,6 +714,9 @@ impl<'p> Interp<'p> {
             "RangeError" => self.native("RangeError"),
             "ReferenceError" => self.native("ReferenceError"),
             "SyntaxError" => self.native("SyntaxError"),
+            "EvalError" => self.native("EvalError"),
+            "URIError" => self.native("URIError"),
+            "AggregateError" => self.native("AggregateError"),
             "Promise" => self.native("Promise"),
             "Reflect" => self.native("Reflect"),
             "Proxy" => self.native("Proxy"),
@@ -806,14 +839,7 @@ impl<'p> Interp<'p> {
 
     /// The prototype an error of the built-in type `name` has: its `constructor`, and `Error.prototype` above it.
     pub fn error_prototype(&self, name: &str) -> Option<O> {
-        let n = match name {
-            "Error" => "Error",
-            "TypeError" => "TypeError",
-            "RangeError" => "RangeError",
-            "ReferenceError" => "ReferenceError",
-            "SyntaxError" => "SyntaxError",
-            _ => return None,
-        };
+        let n = *super::intrinsics::ERROR_TYPES.iter().find(|n| **n == name)?;
         self.native_static(n, "prototype")
             .ok()
             .flatten()
@@ -834,6 +860,9 @@ impl<'p> Interp<'p> {
                 "RangeError" => Some("RangeError.prototype"),
                 "ReferenceError" => Some("ReferenceError.prototype"),
                 "SyntaxError" => Some("SyntaxError.prototype"),
+                "EvalError" => Some("EvalError.prototype"),
+                "URIError" => Some("URIError.prototype"),
+                "AggregateError" => Some("AggregateError.prototype"),
                 _ => None,
             };
             if let Some(id) = proto {
@@ -846,12 +875,23 @@ impl<'p> Interp<'p> {
                     self.error_prototype("Error")
                 };
                 let p = O::new(Kind::Plain, parent);
+                let v = V::Obj(p.clone());
+                self.natives.borrow_mut().insert(id, v.clone());
+                p.set_own("constructor", self.native(n));
                 p.set_own("name", V::str(n));
                 p.set_own("message", V::str(""));
-                p.set_own("constructor", self.native(n));
-                let v = V::Obj(p);
-                self.natives.borrow_mut().insert(id, v.clone());
+                if n == "Error" {
+                    p.set_own("toString", self.native("e.toString"));
+                }
+                for k in ["constructor", "name", "message", "toString"] {
+                    p.hide(k);
+                }
                 return Ok(Some(v));
+            }
+        }
+        if key == "length" {
+            if let Some(len) = super::intrinsics::native_length(n) {
+                return Ok(Some(V::Num(len as f64)));
             }
         }
         // A built-in function's name: `TypeError.name`, `[].push.name`.
@@ -904,22 +944,6 @@ impl<'p> Interp<'p> {
             ("Function.prototype", "apply") => Some("f.apply"),
             ("Function.prototype", "bind") => Some("f.bind"),
             ("Function.prototype", "toString") => Some("f.toString"),
-            ("Object", "keys") => Some("Object.keys"),
-            ("Object", "values") => Some("Object.values"),
-            ("Object", "entries") => Some("Object.entries"),
-            ("Object", "assign") => Some("Object.assign"),
-            ("Object", "fromEntries") => Some("Object.fromEntries"),
-            ("Object", "freeze") => Some("Object.freeze"),
-            ("Object", "seal") => Some("Object.freeze"),
-            ("Object", "isFrozen") => Some("Object.isFrozen"),
-            ("Object", "create") => Some("Object.create"),
-            ("Object", "getPrototypeOf") => Some("Object.getPrototypeOf"),
-            ("Object", "setPrototypeOf") => Some("Object.setPrototypeOf"),
-            ("Object", "defineProperty") => Some("Object.defineProperty"),
-            ("Object", "getOwnPropertyNames") => Some("Object.keys"),
-            ("Object", "getOwnPropertyDescriptor") => Some("Object.getOwnPropertyDescriptor"),
-            ("Object", "getOwnPropertyDescriptors") => Some("Object.getOwnPropertyDescriptors"),
-            ("Object", "is") => Some("Object.is"),
             ("Object", "prototype") => Some("Object.prototype"),
             ("Object.prototype", "hasOwnProperty") => Some("o.hasOwnProperty"),
             ("Object.prototype", "toString") => Some("o.toString"),
@@ -928,58 +952,19 @@ impl<'p> Interp<'p> {
             ("Number", "isFinite") => Some("Number.isFinite"),
             ("Number", "isNaN") => Some("Number.isNaN"),
             ("Number", "isInteger") => Some("Number.isInteger"),
-            ("Number", "isSafeInteger") => Some("Number.isInteger"),
+            ("Number", "isSafeInteger") => Some("Number.isSafeInteger"),
             ("Number", "parseFloat") => Some("parseFloat"),
             ("Number", "parseInt") => Some("parseInt"),
             ("String", "fromCharCode") => Some("String.fromCharCode"),
             ("String", "fromCodePoint") => Some("String.fromCodePoint"),
-            ("Math", m) => match m {
-                "max" => Some("Math.max"),
-                "min" => Some("Math.min"),
-                "round" => Some("Math.round"),
-                "floor" => Some("Math.floor"),
-                "ceil" => Some("Math.ceil"),
-                "abs" => Some("Math.abs"),
-                "pow" => Some("Math.pow"),
-                "sqrt" => Some("Math.sqrt"),
-                "sign" => Some("Math.sign"),
-                "trunc" => Some("Math.trunc"),
-                "imul" => Some("Math.imul"),
-                "clz32" => Some("Math.clz32"),
-                "fround" => Some("Math.fround"),
-                "log" => Some("Math.log"),
-                "log10" => Some("Math.log10"),
-                "log2" => Some("Math.log2"),
-                "exp" => Some("Math.exp"),
-                "sin" => Some("Math.sin"),
-                "cos" => Some("Math.cos"),
-                "tan" => Some("Math.tan"),
-                "atan" => Some("Math.atan"),
-                "atan2" => Some("Math.atan2"),
-                "hypot" => Some("Math.hypot"),
-                "cbrt" => Some("Math.cbrt"),
-                "asin" => Some("Math.asin"),
-                "acos" => Some("Math.acos"),
-                "random" => Some("Math.random"),
-                _ => None,
-            },
-            ("JSON", "stringify") => Some("JSON.stringify"),
-            ("JSON", "parse") => Some("JSON.parse"),
             ("Date", "now") => Some("Date.now"),
             ("URL", "canParse") => Some("URL.canParse"),
             ("Date", "parse") => Some("Date.parse"),
             ("Date", "UTC") => Some("Date.UTC"),
             ("Symbol", "for") => Some("Symbol.for"),
-            ("Reflect", "get") => Some("Reflect.get"),
-            ("Reflect", "has") => Some("Reflect.has"),
             ("Intl", "getCanonicalLocales") => Some("Intl.getCanonicalLocales"),
             ("Intl", "DisplayNames") => Some("Intl.DisplayNames"),
             ("Intl", "Locale") => Some("Intl.Locale"),
-            ("Reflect", "getOwnPropertyDescriptor") => Some("Object.getOwnPropertyDescriptor"),
-            ("Reflect", "ownKeys") => Some("Object.keys"),
-            ("Reflect", "apply") => Some("Reflect.apply"),
-            ("Reflect", "getPrototypeOf") => Some("Object.getPrototypeOf"),
-            ("Reflect", "construct") => Some("Reflect.construct"),
             ("console", _) => Some("console.log"),
             ("Promise", "resolve") => Some("Promise.resolve"),
             ("Promise", "reject") => Some("Promise.reject"),
@@ -995,18 +980,36 @@ impl<'p> Interp<'p> {
         Ok(full.map(|f| self.native(f)))
     }
 
+    /// The `cause` an error's options give it.
+    fn error_options(&self, e: &V, options: &V) -> R<()> {
+        if let (V::Obj(o), V::Obj(_)) = (e, options) {
+            if self.has_prop(options, "cause")? {
+                o.set_own("cause", self.get_str(options, "cause")?);
+                o.hide("cause");
+            }
+        }
+        Ok(())
+    }
+
     pub fn init_native_instance(&self, n: &'static str, inst: &V, args: &[V]) -> R<()> {
         match n {
-            "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" => {
+            n if super::intrinsics::ERROR_TYPES.contains(&n) => {
                 let msg = match args.first() {
                     Some(m) if !matches!(m, V::Undef) => V::Str(self.to_str(m)?),
                     _ => V::str(""),
                 };
-                self.define(inst, "message", msg);
+                if !matches!(args.first(), None | Some(V::Undef)) {
+                    self.define(inst, "message", msg);
+                }
                 if !self.has(inst, "name") {
                     self.define(inst, "name", V::str(n));
                 }
                 self.define(inst, "stack", V::str(""));
+                if let V::Obj(o) = inst {
+                    o.hide("message");
+                    o.hide("stack");
+                }
+                self.error_options(inst, args.get(1).unwrap_or(&V::Undef))?;
                 Ok(())
             }
             "Object" => Ok(()),
@@ -1018,7 +1021,10 @@ impl<'p> Interp<'p> {
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
         Ok(match n {
             "Intl.DisplayNames" | "Intl.Locale" => return self.construct_intl(n, &args),
-            "Object" => V::Obj(O::new(Kind::Plain, None)),
+            "Object" => match a(0) {
+                V::Undef | V::Null => V::Obj(O::new(Kind::Plain, None)),
+                v => V::Obj(self.to_object(&v)?),
+            },
             "Array" => match args.as_slice() {
                 [V::Num(len)] => {
                     if *len < 0.0 || len.fract() != 0.0 || *len > MAX_ARRAY as f64 {
@@ -1045,7 +1051,10 @@ impl<'p> Interp<'p> {
                         }
                     }
                 }
-                let o = O::new(Kind::Map(m), None);
+                let proto = (n == "WeakMap")
+                    .then(|| self.native("WeakMap.prototype").obj().cloned())
+                    .flatten();
+                let o = O::new(Kind::Map(m), proto);
                 if n == "WeakMap" {
                     super::value::Heap::weak_container(&o);
                 }
@@ -1060,7 +1069,10 @@ impl<'p> Interp<'p> {
                         }
                     }
                 }
-                let o = O::new(Kind::Set(s), None);
+                let proto = (n == "WeakSet")
+                    .then(|| self.native("WeakSet.prototype").obj().cloned())
+                    .flatten();
+                let o = O::new(Kind::Set(s), proto);
                 if n == "WeakSet" {
                     super::value::Heap::weak_container(&o);
                 }
@@ -1107,20 +1119,65 @@ impl<'p> Interp<'p> {
                 };
                 self.regex_from(&src, &flags, trusted)?
             }
-            "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" => {
-                let msg = match a(0) {
-                    V::Undef => String::new(),
-                    m => self.to_str(&m)?.to_string(),
+            "AggregateError" => {
+                let errors = self.iterate(&a(0))?;
+                let msg = match a(1) {
+                    V::Undef => None,
+                    m => Some(self.to_str(&m)?),
                 };
-                self.error(n, &msg)
+                let e = self.error(n, msg.as_deref().unwrap_or(""));
+                if let V::Obj(o) = &e {
+                    if msg.is_none() {
+                        o.0.borrow_mut().props.shift_remove("message");
+                    }
+                    o.set_own("errors", self.array(errors));
+                    for k in ["message", "stack", "errors"] {
+                        o.hide(k);
+                    }
+                }
+                self.error_options(&e, &a(2))?;
+                e
             }
-            "Proxy" => V::Obj(O::new(Kind::Proxy(a(0), a(1)), None)),
+            n if super::intrinsics::ERROR_TYPES.contains(&n) => {
+                let msg = match a(0) {
+                    V::Undef => None,
+                    m => Some(self.to_str(&m)?),
+                };
+                let e = self.error(n, msg.as_deref().unwrap_or(""));
+                if let V::Obj(o) = &e {
+                    if msg.is_none() {
+                        o.0.borrow_mut().props.shift_remove("message");
+                    }
+                    for k in ["message", "stack"] {
+                        o.hide(k);
+                    }
+                }
+                self.error_options(&e, &a(1))?;
+                e
+            }
+            "Proxy" => {
+                if !matches!(a(0), V::Obj(_)) || !matches!(a(1), V::Obj(_)) {
+                    return self.type_error("Cannot create proxy with a non-object as target or handler");
+                }
+                V::Obj(O::new(Kind::Proxy(a(0), a(1)), None))
+            }
             "URL" | "URLSearchParams" => self.construct_url(n, &args)?,
             "Promise" => self.construct_promise(&args)?,
             "Symbol" => return self.type_error("Symbol is not a constructor"),
-            "String" => V::Str(self.to_str(&a(0))?),
-            "Number" => V::Num(self.to_num(&a(0))?),
-            "Boolean" => V::Bool(a(0).truthy()),
+            "String" => {
+                let s = if args.is_empty() {
+                    V::str("")
+                } else {
+                    V::Str(self.to_str(&a(0))?)
+                };
+                V::Obj(O::new(Kind::Prim(s), None))
+            }
+            "Number" => {
+                let x = if args.is_empty() { 0.0 } else { self.to_num(&a(0))? };
+                V::Obj(O::new(Kind::Prim(V::Num(x)), None))
+            }
+            "Boolean" => V::Obj(O::new(Kind::Prim(V::Bool(a(0).truthy())), None)),
+            "Function" => return self.unsupported("new Function()"),
             _ => match self.construct_react_native(n, &args)? {
                 Some(v) => v,
                 None => return self.unsupported(format!("new {n}()")),
@@ -1140,70 +1197,86 @@ impl<'p> Interp<'p> {
             "a" => return self.array_method(name, &this, &args),
             "map" | "set" => return self.collection_method(name, &this, &args),
             "d" => return self.date_method(name, &this, &args),
-            "re" => return self.regex_method(name, &this, &args),
+            "re" if !name.starts_with("re.get.") => return self.regex_method(name, &this, &args),
             "React" | "ReactDOM" | "hook" => return self.react_native(name, &this, &args),
             "url" | "usp" => return self.url_method(name, &this, &args),
             "fs" => return self.fs_native(name, &args),
             "intl" => return self.intl_method(name, &this, &args),
             "promise" | "Promise" | "queueMicrotask" => return self.promise_native(name, &this, &args),
+            "Object" | "Reflect" | "o" | "species" | "re" => {
+                if let Some(v) = self.object_native(name, &this, &args)? {
+                    return Ok(v);
+                }
+            }
             _ => {}
         }
         Ok(match name {
-            "b.toString" => V::str(if this.truthy() { "true" } else { "false" }),
-            "o.hasOwnProperty" => {
-                let k = self.key(&a(0))?;
-                if let Some(d) = self.proxy_own_descriptor(&this, &k)? {
-                    return Ok(V::Bool(!d.is_nullish()));
-                }
-                V::Bool(match &this {
-                    V::Obj(o) => {
-                        let d = o.0.borrow();
-                        d.props.contains_key(&k)
-                            || matches!(&d.kind, Kind::Array(items) if k.parse::<usize>().map(|i| i < items.len()).unwrap_or(false))
+            "b.toString" | "b.valueOf" => {
+                let b = match &this {
+                    V::Bool(b) => *b,
+                    V::Obj(o) => match &o.0.borrow().kind {
+                        Kind::Prim(V::Bool(b)) => *b,
+                        _ => {
+                            return self.type_error(format!(
+                                "Boolean.prototype.{} requires that 'this' be a Boolean",
+                                &name[2..]
+                            ))
+                        }
+                    },
+                    _ => {
+                        return self.type_error(format!(
+                            "Boolean.prototype.{} requires that 'this' be a Boolean",
+                            &name[2..]
+                        ))
                     }
-                    _ => false,
+                };
+                if name == "b.valueOf" {
+                    V::Bool(b)
+                } else {
+                    V::str(if b { "true" } else { "false" })
+                }
+            }
+            "e.toString" => {
+                if !matches!(this, V::Obj(_)) {
+                    return self.type_error("Error.prototype.toString called on a value that is not an object");
+                }
+                let name = match self.get_str(&this, "name")? {
+                    V::Undef => Rc::from("Error"),
+                    v => self.to_str(&v)?,
+                };
+                let msg = match self.get_str(&this, "message")? {
+                    V::Undef => Rc::from(""),
+                    v => self.to_str(&v)?,
+                };
+                V::Str(match (name.is_empty(), msg.is_empty()) {
+                    (true, _) => msg,
+                    (_, true) => name,
+                    _ => Rc::from(format!("{name}: {msg}")),
                 })
             }
-            "o.propertyIsEnumerable" => V::Bool(
-                this.obj()
-                    .map(|o| {
-                        let k = self.key(&a(0)).unwrap_or_else(|_| Rc::from(""));
-                        let d = o.0.borrow();
-                        d.props.contains_key(&k) && !d.is_hidden(&k)
-                    })
-                    .unwrap_or(false),
-            ),
-            "o.isPrototypeOf" => {
-                let target = this.obj().cloned();
-                let mut cur = a(0).obj().and_then(|o| o.0.borrow().proto.clone());
-                let mut found = false;
-                while let (Some(c), Some(t)) = (cur.clone(), target.clone()) {
-                    if c.ptr_eq(&t) {
-                        found = true;
-                        break;
-                    }
-                    cur = c.0.borrow().proto.clone();
+            "sym.toString" | "sym.valueOf" | "sym.description" => {
+                let sym = match &this {
+                    V::Obj(o) if matches!(o.0.borrow().kind, Kind::Symbol(_)) => this.clone(),
+                    V::Obj(o) => match &o.0.borrow().kind {
+                        Kind::Prim(v @ V::Obj(_)) => v.clone(),
+                        _ => return self.type_error("Symbol.prototype method called on a value that is not a symbol"),
+                    },
+                    _ => return self.type_error("Symbol.prototype method called on a value that is not a symbol"),
+                };
+                match name {
+                    "sym.valueOf" => sym,
+                    "sym.toString" => V::Str(self.symbol_text(sym.obj().expect("a symbol"))),
+                    _ => match &sym.obj().expect("a symbol").0.borrow().kind {
+                        Kind::Symbol(d) => {
+                            let d = d
+                                .strip_prefix("Symbol.")
+                                .map_or_else(|| d.rsplit_once('#').map_or(&**d, |(x, _)| x), |_| &**d);
+                            V::str(d)
+                        }
+                        _ => V::Undef,
+                    },
                 }
-                V::Bool(found)
             }
-            "o.toString" => V::str(match &this {
-                V::Undef => "[object Undefined]",
-                V::Null => "[object Null]",
-                V::Obj(o) => match &o.0.borrow().kind {
-                    Kind::Array(_) => "[object Array]",
-                    Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..) => "[object Function]",
-                    Kind::Date(_) => "[object Date]",
-                    Kind::Regex(..) => "[object RegExp]",
-                    Kind::Error => "[object Error]",
-                    Kind::Map(_) => "[object Map]",
-                    Kind::Set(_) => "[object Set]",
-                    _ => "[object Object]",
-                },
-                V::Str(_) => "[object String]",
-                V::Num(_) => "[object Number]",
-                V::Bool(_) => "[object Boolean]",
-            }),
-            "o.valueOf" => this,
             "o.toLocaleString" => V::Str(self.to_str(&this)?),
             "f.call" => {
                 let mut rest = args.clone();
@@ -1266,10 +1339,6 @@ impl<'p> Interp<'p> {
                 }
                 self.array(items)
             }
-            "Object" => match a(0) {
-                V::Obj(_) => a(0),
-                _ => V::Obj(O::new(Kind::Plain, None)),
-            },
             "Object.keys" => {
                 let keys = match &a(0) {
                     V::Obj(o) => self.own_keys(o)?,
@@ -1339,90 +1408,6 @@ impl<'p> Interp<'p> {
                 }
                 V::Obj(o)
             }
-            "Object.freeze" => {
-                if let V::Obj(o) = &a(0) {
-                    o.0.borrow_mut().frozen = true;
-                }
-                a(0)
-            }
-            "Object.isFrozen" => V::Bool(a(0).obj().map(|o| o.0.borrow().frozen).unwrap_or(true)),
-            "Object.create" => V::Obj(O::new(Kind::Plain, a(0).obj().cloned())),
-            "Object.getPrototypeOf" => a(0)
-                .obj()
-                .and_then(|o| o.0.borrow().proto.clone())
-                .map(V::Obj)
-                .unwrap_or(V::Null),
-            "Object.setPrototypeOf" => {
-                if let V::Obj(o) = &a(0) {
-                    o.0.borrow_mut().proto = a(1).obj().cloned();
-                }
-                a(0)
-            }
-            "Object.defineProperty" => {
-                let (Some(o), desc) = (a(0).obj().cloned(), a(2)) else {
-                    return self.type_error("defineProperty on a primitive");
-                };
-                let k = self.key(&a(1))?;
-                let get = self.get_str(&desc, "get")?;
-                let set = self.get_str(&desc, "set")?;
-                let enumerable = self.get_str(&desc, "enumerable")?;
-                let existed = o.0.borrow().props.contains_key(&k);
-                if !get.is_nullish() || !set.is_nullish() {
-                    o.0.borrow_mut().props.insert(
-                        k.clone(),
-                        Slot::Accessor((!get.is_nullish()).then_some(get), (!set.is_nullish()).then_some(set)),
-                    );
-                } else {
-                    o.set_own(&k, self.get_str(&desc, "value")?);
-                }
-                // A new property is enumerable only when the descriptor says so; an existing one keeps what it
-                // was unless the descriptor names it.
-                if !existed || !matches!(enumerable, V::Undef) {
-                    o.0.borrow_mut().set_hidden(&k, !enumerable.truthy());
-                }
-                a(0)
-            }
-            "Object.getOwnPropertyDescriptor" => {
-                let k = self.key(&a(1))?;
-                if let Some(d) = self.proxy_own_descriptor(&a(0), &k)? {
-                    return Ok(d);
-                }
-                let enumerable = a(0).obj().is_some_and(|o| !o.0.borrow().is_hidden(&k));
-                match a(0).obj().and_then(|o| o.own(&k)) {
-                    Some(Slot::Data(v)) => {
-                        let d = O::new(Kind::Plain, None);
-                        d.set_own("value", v);
-                        d.set_own("writable", V::Bool(true));
-                        d.set_own("enumerable", V::Bool(enumerable));
-                        d.set_own("configurable", V::Bool(true));
-                        V::Obj(d)
-                    }
-                    Some(Slot::Accessor(g, s)) => {
-                        let d = O::new(Kind::Plain, None);
-                        d.set_own("get", g.unwrap_or(V::Undef));
-                        d.set_own("set", s.unwrap_or(V::Undef));
-                        d.set_own("enumerable", V::Bool(enumerable));
-                        d.set_own("configurable", V::Bool(true));
-                        V::Obj(d)
-                    }
-                    None => V::Undef,
-                }
-            }
-            // Each own property's descriptor, by key (what `Object.defineProperties` takes back).
-            "Object.getOwnPropertyDescriptors" => {
-                let out = O::new(Kind::Plain, None);
-                if let V::Obj(o) = &a(0) {
-                    for k in self.own_keys(o)? {
-                        let d = self.call_native(
-                            "Object.getOwnPropertyDescriptor",
-                            V::Undef,
-                            vec![a(0), V::Str(k.clone())],
-                        )?;
-                        out.set_own(&k, d);
-                    }
-                }
-                V::Obj(out)
-            }
             "Object.is" => V::Bool(match (&a(0), &a(1)) {
                 (V::Num(x), V::Num(y)) => {
                     (x.is_nan() && y.is_nan()) || (x == y && x.is_sign_negative() == y.is_sign_negative())
@@ -1430,7 +1415,7 @@ impl<'p> Interp<'p> {
                 (x, y) => strict_eq(x, y),
             }),
             "String" => match a(0) {
-                V::Obj(o) if matches!(o.0.borrow().kind, Kind::Symbol(_)) => V::Str(self.to_str(&a(0))?),
+                V::Obj(o) if matches!(o.0.borrow().kind, Kind::Symbol(_)) => V::Str(self.symbol_text(&o)),
                 v if args.is_empty() => {
                     let _ = v;
                     V::str("")
@@ -1450,6 +1435,9 @@ impl<'p> Interp<'p> {
             "Number.isFinite" => V::Bool(matches!(a(0), V::Num(n) if n.is_finite())),
             "Number.isNaN" => V::Bool(matches!(a(0), V::Num(n) if n.is_nan())),
             "Number.isInteger" => V::Bool(matches!(a(0), V::Num(n) if n.is_finite() && n.fract() == 0.0)),
+            "Number.isSafeInteger" => {
+                V::Bool(matches!(a(0), V::Num(n) if n.is_finite() && n.fract() == 0.0 && n.abs() <= 9007199254740991.0))
+            }
             "Boolean" => V::Bool(a(0).truthy()),
             "isNaN" => V::Bool(self.to_num(&a(0))?.is_nan()),
             "isFinite" => V::Bool(self.to_num(&a(0))?.is_finite()),
@@ -1563,6 +1551,20 @@ impl<'p> Interp<'p> {
                     "Math.atan" => x.atan(),
                     "Math.atan2" => x.atan2(y),
                     "Math.cbrt" => x.cbrt(),
+                    "Math.acosh" => x.acosh(),
+                    "Math.asinh" => {
+                        if x == 0.0 {
+                            x
+                        } else {
+                            x.asinh()
+                        }
+                    }
+                    "Math.atanh" => x.atanh(),
+                    "Math.cosh" => x.cosh(),
+                    "Math.sinh" => x.sinh(),
+                    "Math.tanh" => x.tanh(),
+                    "Math.expm1" => x.exp_m1(),
+                    "Math.log1p" => x.ln_1p(),
                     "Math.hypot" => {
                         let mut s = 0.0;
                         for v in &args {
@@ -1579,7 +1581,16 @@ impl<'p> Interp<'p> {
                 return self.type_error(format!("Constructor {name} requires 'new'"))
             }
             "JSON.stringify" => {
-                let indent = match a(2) {
+                // A number or string in an object counts as its value.
+                let space = match a(2) {
+                    V::Obj(o) => match &o.0.borrow().kind {
+                        Kind::Prim(V::Num(_)) => V::Num(a(2).num()),
+                        Kind::Prim(s @ V::Str(_)) => s.clone(),
+                        _ => V::Undef,
+                    },
+                    v => v,
+                };
+                let indent = match space {
                     V::Num(n) => " ".repeat(n.clamp(0.0, 10.0) as usize),
                     V::Str(s) => s.chars().take(10).collect(),
                     _ => String::new(),
@@ -1634,18 +1645,23 @@ impl<'p> Interp<'p> {
             "URL.canParse" => return self.url_can_parse(&args),
             "Symbol.for" => self.registered_symbol(&self.to_str(&a(0))?),
             "RegExp" => self.construct_native("RegExp", args, None)?,
-            "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" => {
-                self.construct_native(name, args, None)?
+            n if super::intrinsics::ERROR_TYPES.contains(&n) => self.construct_native(name, args, None)?,
+            "Proxy.revocable" => {
+                let proxy = self.construct_native("Proxy", args, None)?;
+                let revoke = V::Obj(O::new(Kind::Native("Proxy.revoke", Some(proxy.clone())), None));
+                let out = O::new(Kind::Plain, None);
+                out.set_own("proxy", proxy);
+                out.set_own("revoke", revoke);
+                V::Obj(out)
             }
-            "Reflect.get" => self.get(&a(0), &a(1))?,
-            "Reflect.has" => V::Bool(self.has_prop(&a(0), &self.key(&a(1))?)?),
-            "Reflect.apply" => {
-                let list = self.iterate(&a(2))?;
-                return self.call(&a(0), a(1), list);
-            }
-            "Reflect.construct" => {
-                let list = self.iterate(&a(1))?;
-                return self.construct(&a(0), list);
+            "Proxy.revoke" => {
+                if let V::Obj(o) = &this {
+                    if let Kind::Proxy(t, h) = &mut o.0.borrow_mut().kind {
+                        *t = V::Null;
+                        *h = V::Null;
+                    }
+                }
+                V::Undef
             }
             "console.log" => V::Undef,
             "ns.export" => return self.namespace_export(&this),
@@ -1719,6 +1735,19 @@ impl<'p> Interp<'p> {
                 }
                 if v.type_of() == "function" || matches!(o.0.borrow().kind, Kind::Symbol(_)) {
                     return Ok(None);
+                }
+                // A string, number or boolean in an object is written as its value.
+                let prim = match &o.0.borrow().kind {
+                    Kind::Prim(p @ (V::Str(_) | V::Num(_) | V::Bool(_))) => Some(p.clone()),
+                    _ => None,
+                };
+                if let Some(p) = prim {
+                    let p = match p {
+                        V::Num(_) => V::Num(self.to_num(v)?),
+                        V::Str(_) => V::Str(self.to_str(v)?),
+                        b => b,
+                    };
+                    return self.json(&p, indent, cur);
                 }
                 if self.visiting.borrow().iter().any(|x| x.ptr_eq(o)) {
                     return self.type_error("Converting circular structure to JSON");
@@ -2253,6 +2282,7 @@ impl<'p> Interp<'p> {
             arr.set_own("groups", V::Undef);
         } else {
             let g = O::new(Kind::Plain, None);
+            g.0.borrow_mut().bare = true;
             for n in names {
                 g.set_own(n, c.name(n).map(|m| V::str(m.as_str())).unwrap_or(V::Undef));
             }
@@ -2275,7 +2305,16 @@ impl<'p> Interp<'p> {
     }
 
     fn number_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
-        let x = this.num();
+        let x = match this {
+            V::Num(x) => *x,
+            V::Obj(o) if matches!(o.0.borrow().kind, Kind::Prim(V::Num(_))) => this.num(),
+            _ => {
+                return self.type_error(format!(
+                    "Number.prototype.{} requires that 'this' be a Number",
+                    &name[2..]
+                ))
+            }
+        };
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
         Ok(match name {
             "n.valueOf" => V::Num(x),
@@ -2803,6 +2842,19 @@ impl<'p> Interp<'p> {
         };
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
         let is_map = matches!(o.0.borrow().kind, Kind::Map(_));
+        let is_set = matches!(o.0.borrow().kind, Kind::Set(_));
+        if (name.starts_with("map.") && !is_map) || (name.starts_with("set.") && !is_set) {
+            return self.type_error(format!(
+                "Method {}.prototype.{} called on incompatible receiver {}",
+                if is_map || name.starts_with("map.") {
+                    "Map"
+                } else {
+                    "Set"
+                },
+                name.split_once('.').map_or(name, |(_, m)| m),
+                self.describe(this)
+            ));
+        }
         Ok(match name {
             "map.get" => match &o.0.borrow().kind {
                 Kind::Map(m) => m
@@ -2848,6 +2900,20 @@ impl<'p> Interp<'p> {
                 }
                 _ => false,
             }),
+            "map.size" | "set.size" => match &o.0.borrow().kind {
+                Kind::Map(m) if name == "map.size" => V::Num(m.len() as f64),
+                Kind::Set(items) if name == "set.size" => V::Num(items.len() as f64),
+                _ => {
+                    return self.type_error(format!(
+                        "get {}.size called on an incompatible receiver",
+                        if name == "map.size" {
+                            "Map.prototype"
+                        } else {
+                            "Set.prototype"
+                        }
+                    ))
+                }
+            },
             "map.clear" | "set.clear" => {
                 match &mut o.0.borrow_mut().kind {
                     Kind::Map(m) => m.clear(),

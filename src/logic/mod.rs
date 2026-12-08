@@ -8,6 +8,7 @@ mod gc;
 pub mod interp;
 mod intl;
 mod intl_data;
+mod intrinsics;
 pub mod ir;
 mod json_in;
 mod promise;

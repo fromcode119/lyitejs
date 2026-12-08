@@ -32,35 +32,82 @@ pub struct Data {
     pub kind: Kind,
     pub props: Props,
     pub proto: Option<O>,
+    /// `Object.freeze`: no property can be added, changed or removed.
     pub frozen: bool,
+    /// Not extensible (`Object.preventExtensions`, `seal`, `freeze`): no property can be added.
+    pub closed: bool,
+    /// Inherits nothing, not even what its kind's built-in prototype gives (`Object.create(null)`): `proto` is
+    /// `None` for it as for an object that inherits only from that prototype.
+    pub bare: bool,
     /// The last collection that found this object reachable.
     pub mark: Cell<u32>,
-    /// Own keys that are not enumerable (class members, `defineProperty` without `enumerable: true`): skipped by
-    /// `Object.keys`, spreads and `for…in`. Nearly every object has none.
-    #[allow(clippy::box_collection)]
-    pub hidden: Option<Box<Vec<Rc<str>>>>,
+    /// Own keys whose attributes are not the default (enumerable, writable, configurable), with what they are
+    /// instead ([`NO_ENUM`], [`NO_WRITE`], [`NO_CONFIG`], [`GONE`]). Nearly every object has none.
+    pub attrs: Option<Box<Attrs>>,
 }
 
+/// Own keys and their attributes ([`Data::attrs`]).
+pub type Attrs = Vec<(Rc<str>, u8)>;
+
+/// Not enumerable: skipped by `Object.keys`, spreads and `for…in`.
+pub const NO_ENUM: u8 = 1;
+/// Not writable: an assignment to it fails.
+pub const NO_WRITE: u8 = 2;
+/// Not configurable: it cannot be deleted, and its attributes cannot be changed.
+pub const NO_CONFIG: u8 = 4;
+/// A property an object of its kind has without storing it (a function's `length` or `name`), deleted.
+pub const GONE: u8 = 8;
+
 impl Data {
+    /// The attributes of own key `key` as stored, without what `frozen` adds.
+    #[inline]
+    pub fn stored_attr(&self, key: &str) -> u8 {
+        match &self.attrs {
+            Some(a) => a.iter().find(|(k, _)| &**k == key).map_or(0, |(_, b)| *b),
+            None => 0,
+        }
+    }
+
+    /// The attributes of own key `key` that are not the default.
+    #[inline]
+    pub fn attr(&self, key: &str) -> u8 {
+        let stored = self.stored_attr(key);
+        if self.frozen {
+            stored | NO_WRITE | NO_CONFIG
+        } else {
+            stored
+        }
+    }
+
+    /// Sets the attributes of own key `key`.
+    pub fn set_attr(&mut self, key: &str, bits: u8) {
+        match &mut self.attrs {
+            Some(a) => match a.iter().position(|(k, _)| &**k == key) {
+                Some(i) if bits == 0 => {
+                    a.remove(i);
+                    if a.is_empty() {
+                        self.attrs = None;
+                    }
+                }
+                Some(i) => a[i].1 = bits,
+                None if bits != 0 => a.push((super::props::intern(key), bits)),
+                None => {}
+            },
+            None if bits != 0 => self.attrs = Some(Box::new(vec![(super::props::intern(key), bits)])),
+            None => {}
+        }
+    }
+
     /// Whether own key `key` is not enumerable.
     #[inline]
     pub fn is_hidden(&self, key: &str) -> bool {
-        self.hidden.as_ref().is_some_and(|h| h.iter().any(|k| &**k == key))
+        self.attrs.is_some() && self.stored_attr(key) & NO_ENUM != 0
     }
 
     /// Makes own key `key` enumerable or not.
     pub fn set_hidden(&mut self, key: &str, hide: bool) {
-        match (&mut self.hidden, hide) {
-            (Some(h), true) if !h.iter().any(|k| &**k == key) => h.push(super::props::intern(key)),
-            (None, true) => self.hidden = Some(Box::new(vec![super::props::intern(key)])),
-            (Some(h), false) => {
-                h.retain(|k| &**k != key);
-                if h.is_empty() {
-                    self.hidden = None;
-                }
-            }
-            _ => {}
-        }
+        let bits = self.stored_attr(key);
+        self.set_attr(key, if hide { bits | NO_ENUM } else { bits & !NO_ENUM });
     }
 }
 
@@ -107,6 +154,10 @@ pub enum Kind {
     Context,
     Error,
     Promise(super::promise::PState),
+    /// A built-in object that is not a function: a prototype (`String.prototype`) or a namespace (`Math`).
+    Builtin(&'static str),
+    /// A primitive in an object (`new String("a")`, `Object(1)`).
+    Prim(V),
 }
 
 /// The names a scope declares, worked out once when the program is loaded (see `resolve.rs`): each has a slot.
@@ -341,8 +392,10 @@ impl O {
             props: Default::default(),
             proto,
             frozen: false,
+            closed: false,
+            bare: false,
             mark: Cell::new(0),
-            hidden: None,
+            attrs: None,
         }))))
     }
     /// A plain object with these properties.
@@ -356,8 +409,10 @@ impl O {
             props,
             proto,
             frozen: false,
+            closed: false,
+            bare: false,
             mark: Cell::new(0),
-            hidden: None,
+            attrs: None,
         }))))
     }
     /// A data property read along a chain of plain objects; `None` for anything else (an accessor, a built-in
@@ -451,7 +506,7 @@ impl O {
     pub fn keys(&self) -> Vec<Rc<str>> {
         let mut keys = self.all_keys();
         let d = self.0.borrow();
-        if d.hidden.is_some() {
+        if d.attrs.is_some() {
             keys.retain(|k| !d.is_hidden(k));
         }
         keys
@@ -633,6 +688,7 @@ impl V {
                 Kind::Func(_) | Kind::Native(..) | Kind::Bound(..) | Kind::Class(_) => "function",
                 Kind::Symbol(_) => "symbol",
                 Kind::Proxy(t, _) => t.type_of(),
+                Kind::Builtin("Function.prototype") => "function",
                 _ => "object",
             },
         }
@@ -649,6 +705,7 @@ impl V {
                 Kind::Date(t) => *t,
                 Kind::Array(items) if items.is_empty() => 0.0,
                 Kind::Array(items) if items.len() == 1 => items[0].num(),
+                Kind::Prim(v) => v.num(),
                 _ => f64::NAN,
             },
         }

@@ -43,7 +43,7 @@ export type Link = Required<Pick<Program, 'exposed' | 'exposedBoot'>> & Pick<Pro
 type Fn = { params: Param[]; body: Stmt[]; arrow?: boolean; name?: string; args?: boolean };
 type Param = { pat: Pattern; def?: Expr; rest?: boolean };
 type Pattern = { k: 'id'; n: string } | { k: 'target'; t: Expr } | { k: 'obj'; props: { key: string; pat: Pattern; def?: Expr }[]; rest?: string } | { k: 'arr'; items: ({ pat: Pattern; def?: Expr } | null)[]; rest?: string };
-type Cls = { ext?: Expr; ctor?: Fn; fields: { n: string; v?: Expr }[]; methods: Record<string, Fn>; getters: Record<string, Fn>; statics: Record<string, Fn>; staticGetters: Record<string, Fn>; staticFields: { n: string; v?: Expr; block?: Stmt[] }[]; setters?: Record<string, Fn>; staticSetters?: Record<string, Fn>; assign?: boolean; memberDecorators?: { n: string; static: boolean; desc: boolean; ds: Expr[] }[]; decorators?: Expr[] };
+type Cls = { ext?: Expr; ctor?: Fn; name?: string; fields: { n: string; v?: Expr }[]; methods: Record<string, Fn>; getters: Record<string, Fn>; statics: Record<string, Fn>; staticGetters: Record<string, Fn>; staticFields: { n: string; v?: Expr; block?: Stmt[] }[]; setters?: Record<string, Fn>; staticSetters?: Record<string, Fn>; assign?: boolean; memberDecorators?: { n: string; static: boolean; desc: boolean; ds: Expr[] }[]; decorators?: Expr[] };
 
 // A JSON module's value: its text, which the server parses only if a render reads it.
 const data = (text: string): Expr => { const v = JSON.parse(text); return v !== null && typeof v === 'object' ? { k: 'lit', j: JSON.stringify(v) } : { k: 'lit', v }; };
@@ -639,9 +639,9 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     // A function expression's own name is a binding inside the function only: `var f = function g() { return g; }`.
     if (ts.isFunctionExpression(n) && n.name && readsOwnName(n)) {
       const name = n.name.text;
-      return { k: 'call', f: { k: 'fn', fn: { params: [], body: [{ k: 'let', pat: { k: 'id', n: name }, v: { k: 'fn', fn: fn(n, [...L, new Set([name])], false) } }, { k: 'ret', v: { k: 'var', n: name } }], arrow: true } }, a: [] };
+      return { k: 'call', f: { k: 'fn', fn: { params: [], body: [{ k: 'let', pat: { k: 'id', n: name }, v: { k: 'fn', fn: { ...fn(n, [...L, new Set([name])], false), name } } }, { k: 'ret', v: { k: 'var', n: name } }], arrow: true } }, a: [] };
     }
-    if (ts.isArrowFunction(n) || ts.isFunctionExpression(n)) return { k: 'fn', fn: fn(n, L, ts.isArrowFunction(n)) };
+    if (ts.isArrowFunction(n) || ts.isFunctionExpression(n)) return named({ k: 'fn', fn: fn(n, L, ts.isArrowFunction(n)) }, n.name?.text);
     // `String.raw` (or a name for it) applied to a template: the text as written, with the values in it.
     if (ts.isTaggedTemplateExpression(n) && isStringRaw(n.tag)) {
       const t = n.template;
@@ -654,7 +654,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
       if (!n.name) return { k: 'class', cls: cls(n, L) };
       // A class expression's own name is a binding inside the class only: `const A = class B { m() { return B; } }`.
       const name = n.name.text;
-      return { k: 'call', f: { k: 'fn', fn: { params: [], body: [{ k: 'let', pat: { k: 'id', n: name }, v: { k: 'class', cls: { ...cls(n, [...L, new Set([name])]), selfName: name } } }, { k: 'ret', v: { k: 'var', n: name } }], arrow: true } }, a: [] };
+      return { k: 'call', f: { k: 'fn', fn: { params: [], body: [{ k: 'let', pat: { k: 'id', n: name }, v: { k: 'class', cls: { ...cls(n, [...L, new Set([name])]), selfName: name, name } } }, { k: 'ret', v: { k: 'var', n: name } }], arrow: true } }, a: [] };
     }
     // Asynchronous code is translated as it is; the server refuses it only if a render actually reaches it.
     if (ts.isAwaitExpression(n)) return { k: 'await', v: expr(n.expression, L) };
@@ -796,7 +796,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     if (ts.isBlock(n.body)) {
       // A `var` inside a block, a loop or a `catch` belongs to the whole function: declared at its top, and
       // assigned where it is written. One at the top of the body is a declaration of the function's scope already.
-      const vars = nestedVars(n.body.statements).filter((name) => !scope.has(name));
+      const vars = [...new Set([...nestedVars(n.body.statements), ...readBefore(n.body.statements)])].filter((name) => !scope.has(name));
       for (const name of vars) scope.add(name);
       const top: Stmt[] = vars.map((name) => ({ k: 'let', pat: { k: 'id', n: name }, v: { k: 'undef' } }));
       return { params, body: [...top, ...block(n.body.statements, L, scope)], arrow, ...args };
@@ -818,6 +818,36 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   // The `var` declarations of a function that are not statements of its body itself: inside blocks, loops, a
   // `switch`, a `try`. Functions and classes inside have their own.
   const movedVars = new Set<ts.VariableDeclarationList>();
+  // A function's `name` where it is written: a function or arrow without one of its own takes the variable's.
+  const named = (e: Expr, name: string | undefined): Expr =>
+    name === undefined ? e
+      : e.k === 'fn' && !(e.fn as Fn).name ? { ...e, fn: { ...(e.fn as Fn), name } }
+      : e.k === 'class' && !(e.cls as Cls).name ? { ...e, cls: { ...(e.cls as Cls), name } }
+      : e;
+  // The `var` statements at the top of a function body whose names code above them reads (a function declared
+  // earlier, a `typeof`): declared at the function's top as well, so that read finds `undefined`, as hoisting gives.
+  const readBefore = (body: ts.NodeArray<ts.Statement>): string[] => {
+    const first = new Map<string, number>();
+    const walk = (node: ts.Node): void => {
+      if (ts.isIdentifier(node)) {
+        const p = node.parent;
+        const declaring = (ts.isVariableDeclaration(p) || ts.isBindingElement(p) || ts.isParameter(p)) && p.name === node;
+        const member = (ts.isPropertyAccessExpression(p) || ts.isPropertyAssignment(p)) && p.name === node;
+        if (!declaring && !member && !first.has(node.text)) first.set(node.text, node.pos);
+      }
+      ts.forEachChild(node, walk);
+    };
+    for (const st of body) walk(st);
+    const names: string[] = [];
+    for (const st of body) {
+      if (!ts.isVariableStatement(st) || !isVar(st.declarationList)) continue;
+      const declared = st.declarationList.declarations.flatMap((d) => declaredNames(d.name));
+      if (!declared.some((name) => (first.get(name) ?? Infinity) < st.end)) continue;
+      movedVars.add(st.declarationList);
+      for (const name of declared) if (!names.includes(name)) names.push(name);
+    }
+    return names;
+  };
   const nestedVars = (body: ts.NodeArray<ts.Statement>): string[] => {
     const names: string[] = [];
     const walk = (node: ts.Node, nested: boolean): void => {
@@ -870,8 +900,8 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
       return [{ k: 'switch', v: expr(s.expression, L), cases: s.caseBlock.clauses.map((c) => ({ test: ts.isCaseClause(c) ? expr(c.expression, L2) : null, body: c.statements.flatMap((x) => stmt(x, L2, scope2)) })) }];
     }
     if (ts.isLabeledStatement(s)) return [{ k: 'label', label: s.label.text, body: stmt(s.statement, L, scope) }];
-    if (ts.isFunctionDeclaration(s) && s.name) return [{ k: 'let', pat: { k: 'id', n: s.name.text }, v: { k: 'fn', fn: fn(s, L, false) } }];
-    if (ts.isClassDeclaration(s) && s.name) return [{ k: 'let', pat: { k: 'id', n: s.name.text }, v: { k: 'class', cls: cls(s, L) } }];
+    if (ts.isFunctionDeclaration(s) && s.name) return [{ k: 'let', pat: { k: 'id', n: s.name.text }, v: { k: 'fn', fn: { ...fn(s, L, false), name: s.name.text } } }];
+    if (ts.isClassDeclaration(s) && s.name) return [{ k: 'let', pat: { k: 'id', n: s.name.text }, v: { k: 'class', cls: { ...cls(s, L), name: s.name.text } } }];
     if (ts.isEmptyStatement(s) || ts.isTypeAliasDeclaration(s) || ts.isInterfaceDeclaration(s)) return [];
     problem(s, `unsupported statement ${ts.SyntaxKind[s.kind]}`);
     return [];
@@ -886,10 +916,10 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   const sub = (s: ts.Statement, L: Set<string>[]) => ts.isBlock(s) ? block(s.statements, L) : stmt(s, [...L, new Set()], new Set());
   const decls = (list: ts.VariableDeclarationList, L: Set<string>[], scope: Set<string>): Stmt[] => movedVars.has(list)
     // A `var` declared at the top of its function: written here, as an assignment (none when it has no value).
-    ? list.declarations.filter((d) => d.initializer).map((d): Stmt => ({ k: 'expr', v: { k: 'assign', op: '=', t: ts.isIdentifier(d.name) ? { k: 'var', n: d.name.text } : { k: 'pattern', pat: targets(pattern(d.name, L, null)) }, v: expr(d.initializer!, L) } }))
+    ? list.declarations.filter((d) => d.initializer).map((d): Stmt => ({ k: 'expr', v: { k: 'assign', op: '=', t: ts.isIdentifier(d.name) ? { k: 'var', n: d.name.text } : { k: 'pattern', pat: targets(pattern(d.name, L, null)) }, v: named(expr(d.initializer!, L), ts.isIdentifier(d.name) ? d.name.text : undefined) } }))
     : list.declarations.map((d) => {
     const pat = pattern(d.name, L, scope);
-    return { k: 'let', pat, v: d.initializer ? expr(d.initializer, L) : { k: 'undef' } };
+    return { k: 'let', pat, v: d.initializer ? named(expr(d.initializer, L), ts.isIdentifier(d.name) ? d.name.text : undefined) : { k: 'undef' } };
   });
 
   // ---- classes -----------------------------------------------------------------------------------------------
@@ -930,7 +960,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
         (isStatic ? c.staticFields : c.fields).push({ n: name, v });
       } else if (ts.isMethodDeclaration(m)) {
         if (!m.body) continue;
-        (isStatic ? c.statics : c.methods)[name] = fn(m, L, false);
+        (isStatic ? c.statics : c.methods)[name] = { ...fn(m, L, false), name };
       } else if (ts.isGetAccessorDeclaration(m)) {
         (isStatic ? c.staticGetters : c.getters)[name] = fn(m, L, false);
       } else if (ts.isSetAccessorDeclaration(m)) {
@@ -948,11 +978,11 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
 
   // ---- module-level declarations -----------------------------------------------------------------------------
   const top = (id: string, decl: ts.Node) => {
-    if (ts.isFunctionDeclaration(decl)) out.globals[id] = { fn: fn(decl, [], false) };
+    if (ts.isFunctionDeclaration(decl)) out.globals[id] = { fn: { ...fn(decl, [], false), name: decl.name?.text ?? 'default' } };
     else if (ts.isClassDeclaration(decl)) out.globals[id] = { cls: cls(decl, []) };
     else if (ts.isVariableDeclaration(decl)) {
       // A destructuring declaration holds the value it takes apart; each name it declares is read from that value.
-      out.globals[id] = { init: decl.initializer ? expr(decl.initializer, []) : { k: 'undef' } };
+      out.globals[id] = { init: decl.initializer ? named(expr(decl.initializer, []), ts.isIdentifier(decl.name) ? decl.name.text : undefined) : { k: 'undef' } };
     } else if (ts.isBindingElement(decl)) {
       // The whole pattern is matched against the declaration's value, and this one name is kept: the value is made
       // once (the declaration is a global of its own), so a call that returns the helpers runs once, as in JavaScript.

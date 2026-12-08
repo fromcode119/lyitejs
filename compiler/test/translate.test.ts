@@ -549,6 +549,58 @@ test('for…in visits own then inherited enumerable keys, as JavaScript orders a
   }
 });
 
+/** Builds `lines` as a page module and checks lyite renders what React renders for `page(3)`. */
+async function rendersAsReact(prefix: string, lines: string[]) {
+  const cli = path.join(here, '..', 'src', 'cli.ts');
+  const dir = fs.mkdtempSync(path.join(here, prefix));
+  try {
+    fs.writeFileSync(path.join(dir, 'app.mjs'), lines.join('\n'));
+    fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { allowJs: true, module: 'esnext', moduleResolution: 'bundler', target: 'es2022' }, include: ['*.mjs'] }));
+    fs.writeFileSync(path.join(dir, 'build.json'), JSON.stringify({ tsconfig: 'tsconfig.json', entries: [{ file: 'app.mjs', export: 'page' }], out: 'out/program.json' }));
+    const log = execFileSync(process.execPath, [cli, 'build', path.join(dir, 'build.json')], { encoding: 'utf8' });
+    assert.doesNotMatch(log, /could not be translated/);
+    const { renderToString } = await import('react-dom/server');
+    const { page } = await import(pathToFileURL(path.join(dir, 'app.mjs')).href);
+    const expected = renderToString(page(3));
+    fs.writeFileSync(path.join(dir, 'expected.html'), expected);
+    fs.writeFileSync(path.join(dir, 'call.json'), JSON.stringify({ args: [3], env: {}, now: 0 }));
+    const out = execFileSync(LYITE, ['logic', path.join(dir, 'out', 'program.json'), 'page', path.join(dir, 'call.json'), path.join(dir, 'expected.html')], { encoding: 'utf8' });
+    assert.match(out, /^identical/, `${out}\nReact: ${expected}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('a descriptor without a value changes only the attributes and keeps the value, as Babel\'s class helpers rely on', async () => {
+  await rendersAsReact('.define-keep-', [
+    "import { jsx } from 'react/jsx-runtime';",
+    'function Shape() {} Shape.prototype.area = function () { return 4; };',
+    'function _createClass(C) { Object.defineProperty(C, "prototype", { writable: false }); return C; }',
+    'class Box { size() { return 2; } }',
+    'export function page(n) {',
+    '  const proto = Shape.prototype; _createClass(Shape); _createClass(Box);',
+    '  const o = { a: n }; Object.defineProperty(o, "a", { enumerable: false });',
+    '  const d = Object.getOwnPropertyDescriptor(Shape, "prototype");',
+    '  const out = [Shape.prototype === proto, new Shape().area(), typeof Box.prototype, new Box().size(), d.writable, o.a, Object.keys(o).length];',
+    "  return jsx('pre', { children: out.join(',') });",
+    '}',
+  ]);
+});
+
+test('a built-in instance finds its constructor on its prototype, so new value.constructor(...) makes another', async () => {
+  await rendersAsReact('.builtin-ctor-', [
+    "import { jsx } from 'react/jsx-runtime';",
+    'function constructFrom(date, value) { return new date.constructor(value); }',
+    'export function page(n) {',
+    '  const pairs = [[new Date(0), Date], [[], Array], [new Map(), Map], [new Set(), Set], [/a/, RegExp], [new Error("x"), Error], [new TypeError("x"), TypeError],',
+    '    [new WeakMap(), WeakMap], [Promise.resolve(1), Promise], [n, Number], ["s", String], [true, Boolean], [function () {}, Function], [{}, Object]];',
+    '  const out = pairs.map(([v, C]) => v.constructor === C);',
+    '  out.push(constructFrom(new Date(5), n * 1000).getTime(), Object.prototype.hasOwnProperty.call(Date.prototype, "constructor"), Object.prototype.hasOwnProperty.call(new Date(0), "constructor"));',
+    "  return jsx('pre', { children: out.join(',') });",
+    '}',
+  ]);
+});
+
 test('a dynamically imported chunk evaluates the chunks it imports first, so their top-level decorators run', async () => {
   const cli = path.join(here, '..', 'src', 'cli.ts');
   const dir = fs.mkdtempSync(path.join(here, '.chunks-'));

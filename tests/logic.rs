@@ -294,6 +294,10 @@ fn a_weak_map_keeps_an_entry_only_while_its_key_is_reachable() {
     });
     let logic = Logic::from_json(&p.to_string()).unwrap();
     let world = logic.world(&json!({}));
+    // What one render leaves: the module's values and the built-in objects it read.
+    assert_eq!(world.render("f", &[], 0.0).unwrap(), "7");
+    world.collect();
+    let kept = world.heap_size();
     for _ in 0..50 {
         assert_eq!(world.render("f", &[], 0.0).unwrap(), "7");
     }
@@ -301,7 +305,11 @@ fn a_weak_map_keeps_an_entry_only_while_its_key_is_reachable() {
     // The entry under a key the module keeps stays; fifty entries under keys nothing else holds do not.
     assert_eq!(world.render("f", &[], 0.0).unwrap(), "7");
     world.collect();
-    assert!(world.heap_size() < 20, "{} objects and scopes left", world.heap_size());
+    assert!(
+        world.heap_size() <= kept + 2,
+        "{} objects and scopes left, {kept} after one render",
+        world.heap_size()
+    );
 }
 
 #[test]

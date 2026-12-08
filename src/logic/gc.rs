@@ -68,7 +68,7 @@ impl Interp<'_> {
                         values.extend(c.parent.iter().cloned());
                         values.push(V::Obj(c.prototype.clone()));
                     }
-                    Kind::Native(_, Some(v)) => values.push(v.clone()),
+                    Kind::Native(_, Some(v)) | Kind::Prim(v) => values.push(v.clone()),
                     Kind::Bound(f, this, args) => {
                         values.push(f.clone());
                         values.push(this.clone());
