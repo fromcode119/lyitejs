@@ -331,6 +331,47 @@ test('generators run lazily, close when left early, delegate, and drive the iter
   }
 });
 
+test('an array, a map, a set and a string give iterator objects with next, their own prototype and tag', async () => {
+  const cli = path.join(here, '..', 'src', 'cli.ts');
+  const dir = fs.mkdtempSync(path.join(here, '.list-iterators-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'app.mjs'), [
+      "import { jsx } from 'react/jsx-runtime';",
+      'export function page() {',
+      '  const out = [];',
+      '  const it = [1, 2][Symbol.iterator]();',
+      '  out.push(typeof it.next, String(it.next().value), JSON.stringify(it.next()), JSON.stringify(it.next()));',
+      "  const tag = (x) => Object.prototype.toString.call(x);",
+      "  out.push(tag(it), tag(new Map().entries()), tag(new Set().values()), tag(''[Symbol.iterator]()));",
+      '  const ap = Object.getPrototypeOf([][Symbol.iterator]());',
+      '  const iteratorPrototype = Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf((function* () {})())));',
+      "  out.push(Object.getPrototypeOf(ap) === iteratorPrototype, Object.getOwnPropertyNames(ap).join(), ap.next.name, ap.next.length);",
+      "  out.push([...new Map([[1, 'a'], [2, 'b']]).entries()].join(';'), [...'héllo'].join('-'), Array.from(new Set([3, 4]).values()).join());",
+      '  const live = [1]; const values = live.values(); live.push(2); out.push([...values].join());',
+      "  out.push([...[5, 6].entries()].join(';'), [...[5, 6].keys()].join());",
+      "  for (const [k, v] of new Map([['x', 1]])) out.push(k + v);",
+      '  out.push(String([1, 2, 3].values().map((x) => x * 2).toArray()));',
+      '  try { ap.next.call(new Map().entries()); } catch (e) { out.push(e.constructor.name); }',
+      '  out.push(it[Symbol.iterator]() === it);',
+      "  return jsx('p', { children: out.join(' | ') });",
+      '}',
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { allowJs: true, module: 'esnext', moduleResolution: 'bundler', target: 'es2022' }, include: ['*.mjs'] }));
+    fs.writeFileSync(path.join(dir, 'build.json'), JSON.stringify({ tsconfig: 'tsconfig.json', entries: [{ file: 'app.mjs', export: 'page' }], out: 'out/program.json' }));
+    execFileSync(process.execPath, [cli, 'build', path.join(dir, 'build.json')], { encoding: 'utf8' });
+    const { renderToString } = await import('react-dom/server');
+    const { page } = await import(pathToFileURL(path.join(dir, 'app.mjs')).href);
+    const expected = renderToString(page());
+    assert.match(expected, /\[object Array Iterator\]/);
+    fs.writeFileSync(path.join(dir, 'expected.html'), expected);
+    fs.writeFileSync(path.join(dir, 'call.json'), JSON.stringify({ args: [], env: {}, now: 0 }));
+    const out = execFileSync(LYITE, ['logic', path.join(dir, 'out', 'program.json'), 'page', path.join(dir, 'call.json'), path.join(dir, 'expected.html')], { encoding: 'utf8' });
+    assert.match(out, /^identical/, `${out}\nReact: ${expected}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('a built-in method called with another this, numbers and dates written for a locale, and errors that keep their type', async () => {
   const cli = path.join(here, '..', 'src', 'cli.ts');
   const dir = fs.mkdtempSync(path.join(here, '.methods-'));
