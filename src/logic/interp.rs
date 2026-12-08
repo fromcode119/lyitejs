@@ -737,7 +737,7 @@ impl<'p> Interp<'p> {
             Kind::Native(n, bound) => {
                 let (n, this) = (*n, bound.clone().unwrap_or(this));
                 drop(d);
-                self.call_native(n, this, args)
+                self.call_native(n, this, &args)
             }
             Kind::Bound(target, bthis, bargs) => {
                 let (target, bthis, mut all) = (target.clone(), bthis.clone(), bargs.clone());
@@ -1911,7 +1911,7 @@ impl<'p> Interp<'p> {
                             // A built-in method is called as it is, without a function object made for it.
                             Callee::Native(n) => {
                                 let args = self.args(a, cx)?;
-                                return Ok(Some(self.call_native(n, this, args)?));
+                                return Ok(Some(self.call_native(n, this, &args)?));
                             }
                         }
                     };
@@ -2667,7 +2667,7 @@ impl<'p> Interp<'p> {
             return Ok(Some(self.call_native(
                 "Object.getOwnPropertyDescriptor",
                 V::Undef,
-                vec![t, V::str(key)],
+                &[t, V::str(key)],
             )?));
         }
         Ok(Some(self.call(&trap, h, vec![t, V::str(key)])?))

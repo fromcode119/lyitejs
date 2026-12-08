@@ -1313,7 +1313,7 @@ impl Interp<'_> {
             }
         }
         if ARRAY_LIKE.contains(&m) {
-            return self.call_native(leak(format!("a.{m}")), this.clone(), args.to_vec());
+            return self.call_native(leak(format!("a.{m}")), this.clone(), args);
         }
         Ok(match m {
             "get.buffer" => with_view(&o, |v| V::Obj(v.buffer.clone())).unwrap_or(V::Undef),
@@ -1321,7 +1321,7 @@ impl Interp<'_> {
             "get.byteOffset" => V::Num(offset as f64),
             "get.length" => V::Num(len as f64),
             "values" => self.list_iter(super::generator::ListKind::Array, super::generator::Iter::Array(o, 0)),
-            "keys" | "entries" => self.call_native(leak(format!("a.{m}")), this.clone(), args.to_vec())?,
+            "keys" | "entries" => self.call_native(leak(format!("a.{m}")), this.clone(), args)?,
             "toLocaleString" => {
                 let mut parts = Vec::with_capacity(len);
                 for v in with_view(&o, View::values).unwrap_or_default() {

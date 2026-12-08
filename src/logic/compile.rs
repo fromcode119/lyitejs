@@ -8,6 +8,7 @@
 use std::cell::OnceCell;
 use std::rc::Rc;
 
+use super::builtins::Group;
 use super::interp::{num_binary, to_i32, to_u32, type_name, Callee, Ctl, Cx, Interp, R};
 use super::ir::{Func, Lay, Lit, Op, OpCode, Pat, TplPart, E, S};
 use super::props::Props;
@@ -283,16 +284,33 @@ fn may_read(e: &E, names: &[&str]) -> bool {
     }
 }
 
+/// What a call from compiled code calls, read from the function object before anything runs.
+enum Target {
+    Closure(Rc<Closure>),
+    Native(&'static str, Option<V>),
+    Other,
+}
+
 /// A call from compiled code. A closure whose parameters are plain names gets each argument written straight
 /// into its slot, without a list of them and without the general call; anything else goes through `Interp::call`.
 #[inline]
 fn call(it: &Interp<'_>, cx: &Cx, f: &V, this: V, list: &[Opd]) -> R<V> {
-    let clo: Option<Rc<Closure>> = match f {
+    let target = match f {
         V::Obj(o) => match &o.0.borrow().kind {
-            Kind::Func(c) => Some(c.clone()),
-            _ => None,
+            Kind::Func(c) => Target::Closure(c.clone()),
+            Kind::Native(n, bound) => Target::Native(n, bound.clone()),
+            _ => Target::Other,
         },
-        _ => None,
+        _ => Target::Other,
+    };
+    let clo = match target {
+        Target::Closure(c) => Some(c),
+        // A built-in reads its arguments in place: no list is made for them.
+        Target::Native(n, bound) => {
+            let args = run_args_small(list, it, cx)?;
+            return it.call_native(n, bound.unwrap_or(this), &args);
+        }
+        Target::Other => None,
     };
     if let Some(clo) = clo {
         let body = Body::of_func(&clo.func);
@@ -1085,6 +1103,114 @@ fn args(list: &[E]) -> Option<Box<[Opd]>> {
     Some(list.iter().map(Opd::of).collect())
 }
 
+/// What a place in the code that calls a method found the last time: on a receiver of this sort, this built-in.
+///
+/// A string, number or boolean, and an array, map, set, regular expression or date with no properties of its own
+/// and the built-in prototype of its kind, all find a method by its name alone while no built-in prototype has
+/// been changed (`Interp::prim_fast`); the place then calls it without looking for it again.
+#[derive(Default)]
+struct NativeSite(std::cell::Cell<Option<(u8, Group, &'static str)>>);
+
+impl NativeSite {
+    /// The sort of receiver whose built-in methods depend only on it, when `v` is one.
+    #[inline]
+    fn sort(v: &V) -> Option<u8> {
+        match v {
+            V::Str(_) => Some(1),
+            V::Num(_) => Some(2),
+            V::Bool(_) => Some(3),
+            V::Obj(o) => {
+                let d = o.0.borrow();
+                if d.proto.is_some() || d.bare || !d.props.is_empty() {
+                    return None;
+                }
+                match d.kind {
+                    Kind::Array(_) => Some(10),
+                    Kind::Map(_) => Some(11),
+                    Kind::Set(_) => Some(12),
+                    Kind::Regex(..) => Some(13),
+                    Kind::Date(_) => Some(14),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn get(&self, it: &Interp<'_>, receiver: &V) -> Option<(Group, &'static str)> {
+        let (sort, group, name) = self.0.get()?;
+        (it.prim_fast() && Self::sort(receiver) == Some(sort)).then_some((group, name))
+    }
+
+    /// Remembers the built-in `method` answered for this receiver.
+    fn fill(&self, receiver: &V, name: &'static str) {
+        if let Some(sort) = Self::sort(receiver) {
+            self.0.set(Some((sort, Group::of(name), name)));
+        }
+    }
+}
+
+/// What a place in the code that calls a member of a built-in function found the last time (`Array.isArray`,
+/// `Object.keys`): the built-in named after both. The place calls it without the lookup while the receiver is
+/// the same built-in and its property of that name is still that built-in, or it has none and the member is
+/// still made from the names.
+#[derive(Default)]
+struct StaticSite(std::cell::Cell<Option<(&'static str, Group, &'static str)>>);
+
+impl StaticSite {
+    #[inline]
+    fn get(&self, receiver: &V, key: &str) -> Option<(Group, &'static str)> {
+        let (owner, group, name) = self.0.get()?;
+        let V::Obj(o) = receiver else { return None };
+        let d = o.0.borrow();
+        match d.kind {
+            Kind::Native(n, _) if std::ptr::eq(n, owner) || n == owner => {}
+            _ => return None,
+        }
+        match d.props.get(key) {
+            // A key it has none of, unless it was deleted: read from the names, as `get_from` reads it.
+            None if d.attrs.is_none() || d.stored_attr(key) == 0 => Some((group, name)),
+            None => None,
+            Some(Slot::Data(V::Obj(f))) => match f.0.borrow().kind {
+                Kind::Native(n, None) if std::ptr::eq(n, name) || n == name => Some((group, name)),
+                _ => None,
+            },
+            Some(_) => None,
+        }
+    }
+
+    /// Remembers `value`, read as `receiver[key]`, when it is the built-in named after both.
+    fn fill(&self, receiver: &V, key: &str, value: &V) {
+        let (V::Obj(r), V::Obj(f)) = (receiver, value) else {
+            return;
+        };
+        let Kind::Native(owner, _) = r.0.borrow().kind else {
+            return;
+        };
+        let Kind::Native(name, None) = f.0.borrow().kind else {
+            return;
+        };
+        let named = name.len() == owner.len() + 1 + key.len()
+            && name.starts_with(owner)
+            && name.as_bytes()[owner.len()] == b'.'
+            && name.ends_with(key);
+        if named {
+            self.0.set(Some((owner, Group::of(name), name)));
+        }
+    }
+}
+
+/// The arguments of a call of a built-in, which reads them where they are: up to four kept on the stack.
+#[inline]
+fn run_args_small(list: &[Opd], it: &Interp<'_>, cx: &Cx) -> R<smallvec::SmallVec<[V; 4]>> {
+    let mut out = smallvec::SmallVec::with_capacity(list.len());
+    for a in list {
+        out.push(a.get(it, cx)?);
+    }
+    Ok(out)
+}
+
 #[inline]
 fn run_args(list: &[Opd], it: &Interp<'_>, cx: &Cx) -> R<Vec<V>> {
     let mut out = Vec::with_capacity(list.len());
@@ -1344,13 +1470,23 @@ pub fn expr(e: &E) -> Ex {
                     let Some(key) = literal_key(p) else { return fallback(e) };
                     let base = Opd::of(o);
                     let cache = PropCache::new(&key);
+                    let site = NativeSite::default();
+                    let statics = StaticSite::default();
                     Box::new(move |it, cx| {
                         let b = base.get(it, cx)?;
+                        if let Some((group, n)) = site.get(it, &b).or_else(|| statics.get(&b, &key)) {
+                            let args = run_args_small(&list, it, cx)?;
+                            return it.call_native_in(group, n, b, &args);
+                        }
                         let func = match it.method_cached(&b, &key, &cache)? {
-                            Callee::Value(v) => v,
+                            Callee::Value(v) => {
+                                statics.fill(&b, &key, &v);
+                                v
+                            }
                             Callee::Native(n) => {
-                                let args = run_args(&list, it, cx)?;
-                                return it.call_native(n, b, args);
+                                site.fill(&b, n);
+                                let args = run_args_small(&list, it, cx)?;
+                                return it.call_native(n, b, &args);
                             }
                         };
                         if !matches!(func, V::Obj(_)) {
@@ -1853,7 +1989,7 @@ fn chain(e: &E) -> Ch {
                             // A built-in method is called as it is, without a function object made for it.
                             Callee::Native(n) => {
                                 let args = list.run(it, cx)?;
-                                return Ok(Some(it.call_native(n, this, args)?));
+                                return Ok(Some(it.call_native(n, this, &args)?));
                             }
                         }
                     };

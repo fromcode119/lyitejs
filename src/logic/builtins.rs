@@ -305,6 +305,45 @@ pub fn method_for(v: &V, key: &str) -> Option<&'static str> {
     }
 }
 
+/// The family of a built-in, from the start of its name: each has a dispatch of its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Group {
+    Str,
+    Num,
+    Arr,
+    Coll,
+    Date,
+    Re,
+    React,
+    Rest,
+}
+
+impl Group {
+    pub(crate) fn of(name: &str) -> Group {
+        let b = name.as_bytes();
+        // The commonest families are a letter and a dot.
+        if b.len() > 2 && b[1] == b'.' {
+            return match b[0] {
+                b's' => Group::Str,
+                b'n' => Group::Num,
+                b'a' => Group::Arr,
+                b'd' => Group::Date,
+                _ => Group::Rest,
+            };
+        }
+        let prefix = match b.iter().position(|&c| c == b'.') {
+            Some(dot) => &name[..dot],
+            None => name,
+        };
+        match prefix {
+            "map" | "set" => Group::Coll,
+            "re" if !name.starts_with("re.get.") => Group::Re,
+            "React" | "ReactDOM" | "hook" => Group::React,
+            _ => Group::Rest,
+        }
+    }
+}
+
 /// The built-in method an object of this kind has under `key`, when it has one.
 #[inline]
 pub fn kind_method(kind: &Kind, key: &str) -> Option<&'static str> {
@@ -1216,35 +1255,55 @@ impl<'p> Interp<'p> {
         })
     }
 
-    pub fn call_native(&self, name: &'static str, this: V, args: Vec<V>) -> R<V> {
+    pub fn call_native(&self, name: &'static str, this: V, args: &[V]) -> R<V> {
+        self.call_native_by_name(name, this, args)
+    }
+
+    /// [`Interp::call_native`] with the family of the built-in already worked out, as a place in the code that
+    /// calls the same built-in again and again keeps it: the family's own dispatch is reached at once.
+    pub(crate) fn call_native_in(&self, group: Group, name: &'static str, this: V, args: &[V]) -> R<V> {
+        match group {
+            Group::Str => self.string_method(name, &this, args),
+            Group::Num => self.number_method(name, &this, args),
+            Group::Arr => self.array_method(name, &this, args),
+            Group::Coll => self.collection_method(name, &this, args),
+            Group::Date => self.date_method(name, &this, args),
+            Group::Re => self.regexp_method(name, &this, args),
+            Group::React => self.react_native(name, &this, args),
+            Group::Rest => self.call_native_by_name(name, this, args),
+        }
+    }
+
+    /// A built-in found by its name: the family from the start of it, then the built-in.
+    fn call_native_by_name(&self, name: &'static str, this: V, args: &[V]) -> R<V> {
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
         let prefix = match name.as_bytes().iter().position(|&b| b == b'.') {
             Some(dot) => &name[..dot],
             None => name,
         };
         match prefix {
-            "s" => return self.string_method(name, &this, &args),
-            "n" => return self.number_method(name, &this, &args),
-            "a" => return self.array_method(name, &this, &args),
-            "map" | "set" => return self.collection_method(name, &this, &args),
-            "d" => return self.date_method(name, &this, &args),
-            "re" if !name.starts_with("re.get.") => return self.regexp_method(name, &this, &args),
-            "React" | "ReactDOM" | "hook" => return self.react_native(name, &this, &args),
+            "s" => return self.string_method(name, &this, args),
+            "n" => return self.number_method(name, &this, args),
+            "a" => return self.array_method(name, &this, args),
+            "map" | "set" => return self.collection_method(name, &this, args),
+            "d" => return self.date_method(name, &this, args),
+            "re" if !name.starts_with("re.get.") => return self.regexp_method(name, &this, args),
+            "React" | "ReactDOM" | "hook" => return self.react_native(name, &this, args),
             "structuredClone" | "Request" | "Headers" | "Response" | "headers" | "signal" => {
-                return self.host_native(name, &this, &args)
+                return self.host_native(name, &this, args)
             }
-            "url" | "usp" => return self.url_method(name, &this, &args),
-            "fs" => return self.fs_native(name, &args),
-            "intl" => return self.intl_method(name, &this, &args),
-            "promise" | "Promise" | "queueMicrotask" => return self.promise_native(name, &this, &args),
-            "bigint" | "BigInt" => return self.bigint_native(name, &this, &args),
+            "url" | "usp" => return self.url_method(name, &this, args),
+            "fs" => return self.fs_native(name, args),
+            "intl" => return self.intl_method(name, &this, args),
+            "promise" | "Promise" | "queueMicrotask" => return self.promise_native(name, &this, args),
+            "bigint" | "BigInt" => return self.bigint_native(name, &this, args),
             "Object" | "Reflect" | "o" | "species" | "re" => {
-                if let Some(v) = self.object_native(name, &this, &args)? {
+                if let Some(v) = self.object_native(name, &this, args)? {
                     return Ok(v);
                 }
             }
             "gen" | "agen" | "helper" | "list" | "wrap" | "iter" | "Iterator" => {
-                return self.generator_native(name, &this, &args)
+                return self.generator_native(name, &this, args)
             }
             // The typed arrays, buffers, views and text coding (`typed`), by name so no other call asks.
             "ta" | "ab" | "dv" | "te" | "td" | "wr" | "ArrayBuffer" | "DataView" | "%TypedArray%" | "TextEncoder"
@@ -1322,8 +1381,10 @@ impl<'p> Interp<'p> {
             }
             "o.toLocaleString" => V::Str(self.to_str(&this)?),
             "f.call" => {
-                let mut rest = args.clone();
-                let t = if rest.is_empty() { V::Undef } else { rest.remove(0) };
+                let (t, rest) = match args.split_first() {
+                    Some((t, rest)) => (t.clone(), rest.to_vec()),
+                    None => (V::Undef, Vec::new()),
+                };
                 return self.call(&self.unbound(&this), t, rest);
             }
             "f.apply" => {
@@ -1335,8 +1396,10 @@ impl<'p> Interp<'p> {
                 return self.call(&self.unbound(&this), a(0), list);
             }
             "f.bind" => {
-                let mut rest = args.clone();
-                let t = if rest.is_empty() { V::Undef } else { rest.remove(0) };
+                let (t, rest) = match args.split_first() {
+                    Some((t, rest)) => (t.clone(), rest.to_vec()),
+                    None => (V::Undef, Vec::new()),
+                };
                 V::Obj(O::new(Kind::Bound(self.unbound(&this), t, rest), None))
             }
             "f.toString" => match self.function_text(&this) {
@@ -1356,9 +1419,9 @@ impl<'p> Interp<'p> {
                 V::Obj(O::new(Kind::Bound(self.native("f.globalThis"), global, vec![]), None))
             }
             "f.globalThis" => this,
-            "Array" => self.construct_native("Array", args, None)?,
+            "Array" => self.construct_native("Array", args.to_vec(), None)?,
             "Array.isArray" => V::Bool(a(0).obj().map(|o| o.is_array()).unwrap_or(false)),
-            "Array.of" => self.array(args),
+            "Array.of" => self.array(args.to_vec()),
             "Array.fromAsync" => {
                 let r = self.array_from_async(&this, a(0), a(1), a(2));
                 return self.async_result(r);
@@ -1558,7 +1621,7 @@ impl<'p> Interp<'p> {
                 } else {
                     f64::INFINITY
                 };
-                for v in &args {
+                for v in args {
                     let n = self.to_num(v)?;
                     if n.is_nan() {
                         return Ok(V::Num(f64::NAN));
@@ -1622,7 +1685,7 @@ impl<'p> Interp<'p> {
                     "Math.log1p" => x.ln_1p(),
                     "Math.hypot" => {
                         let mut s = 0.0;
-                        for v in &args {
+                        for v in args {
                             let n = self.to_num(v)?;
                             s += n * n;
                         }
@@ -1633,7 +1696,7 @@ impl<'p> Interp<'p> {
             }
             "Intl.getCanonicalLocales" => return self.canonical_locales(&a(0)),
             // Unlike the newer constructors, `Intl.NumberFormat()` without `new` makes one too.
-            "Intl.NumberFormat" => return self.construct_number_format(&args),
+            "Intl.NumberFormat" => return self.construct_number_format(args),
             "Intl.NumberFormat.supportedLocalesOf" => return self.nf_supported_locales(&a(0), &a(1)),
             "Intl.DisplayNames" | "Intl.Locale" => {
                 return self.type_error(format!("Constructor {name} requires 'new'"))
@@ -1700,16 +1763,16 @@ impl<'p> Interp<'p> {
                 };
                 V::Obj(O::new(Kind::Symbol(Rc::from(format!("{desc}#{}", *c))), None))
             }
-            "URL.canParse" => return self.url_can_parse(&args),
+            "URL.canParse" => return self.url_can_parse(args),
             "Symbol.for" => self.registered_symbol(&self.to_str(&a(0))?),
             "RegExp.escape" => match a(0) {
                 V::Str(s) => V::Str(Rc::from(regexp_escape(&s))),
                 v => return self.type_error(format!("RegExp.escape requires a string, got {}", self.describe(&v))),
             },
             "RegExp" => self.regexp_construct(&a(0), &a(1), true)?,
-            n if super::intrinsics::ERROR_TYPES.contains(&n) => self.construct_native(name, args, None)?,
+            n if super::intrinsics::ERROR_TYPES.contains(&n) => self.construct_native(name, args.to_vec(), None)?,
             "Proxy.revocable" => {
-                let proxy = self.construct_native("Proxy", args, None)?;
+                let proxy = self.construct_native("Proxy", args.to_vec(), None)?;
                 let revoke = V::Obj(O::new(Kind::Native("Proxy.revoke", Some(proxy.clone())), None));
                 let out = O::new(Kind::Plain, None);
                 out.set_own("proxy", proxy);

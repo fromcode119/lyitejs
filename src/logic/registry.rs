@@ -82,9 +82,9 @@ impl Interp<'_> {
             "Object" => Ok(V::Obj(O::new(Kind::Plain, None))),
             "Array" => Ok(self.array(Vec::new())),
             "Function" => Ok(self.native("parseInt")),
-            "Symbol" => self.call_native("Symbol", V::Undef, vec![s("a")]),
-            "BigInt" => self.call_native("BigInt", V::Undef, vec![V::Num(1.0)]),
-            "Promise" => self.call_native("Promise.resolve", V::Undef, vec![V::Undef]),
+            "Symbol" => self.call_native("Symbol", V::Undef, &[s("a")]),
+            "BigInt" => self.call_native("BigInt", V::Undef, &[V::Num(1.0)]),
+            "Promise" => self.call_native("Promise.resolve", V::Undef, &[V::Undef]),
             // An abstract class: what inherits from its prototype is an iterator.
             "Iterator" => self.sample_iterator(),
             "RegExp" => self.regex("a", ""),
