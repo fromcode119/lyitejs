@@ -9,6 +9,7 @@ pub mod interp;
 mod intl;
 mod intl_data;
 pub mod ir;
+mod json_in;
 mod promise;
 mod props;
 mod regexp;
@@ -148,6 +149,8 @@ pub enum Unrendered {
     /// A value it names is not kept: the host stores it again and retries.
     NotKept(String),
     Failed(String),
+    /// The request body is not a render request.
+    Rejected(String),
 }
 
 /// Values a world keeps at once; keeping one more forgets the one kept first.
@@ -157,7 +160,7 @@ impl World<'_> {
     pub fn render(&self, entry: &str, args: &[serde_json::Value], now: f64) -> Result<String, String> {
         self.render_with(entry, args, &[], now).map_err(|e| match e {
             Unrendered::NotKept(name) => format!("value not kept: {name}"),
-            Unrendered::Failed(message) => message,
+            Unrendered::Failed(message) | Unrendered::Rejected(message) => message,
         })
     }
 
@@ -167,7 +170,18 @@ impl World<'_> {
     /// object, as a module-level value would be: a program that changes it sees the change next time.
     pub fn keep(&self, name: &str, value: &serde_json::Value) {
         let _current = Heap::enter(&self.heap);
-        let v = V::from_json(value);
+        self.store(name, V::from_json(value));
+    }
+
+    /// [`World::keep`] for a value given as JSON text, read straight into the world's values.
+    pub fn keep_body(&self, name: &str, body: &[u8]) -> Result<(), String> {
+        let _current = Heap::enter(&self.heap);
+        let v = json_in::value_from_slice(body).map_err(|error| format!("body is not JSON: {error}"))?;
+        self.store(name, v);
+        Ok(())
+    }
+
+    fn store(&self, name: &str, v: V) {
         let mut kept = self.interp.kept.borrow_mut();
         kept.retain(|(n, _)| n != name);
         if kept.len() >= MAX_KEPT {
@@ -186,6 +200,20 @@ impl World<'_> {
     ) -> Result<String, Unrendered> {
         let _current = Heap::enter(&self.heap);
         let values: Vec<V> = args.iter().map(V::from_json).collect();
+        self.render_values(entry, values, places, now)
+    }
+
+    /// Renders a `POST /logic/<entry>` body (see [`json_in::request_from_slice`]), reading its arguments straight
+    /// into the world's values. `now` is the clock to give when the body has none.
+    pub fn render_body(&self, entry: &str, body: &[u8], now: impl FnOnce() -> f64) -> Result<String, Unrendered> {
+        let _current = Heap::enter(&self.heap);
+        let request = json_in::request_from_slice(body).map_err(Unrendered::Rejected)?;
+        let now = request.now.unwrap_or_else(now);
+        self.render_values(entry, request.args, &request.places, now)
+    }
+
+    /// Renders with arguments already made into values, which belong to this world's heap; the heap is current.
+    fn render_values(&self, entry: &str, values: Vec<V>, places: &[Place], now: f64) -> Result<String, Unrendered> {
         {
             let kept = self.interp.kept.borrow();
             for place in places {
