@@ -619,13 +619,12 @@ impl V {
             J::String(s) => V::str(s),
             J::Array(items) => V::Obj(O::new(Kind::Array(items.iter().map(V::from_json).collect()), None)),
             J::Object(map) => {
-                let o = O::new(Kind::Plain, None);
-                let props: Vec<(Rc<str>, Slot)> = map
-                    .iter()
-                    .map(|(k, v)| (super::props::intern(k), Slot::Data(V::from_json(v))))
-                    .collect();
-                o.0.borrow_mut().props.extend(props);
-                V::Obj(o)
+                // A JSON object's keys are distinct, so each is added without looking for it first.
+                let mut props = Props::with_capacity(map.len());
+                for (k, v) in map {
+                    props.push_new(super::props::intern(k), Slot::Data(V::from_json(v)));
+                }
+                V::Obj(O::with_props(props))
             }
         }
     }

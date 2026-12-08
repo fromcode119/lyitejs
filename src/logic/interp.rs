@@ -640,14 +640,10 @@ impl<'p> Interp<'p> {
 
     pub fn run_closure(&self, clo: &Closure, this: V, args: Vec<V>) -> R<V> {
         let body = super::compile::Body::of_func(&clo.func);
-        if let Some(slots) = body.plain_params() {
+        if let Some(params) = body.plain_params() {
             let scope = body.scope(self, &clo.func, &clo.env);
-            if !slots.is_empty() {
-                let mut args = args.into_iter();
-                let mut s = scope.slots.borrow_mut();
-                for &k in slots {
-                    s[k as usize] = Some(args.next().unwrap_or(V::Undef));
-                }
+            if !params.is_empty() {
+                params.write(&mut scope.slots.borrow_mut(), args.into_iter());
             }
             return self.run_body(clo, body, this, scope);
         }
@@ -687,7 +683,10 @@ impl<'p> Interp<'p> {
             home: clo.home.clone(),
             class: None,
         };
-        let result = body.call(self, &cx);
+        let result = match body.plain_params() {
+            Some(params) => params.fill_defaults(self, &cx).and_then(|()| body.call(self, &cx)),
+            None => body.call(self, &cx),
+        };
         body.release_call(cx.scope, &clo.func);
         result
     }
@@ -895,6 +894,12 @@ impl<'p> Interp<'p> {
     }
 
     pub(crate) fn exec(&self, s: &S, cx: &Cx) -> R<()> {
+        self.exec_at(s, cx, None)
+    }
+
+    /// A statement, for a loop the one a labelled `continue` names.
+    fn exec_at(&self, s: &S, cx: &Cx, label: Option<&str>) -> R<()> {
+        use super::compile::continues;
         match s {
             S::Let { pat, v } => {
                 if let (Pat::Id { .. }, E::Fn { func }) = (pat, v) {
@@ -923,7 +928,7 @@ impl<'p> Interp<'p> {
                     self.bind(pat, item, inner, true)?;
                     match self.exec_body(body, inner) {
                         Err(Ctl::Brk(None)) => break,
-                        Err(Ctl::Cont(None)) => continue,
+                        Err(Ctl::Cont(l)) if continues(&l, label) => continue,
                         other => other?,
                     }
                 }
@@ -942,7 +947,7 @@ impl<'p> Interp<'p> {
                     self.bind(pat, V::Str(k), inner, true)?;
                     match self.exec_body(body, inner) {
                         Err(Ctl::Brk(None)) => break,
-                        Err(Ctl::Cont(None)) => continue,
+                        Err(Ctl::Cont(l)) if continues(&l, label) => continue,
                         other => other?,
                     }
                 }
@@ -969,7 +974,7 @@ impl<'p> Interp<'p> {
                     }
                     match self.block(body, lb, outer) {
                         Err(Ctl::Brk(None)) => break,
-                        Err(Ctl::Cont(None)) => {}
+                        Err(Ctl::Cont(l)) if continues(&l, label) => {}
                         other => other?,
                     }
                     self.eval(step, outer)?;
@@ -980,7 +985,7 @@ impl<'p> Interp<'p> {
                 while self.eval(c, cx)?.truthy() {
                     match self.block(body, l, cx) {
                         Err(Ctl::Brk(None)) => break,
-                        Err(Ctl::Cont(None)) => {}
+                        Err(Ctl::Cont(l)) if continues(&l, label) => {}
                         other => other?,
                     }
                 }
@@ -990,7 +995,7 @@ impl<'p> Interp<'p> {
                 loop {
                     match self.block(body, l, cx) {
                         Err(Ctl::Brk(None)) => break,
-                        Err(Ctl::Cont(None)) => {}
+                        Err(Ctl::Cont(l)) if continues(&l, label) => {}
                         other => other?,
                     }
                     if !self.eval(c, cx)?.truthy() {
@@ -1056,10 +1061,16 @@ impl<'p> Interp<'p> {
                 }
                 Ok(())
             }
-            S::Label { label, body } => match self.exec_body(body, cx) {
-                Err(Ctl::Brk(Some(l))) if &l == label => Ok(()),
-                other => other,
-            },
+            S::Label { label: name, body } => {
+                let done = match &**body {
+                    [one] if super::compile::is_loop(one) => self.exec_at(one, cx, Some(name)),
+                    _ => self.exec_body(body, cx),
+                };
+                match done {
+                    Err(Ctl::Brk(Some(l))) if &l == name => Ok(()),
+                    other => other,
+                }
+            }
         }
     }
 

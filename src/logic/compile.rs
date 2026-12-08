@@ -17,15 +17,55 @@ use super::value::{num_to_str, strict_eq, Closure, Kind, PropCache, Resolved, Sc
 pub type Ex = Box<dyn Fn(&Interp<'_>, &Cx) -> R<V>>;
 type St = Box<dyn Fn(&Interp<'_>, &Cx) -> R<()>>;
 
+/// Where a call writes its arguments: the slot of each named parameter, the slot of a rest parameter, and the
+/// defaults, run in the function's own scope for a parameter that got `undefined`.
+pub struct Params {
+    pub slots: Box<[u32]>,
+    pub rest: Option<u32>,
+    defaults: Box<[(u32, Ex)]>,
+}
+
+impl Params {
+    /// Whether a call writes anything into the scope: a function without parameters may run in its closure's own.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty() && self.rest.is_none()
+    }
+
+    /// Writes the arguments a call was given, in order, into the slots of a scope made for it.
+    #[inline]
+    pub fn write(&self, s: &mut [Option<V>], mut args: impl Iterator<Item = V>) {
+        for &k in self.slots.iter() {
+            s[k as usize] = Some(args.next().unwrap_or(V::Undef));
+        }
+        if let Some(k) = self.rest {
+            s[k as usize] = Some(V::Obj(O::new(Kind::Array(args.collect()), None)));
+        }
+    }
+
+    /// Runs the default of each parameter that is `undefined`, in order, in the scope of the call.
+    #[inline]
+    pub fn fill_defaults(&self, it: &Interp<'_>, cx: &Cx) -> R<()> {
+        for (k, def) in self.defaults.iter() {
+            let missing = matches!(cx.scope.slots.borrow()[*k as usize], Some(V::Undef) | None);
+            if missing {
+                let v = def(it, cx)?;
+                cx.scope.slots.borrow_mut()[*k as usize] = Some(v);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A body: the function declarations it hoists, then its statements.
 pub struct Body {
     hoisted: Box<[(Rc<str>, Rc<Func>)]>,
     statements: Box<[St]>,
     /// A last statement `return v`: its value, which a call takes as it is instead of through `Ctl::Ret`.
     tail: Option<Ex>,
-    /// For a function whose parameters are all plain names of its own scope (no default, no rest, no
-    /// `arguments`, not async or a generator): the slot of each, so a call writes its arguments straight in.
-    params: Option<Box<[u32]>>,
+    /// For a function whose parameters are all plain names of its own scope (not async or a generator, and not
+    /// reading `arguments`): where each goes, so a call writes its arguments straight in.
+    params: Option<Params>,
     /// The scope of a call that returned with nothing keeping it, kept for the next call (see `Scope::recycle`).
     spare: std::cell::Cell<Option<Rc<Scope>>>,
 }
@@ -97,10 +137,10 @@ impl Body {
         }
     }
 
-    /// The slot of each parameter, when they are all plain names of the function's own scope.
+    /// Where a call writes its arguments, when the parameters are all plain names of the function's own scope.
     #[inline]
-    pub fn plain_params(&self) -> Option<&[u32]> {
-        self.params.as_deref()
+    pub fn plain_params(&self) -> Option<&Params> {
+        self.params.as_ref()
     }
 
     #[inline]
@@ -141,21 +181,35 @@ impl Body {
     }
 }
 
-fn plain_params(func: &Func) -> Option<Box<[u32]>> {
+fn plain_params(func: &Func) -> Option<Params> {
     if func.args || func.gen || func.is_async {
         return None;
     }
     let layout = func.layout.get()?;
-    func.params
-        .iter()
-        .map(|p| match (&p.pat, &p.def, p.rest) {
-            (Pat::Id { r, .. }, None, false) => r
-                .get()
-                .filter(|r| r.hops == 0 && Rc::ptr_eq(&r.layout, layout))
-                .map(|r| r.slot),
-            _ => None,
-        })
-        .collect()
+    let mut slots = Vec::with_capacity(func.params.len());
+    let mut rest = None;
+    let mut defaults = Vec::new();
+    for (i, p) in func.params.iter().enumerate() {
+        let Pat::Id { r, .. } = &p.pat else { return None };
+        let slot = r.get().filter(|r| r.hops == 0 && Rc::ptr_eq(&r.layout, layout))?.slot;
+        if p.rest {
+            // Only the last parameter can be a rest one, and it has no default.
+            if i + 1 != func.params.len() || p.def.is_some() {
+                return None;
+            }
+            rest = Some(slot);
+            continue;
+        }
+        if let Some(def) = &p.def {
+            defaults.push((slot, expr(def)));
+        }
+        slots.push(slot);
+    }
+    Some(Params {
+        slots: slots.into(),
+        rest,
+        defaults: defaults.into(),
+    })
 }
 
 /// A call from compiled code. A closure whose parameters are plain names gets each argument written straight
@@ -171,9 +225,9 @@ fn call(it: &Interp<'_>, cx: &Cx, f: &V, this: V, list: &[Opd]) -> R<V> {
     };
     if let Some(clo) = clo {
         let body = Body::of_func(&clo.func);
-        if let Some(slots) = &body.params {
+        if let Some(params) = &body.params {
             let scope = body.scope(it, &clo.func, &clo.env);
-            if slots.is_empty() {
+            if params.is_empty() {
                 // No parameters: the arguments are still evaluated, for what they do. The scope may be the
                 // closure's own, which they can read, so it is not borrowed here.
                 for a in list.iter() {
@@ -183,14 +237,21 @@ fn call(it: &Interp<'_>, cx: &Cx, f: &V, this: V, list: &[Opd]) -> R<V> {
                 // A function with parameters has names, so the scope is new or a spare one: nothing else can
                 // reach it while the arguments are evaluated.
                 let mut s = scope.slots.borrow_mut();
+                let slots = &params.slots;
+                let mut rest = Vec::new();
                 for (i, a) in list.iter().enumerate() {
                     let v = a.get(it, cx)?;
-                    if let Some(&k) = slots.get(i) {
-                        s[k as usize] = Some(v);
+                    match slots.get(i) {
+                        Some(&k) => s[k as usize] = Some(v),
+                        None if params.rest.is_some() => rest.push(v),
+                        None => {}
                     }
                 }
                 for &k in slots.iter().skip(list.len()) {
                     s[k as usize] = Some(V::Undef);
+                }
+                if let Some(k) = params.rest {
+                    s[k as usize] = Some(V::Obj(O::new(Kind::Array(rest), None)));
                 }
             }
             return it.run_body(&clo, body, this, scope);
@@ -198,6 +259,46 @@ fn call(it: &Interp<'_>, cx: &Cx, f: &V, this: V, list: &[Opd]) -> R<V> {
     }
     let args = run_args(list, it, cx)?;
     it.call(f, this, args)
+}
+
+/// The scope of one pass of a `for…of` or `for…in` loop, new for each pass as JavaScript makes it. A pass that
+/// left nothing holding its scope gives it back, emptied, to the next pass instead of a new one being made.
+struct Pass {
+    lay: &'static Lay,
+    spare: std::cell::Cell<Option<Rc<Scope>>>,
+}
+
+impl Pass {
+    fn of(lay: &Lay) -> Pass {
+        Pass {
+            lay: keep(lay),
+            spare: std::cell::Cell::new(None),
+        }
+    }
+
+    #[inline]
+    fn enter(&self, it: &Interp<'_>, cx: &Cx) -> Option<Cx> {
+        match self.lay.get() {
+            Some(l) if l.names.is_empty() => None,
+            Some(l) => Some(Cx {
+                scope: match self.spare.take() {
+                    Some(s) => Scope::reuse(s, &cx.scope),
+                    None => Scope::with_layout(&cx.scope, l),
+                },
+                ..cx.clone()
+            }),
+            None => it.scoped(cx, self.lay),
+        }
+    }
+
+    #[inline]
+    fn leave(&self, inner: Option<Cx>) {
+        if let (Some(Cx { scope, .. }), Some(_)) = (inner, self.lay.get()) {
+            if let Some(s) = Scope::recycle(scope) {
+                self.spare.set(Some(s));
+            }
+        }
+    }
 }
 
 /// A block: its own scope when it declares names, then its body.
@@ -242,6 +343,11 @@ impl Block {
 }
 
 fn statement(s: &S) -> St {
+    statement_at(s, None)
+}
+
+/// A statement, for a loop the one a labelled `continue` names (`outer: for (…) { … continue outer; }`).
+fn statement_at(s: &S, label: Option<&'static str>) -> St {
     match s {
         S::Let {
             pat: Pat::Id { .. },
@@ -313,7 +419,7 @@ fn statement(s: &S) -> St {
                     }
                     match body.run(it, outer) {
                         Err(Ctl::Brk(None)) => break,
-                        Err(Ctl::Cont(None)) => {}
+                        Err(Ctl::Cont(l)) if continues(&l, label) => {}
                         other => other?,
                     }
                     step(it, outer)?;
@@ -328,7 +434,7 @@ fn statement(s: &S) -> St {
                 while c(it, cx)? {
                     match body.run(it, cx) {
                         Err(Ctl::Brk(None)) => break,
-                        Err(Ctl::Cont(None)) => {}
+                        Err(Ctl::Cont(l)) if continues(&l, label) => {}
                         other => other?,
                     }
                 }
@@ -342,7 +448,7 @@ fn statement(s: &S) -> St {
                 loop {
                     match body.run(it, cx) {
                         Err(Ctl::Brk(None)) => break,
-                        Err(Ctl::Cont(None)) => {}
+                        Err(Ctl::Cont(l)) if continues(&l, label) => {}
                         other => other?,
                     }
                     if !c(it, cx)? {
@@ -356,16 +462,17 @@ fn statement(s: &S) -> St {
             let of = expr(of);
             let bind = pattern(pat, true);
             let body = Body::of(body);
-            let l = keep(l);
+            let pass = Pass::of(l);
             Box::new(move |it, cx| {
                 let items = it.iterate(&of(it, cx)?)?;
                 for item in items {
-                    let inner = it.scoped(cx, l);
-                    let inner = inner.as_ref().unwrap_or(cx);
-                    bind(it, inner, item)?;
-                    match body.run(it, inner) {
+                    let inner = pass.enter(it, cx);
+                    let flow = bind(it, inner.as_ref().unwrap_or(cx), item)
+                        .and_then(|()| body.run(it, inner.as_ref().unwrap_or(cx)));
+                    pass.leave(inner);
+                    match flow {
                         Err(Ctl::Brk(None)) => break,
-                        Err(Ctl::Cont(None)) => continue,
+                        Err(Ctl::Cont(l)) if continues(&l, label) => continue,
                         other => other?,
                     }
                 }
@@ -376,7 +483,7 @@ fn statement(s: &S) -> St {
             let of = expr(of);
             let bind = pattern(pat, true);
             let body = Body::of(body);
-            let l = keep(l);
+            let pass = Pass::of(l);
             Box::new(move |it, cx| {
                 let target = of(it, cx)?;
                 let keys = match &target {
@@ -385,12 +492,13 @@ fn statement(s: &S) -> St {
                     _ => vec![],
                 };
                 for k in keys {
-                    let inner = it.scoped(cx, l);
-                    let inner = inner.as_ref().unwrap_or(cx);
-                    bind(it, inner, V::Str(k))?;
-                    match body.run(it, inner) {
+                    let inner = pass.enter(it, cx);
+                    let flow = bind(it, inner.as_ref().unwrap_or(cx), V::Str(k))
+                        .and_then(|()| body.run(it, inner.as_ref().unwrap_or(cx)));
+                    pass.leave(inner);
+                    match flow {
                         Err(Ctl::Brk(None)) => break,
-                        Err(Ctl::Cont(None)) => continue,
+                        Err(Ctl::Cont(l)) if continues(&l, label) => continue,
                         other => other?,
                     }
                 }
@@ -473,15 +581,40 @@ fn statement(s: &S) -> St {
                 Ok(())
             })
         }
-        S::Label { label, body } => {
+        S::Label { label: name, body } => {
+            let name = keep(name.as_str());
+            if let [one] = &**body {
+                if is_loop(one) {
+                    let one = statement_at(one, Some(name));
+                    return Box::new(move |it, cx| match one(it, cx) {
+                        Err(Ctl::Brk(Some(l))) if l == name => Ok(()),
+                        other => other,
+                    });
+                }
+            }
             let body = Body::of(body);
-            let label = keep(label);
             Box::new(move |it, cx| match body.run(it, cx) {
-                Err(Ctl::Brk(Some(l))) if &l == label => Ok(()),
+                Err(Ctl::Brk(Some(l))) if l == name => Ok(()),
                 other => other,
             })
         }
     }
+}
+
+/// Whether a `continue` goes on with this loop: one without a label, or one naming the label the loop has.
+#[inline]
+pub(crate) fn continues(target: &Option<String>, label: Option<&str>) -> bool {
+    match target {
+        None => true,
+        Some(t) => label == Some(t.as_str()),
+    }
+}
+
+pub(crate) fn is_loop(s: &S) -> bool {
+    matches!(
+        s,
+        S::For { .. } | S::While { .. } | S::Do { .. } | S::ForOf { .. } | S::ForIn { .. }
+    )
 }
 
 /// Binds a value to a pattern, as `Interp::bind` does, with the pattern's defaults made ready to run.
