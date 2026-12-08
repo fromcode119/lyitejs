@@ -42,10 +42,17 @@ pub fn program(p: &Program) {
             r.expr(e);
         }
     }
-    for list in p.inits.values().chain(p.effects.values()) {
-        for e in list {
-            r.expr(e);
-        }
+}
+
+/// Lays out the expressions of a module's `inits` or `effects`, when they are first used.
+pub fn exprs(p: &Program, list: &[E]) {
+    let mut r = Resolver {
+        stack: Vec::new(),
+        index: p.global_index.clone(),
+        context: None,
+    };
+    for e in list {
+        r.expr(e);
     }
 }
 

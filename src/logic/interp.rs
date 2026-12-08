@@ -2995,7 +2995,10 @@ impl<'p> Interp<'p> {
             if !self.evaluated.borrow_mut().insert(id.to_string()) {
                 continue;
             }
-            for e in self.prog.effects.get(id).into_iter().flatten() {
+            let Some(list) = self.prog.effects.get(id) else {
+                continue;
+            };
+            for e in list.get(self.prog).map_err(|m| Ctl::Throw(self.error("Error", &m)))? {
                 self.eval(e, &cx)?;
             }
         }
@@ -3009,6 +3012,7 @@ impl<'p> Interp<'p> {
         let Some(list) = self.prog.inits.get(id) else {
             return Ok(());
         };
+        let list = list.get(self.prog).map_err(|m| Ctl::Throw(self.error("Error", &m)))?;
         let cx = Cx {
             scope: self.root.clone(),
             this: V::Undef,

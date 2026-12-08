@@ -28,10 +28,10 @@ pub struct Program {
     pub modules: HashMap<String, IndexMap<String, E>>,
     /// What evaluating a module runs, in order, the first time `import()` loads it.
     #[serde(default)]
-    pub inits: HashMap<String, Vec<E>>,
+    pub inits: HashMap<String, LazyExprs>,
     /// A statically imported module's top-level statements, run once before an entry that imports it is called.
     #[serde(default)]
-    pub effects: HashMap<String, Vec<E>>,
+    pub effects: HashMap<String, LazyExprs>,
     /// For each entry, the modules whose `effects` run before its first call, in evaluation order.
     #[serde(default)]
     pub boot: HashMap<String, Vec<String>>,
@@ -147,21 +147,70 @@ thread_local! {
     static LOADING: std::cell::RefCell<Option<Loading>> = const { std::cell::RefCell::new(None) };
 }
 
-impl<'de> Deserialize<'de> for LazyGlobal {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let raw = <&'de serde_json::value::RawValue>::deserialize(d)?;
-        let source = LOADING.with(|l| match &*l.borrow() {
+impl GlobalSource {
+    /// Where the text `raw` is: its place in the program file being read, or the text itself.
+    fn of<'de>(raw: &'de serde_json::value::RawValue) -> GlobalSource {
+        LOADING.with(|l| match &*l.borrow() {
             Some(loading) => GlobalSource::File {
                 file: loading.file.clone(),
                 at: (raw.get().as_ptr() as usize - loading.base) as u64,
                 len: raw.get().len(),
             },
             None => GlobalSource::Text(raw.to_owned()),
-        });
+        })
+    }
+
+    fn parse<T: serde::de::DeserializeOwned>(&self) -> Result<T, String> {
+        match self {
+            GlobalSource::Text(raw) => serde_json::from_str(raw.get()).map_err(|e| e.to_string()),
+            GlobalSource::File { file, at, len } => {
+                let text = lazy::read_at(file, *at, *len)?;
+                lazy::parse_at(file, *at, &text)
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LazyGlobal {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = <&'de serde_json::value::RawValue>::deserialize(d)?;
         Ok(LazyGlobal {
-            source,
+            source: GlobalSource::of(raw),
             ready: OnceCell::new(),
         })
+    }
+}
+
+/// A list of expressions a module runs (`inits`, `effects`), read and laid out the first time it is asked for: a
+/// page runs the top level of the modules it imports, not of every module the program holds.
+pub struct LazyExprs {
+    source: GlobalSource,
+    ready: OnceCell<Result<Vec<E>, String>>,
+}
+
+impl<'de> Deserialize<'de> for LazyExprs {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = <&'de serde_json::value::RawValue>::deserialize(d)?;
+        Ok(LazyExprs {
+            source: GlobalSource::of(raw),
+            ready: OnceCell::new(),
+        })
+    }
+}
+
+impl LazyExprs {
+    pub fn get(&self, prog: &Program) -> Result<&[E], String> {
+        self.ready
+            .get_or_init(|| {
+                let list: Vec<E> = self
+                    .source
+                    .parse()
+                    .map_err(|e| format!("a module of the program: {e}"))?;
+                super::resolve::exprs(prog, &list);
+                Ok(list)
+            })
+            .as_deref()
+            .map_err(Clone::clone)
     }
 }
 
@@ -170,14 +219,10 @@ impl LazyGlobal {
     pub fn get(&self, prog: &Program) -> Result<&Global, String> {
         self.ready
             .get_or_init(|| {
-                let global: Global = match &self.source {
-                    GlobalSource::Text(raw) => serde_json::from_str(raw.get()).map_err(|e| e.to_string()),
-                    GlobalSource::File { file, at, len } => {
-                        let text = lazy::read_at(file, *at, *len)?;
-                        lazy::parse_at(file, *at, &text)
-                    }
-                }
-                .map_err(|e| format!("a declaration of the program: {e}"))?;
+                let global: Global = self
+                    .source
+                    .parse()
+                    .map_err(|e| format!("a declaration of the program: {e}"))?;
                 super::resolve::global(prog, &global);
                 Ok(global)
             })
