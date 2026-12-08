@@ -2212,7 +2212,22 @@ impl<'p> Interp<'p> {
                     },
                 )
             }
-            "s.normalize" => V::Str(s),
+            "s.normalize" => {
+                let form = match a(0) {
+                    V::Undef => "NFC".into(),
+                    f => self.to_str(&f)?,
+                };
+                let Some(form) = super::normalize::Form::of(&form) else {
+                    return Err(Ctl::Throw(self.error(
+                        "RangeError",
+                        "The normalization form should be one of NFC, NFD, NFKC, NFKD.",
+                    )));
+                };
+                match super::normalize::normalize(&s, form) {
+                    Some(n) => V::Str(Rc::from(n)),
+                    None => V::Str(s),
+                }
+            }
             // A string here is UTF-8, so it holds no lone surrogate: every one is well formed.
             "s.isWellFormed" => V::Bool(true),
             "s.toWellFormed" => V::Str(s),

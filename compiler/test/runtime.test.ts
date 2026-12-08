@@ -367,3 +367,13 @@ test('getters and setters on array items: read, written, listed, described, spre
 }
 `);
 });
+
+test('String.prototype.normalize in the four forms', async () => {
+  await sameAsNode(checks(`
+  const cases = ['Amélie', 'Ångström Å', 'ﬁne ① Ａ', '각 각', 'ệ ệ', 'ą́̂', 'ཀཱིྀ', 'abc'];
+  for (const f of ['NFC', 'NFD', 'NFKC', 'NFKD']) T(() => cases.map((c) => [...c.normalize(f)].map((x) => x.codePointAt(0).toString(16)).join(' ')).join('|'));
+  T(() => 'x'.normalize() + 'x'.normalize(undefined));
+  T(() => 'x'.normalize('nfc'));
+  T(() => String.prototype.normalize.length);
+`));
+});

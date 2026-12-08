@@ -19,6 +19,8 @@ mod intrinsics;
 pub mod ir;
 mod iter;
 mod json_in;
+mod normalize;
+mod normalize_data;
 mod number_format;
 mod promise;
 mod props;
