@@ -183,11 +183,12 @@ pub enum Kind {
     Class(Rc<ClassData>),
     /// A built-in function, with the value it was read from when it is a method.
     Native(&'static str, Option<V>),
-    Bound(V, V, Vec<V>),
+    /// A bound function: what it calls, the `this` and the arguments it was bound with.
+    Bound(Box<(V, V, Vec<V>)>),
     /// A regular expression: the compiled pattern, its source, its flags and `lastIndex`.
     Regex(Rc<Re>, Rc<str>, Rc<str>, LastIndex),
-    Map(super::table::Table<(V, V)>),
-    Set(super::table::Table<V>),
+    Map(Box<super::table::Table<(V, V)>>),
+    Set(Box<super::table::Table<V>>),
     Date(f64),
     Element,
     Symbol(Rc<str>),
@@ -1022,5 +1023,16 @@ impl Drop for HeapGuard {
         // Replaced after `ACTIVE` no longer names it, as this may drop the last `Rc` of the heap.
         let left = CURRENT.with(|c| c.replace(previous));
         drop(left);
+    }
+}
+#[cfg(test)]
+mod size {
+    /// What every object and value costs: a change that grows these grows every page's memory.
+    #[test]
+    fn objects_stay_small() {
+        use super::*;
+        assert!(std::mem::size_of::<V>() <= 24);
+        assert!(std::mem::size_of::<Kind>() <= 56);
+        assert!(std::mem::size_of::<Data>() <= 128);
     }
 }

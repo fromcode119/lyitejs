@@ -290,7 +290,7 @@ impl Interp<'_> {
                 for (k, value) in &pairs {
                     out.push((self.structured_clone(k, memory)?, self.structured_clone(value, memory)?));
                 }
-                copy.0.borrow_mut().kind = Kind::Map(Table::from_entries(out));
+                copy.0.borrow_mut().kind = Kind::Map(Box::new(Table::from_entries(out)));
                 return Ok(V::Obj(copy));
             }
             Shape::Set(items) => {
@@ -300,7 +300,7 @@ impl Interp<'_> {
                 for item in &items {
                     out.push(self.structured_clone(item, memory)?);
                 }
-                copy.0.borrow_mut().kind = Kind::Set(Table::from_entries(out));
+                copy.0.borrow_mut().kind = Kind::Set(Box::new(Table::from_entries(out)));
                 return Ok(V::Obj(copy));
             }
             Shape::Error => {

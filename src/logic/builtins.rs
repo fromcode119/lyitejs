@@ -986,7 +986,7 @@ impl<'p> Interp<'p> {
                 let proto = (n == "WeakMap")
                     .then(|| self.native("WeakMap.prototype").obj().cloned())
                     .flatten();
-                let o = O::new(Kind::Map(m), proto);
+                let o = O::new(Kind::Map(Box::new(m)), proto);
                 if n == "WeakMap" {
                     super::value::Heap::weak_container(&o);
                 }
@@ -1002,7 +1002,7 @@ impl<'p> Interp<'p> {
                 let proto = (n == "WeakSet")
                     .then(|| self.native("WeakSet.prototype").obj().cloned())
                     .flatten();
-                let o = O::new(Kind::Set(s), proto);
+                let o = O::new(Kind::Set(Box::new(s)), proto);
                 if n == "WeakSet" {
                     super::value::Heap::weak_container(&o);
                 }
@@ -1242,7 +1242,7 @@ impl<'p> Interp<'p> {
                     Some((t, rest)) => (t.clone(), rest.to_vec()),
                     None => (V::Undef, Vec::new()),
                 };
-                V::Obj(O::new(Kind::Bound(self.unbound(&this), t, rest), None))
+                V::Obj(O::new(Kind::Bound(Box::new((self.unbound(&this), t, rest))), None))
             }
             "f.toString" => V::str("function () { [native code] }"),
             // `Function("return this")()`, the way older libraries find the global object; nothing else is compiled.
@@ -1255,7 +1255,10 @@ impl<'p> Interp<'p> {
                     return self.unsupported("the Function constructor compiling code");
                 }
                 let global = V::Obj(self.global_this.clone());
-                V::Obj(O::new(Kind::Bound(self.native("f.globalThis"), global, vec![]), None))
+                V::Obj(O::new(
+                    Kind::Bound(Box::new((self.native("f.globalThis"), global, vec![]))),
+                    None,
+                ))
             }
             "f.globalThis" => this,
             "Array" => self.construct_native("Array", args.to_vec(), None)?,

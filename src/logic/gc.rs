@@ -74,7 +74,8 @@ impl Interp<'_> {
                         push_object(&mut values, &c.prototype, epoch);
                     }
                     Kind::Native(_, Some(v)) | Kind::Prim(v) => push(&mut values, v, epoch),
-                    Kind::Bound(f, this, args) => {
+                    Kind::Bound(b) => {
+                        let (f, this, args) = &**b;
                         push(&mut values, f, epoch);
                         push(&mut values, this, epoch);
                         args.iter().for_each(|v| push(&mut values, v, epoch));
