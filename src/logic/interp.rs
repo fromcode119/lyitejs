@@ -2057,7 +2057,23 @@ impl<'p> Interp<'p> {
                 // An error answers through its prototype chain, as a class that extends one does.
                 let error_type = *n != "Error" && super::intrinsics::ERROR_TYPES.contains(n);
                 // So does a typed array, a buffer or a view, whose prototype is always set.
-                if error_type || (*n == "Error" && !matches!(d.kind, Kind::Error)) || super::typed::is_typed_native(n) {
+                let common = matches!(
+                    *n,
+                    "Array"
+                        | "Object"
+                        | "Map"
+                        | "Set"
+                        | "Date"
+                        | "RegExp"
+                        | "Function"
+                        | "Promise"
+                        | "Error"
+                        | "String"
+                );
+                if error_type
+                    || (*n == "Error" && !matches!(d.kind, Kind::Error))
+                    || (!common && super::typed::is_typed_native(n))
+                {
                     drop(d);
                 } else {
                     return Ok(match *n {
@@ -2659,10 +2675,12 @@ impl<'p> Interp<'p> {
 
     pub fn has(&self, target: &V, key: &str) -> bool {
         let V::Obj(o) = target else { return false };
-        if let Some(found) = self.typed_has(o, key) {
-            return found;
-        }
         match &o.0.borrow().kind {
+            Kind::Bytes(_) => {
+                if let Some(found) = self.typed_has(o, key) {
+                    return found;
+                }
+            }
             Kind::Array(items) => {
                 if key == "length" {
                     return true;
@@ -2720,11 +2738,15 @@ impl<'p> Interp<'p> {
                 self.describe(target)
             ));
         };
-        if matches!(o.0.borrow().kind, Kind::Bytes(_)) && self.typed_set(o, key, &value)?.is_some() {
-            return Ok(());
-        }
         {
             let mut d = o.0.borrow_mut();
+            if matches!(d.kind, Kind::Bytes(_)) {
+                drop(d);
+                if self.typed_set(o, key, &value)?.is_some() {
+                    return Ok(());
+                }
+                d = o.0.borrow_mut();
+            }
             if d.frozen {
                 drop(d);
                 return self.read_only(target, key);

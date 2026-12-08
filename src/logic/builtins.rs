@@ -1036,7 +1036,9 @@ impl<'p> Interp<'p> {
             }
             "Object" | "Iterator" => Ok(()),
             // A class that extends a typed array, a buffer or a view: its instance becomes one.
-            n if super::typed::is_typed_native(n) && !n.contains('.') => {
+            "ArrayBuffer" | "DataView" | "TextEncoder" | "TextDecoder" | "WeakRef" | "Int8Array" | "Uint8Array"
+            | "Uint8ClampedArray" | "Int16Array" | "Uint16Array" | "Int32Array" | "Uint32Array" | "Float32Array"
+            | "Float64Array" | "BigInt64Array" | "BigUint64Array" => {
                 let made = self.construct_binary(n, args, None)?;
                 if let (V::Obj(inst), V::Obj(made)) = (inst, &made) {
                     let kind = std::mem::replace(&mut made.0.borrow_mut().kind, Kind::Plain);
@@ -1050,11 +1052,12 @@ impl<'p> Interp<'p> {
 
     pub fn construct_native(&self, n: &'static str, args: Vec<V>, _new_target: Option<V>) -> R<V> {
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
-        if super::typed::is_typed_native(n) && !n.contains('.') && !matches!(n, "atob" | "btoa" | "escape" | "unescape")
-        {
-            return self.construct_binary(n, &args, None);
-        }
         Ok(match n {
+            "ArrayBuffer" | "DataView" | "%TypedArray%" | "TextEncoder" | "TextDecoder" | "WeakRef" | "Int8Array"
+            | "Uint8Array" | "Uint8ClampedArray" | "Int16Array" | "Uint16Array" | "Int32Array" | "Uint32Array"
+            | "Float32Array" | "Float64Array" | "BigInt64Array" | "BigUint64Array" => {
+                return self.construct_binary(n, &args, None)
+            }
             "Intl.DisplayNames" | "Intl.Locale" => return self.construct_intl(n, &args),
             "Iterator" => return self.type_error("Abstract class Iterator not directly constructable"),
             "Intl.NumberFormat" => return self.construct_number_format(&args),
@@ -1243,7 +1246,11 @@ impl<'p> Interp<'p> {
             "gen" | "agen" | "helper" | "list" | "wrap" | "iter" | "Iterator" => {
                 return self.generator_native(name, &this, &args)
             }
-            _ if super::typed::is_typed_native(name) => return self.typed_native(name, &this, &args),
+            // The typed arrays, buffers, views and text coding (`typed`), by name so no other call asks.
+            "ta" | "ab" | "dv" | "te" | "td" | "wr" | "ArrayBuffer" | "DataView" | "%TypedArray%" | "TextEncoder"
+            | "TextDecoder" | "atob" | "btoa" | "WeakRef" | "escape" | "unescape" | "Int8Array" | "Uint8Array"
+            | "Uint8ClampedArray" | "Int16Array" | "Uint16Array" | "Int32Array" | "Uint32Array" | "Float32Array"
+            | "Float64Array" | "BigInt64Array" | "BigUint64Array" => return self.typed_native(name, &this, &args),
             _ => {}
         }
         Ok(match name {

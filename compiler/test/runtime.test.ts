@@ -324,3 +324,17 @@ test('isWellFormed and toWellFormed on well-formed text', async () => {
   T(() => String.prototype.isWellFormed.length + String.prototype.toWellFormed.length);
 `));
 });
+
+test('Map and Set iteration stays on its entry while the table squeezes its holes out many times, and after clear()', async () => {
+  await sameAsNode(`export function page() {
+  const out = [];
+  const T = (f) => { try { out.push(String(f())); } catch (e) { out.push('threw ' + e.constructor.name); } };
+  T(() => { const m = new Map([[1, 'a'], [2, 'b'], [3, 'c']]); const seen = []; m.forEach((v, k) => { seen.push(k); if (k === 1) { for (let i = 10; i < 2000; i++) m.set(i, i); for (let i = 10; i < 2000; i++) m.delete(i); m.set(4, 'd'); } }); return seen.join(); });
+  T(() => { const s = new Set([1, 2, 3, 4, 5]); const it = s.values(); const r = [it.next().value]; for (let i = 0; i < 20; i++) { for (let j = 100; j < 300; j++) s.add(j); for (let j = 100; j < 300; j++) s.delete(j); } s.delete(2); r.push(...it); return r.join(); });
+  T(() => { const s = new Set([1, 2, 3]); const it = s.values(); it.next(); s.clear(); s.add(9); return [...it].join(); });
+  T(() => { const m = new Map(); for (let i = 0; i < 50; i++) m.set(i, i); const r = []; for (const [k] of m) { r.push(k); if (k < 40) m.delete(k + 1); } return r.join(); });
+  T(() => { const s = new Set([1]); const a = s.values(); const b = s.entries(); s.add(2); s.delete(1); return [...a].join() + '|' + [...b].join(';'); });
+  return out.join('|');
+}
+`);
+});

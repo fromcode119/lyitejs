@@ -606,15 +606,13 @@ impl O {
         let d = self.0.borrow();
         let mut ints: Vec<(u64, Rc<str>)> = Vec::new();
         let mut rest = Vec::new();
-        if let Kind::Array(items) = &d.kind {
-            for i in 0..items.len() {
-                ints.push((i as u64, Rc::from(i.to_string())));
-            }
-        }
-        if let Some(n) = super::interp::Interp::typed_len(self) {
-            for i in 0..n {
-                ints.push((i as u64, Rc::from(i.to_string())));
-            }
+        let items = match &d.kind {
+            Kind::Array(items) => items.len(),
+            Kind::Bytes(_) => super::interp::Interp::typed_len(self).unwrap_or(0),
+            _ => 0,
+        };
+        for i in 0..items {
+            ints.push((i as u64, Rc::from(i.to_string())));
         }
         for k in d.props.keys() {
             if !k.as_bytes().first().is_some_and(u8::is_ascii_digit) {

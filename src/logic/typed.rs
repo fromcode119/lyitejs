@@ -530,6 +530,9 @@ impl Interp<'_> {
     /// else, which is read as any property is.
     #[inline]
     pub(crate) fn typed_get(&self, o: &O, key: &str) -> Option<V> {
+        if !matches!(o.0.borrow().kind, Kind::Bytes(_)) {
+            return None;
+        }
         let n = numeric_key(key)?;
         with_view(o, |v| place(n, v.len()).and_then(|i| v.get(i)).unwrap_or(V::Undef))
     }
@@ -542,6 +545,9 @@ impl Interp<'_> {
 
     /// Whether `o` is a typed array and `key` names a place it has (`Some(true)`) or a numeric key it does not.
     pub(crate) fn typed_has(&self, o: &O, key: &str) -> Option<bool> {
+        if !matches!(o.0.borrow().kind, Kind::Bytes(_)) {
+            return None;
+        }
         let n = numeric_key(key)?;
         with_view(o, |v| place(n, v.len()).is_some())
     }
@@ -569,6 +575,9 @@ impl Interp<'_> {
 
     /// `[[DefineOwnProperty]]` of a typed array for a numeric key: `Some(false)` when it is refused.
     pub(crate) fn typed_define(&self, o: &O, key: &str, desc: &super::intrinsics::Desc) -> R<Option<bool>> {
+        if !matches!(o.0.borrow().kind, Kind::Bytes(_)) {
+            return Ok(None);
+        }
         let Some(n) = numeric_key(key) else { return Ok(None) };
         let Some(len) = Interp::typed_len(o) else {
             return Ok(None);

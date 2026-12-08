@@ -24,6 +24,9 @@ pub struct Params {
     pub slots: Box<[u32]>,
     pub rest: Option<u32>,
     defaults: Box<[(usize, Ex)]>,
+    /// Whether a default may read its own parameter or a later one, which must then be uninitialised (its
+    /// temporal dead zone). Without one, each default is simply filled in.
+    tdz: bool,
 }
 
 impl Params {
@@ -52,6 +55,17 @@ impl Params {
         let Some(&(first, _)) = self.defaults.first() else {
             return Ok(());
         };
+        if !self.tdz {
+            for (i, def) in self.defaults.iter() {
+                let k = self.slots[*i] as usize;
+                let missing = matches!(cx.scope.slots.borrow()[k], Some(V::Undef) | None);
+                if missing {
+                    let v = def(it, cx)?;
+                    cx.scope.slots.borrow_mut()[k] = Some(v);
+                }
+            }
+            return Ok(());
+        }
         let mut later: smallvec::SmallVec<[Option<V>; 4]> = {
             let mut s = cx.scope.slots.borrow_mut();
             self.slots[first..]
@@ -215,6 +229,15 @@ fn plain_params(func: &Func) -> Option<Params> {
     let mut slots = Vec::with_capacity(func.params.len());
     let mut rest = None;
     let mut defaults = Vec::new();
+    let names: Vec<&str> = func
+        .params
+        .iter()
+        .map(|p| match &p.pat {
+            Pat::Id { n, .. } => &**n,
+            _ => "",
+        })
+        .collect();
+    let mut tdz = false;
     for (i, p) in func.params.iter().enumerate() {
         let Pat::Id { r, .. } = &p.pat else { return None };
         let slot = r.get().filter(|r| r.hops == 0 && Rc::ptr_eq(&r.layout, layout))?.slot;
@@ -227,6 +250,7 @@ fn plain_params(func: &Func) -> Option<Params> {
             continue;
         }
         if let Some(def) = &p.def {
+            tdz |= may_read(def, &names[i..]);
             defaults.push((slots.len(), expr(def)));
         }
         slots.push(slot);
@@ -235,7 +259,28 @@ fn plain_params(func: &Func) -> Option<Params> {
         slots: slots.into(),
         rest,
         defaults: defaults.into(),
+        tdz,
     })
+}
+
+/// Whether `e` may read one of `names` while it is evaluated. Conservative: a function, a class or anything not
+/// listed here may.
+fn may_read(e: &E, names: &[&str]) -> bool {
+    let any = |items: &[E]| items.iter().any(|x| may_read(x, names));
+    match e {
+        E::Lit(_) | E::Undef | E::This | E::Global { .. } | E::Host { .. } | E::React { .. } | E::Ref { .. } => false,
+        E::Var { n, .. } => names.contains(&&**n),
+        E::Get { o, p, .. } => may_read(o, names) || may_read(p, names),
+        E::Un { a, .. } => may_read(a, names),
+        E::Spread { v } => may_read(v, names),
+        E::Bin { a, b, .. } | E::Logic { a, b, .. } => may_read(a, names) || may_read(b, names),
+        E::Cond { c, t, e } => may_read(c, names) || may_read(t, names) || may_read(e, names),
+        E::Chain { items, .. } | E::Seq { items } | E::Arr { items } => any(items),
+        E::Obj { props } => any(props),
+        E::Prop { key, v } => may_read(key, names) || may_read(v, names),
+        E::Call { f, a, .. } | E::New { f, a } => may_read(f, names) || any(a),
+        _ => true,
+    }
 }
 
 /// A call from compiled code. A closure whose parameters are plain names gets each argument written straight

@@ -844,10 +844,14 @@ impl Interp<'_> {
                 return Ok(Some((Slot::Data(v), META)));
             }
         }
-        if let Some(found) = self.typed_has(o, key) {
-            return Ok(found.then(|| (Slot::Data(self.typed_get(o, key).unwrap_or(V::Undef)), 0)));
+        let mut d = o.0.borrow();
+        if matches!(d.kind, Kind::Bytes(_)) {
+            drop(d);
+            if let Some(found) = self.typed_has(o, key) {
+                return Ok(found.then(|| (Slot::Data(self.typed_get(o, key).unwrap_or(V::Undef)), 0)));
+            }
+            d = o.0.borrow();
         }
-        let d = o.0.borrow();
         if let Some(slot) = d.props.get(key) {
             let mut bits = d.attr(key) & !GONE;
             if matches!(slot, Slot::Accessor(..)) {
@@ -1090,8 +1094,10 @@ impl Interp<'_> {
             let d = self.desc_value(desc);
             return Ok(self.call(&trap, h, vec![t, self.key_value(key), d])?.truthy());
         }
-        if let Some(done) = self.typed_define(o, key, desc)? {
-            return Ok(done);
+        if matches!(o.0.borrow().kind, Kind::Bytes(_)) {
+            if let Some(done) = self.typed_define(o, key, desc)? {
+                return Ok(done);
+            }
         }
         self.touch(&o.0.borrow().kind);
         let array_len = match &o.0.borrow().kind {
@@ -1339,10 +1345,14 @@ impl Interp<'_> {
             }
             return Ok(self.call(&trap, h, vec![t, self.key_value(key)])?.truthy());
         }
-        if let Some(found) = self.typed_has(o, key) {
-            return Ok(!found);
-        }
         let mut d = o.0.borrow_mut();
+        if matches!(d.kind, Kind::Bytes(_)) {
+            drop(d);
+            if let Some(found) = self.typed_has(o, key) {
+                return Ok(!found);
+            }
+            d = o.0.borrow_mut();
+        }
         self.touch(&d.kind);
         let frozen = d.frozen;
         if d.props.contains_key(key) {
