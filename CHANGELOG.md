@@ -55,6 +55,10 @@ What changed in each version of lyite.js, newest first.
 - `Intl.getCanonicalLocales`, `Intl.DisplayNames` for language names in English, and `Intl.Locale` with
   `maximize()`, answering as ICU does from Unicode CLDR 48: three-letter language codes such as `fil` are known,
   and the likely script of a language (`ar` → Arab, `zh-TW` → Hant) is found.
+- `Intl.NumberFormat` and `Number.prototype.toLocaleString` write numbers, percents, prices and compact numbers
+  as ICU 78 with CLDR 48 does, in every locale it knows: currency symbols, codes and names, accounting, grouping,
+  sign display, digit and rounding options, `format`, `formatToParts`, `resolvedOptions` and
+  `supportedLocalesOf`. Units, scientific notation and other rounding modes stop the render with a clear error.
 - A function body is made ready to run the first time it is called: each statement and expression becomes a
   small closure, so the tree is not walked again on every call. Calls write plain parameters straight into their
   slots and reuse a finished call's scope; objects built the same way share one shape, property names are
