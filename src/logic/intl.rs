@@ -333,6 +333,9 @@ impl Interp<'_> {
         if name.starts_with("intl.pr.") {
             return self.plural_rules_method(name, this, args);
         }
+        if name.starts_with("intl.rtf.") {
+            return self.relative_time_method(name, this, args);
+        }
         if name == "intl.displayNames.of" {
             let fallback = self.get_str(this, "@@fallback")?;
             if fallback.is_nullish() {

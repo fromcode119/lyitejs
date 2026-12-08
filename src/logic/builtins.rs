@@ -863,6 +863,8 @@ impl<'p> Interp<'p> {
             ("Intl.DateTimeFormat", "supportedLocalesOf") => Some("Intl.DateTimeFormat.supportedLocalesOf"),
             ("Intl", "PluralRules") => Some("Intl.PluralRules"),
             ("Intl.PluralRules", "supportedLocalesOf") => Some("Intl.PluralRules.supportedLocalesOf"),
+            ("Intl", "RelativeTimeFormat") => Some("Intl.RelativeTimeFormat"),
+            ("Intl.RelativeTimeFormat", "supportedLocalesOf") => Some("Intl.RelativeTimeFormat.supportedLocalesOf"),
             ("console", _) => Some("console.log"),
             ("Promise", "resolve") => Some("Promise.resolve"),
             ("Promise", "reject") => Some("Promise.reject"),
@@ -923,6 +925,7 @@ impl<'p> Interp<'p> {
             "Intl.NumberFormat" => return self.construct_number_format(&args),
             "Intl.DateTimeFormat" => return self.construct_date_format(&args),
             "Intl.PluralRules" => return self.construct_plural_rules(&args),
+            "Intl.RelativeTimeFormat" => return self.construct_relative_time_format(&args),
             "Object" => match a(0) {
                 V::Undef | V::Null => V::Obj(O::new(Kind::Plain, None)),
                 v => V::Obj(self.to_object(&v)?),
@@ -1479,9 +1482,11 @@ impl<'p> Interp<'p> {
             "Intl.DateTimeFormat" => return self.construct_date_format(&args),
             "Intl.DateTimeFormat.supportedLocalesOf" => return self.dtf_supported_locales(&a(0), &a(1)),
             "Intl.PluralRules.supportedLocalesOf" => return self.pr_supported_locales(&a(0), &a(1)),
+            "Intl.RelativeTimeFormat.supportedLocalesOf" => return self.rtf_supported_locales(&a(0), &a(1)),
             "Intl.DisplayNames"
             | "Intl.Locale"
-            | "Intl.PluralRules" => return self.type_error(format!("Constructor {name} requires 'new'")),
+            | "Intl.PluralRules"
+            | "Intl.RelativeTimeFormat" => return self.type_error(format!("Constructor {name} requires 'new'")),
             "JSON.stringify" => {
                 // A number or string in an object counts as its value.
                 let space = match a(2) {
