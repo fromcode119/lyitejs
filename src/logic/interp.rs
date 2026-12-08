@@ -1970,6 +1970,8 @@ impl<'p> Interp<'p> {
                         "Boolean" => matches!(d.kind, Kind::Prim(V::Bool(_))),
                         "BigInt" => matches!(&d.kind, Kind::Prim(p) if super::bigint::is_bigint(p)),
                         "URLSearchParams" => d.props.contains_key("@@list"),
+                        "Request" => d.props.contains_key("@@request"),
+                        "Headers" => d.props.contains_key("@@headers"),
                         "Function" => matches!(
                             d.kind,
                             Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..)

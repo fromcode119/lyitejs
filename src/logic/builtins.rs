@@ -784,6 +784,11 @@ impl<'p> Interp<'p> {
     pub fn host_value(&self, n: &str) -> V {
         match n {
             "queueMicrotask" => self.native("queueMicrotask"),
+            "structuredClone" => self.native("structuredClone"),
+            "Request" => self.native("Request"),
+            "Headers" => self.native("Headers"),
+            // For `instanceof Response`, which nothing made here is; a program cannot make one.
+            "Response" => self.native("Response"),
             "node:fs#readFileSync" | "fs#readFileSync" => self.native("fs.readFileSync"),
             "process" => {
                 let p = O::new(Kind::Plain, None);
@@ -856,6 +861,9 @@ impl<'p> Interp<'p> {
         use std::f64::consts as c;
         if n.starts_with("React") {
             return self.react_static(n, key);
+        }
+        if matches!(n, "Request" | "Headers") && key == "prototype" {
+            return Ok(Some(V::Obj(self.host_prototype(n))));
         }
         // The prototype of an error type, so a class can extend it (`class ColorError extends Error`); the
         // constructor's `super(message)` sets the instance's message, name and stack.
@@ -1179,6 +1187,9 @@ impl<'p> Interp<'p> {
                 V::Obj(O::new(Kind::Proxy(a(0), a(1)), None))
             }
             "URL" | "URLSearchParams" => self.construct_url(n, &args)?,
+            "Request" => self.construct_request(&args)?,
+            "Headers" => self.construct_headers(&a(0))?,
+            "Response" => return self.unsupported("new Response()"),
             "Promise" => self.construct_promise(&args)?,
             "Symbol" => return self.type_error("Symbol is not a constructor"),
             "BigInt" => return self.type_error("BigInt is not a constructor"),
@@ -1217,6 +1228,9 @@ impl<'p> Interp<'p> {
             "d" => return self.date_method(name, &this, &args),
             "re" if !name.starts_with("re.get.") => return self.regex_method(name, &this, &args),
             "React" | "ReactDOM" | "hook" => return self.react_native(name, &this, &args),
+            "structuredClone" | "Request" | "Headers" | "Response" | "headers" | "signal" => {
+                return self.host_native(name, &this, &args)
+            }
             "url" | "usp" => return self.url_method(name, &this, &args),
             "fs" => return self.fs_native(name, &args),
             "intl" => return self.intl_method(name, &this, &args),
@@ -3040,10 +3054,10 @@ impl<'p> Interp<'p> {
                 return self.locale_date(parts, wants, &a(0), &a(1));
             }
             "d.setTime" => set(n(0)?),
-            // The runtime's time zone is UTC: each setter and its UTC form are the same. A setter takes its field
-            // and, optionally, the ones below it (`setHours(h, m, s, ms)`, `setFullYear(y, m, d)`).
+            // The time zone is UTC, so each setter and its UTC form are one: the field it names and the optional
+            // ones after it, from the arguments given (`setUTCFullYear(2026, 2, 14)`), the rest from the date.
             _ if name.starts_with("d.set") => {
-                let (first, most) = match name.strip_prefix("d.set").unwrap_or("").trim_start_matches("UTC") {
+                let (first, count) = match name.trim_start_matches("d.set").trim_start_matches("UTC") {
                     "FullYear" => (0, 3),
                     "Month" => (1, 2),
                     "Date" => (2, 1),
@@ -3053,32 +3067,24 @@ impl<'p> Interp<'p> {
                     "Milliseconds" => (6, 1),
                     _ => return self.unsupported(format!("Date.prototype.{}", &name[2..])),
                 };
-                let given = args.len().clamp(1, most);
-                let mut values = Vec::with_capacity(given);
-                for i in 0..given {
-                    values.push(n(i)?);
+                // Only `setFullYear` gives an invalid date a value, starting from time zero.
+                let base = if t.is_nan() && first == 0 { 0.0 } else { t };
+                let mut f = [f64::NAN; 7];
+                if !base.is_nan() {
+                    let c = civil(base);
+                    f = [c.0, c.1, c.2, c.3, c.4, c.5, c.6].map(|x| x as f64);
                 }
-                // A date that is not a time is set only by its year, from the start of the epoch.
-                if t.is_nan() && first != 0 {
-                    return Ok(V::Num(f64::NAN));
-                }
-                let base = |i: usize| {
-                    if t.is_nan() {
-                        [1970.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0][i]
-                    } else {
-                        field(i)
+                for i in 0..count {
+                    if i == 0 || i < args.len() {
+                        f[first + i] = n(i)?.trunc();
                     }
-                };
-                let f: Vec<f64> = (0..7)
-                    .map(|i| {
-                        if i >= first && i < first + given {
-                            values[i - first]
-                        } else {
-                            base(i)
-                        }
-                    })
-                    .collect();
-                set(make_time(f[0], f[1], f[2], f[3], f[4], f[5], f[6]))
+                }
+                let nt = make_time(f[0], f[1], f[2], f[3], f[4], f[5], f[6]);
+                set(if base.is_nan() || nt.abs() > 8.64e15 {
+                    f64::NAN
+                } else {
+                    nt
+                })
             }
             _ => return self.unsupported(format!("Date.prototype.{}", &name[2..])),
         })

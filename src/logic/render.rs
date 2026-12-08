@@ -56,10 +56,14 @@ const REACT_NAMES: &[&str] = &[
     "React.setState",
     "React.forceUpdate",
     "React.noop",
+    "React.dispatch",
     "React.flushSync",
     "React.renderToString",
     "React.renderToStaticMarkup",
 ];
+
+/// The React release whose server rendering this follows, as `React.version` reports it.
+const REACT_VERSION: &str = "19.0.0";
 
 const SUSPENDED_OUTSIDE_BOUNDARY: &str = "A component suspended while responding to synchronous input. This will cause the UI to be replaced with a loading indicator. To fix, updates that suspend should be wrapped with startTransition.";
 
@@ -85,9 +89,46 @@ pub struct ReactState {
     hoisted: RefCell<Hoisted>,
     /// Open `<svg>`, `<picture>` and `<noscript>` elements around the one being rendered.
     in_svg: Cell<u32>,
+    /// Open `<svg>` and `<math>` elements in any case (a browser lowercases a tag name, React does not): where a
+    /// browser parses a `<script>` or `<style>` as markup.
+    in_foreign: Cell<u32>,
     in_picture: Cell<u32>,
     in_noscript: Cell<u32>,
+    /// The hooks of the function component being rendered, kept across the renders a state update during
+    /// render starts.
+    hooks: RefCell<Option<Hooks>>,
+    /// The number the next component render's hooks get, so a dispatch knows whether its component is rendering.
+    next_hooks: Cell<u64>,
 }
+
+/// One render of a function component: its hooks in call order, as React keeps them while the component renders
+/// again for updates it scheduled during render (`renderWithHooksAgain`).
+struct Hooks {
+    id: u64,
+    slots: Vec<Hook>,
+    index: usize,
+    /// Renders after the first, against React's limit.
+    renders: u32,
+    updated: bool,
+}
+
+enum Hook {
+    /// A slot taken while its initial value is computed (a hook called inside an initialiser comes after it).
+    Pending,
+    State {
+        value: V,
+        queue: Vec<V>,
+        dispatch: V,
+    },
+    Ref(V),
+    Memo {
+        value: V,
+        deps: V,
+    },
+}
+
+/// React's `RE_RENDER_LIMIT`.
+const RE_RENDER_LIMIT: u32 = 25;
 
 /// A position in the tree, as React's server renderer encodes it (`ReactFizzTreeContext`): each array of children
 /// adds the child's index, in as many bits as the array's length needs, above a leading 1; bits that no longer fit
@@ -177,8 +218,10 @@ impl ReactState {
         self.select.borrow_mut().clear();
         self.last_text.set(false);
         self.in_svg.set(0);
+        self.in_foreign.set(0);
         self.in_picture.set(0);
         self.in_noscript.set(0);
+        self.hooks.borrow_mut().take();
     }
 
     pub fn trace(&self, out: &mut Vec<V>) {
@@ -225,16 +268,43 @@ impl<'p> Interp<'p> {
 
     pub fn react_value(&self, n: &str) -> V {
         match n {
-            "*" | "default" => self.native("React"),
+            "*" | "default" => V::Obj(self.react_namespace()),
             "Fragment" => self.registered_symbol("react.fragment"),
             "StrictMode" => self.registered_symbol("react.strict_mode"),
             "Suspense" => self.registered_symbol("react.suspense"),
             "Profiler" => self.registered_symbol("react.profiler"),
+            "version" => V::str(REACT_VERSION),
+            "Children" => V::Obj(self.cached_proto("React.Children", |c| {
+                for name in REACT_NAMES {
+                    if let Some(m) = name.strip_prefix("React.Children.") {
+                        c.set_own(m, self.native(name));
+                    }
+                }
+            })),
             other => match react_name(&format!("React.{other}")) {
                 Some(full) => self.native(full),
                 None => V::Undef,
             },
         }
+    }
+
+    /// React's module as a program sees it, the same object however it is reached (`import * as React`, the
+    /// default import, a CommonJS `require`, a spread of it): every export an own property, so code that copies
+    /// or enumerates it (`{ ...React }`, a bundler's re-export) finds them all.
+    fn react_namespace(&self) -> O {
+        self.cached_proto("React.namespace", |ns| {
+            for name in REACT_NAMES {
+                let Some(m) = name.strip_prefix("React.") else {
+                    continue;
+                };
+                if !m.contains('.') && !matches!(m, "setState" | "forceUpdate" | "noop" | "dispatch") {
+                    ns.set_own(m, self.react_value(m));
+                }
+            }
+            for m in ["Fragment", "StrictMode", "Suspense", "Profiler", "version"] {
+                ns.set_own(m, self.react_value(m));
+            }
+        })
     }
 
     pub fn react_static(&self, n: &'static str, key: &str) -> R<Option<V>> {
@@ -405,11 +475,39 @@ impl<'p> Interp<'p> {
         Some((ty, props))
     }
 
+    /// What an iterable child yields, as React walks it: its `Symbol.iterator`, or else the `'@@iterator'`
+    /// method older code defines. `None` for an object that is neither.
+    fn child_items(&self, node: &V) -> R<Option<Vec<V>>> {
+        if self.has(node, "@@Symbol.iterator") {
+            return Ok(Some(self.iterate(node)?));
+        }
+        let legacy = self.get_str(node, "@@iterator")?;
+        if legacy.type_of() != "function" {
+            return Ok(None);
+        }
+        let iterable = O::new(Kind::Plain, None);
+        iterable.set_own(
+            "@@Symbol.iterator",
+            V::Obj(O::new(Kind::Bound(legacy, node.clone(), Vec::new()), None)),
+        );
+        Ok(Some(self.iterate(&V::Obj(iterable))?))
+    }
+
     fn flatten_children(&self, v: &V, out: &mut Vec<V>) -> R<()> {
         match v {
             V::Obj(o) if o.is_array() => {
                 for item in self.iterate(v)? {
                     self.flatten_children(&item, out)?;
+                }
+            }
+            V::Obj(o) if !matches!(o.0.borrow().kind, Kind::Element) && v.type_of() == "object" => {
+                match self.child_items(v)? {
+                    Some(items) => {
+                        for item in items {
+                            self.flatten_children(&item, out)?;
+                        }
+                    }
+                    None => out.push(v.clone()),
                 }
             }
             V::Undef | V::Bool(_) => out.push(V::Null),
@@ -471,13 +569,21 @@ impl<'p> Interp<'p> {
                 self.make_element(ty, p, key)
             }
             "React.cloneElement" => {
-                let Some((ty, old)) = self.element_parts(&a(0)) else {
-                    return self.type_error("cloneElement of a value that is not an element");
+                // React clones any object it is given, element or not; only `null` and `undefined` are refused.
+                let (ty, old) = match self.element_parts(&a(0)) {
+                    Some(parts) => parts,
+                    None if a(0).is_nullish() => {
+                        let what = if matches!(a(0), V::Null) { "null" } else { "undefined" };
+                        return Err(Ctl::Throw(self.error(
+                            "Error",
+                            &format!("The argument must be a React element, but you passed {what}."),
+                        )));
+                    }
+                    None => (self.get_str(&a(0), "type")?, self.get_str(&a(0), "props")?),
                 };
                 let p = O::new(Kind::Plain, None);
-                if let V::Obj(o) = &old {
+                if let V::Obj(_) = &old {
                     self.copy_props(&old, &p)?;
-                    let _ = o;
                 }
                 let mut key = self.get_str(&a(0), "key")?;
                 let config = a(1);
@@ -513,12 +619,14 @@ impl<'p> Interp<'p> {
                     self.react.in_svg.replace(0),
                     self.react.in_picture.replace(0),
                     self.react.in_noscript.replace(0),
+                    self.react.in_foreign.replace(0),
                 );
                 let html = self.render_to_string(&a(0));
                 *self.react.hoisted.borrow_mut() = hoisted;
                 self.react.in_svg.set(scopes.0);
                 self.react.in_picture.set(scopes.1);
                 self.react.in_noscript.set(scopes.2);
+                self.react.in_foreign.set(scopes.3);
                 // A component that suspends outside any Suspense boundary: React's own error.
                 let html = match html {
                     Err(Ctl::Throw(e)) if self.is_suspension(&e) => {
@@ -619,6 +727,56 @@ impl<'p> Interp<'p> {
                 }
                 a(0)
             }
+            "React.useState" | "React.useReducer" if self.react.hooks.borrow().is_some() => {
+                self.state_hook(name, args)?
+            }
+            "React.useRef" if self.react.hooks.borrow().is_some() => {
+                let i = self.hook_index();
+                let found = self.with_hook(i, |h| match h {
+                    Hook::Ref(r) => Some(r.clone()),
+                    _ => None,
+                });
+                match found {
+                    Some(r) => r,
+                    None => {
+                        let r = O::new(Kind::Plain, None);
+                        r.set_own("current", a(0));
+                        self.set_hook(i, Hook::Ref(V::Obj(r.clone())));
+                        V::Obj(r)
+                    }
+                }
+            }
+            "React.useMemo" | "React.useCallback" if self.react.hooks.borrow().is_some() => {
+                let i = self.hook_index();
+                let deps = a(1);
+                let kept = self.with_hook(i, |h| match h {
+                    Hook::Memo { value, deps: prev } => Some((value.clone(), prev.clone())),
+                    _ => None,
+                });
+                if let Some((value, prev)) = kept {
+                    if self.same_deps(&prev, &deps)? {
+                        return Ok(value);
+                    }
+                }
+                self.set_hook(i, Hook::Pending);
+                let value = if name == "React.useMemo" {
+                    self.call(&a(0), V::Undef, vec![])?
+                } else {
+                    a(0)
+                };
+                self.set_hook(
+                    i,
+                    Hook::Memo {
+                        value: value.clone(),
+                        deps,
+                    },
+                );
+                value
+            }
+            "React.dispatch" => {
+                self.dispatch(this, a(0))?;
+                V::Undef
+            }
             "React.useState" | "React.useReducer" => {
                 let init = if name == "React.useState" {
                     a(0)
@@ -705,6 +863,158 @@ impl<'p> Interp<'p> {
             }
             _ => return self.unsupported(format!("{name}()")),
         })
+    }
+
+    // ---- hooks that keep state across renders ------------------------------------------------------------------
+    /// The next hook of the component being rendered.
+    fn hook_index(&self) -> usize {
+        let mut h = self.react.hooks.borrow_mut();
+        let Some(h) = h.as_mut() else { return 0 };
+        h.index += 1;
+        h.index - 1
+    }
+
+    fn with_hook<T>(&self, i: usize, f: impl FnOnce(&mut Hook) -> Option<T>) -> Option<T> {
+        self.react.hooks.borrow_mut().as_mut()?.slots.get_mut(i).and_then(f)
+    }
+
+    fn set_hook(&self, i: usize, hook: Hook) {
+        if let Some(h) = self.react.hooks.borrow_mut().as_mut() {
+            if i < h.slots.len() {
+                h.slots[i] = hook;
+            } else {
+                h.slots.resize_with(i, || Hook::Pending);
+                h.slots.push(hook);
+            }
+        }
+    }
+
+    /// `useState` and `useReducer`: the state the component has, with the updates it dispatched during its last
+    /// render applied, as React's server renderer applies them when it renders the component again.
+    fn state_hook(&self, name: &str, args: &[V]) -> R<V> {
+        let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
+        let i = self.hook_index();
+        let kept = self.with_hook(i, |h| match h {
+            Hook::State { value, queue, dispatch } => Some((value.clone(), std::mem::take(queue), dispatch.clone())),
+            _ => None,
+        });
+        if let Some((mut value, queue, dispatch)) = kept {
+            for action in queue {
+                value = if name == "React.useReducer" {
+                    self.call(&a(0), V::Undef, vec![value, action])?
+                } else if action.type_of() == "function" {
+                    self.call(&action, V::Undef, vec![value])?
+                } else {
+                    action
+                };
+            }
+            let state = value.clone();
+            self.with_hook(i, |h| match h {
+                Hook::State { value, .. } => {
+                    *value = state;
+                    Some(())
+                }
+                _ => None,
+            });
+            return Ok(self.array(vec![value, dispatch]));
+        }
+        self.set_hook(i, Hook::Pending);
+        let init = if name == "React.useState" {
+            a(0)
+        } else if args.len() > 2 {
+            self.call(&a(2), V::Undef, vec![a(1)])?
+        } else {
+            a(1)
+        };
+        let value = if name == "React.useState" && init.type_of() == "function" {
+            self.call(&init, V::Undef, vec![])?
+        } else {
+            init
+        };
+        let id = self.react.hooks.borrow().as_ref().map_or(0, |h| h.id);
+        let code = (id % (1 << 36)) as f64 * 65536.0 + (i % 65536) as f64;
+        let dispatch = V::Obj(O::new(Kind::Native("React.dispatch", Some(V::Num(code))), None));
+        self.set_hook(
+            i,
+            Hook::State {
+                value: value.clone(),
+                queue: Vec::new(),
+                dispatch: dispatch.clone(),
+            },
+        );
+        Ok(self.array(vec![value, dispatch]))
+    }
+
+    /// A `setState` or `dispatch`: while its own component renders, the update is queued and the component renders
+    /// again; at any other time the server ignores it, as React's does.
+    fn dispatch(&self, target: &V, action: V) -> R<()> {
+        let V::Num(code) = target else { return Ok(()) };
+        let (id, i) = ((code / 65536.0).floor() as u64, (code % 65536.0) as usize);
+        let mut hooks = self.react.hooks.borrow_mut();
+        let Some(h) = hooks.as_mut() else { return Ok(()) };
+        if h.renders >= RE_RENDER_LIMIT {
+            drop(hooks);
+            return Err(Ctl::Throw(self.error(
+                "Error",
+                "Too many re-renders. React limits the number of renders to prevent an infinite loop.",
+            )));
+        }
+        if h.id % (1 << 36) != id {
+            return Ok(());
+        }
+        if let Some(Hook::State { queue, .. }) = h.slots.get_mut(i) {
+            queue.push(action);
+            h.updated = true;
+        }
+        Ok(())
+    }
+
+    /// Whether a memoised value's dependencies are unchanged (`Object.is` on each), as React compares them.
+    fn same_deps(&self, prev: &V, next: &V) -> R<bool> {
+        let (Some(p), Some(n)) = (prev.obj(), next.obj()) else {
+            return Ok(false);
+        };
+        if !p.is_array() || !n.is_array() {
+            return Ok(false);
+        }
+        let (p, n) = (self.iterate(prev)?, self.iterate(next)?);
+        Ok(p.iter().zip(n.iter()).all(|(a, b)| match (a, b) {
+            (V::Num(x), V::Num(y)) => {
+                (x.is_nan() && y.is_nan()) || (x == y && x.is_sign_negative() == y.is_sign_negative())
+            }
+            _ => super::value::strict_eq(a, b),
+        }))
+    }
+
+    /// Calls a function component, and again for as long as it schedules state updates during its own render.
+    fn call_component(&self, f: &V, args: Vec<V>) -> R<V> {
+        let id = self.react.next_hooks.get() + 1;
+        self.react.next_hooks.set(id);
+        let outer = self.react.hooks.replace(Some(Hooks {
+            id,
+            slots: Vec::new(),
+            index: 0,
+            renders: 0,
+            updated: false,
+        }));
+        let result = loop {
+            self.react.local_ids.set(0);
+            let r = self.call(f, V::Undef, args.clone());
+            let again = match self.react.hooks.borrow_mut().as_mut() {
+                Some(h) if h.updated && r.is_ok() => {
+                    h.updated = false;
+                    h.index = 0;
+                    h.renders += 1;
+                    true
+                }
+                _ => false,
+            };
+            if !again {
+                break r;
+            }
+        };
+        *self.react.hooks.borrow_mut() = outer;
+        result
     }
 
     fn context_value(&self, ctx: &O) -> V {
@@ -946,9 +1256,9 @@ impl<'p> Interp<'p> {
                     let items = self.iterate(node)?;
                     return self.render_children(&items, out);
                 }
-                // A BigInt is text, its digits, as a number is.
-                if let Some(b) = super::bigint::of(node) {
-                    self.push_text(&b.to_string_radix(10), out);
+                // A BigInt is text, as a number is.
+                if matches!(o.0.borrow().kind, Kind::BigInt(_)) {
+                    self.push_text(&self.to_str(node)?, out);
                     return Ok(());
                 }
                 if let Some((ty, props)) = self.element_parts(node) {
@@ -964,8 +1274,7 @@ impl<'p> Interp<'p> {
                         }
                     }
                 }
-                if self.has(node, "@@Symbol.iterator") {
-                    let items = self.iterate(node)?;
+                if let Some(items) = self.child_items(node)? {
                     return self.render_children(&items, out);
                 }
                 Err(Ctl::Throw(
@@ -994,8 +1303,7 @@ impl<'p> Interp<'p> {
     /// A function component: called with its hooks counted from zero, and when it used `useId`, what it renders
     /// sits one level down, as React's `finishFunctionComponent` places it.
     fn render_function(&self, f: &V, args: Vec<V>, out: &mut String) -> R<()> {
-        self.react.local_ids.set(0);
-        let child = self.call(f, V::Undef, args)?;
+        let child = self.call_component(f, args)?;
         if self.react.local_ids.get() == 0 {
             return self.render_node(&child, out);
         }
@@ -1220,6 +1528,10 @@ impl<'p> Interp<'p> {
                 if v.type_of() == "function" || v.type_of() == "symbol" {
                     return Ok(Mj::UNDEFINED);
                 }
+                // A BigInt is written as its digits, as `'' + value` writes it.
+                if matches!(o.0.borrow().kind, Kind::BigInt(_)) {
+                    return Ok(Mj::from(&*self.to_str(v)?));
+                }
                 if o.is_array() {
                     let mut items = Vec::new();
                     for i in self.iterate(v)? {
@@ -1244,7 +1556,8 @@ impl<'p> Interp<'p> {
     }
 
     /// Props as React's attribute writer sees them, in order: objects other than `style` become their string form.
-    fn attr_props(&self, props: &V) -> R<Mj> {
+    /// A custom element (`custom` is true) writes no attribute for an object.
+    fn attr_props(&self, props: &V, custom: bool) -> R<Mj> {
         let mut map: Vec<(String, Mj)> = Vec::new();
         if let V::Obj(o) = props {
             for k in o.keys() {
@@ -1256,6 +1569,7 @@ impl<'p> Interp<'p> {
                     self.to_mj(&value)?
                 } else {
                     match &value {
+                        V::Obj(_) if value.type_of() == "object" && custom => Mj::UNDEFINED,
                         V::Obj(_) if value.type_of() == "object" => Mj::from(&*self.to_str(&value)?),
                         _ => self.to_mj(&value)?,
                     }
@@ -1274,7 +1588,7 @@ impl<'p> Interp<'p> {
         if !valid {
             return Err(Ctl::Throw(self.error("Error", &format!("Invalid tag: {tag}"))));
         }
-        let attrs = self.attr_props(props)?;
+        let attrs = self.attr_props(props, react::is_custom_element(tag))?;
         if self.hoist(tag, props, &attrs, out)? {
             return Ok(());
         }
@@ -1322,7 +1636,16 @@ impl<'p> Interp<'p> {
         }
         let is_select = tag == "select";
         if is_select {
-            self.react.select.borrow_mut().push(react::select_value(&attrs));
+            // An array stays one: a `<select multiple>` marks every option it lists.
+            let mut value = self.get_str(props, "value")?;
+            if value.is_nullish() {
+                value = self.get_str(props, "defaultValue")?;
+            }
+            let selected = match &value {
+                V::Obj(o) if !o.is_array() && value.type_of() == "object" => Mj::from(&*self.to_str(&value)?),
+                _ => self.to_mj(&value)?,
+            };
+            self.react.select.borrow_mut().push(selected);
         }
         let scope = match tag {
             "svg" => Some(&self.react.in_svg),
@@ -1333,7 +1656,46 @@ impl<'p> Interp<'p> {
         if let Some(c) = scope {
             c.set(c.get() + 1);
         }
+        let opens_foreign = tag.eq_ignore_ascii_case("svg") || tag.eq_ignore_ascii_case("math");
+        if opens_foreign {
+            self.react.in_foreign.set(self.react.in_foreign.get() + 1);
+        }
+        // Inside `<svg>` or `<math>` a browser parses a script's or a style's text as markup, so there it is
+        // escaped as any text is. React writes it raw there too, which lets text that holds a tag (`</style><img
+        // onerror=…>`) place that element in the page; the browser reads the escaped text as the same characters.
+        let foreign = self.react.in_foreign.get() > 0;
+        let raw = |text: &str, rest: &str, lower: &str, upper: &str| {
+            if foreign {
+                escape(text)
+            } else {
+                react::raw_text(text, rest, lower, upper)
+            }
+        };
         let result = match &children {
+            // Raw text, as React writes it: a script's string, and a style's one child, with only a closing tag
+            // that would end it early escaped.
+            V::Str(s) if tag == "script" => {
+                out.push_str(&raw(s, "cript", "\\u0073", "\\u0053"));
+                Ok(())
+            }
+            _ if tag == "script" => Ok(()),
+            _ if tag == "style" => {
+                let child = match &children {
+                    V::Obj(o) if o.is_array() => {
+                        let items = self.iterate(&children)?;
+                        if items.len() < 2 {
+                            items.into_iter().next().unwrap_or(V::Undef)
+                        } else {
+                            V::Undef
+                        }
+                    }
+                    other => other.clone(),
+                };
+                if !child.is_nullish() && !matches!(child.type_of(), "function" | "symbol") {
+                    out.push_str(&raw(&self.to_str(&child)?, "tyle", "\\73 ", "\\53 "));
+                }
+                Ok(())
+            }
             V::Str(s) => {
                 if matches!(tag, "pre" | "listing") && s.starts_with('\n') {
                     out.push('\n');
@@ -1349,6 +1711,9 @@ impl<'p> Interp<'p> {
         if let Some(c) = scope {
             c.set(c.get() - 1);
         }
+        if opens_foreign {
+            self.react.in_foreign.set(self.react.in_foreign.get() - 1);
+        }
         result?;
         out.push_str("</");
         out.push_str(tag);
@@ -1362,6 +1727,7 @@ impl<'p> Interp<'p> {
         Ok(match v {
             V::Str(s) => s.to_string(),
             V::Num(n) => js_number(*n),
+            V::Obj(o) if matches!(o.0.borrow().kind, Kind::BigInt(_)) => self.to_str(v)?.to_string(),
             V::Obj(o) if o.is_array() => {
                 let mut s = String::new();
                 for i in self.iterate(v)? {

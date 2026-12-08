@@ -8,6 +8,7 @@ mod compile;
 mod fiber;
 mod gc;
 mod generator;
+mod host;
 pub mod interp;
 mod intl;
 mod intl_data;
@@ -292,10 +293,15 @@ fn call_values(interp: &Interp, entry: &str, args: Vec<V>) -> Result<String, Str
         let node = interp.call(&f, V::Undef, args)?;
         interp.run_jobs(None)?;
         let node = interp.await_value(node)?;
-        // What the entry returns: an element is rendered, a string is the answer, anything else is written as JSON.
+        // What the entry returns: an element (or a number, a BigInt, an array) is rendered, a string is the answer, any
+        // other object is written as JSON.
         match &node {
             V::Str(s) => Ok(s.to_string()),
-            V::Obj(o) if !matches!(o.0.borrow().kind, value::Kind::Element) && !o.is_array() => interp.json_text(&node),
+            V::Obj(o)
+                if !matches!(o.0.borrow().kind, value::Kind::Element | value::Kind::BigInt(_)) && !o.is_array() =>
+            {
+                interp.json_text(&node)
+            }
             _ => interp.render_to_string(&node),
         }
     };
