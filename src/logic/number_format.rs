@@ -1,6 +1,6 @@
 //! `Intl.NumberFormat` and `Number.prototype.toLocaleString`: options read and checked as ECMA-402 and V8 read them,
-//! numbers written by `intl_number`. What it cannot write as Node does (units, scientific notation) is reported as
-//! not translatable rather than written differently.
+//! numbers written by `intl_number`. What it cannot write as Node does (formatRange, a numbering system other than
+//! the locale's) is reported as not translatable rather than written differently.
 
 use super::interp::{Ctl, Interp, R};
 use super::intl::{invalid_tag_message, parse_tag, Parsed};
@@ -86,6 +86,8 @@ impl Resolved {
                 notation: match *p.get(13)? {
                     "Short" => Notation::Short,
                     "Long" => Notation::Long,
+                    "Scientific" => Notation::Scientific,
+                    "Engineering" => Notation::Engineering,
                     _ => Notation::Standard,
                 },
                 sign: match *p.get(14)? {
@@ -292,12 +294,6 @@ impl Interp<'_> {
             &["standard", "scientific", "engineering", "compact"],
         )?;
         let compact = notation.as_deref() == Some("compact");
-        if matches!(notation.as_deref(), Some("scientific" | "engineering")) {
-            return self.unsupported(format!(
-                "Intl.NumberFormat with notation {}",
-                notation.unwrap_or_default()
-            ));
-        }
         let digits = self.digit_options(
             &options,
             default_min_frac,
@@ -338,14 +334,13 @@ impl Interp<'_> {
             Some("negative") => SignDisplay::Negative,
             _ => SignDisplay::Auto,
         };
-        let notation = match (compact, compact_display.as_deref()) {
-            (false, _) => Notation::Standard,
-            (true, Some("long")) => Notation::Long,
-            (true, _) => Notation::Short,
+        let notation = match (notation.as_deref(), compact_display.as_deref()) {
+            (Some("scientific"), _) => Notation::Scientific,
+            (Some("engineering"), _) => Notation::Engineering,
+            (Some("compact"), Some("long")) => Notation::Long,
+            (Some("compact"), _) => Notation::Short,
+            _ => Notation::Standard,
         };
-        if notation != Notation::Standard && !matches!(style, Style::Decimal | Style::Unit) {
-            return self.unsupported("compact notation of a percent or a currency");
-        }
         Ok(Resolved {
             locale,
             format: Format {
@@ -651,13 +646,14 @@ impl Interp<'_> {
         );
         o.set_own(
             "notation",
-            V::str(if f.notation == Notation::Standard {
-                "standard"
-            } else {
-                "compact"
+            V::str(match f.notation {
+                Notation::Standard => "standard",
+                Notation::Scientific => "scientific",
+                Notation::Engineering => "engineering",
+                Notation::Short | Notation::Long => "compact",
             }),
         );
-        if f.notation != Notation::Standard {
+        if f.notation.compact() {
             o.set_own(
                 "compactDisplay",
                 V::str(if f.notation == Notation::Long { "long" } else { "short" }),

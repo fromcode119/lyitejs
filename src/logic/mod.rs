@@ -23,6 +23,7 @@ mod intl_date;
 mod intl_date_data;
 mod intl_interval;
 mod intl_list_data;
+mod intl_notation_data;
 mod intl_number;
 mod intl_number_data;
 mod intl_plural_data;

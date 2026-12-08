@@ -86,6 +86,11 @@ fn intl_number_format_writes_units_as_node_does() {
     compare("intl-number-format-unit.jsonl");
 }
 
+#[test]
+fn intl_number_format_writes_compact_and_scientific_notation_as_node_does() {
+    compare("intl-number-format-notation.jsonl");
+}
+
 /// Makes every call a fixture records again and compares what it gives with what Node gave.
 fn compare(fixture: &str) {
     let text = std::fs::read_to_string(format!("{}/tests/fixtures/{fixture}", env!("CARGO_MANIFEST_DIR"))).unwrap();

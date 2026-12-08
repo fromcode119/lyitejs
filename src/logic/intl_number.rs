@@ -3,7 +3,7 @@
 //! `number_format.rs` is the JavaScript side.
 
 use super::intl_number_data as data;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -119,7 +119,9 @@ impl Operands<'_> {
             b'w' => (small(trimmed.len()), false),
             b'f' => (self.frac.to_string(), false),
             b't' => (trimmed.to_string(), false),
-            _ => (small(self.exponent.max(0) as usize), false),
+            // A negative exponent is in no range.
+            _ if self.exponent < 0 => return !r.equal,
+            _ => (small(self.exponent as usize), false),
         };
         let digits = digits.trim_start_matches('0');
         let value = match r.modulo {
@@ -250,6 +252,18 @@ pub fn plural_range(tag: &str, start: Plural, end: Plural) -> Plural {
                 .flatten()
         })
         .unwrap_or(Plural::Other)
+}
+
+/// The category of a number in scientific notation, its operands those of the whole number: ICU tries the rules in
+/// the order of its resource table, by name, so with an exponent French `many` (`e != 0..5`) is taken before `one`.
+fn plural_scientific(tag: &str, operands: &Operands) -> Plural {
+    let rules = rules_of(tag);
+    let mut sorted: Vec<&(Plural, Rule)> = rules.iter().collect();
+    sorted.sort_by_key(|(p, _)| p.name());
+    sorted
+        .into_iter()
+        .find(|(_, rule)| operands.matches(rule))
+        .map_or(Plural::Other, |(p, _)| *p)
 }
 
 pub fn plural(tag: &str, operands: &Operands) -> Plural {
@@ -385,6 +399,66 @@ fn compact_forms(text: &'static str) -> Vec<Compact> {
         .collect()
 }
 
+/// A locale's compact currency forms (`intl_notation_data`), each sample's plural form found by the locale's
+/// own rules with the magnitude removed as the exponent, as ICU selects them.
+fn currency_compact_forms(tag: &'static str) -> Vec<Compact> {
+    use super::intl_notation_data::{CURRENCY_COMPACT, SAMPLES};
+    let Some(text) = chain(tag).into_iter().find_map(|t| find(&CURRENCY_COMPACT, t)) else {
+        return Vec::new();
+    };
+    text.split('|')
+        .filter_map(|entry| {
+            let mut fields = entry.splitn(3, ',');
+            let magnitude: i32 = fields.next()?.parse().ok()?;
+            let shift: i32 = fields.next()?.parse().ok()?;
+            // The pattern of each sample.
+            let mut by_sample: [&'static str; 15] = [""; 15];
+            for group in fields.next()?.split(';') {
+                let (samples, pattern) = group.split_once(':')?;
+                for (i, slot) in by_sample.iter_mut().enumerate() {
+                    if samples == "*" || samples.contains(char::from_digit(i as u32, 16)?) {
+                        *slot = pattern;
+                    }
+                }
+            }
+            let up = magnitude - shift;
+            let mut c = Compact {
+                magnitude,
+                shift,
+                exact_one: (up == 0).then_some(by_sample[0]),
+                forms: Vec::new(),
+            };
+            // The samples as the compacted number shows them: `1.5` a magnitude up is `15`.
+            for (i, sample) in SAMPLES
+                .iter()
+                .enumerate()
+                .skip(1)
+                .chain(std::iter::once((0, &SAMPLES[0])))
+            {
+                let (int, frac) = sample.split_once('.').unwrap_or((sample, ""));
+                let mut digits = format!("{int}{frac}");
+                let point = int.len() as i32 + up;
+                while (digits.len() as i32) < point {
+                    digits.push('0');
+                }
+                let (int, frac) = digits.split_at(point as usize);
+                let p = plural(
+                    tag,
+                    &Operands {
+                        int,
+                        frac,
+                        exponent: shift,
+                    },
+                );
+                if !c.forms.iter().any(|f| f.0 == p) && !by_sample[i].is_empty() {
+                    c.forms.push((p, by_sample[i]));
+                }
+            }
+            Some(c)
+        })
+        .collect()
+}
+
 pub struct Locale {
     pub tag: &'static str,
     pub numbering: &'static str,
@@ -402,9 +476,23 @@ pub struct Locale {
     names: Vec<(Plural, Pair)>,
     /// Short and long compact forms.
     compact: [Vec<Compact>; 2],
+    /// Compact currency forms, read when first needed: `¤# [k]`, `~` and its own negative after it.
+    currency_compact: OnceCell<Vec<Compact>>,
 }
 
 impl Locale {
+    /// The exponent separator of scientific notation: `E`, `×10^`.
+    fn exponent_symbol(&self) -> &'static str {
+        chain(self.tag)
+            .into_iter()
+            .find_map(|t| find(&super::intl_notation_data::EXPONENT, t))
+            .unwrap_or("E")
+    }
+
+    fn currency_compact(&self) -> &[Compact] {
+        self.currency_compact.get_or_init(|| currency_compact_forms(self.tag))
+    }
+
     pub fn decimal_symbol(&self) -> &'static str {
         self.sym[0]
     }
@@ -461,6 +549,7 @@ pub fn locale(tag: &'static str) -> Rc<Locale> {
         currency_sep: pair(field(9)),
         names: plural_pairs(field(10)),
         compact: [compact_forms(field(11)), compact_forms(field(12))],
+        currency_compact: OnceCell::new(),
     });
     LOCALES.with(|c| c.borrow_mut().insert(tag, l.clone()));
     l
@@ -988,6 +1077,15 @@ pub enum Notation {
     Standard,
     Short,
     Long,
+    Scientific,
+    Engineering,
+}
+
+impl Notation {
+    /// Short or long compact notation.
+    pub fn compact(self) -> bool {
+        matches!(self, Notation::Short | Notation::Long)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1114,14 +1212,24 @@ impl Format {
         // ICU writes a percent unit (and a percent per anything) short or narrow with the percent pattern, its sign
         // as the unit, unless the notation is compact.
         let percent_unit = self.style == Style::Unit
-            && self.notation == Notation::Standard
+            && !self.notation.compact()
             && self.unit_width != super::intl_unit::Width::Long
             && self
                 .unit
                 .as_deref()
                 .is_some_and(|u| u == "percent" || u.starts_with("percent-per-"));
+        // V8 writes a compact percent as the unit percent, a hundred times the number.
+        let percent_compact = self.style == Style::Percent && self.notation.compact();
+        // A currency in compact notation takes the compact currency patterns, short whatever the display.
+        let currency_compact = cur.is_some() && !name_display && self.notation.compact();
+        let compact_forms: &[Compact] = if currency_compact {
+            loc.currency_compact()
+        } else {
+            &loc.compact[usize::from(self.notation == Notation::Long)]
+        };
         let kind = match (self.style, symbol_text) {
             (Style::Unit, _) if percent_unit => 1,
+            (Style::Percent, _) if percent_compact => 0,
             (Style::Decimal | Style::Unit, _) => 0,
             (Style::Percent, _) => 1,
             (Style::Currency, _) if name_display => 0,
@@ -1147,8 +1255,11 @@ impl Format {
         let (primary, secondary) = loc.grouping[kind];
         // The number: its parts, whether it is negative and zero after rounding, and its plural operands.
         let mut number: Vec<Part> = Vec::new();
-        // The digits as given, which ICU picks a unit's plural form by in compact notation.
+        // The number rounded but not compacted, which ICU picks the plural form of a unit or a currency name by in
+        // compact notation.
         let mut given: Option<(String, String)> = None;
+        // In scientific notation plural rules read the whole number the mantissa and exponent make, as ICU does.
+        let mut whole: Option<(String, String)> = None;
         let (negative, zero, int, frac, exponent, magnitude) = match x {
             Num::NaN => {
                 number.push(Part {
@@ -1169,16 +1280,23 @@ impl Format {
                 if self.style == Style::Percent && !d.is_zero() {
                     d.point += 2;
                 }
-                if self.style == Style::Unit && self.notation != Notation::Standard {
-                    given = Some(d.text(1, 0));
+                if (self.style == Style::Unit || percent_compact || name_display) && self.notation.compact() {
+                    let mut g = d.clone();
+                    let min_frac = self.round(&mut g);
+                    given = Some(g.text(1, min_frac));
                 }
                 let (min_frac, shift, magnitude) = if self.notation == Notation::Standard || d.is_zero() {
                     (self.round(&mut d), 0, 0)
                 } else {
-                    // ICU's compact handler: scale by the magnitude's power of ten, round, and scale again if
-                    // rounding carried into the next magnitude.
-                    let forms = &loc.compact[usize::from(self.notation == Notation::Long)];
+                    // ICU's compact and scientific handlers: scale by the magnitude's power of ten, round, and scale
+                    // again if rounding carried into the next magnitude.
+                    let forms = compact_forms;
                     let multiplier = |m: i32| -> i32 {
+                        match self.notation {
+                            Notation::Scientific => return m,
+                            Notation::Engineering => return m - m.rem_euclid(3),
+                            _ => {}
+                        }
                         if m < 0 {
                             return 0;
                         }
@@ -1250,6 +1368,43 @@ impl Format {
                         text: digits(&frac),
                     });
                 }
+                if matches!(self.notation, Notation::Scientific | Notation::Engineering) {
+                    let mut w = d.clone();
+                    w.point += shift;
+                    whole = Some(w.text(1, (min_frac as i32 - shift).max(0) as usize));
+                    let power = shift.unsigned_abs().to_string();
+                    // ICU writes an exponent of digits outside the BMP one UTF-16 unit at a time, broken.
+                    if power.len() > 1
+                        && loc
+                            .digits
+                            .as_ref()
+                            .is_some_and(|set| set.iter().any(|c| *c > '\u{ffff}'))
+                    {
+                        return Err("an exponent of two digits outside the BMP, which ICU writes broken");
+                    }
+                    number.push(Part {
+                        kind: "exponentSeparator",
+                        text: loc.exponent_symbol().into(),
+                    });
+                    if shift < 0 {
+                        // The minus sign as a negative number starts, its marks included.
+                        let negative = loc.patterns[0][1];
+                        for c in negative[..negative.find('#').unwrap_or(0)].chars() {
+                            let (kind, text) = match c {
+                                '-' => ("exponentMinusSign", loc.sym[2].to_string()),
+                                c => ("literal", c.to_string()),
+                            };
+                            match number.last_mut() {
+                                Some(last) if last.kind == "literal" && kind == "literal" => last.text.push_str(&text),
+                                _ => number.push(Part { kind, text }),
+                            }
+                        }
+                    }
+                    number.push(Part {
+                        kind: "exponentInteger",
+                        text: digits(&power),
+                    });
+                }
                 (d.negative, d.is_zero(), int, frac, shift, magnitude)
             }
         };
@@ -1264,22 +1419,29 @@ impl Format {
             (SignDisplay::Negative, ..) => None,
         };
         let finite = matches!(x, Num::Finite(_));
-        let operands = Operands {
-            int: &int,
-            frac: &frac,
-            exponent,
+        let (int, frac) = match &whole {
+            Some((i, f)) => (i, f),
+            None => (&int, &frac),
         };
+        let operands = Operands { int, frac, exponent };
         let category = || {
-            if finite {
+            if finite && whole.is_some() {
+                plural_scientific(loc.tag, &operands)
+            } else if finite {
                 plural(loc.tag, &operands)
             } else {
                 Plural::Other
             }
         };
+        // In compact notation a unit's or a currency name's form is the one of the number rounded, not compacted.
+        let given_category = || match &given {
+            Some((int, frac)) => plural(loc.tag, &Operands { int, frac, exponent: 0 }),
+            None => category(),
+        };
         // The compact form of the magnitude, if it has one: `#K`.
         let mut compact_pattern = None;
-        if finite && self.notation != Notation::Standard && magnitude >= 0 {
-            let forms = &loc.compact[usize::from(self.notation == Notation::Long)];
+        if finite && self.notation.compact() && magnitude >= 0 {
+            let forms = compact_forms;
             let entry = forms
                 .iter()
                 .find(|c| c.magnitude == magnitude)
@@ -1292,14 +1454,16 @@ impl Format {
                     .exact_one
                     .filter(|_| one)
                     .or_else(|| c.forms.iter().find(|f| f.0 == p).map(|f| f.1))
-                    .or_else(|| c.forms.iter().find(|f| f.0 == Plural::Other).map(|f| f.1));
+                    .or_else(|| c.forms.iter().find(|f| f.0 == Plural::Other).map(|f| f.1))
+                    // A currency's forms are known by samples, which may miss a form: they rarely differ.
+                    .or_else(|| c.forms.first().filter(|_| currency_compact).map(|f| f.1));
                 compact_pattern = Some(pattern.ok_or("a compact form ICU has no pattern for")?);
             }
         }
         let mut name = None;
         let pattern: Pair = match &cur {
             Some(c) if name_display => {
-                let p = category();
+                let p = given_category();
                 let names = c.names.as_ref().ok_or("names of a currency no longer in use")?;
                 name = Some(
                     names
@@ -1340,9 +1504,19 @@ impl Format {
         };
         // The sign goes around the compact form (`-ද1.2`, `+mille`), unless CLDR gives the form its own
         // negative, marked `~`, which keeps it next to the number (`elfu -1.2`).
-        if let Some(c) = compact_pattern {
+        if let (Some(c), true) = (compact_pattern, currency_compact) {
+            // The whole pattern, with its own negative after `~` or `-` before it.
+            let (positive, negative) = c.split_once('~').unwrap_or((c, ""));
+            chosen = match sign {
+                None => positive.to_string(),
+                Some(_) if !negative.is_empty() => negative.to_string(),
+                Some(_) => format!("-{positive}"),
+            };
+        } else if let Some(c) = compact_pattern {
             chosen = match c.strip_prefix('~') {
-                Some(own) => own.replacen('#', &chosen, 1),
+                // The sign stays with the number, and a currency name where it was: `yuro elfu 1.2`.
+                Some(own) if chosen.contains("-#") => chosen.replacen("-#", &own.replacen('#', "-#", 1), 1),
+                Some(own) => chosen.replacen('#', own, 1),
                 None => {
                     let (before, after) = chosen.split_once('#').unwrap_or((&chosen, ""));
                     format!("{before}{c}{after}")
@@ -1437,14 +1611,18 @@ impl Format {
         }
         flush(&mut parts, &mut literal);
         // A unit's pattern goes around everything else: `{0} km/h`, `摂氏 {0} 度`.
-        if self.style == Style::Unit && !percent_unit {
-            let unit = self.unit.as_deref().ok_or("a unit format without a unit")?;
-            let forms = super::intl_unit::patterns(&loc.tag.replace('-', "_"), unit, self.unit_width)
-                .map_err(|_| "a unit ICU's unit data does not name here")?;
-            let p = match &given {
-                Some((int, frac)) => plural(loc.tag, &Operands { int, frac, exponent: 0 }),
-                None => category(),
+        if (self.style == Style::Unit && !percent_unit) || percent_compact {
+            let (unit, width) = if percent_compact {
+                ("percent", super::intl_unit::Width::Short)
+            } else {
+                (
+                    self.unit.as_deref().ok_or("a unit format without a unit")?,
+                    self.unit_width,
+                )
             };
+            let forms = super::intl_unit::patterns(&loc.tag.replace('-', "_"), unit, width)
+                .map_err(|_| "a unit ICU's unit data does not name here")?;
+            let p = given_category();
             let pattern = forms
                 .iter()
                 .find(|f| f.0 == p)
