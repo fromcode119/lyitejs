@@ -230,3 +230,23 @@ test('ArrayBuffer, typed arrays, DataView, TextEncoder/TextDecoder, atob/btoa, e
   T(() => { const dv = new DataView(new ArrayBuffer(2, { maxByteLength: 8 })); dv.buffer.resize(8); return dv.byteLength; });
 `));
 });
+
+test('a typed array past the end of its buffer, copyWithin out of range and a large array-like never stop the render', async () => {
+  await sameAsNode(checks(`
+  T(() => { const ab = new ArrayBuffer(8, { maxByteLength: 8 }); const u = new Uint8Array(ab, 4, 4); ab.resize(2); return new TextDecoder().decode(u); });
+  T(() => { const ab = new ArrayBuffer(8); const u = new Uint8Array(ab, 4); ab.transfer(); return new TextDecoder().decode(u); });
+  T(() => { const ab = new ArrayBuffer(8); const d = new DataView(ab, 4); ab.transfer(); return new TextDecoder().decode(d); });
+  T(() => { const ab = new ArrayBuffer(8, { maxByteLength: 16 }); const u = new Uint8Array(ab, 4); ab.resize(2); return new TextDecoder().decode(u); });
+  T(() => new Uint8Array([1, 2, 3, 4]).copyWithin(10, 0).join());
+  T(() => new Uint8Array([1, 2, 3, 4]).copyWithin(0, 10).join());
+  T(() => new Uint8Array([1, 2, 3, 4]).copyWithin(3, 0, 4).join());
+  T(() => new Uint8Array([1, 2, 3, 4]).copyWithin(-1, -4).join());
+  T(() => { const ab = new ArrayBuffer(8, { maxByteLength: 8 }); const u = new Uint8Array(ab); return u.copyWithin(6, { valueOf() { ab.resize(4); return 0; } }).join(); });
+  T(() => { const ab = new ArrayBuffer(8, { maxByteLength: 8 }); const u = new Uint8Array(ab); return u.copyWithin(0, { valueOf() { ab.resize(3); return 5; } }).join(); });
+  T(() => { const ab = new ArrayBuffer(8, { maxByteLength: 8 }); const u = new Uint8Array(ab, 0, 8); return u.copyWithin(0, { valueOf() { ab.resize(3); return 5; } }).join(); });
+  T(() => { const ab = new ArrayBuffer(8); const u = new Uint8Array(ab); return u.copyWithin(0, { valueOf() { ab.transfer(); return 1; } }).join(); });
+  T(() => new Uint8Array({ length: 2 ** 20 }).length);
+  T(() => { const a = new Uint8Array([1, 2, 3]); const it = a.values(); const r = [it.next().value]; a[1] = 9; r.push(it.next().value, it.next().value, it.next().done); return r.join(); });
+  T(() => { const ab = new ArrayBuffer(4, { maxByteLength: 4 }); const a = new Uint8Array(ab); a.set([1,2,3,4]); const r = []; for (const x of a) { r.push(x); if (x === 1) ab.resize(2); } return r.join(); });
+`));
+});

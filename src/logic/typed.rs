@@ -598,6 +598,11 @@ impl Interp<'_> {
     }
 
     /// The items of a typed array, read in order; `None` for anything else.
+    /// The item at `i` of a typed array, `None` past its end.
+    pub(crate) fn typed_at(o: &O, i: usize) -> Option<V> {
+        with_view(o, |v| v.get(i)).flatten()
+    }
+
     pub(crate) fn typed_values(o: &O) -> Option<Vec<V>> {
         with_view(o, View::values)
     }
@@ -751,11 +756,17 @@ impl Interp<'_> {
             return Ok(self.typed_object(ty, src, store, offset, Some(length), proto));
         }
         // From another typed array: its items, of the same kind of number.
-        if let Some((from_ty, values)) = with_view(&src, |v| (v.ty, v.values())) {
+        // Item by item, so no list of every value is made on the way.
+        if let Some((from_ty, len)) = with_view(&src, |v| (v.ty, v.len())) {
             if from_ty.big() != ty.big() {
                 return self.type_error("Cannot mix BigInt and other types, use explicit conversions");
             }
-            return self.typed_from_values(ty, &values, proto);
+            let o = self.new_typed(ty, len, proto)?;
+            for i in 0..len {
+                let e = self.elem(ty, &Interp::typed_at(&src, i).unwrap_or(V::Undef))?;
+                with_view(&o, |view| view.put(i, &e));
+            }
+            return Ok(o);
         }
         // From an iterable, or else an array-like object.
         let m = self.get_str(&first, "@@Symbol.iterator")?;
@@ -765,7 +776,19 @@ impl Interp<'_> {
             }
             self.iterate(&first)?
         } else {
-            self.items_of_array_like(&first)?
+            // An array-like object: its length first, then each item written as it is read.
+            let len = self.to_num(&self.get_str(&first, "length")?)?;
+            let len = if len.is_nan() || len <= 0.0 {
+                0
+            } else {
+                len.min(9007199254740991.0) as usize
+            };
+            let o = self.new_typed(ty, len, proto)?;
+            for i in 0..len {
+                let e = self.elem(ty, &self.get_str(&first, &i.to_string())?)?;
+                with_view(&o, |view| view.put(i, &e));
+            }
+            return Ok(o);
         };
         self.typed_from_values(ty, &values, proto)
     }
@@ -780,6 +803,7 @@ impl Interp<'_> {
         if len > MAX_BYTES {
             return self.range(&format!("Invalid typed array length: {len}"));
         }
+        self.charge(len.saturating_mul(std::mem::size_of::<V>()))?;
         let mut out = Vec::with_capacity(len);
         for i in 0..len {
             out.push(self.get_str(v, &i.to_string())?);
@@ -1104,12 +1128,12 @@ impl Interp<'_> {
                 let len = store.borrow().len();
                 let start = self.relative(&a(0), len, 0.0)?;
                 let end = self.relative(&a(1), len, len as f64)?;
+                self.charge(end.saturating_sub(start))?;
                 let bytes = store
                     .borrow()
                     .get(start..end.max(start))
                     .map(<[u8]>::to_vec)
                     .unwrap_or_default();
-                self.charge(bytes.len())?;
                 V::Obj(self.buffer_object(Rc::new(RefCell::new(bytes)), None))
             }
             "te.encoding" => V::str("utf-8"),
@@ -1168,9 +1192,16 @@ impl Interp<'_> {
                     Some(o) => match &o.0.borrow().kind {
                         Kind::Bytes(b) => match &**b {
                             Bytes::Buffer(f) => f.store.borrow().clone(),
+                            // A view past the end of its buffer (shrunk or detached) has no bytes to read.
+                            // A view past the end of its buffer (shrunk or detached) has no bytes, as in Node.
+                            Bytes::Array(v) | Bytes::Data(v) if v.out_of_bounds() => Vec::new(),
                             Bytes::Array(v) | Bytes::Data(v) => {
                                 let n = v.len() * v.ty.size();
-                                v.store.borrow()[v.offset..v.offset + n].to_vec()
+                                v.store
+                                    .borrow()
+                                    .get(v.offset..v.offset + n)
+                                    .map(<[u8]>::to_vec)
+                                    .unwrap_or_default()
                             }
                         },
                         _ => {
@@ -1436,15 +1467,20 @@ impl Interp<'_> {
                 let start = self.relative(&a(1), len, 0.0)?;
                 let end = self.relative(&a(2), len, len as f64)?;
                 let count = end.saturating_sub(start).min(len.saturating_sub(target));
+                // Reading the arguments may have shrunk or detached the buffer.
+                if with_view(&o, View::out_of_bounds).unwrap_or(true) {
+                    return self.type_error("Cannot perform %TypedArray%.prototype.copyWithin on a typed array outside the bounds of its buffer");
+                }
                 let now = Interp::typed_len(&o).unwrap_or(0);
-                if count > 0 && now > 0 {
+                let count = count.min(now.saturating_sub(target)).min(now.saturating_sub(start));
+                if count > 0 {
                     with_view(&o, |v| {
                         let s = v.ty.size();
-                        let count = count.min(now.saturating_sub(target)).min(now.saturating_sub(start));
-                        let base = v.offset;
-                        v.store
-                            .borrow_mut()
-                            .copy_within(base + start * s..base + (start + count) * s, base + target * s);
+                        let (from, to) = (v.offset + start * s, v.offset + target * s);
+                        let mut b = v.store.borrow_mut();
+                        if from + count * s <= b.len() && to + count * s <= b.len() {
+                            b.copy_within(from..from + count * s, to);
+                        }
                     });
                 }
                 this.clone()

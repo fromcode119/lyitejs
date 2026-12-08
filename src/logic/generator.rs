@@ -1626,7 +1626,7 @@ impl<'p> Interp<'p> {
             Iter::Array(o, at) => {
                 let v = match &o.0.borrow().kind {
                     Kind::Array(items) => items.get(*at).cloned(),
-                    Kind::Bytes(_) => Interp::typed_values(o).and_then(|v| v.get(*at).cloned()),
+                    Kind::Bytes(_) => Interp::typed_at(o, *at),
                     _ => None,
                 };
                 *at += 1;
