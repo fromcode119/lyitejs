@@ -251,13 +251,7 @@ impl Interp<'_> {
             )));
         };
         let unit_name = UNITS[u];
-        let loc = engine::locale(r.locale);
-        if r.numbering != loc.numbering {
-            return self.unsupported(format!(
-                "Intl.RelativeTimeFormat with the numbering system {}",
-                r.numbering
-            ));
-        }
+        let loc = engine::locale_in(r.locale, &r.numbering);
         let names = names(r.locale);
         if r.auto && x > -2.1 && x < 2.1 {
             // ICU allows 1% either side of -2…2.
