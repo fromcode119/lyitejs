@@ -276,6 +276,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         ("serve", [dir, rest @ ..]) => {
+            lyite::alloc::return_memory_to_system();
             let mut options = ServeOptions {
                 templates: dir.into(),
                 ..ServeOptions::default()
