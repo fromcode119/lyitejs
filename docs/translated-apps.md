@@ -88,6 +88,10 @@ What is not there stops the render and names itself, so a page is never written 
 
 Collation reads ICU's own collation data, 3.4 MB, from `lyite-icu.dat`, which is not built into the binary: deploy it beside `lyite` or in `data/` next to the binary's directory (`<dir>/../data/lyite-icu.dat`); `LYITE_ICU_DATA` names another place. Every process on a machine maps the same file, so they share its pages. Without it, `Intl.Collator` and `localeCompare` stop the render and name the file.
 
+## How functions run
+
+Functions run on a register machine: the names only a function's own body can see live in registers of one stack instead of in a scope made for each call, and each property read keeps what it found the last time for objects of the same shape. What it has no instruction for, and generators and async functions, run as compiled closures. `LYITE_VM=0` in the environment turns it off, so every function runs as compiled closures; both give the same output.
+
 ## Built files
 
 The input can be the app's source or what its bundler built (`react/jsx-runtime` calls, class expressions, a module reading a file beside itself through `import.meta.url`): a server that holds only built files translates those. Files such a module reads are shipped in `program.data/files/`, and only they can be read.

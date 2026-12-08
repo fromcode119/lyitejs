@@ -137,6 +137,9 @@ Large data the app imports, such as a dictionary in every language, is written b
 `program.data/`, and read only when a render first uses it. Deploy the two together. An app of 945 declarations
 holds about 14 MB once loaded; after rendering its first page the process is about 30 MB.
 
+Functions run on a register machine: a function's own names live in registers instead of a scope made for each
+call. `LYITE_VM=0` turns it off and runs every function as compiled closures, with the same output.
+
 ## React helpers
 
 | In a template | Writes |

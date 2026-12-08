@@ -31,10 +31,11 @@ impl Plan {
     }
 }
 
-/// Whether the register machine runs functions at all (`LYITE_VM=1`); the compiled closures run them otherwise.
+/// Whether the register machine runs functions at all: it does unless `LYITE_VM=0`, which leaves every function to
+/// the compiled closures.
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LYITE_VM").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("LYITE_VM").is_none_or(|v| v != "0"))
 }
 
 /// The plan for a function about to be laid out, or `None` when the machine does not run it.

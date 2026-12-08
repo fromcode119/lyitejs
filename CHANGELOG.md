@@ -4,6 +4,9 @@ What changed in each version of lyite.js, newest first.
 
 ## Unreleased
 
+- Functions run on the register machine by default: their own names live in registers instead of a scope made for
+  each call, and each property read keeps what it found last. A component library's page renders about 7% faster.
+  `LYITE_VM=0` turns it off and runs every function as compiled closures, as before.
 - A string is one pointer to text that carries its hash, so every value takes two words instead of three, and a
   property lookup compares kept hashes and a per-shape summary of them instead of text: most lookups of a key an
   object does not have, along a whole prototype chain, are answered without reading a key. A component library's

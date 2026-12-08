@@ -1,5 +1,5 @@
-//! A register machine for function bodies, switched on with `LYITE_VM=1`; the compiled closures (`compile`) run
-//! them otherwise.
+//! A register machine for function bodies, on unless `LYITE_VM=0`; the compiled closures (`compile`) run them
+//! when it is off, and run what it has no instruction for.
 //!
 //! A function's names that nothing but its own body can see live in registers of a frame on one stack, instead of
 //! in a scope made for each call: reading one is reading a slot, and a call that keeps no closure makes no scope at
