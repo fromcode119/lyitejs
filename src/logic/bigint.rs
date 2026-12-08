@@ -11,8 +11,20 @@ use std::rc::Rc;
 use super::interp::{Ctl, Interp, R};
 use super::value::{Kind, O, V};
 
-/// The most bits a BigInt may have: past this an operation is a `RangeError`, as an engine's limit is.
-const MAX_BITS: u64 = 1 << 24;
+/// The most bits a BigInt may have: past this an operation is a `RangeError`, as an engine's limit is. 65536 bits
+/// is nearly twenty thousand decimal digits, far more than a page shows, and small enough that the plain
+/// algorithms here (multiplying, dividing and writing digits each take time quadratic in the size) stay fast on
+/// whatever a program asks for.
+pub const MAX_BITS: u64 = 1 << 16;
+
+/// Why text is not a BigInt.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NotBigInt {
+    /// A character that is not a digit, or no digits at all: a `SyntaxError`.
+    Syntax,
+    /// More digits than [`MAX_BITS`] can hold: a `RangeError`, refused before any of them is read.
+    TooLarge,
+}
 
 /// An integer of any size: a sign and the magnitude, least significant limb first, with no zero limb at the top.
 /// Zero has no limbs and is never negative.
@@ -111,19 +123,25 @@ impl BigInt {
     }
 
     /// Digits in `radix` (2 to 36), with an optional sign only for base 10, as a literal or `BigInt("…")` writes
-    /// them. `None` when any character is not a digit.
-    pub fn parse(text: &str, radix: u32) -> Option<BigInt> {
+    /// them.
+    pub fn parse(text: &str, radix: u32) -> Result<BigInt, NotBigInt> {
         let (neg, digits) = match text.as_bytes().first() {
             Some(b'-') if radix == 10 => (true, &text[1..]),
             Some(b'+') if radix == 10 => (false, &text[1..]),
             _ => (false, text),
         };
         if digits.is_empty() {
-            return None;
+            return Err(NotBigInt::Syntax);
+        }
+        // Each digit is worth at least floor(log2(radix)) bits, so this many cannot fit: refused before the
+        // quadratic work of reading them.
+        let per_digit = (31 - radix.leading_zeros()) as u64;
+        if (digits.len() as u64).saturating_mul(per_digit) > MAX_BITS + per_digit {
+            return Err(NotBigInt::TooLarge);
         }
         let mut mag: Vec<u32> = Vec::new();
         for c in digits.chars() {
-            let d = c.to_digit(radix)?;
+            let d = c.to_digit(radix).ok_or(NotBigInt::Syntax)?;
             let mut carry = d as u64;
             for limb in mag.iter_mut() {
                 let v = (*limb as u64) * radix as u64 + carry;
@@ -134,15 +152,19 @@ impl BigInt {
                 mag.push(carry as u32);
             }
         }
-        Some(BigInt::make(neg, mag))
+        let b = BigInt::make(neg, mag);
+        if b.bit_len() > MAX_BITS {
+            return Err(NotBigInt::TooLarge);
+        }
+        Ok(b)
     }
 
     /// StringToBigInt: whitespace around, then a decimal integer with an optional sign, or `0x`/`0o`/`0b` digits;
-    /// the empty string is `0n`. `None` when the text is not one.
-    pub fn from_js_string(text: &str) -> Option<BigInt> {
+    /// the empty string is `0n`.
+    pub fn from_js_string(text: &str) -> Result<BigInt, NotBigInt> {
         let t = text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
         if t.is_empty() {
-            return Some(BigInt::zero());
+            return Ok(BigInt::zero());
         }
         let lower = t.get(..2).map(|p| p.to_ascii_lowercase());
         let radix = match lower.as_deref() {
@@ -438,15 +460,22 @@ impl BigInt {
         self.neg().sub(&BigInt::from_u64(1))
     }
 
-    /// `BigInt.asUintN(bits, x)`: the value modulo 2^bits.
-    pub fn as_uint_n(&self, bits: u64) -> BigInt {
+    /// `BigInt.asUintN(bits, x)`: the value modulo 2^bits; `None` when that is a negative value made positive in
+    /// more than [`MAX_BITS`] bits. A value that already fits is returned as it is, however large `bits` is.
+    pub fn as_uint_n(&self, bits: u64) -> Option<BigInt> {
+        if !self.neg && self.bit_len() <= bits {
+            return Some(self.clone());
+        }
+        if bits > MAX_BITS {
+            return None;
+        }
         let n = (bits / 32) as usize + 1;
         let mut limbs = self.twos(n.max(self.mag.len() + 1));
         limbs.truncate(n);
         if let Some(last) = limbs.get_mut((bits / 32) as usize) {
             *last &= (1u32 << (bits % 32)).wrapping_sub(1);
         }
-        BigInt::make(false, limbs)
+        Some(BigInt::make(false, limbs))
     }
 
     /// `BigInt.asIntN(bits, x)`: the value modulo 2^bits, read as signed.
@@ -454,7 +483,14 @@ impl BigInt {
         if bits == 0 {
             return BigInt::zero();
         }
-        let u = self.as_uint_n(bits);
+        // A magnitude below 2^(bits-1) is its own value modulo 2^bits, either sign: no work, whatever `bits` is.
+        // Otherwise `bits` is at most this value's own size, which is within MAX_BITS.
+        if self.bit_len() < bits {
+            return self.clone();
+        }
+        let Some(u) = self.as_uint_n(bits) else {
+            return self.clone();
+        };
         let top = u.bit_len() == bits;
         if top {
             u.sub(&BigInt::from_u64(1).shl(bits))
@@ -584,7 +620,8 @@ impl Interp<'_> {
                     let odd = b.mag.first().is_some_and(|l| l & 1 == 1);
                     return Ok(Some(value(if a.neg && !odd { one } else { (*a).clone() })));
                 }
-                let e = shift(&b)?.filter(|e| a.bit_len().saturating_sub(1).saturating_mul(*e) <= MAX_BITS);
+                // The result has at most bit_len * e bits: refused before any of the work when that is too many.
+                let e = shift(&b)?.filter(|e| a.bit_len().saturating_mul(*e) <= MAX_BITS);
                 let Some(mut e) = e else {
                     return self.bigint_range_error("Maximum BigInt size exceeded");
                 };
@@ -641,7 +678,7 @@ impl Interp<'_> {
             V::Undef | V::Null => false,
             V::Num(x) => b.cmp_f64(*x) == Some(Ordering::Equal),
             V::Bool(x) => b.cmp_f64(if *x { 1.0 } else { 0.0 }) == Some(Ordering::Equal),
-            V::Str(s) => BigInt::from_js_string(s).is_some_and(|s| s == *b),
+            V::Str(s) => BigInt::from_js_string(s).is_ok_and(|s| s == *b),
             V::Obj(_) => match of(other) {
                 Some(o) => *o == *b,
                 None => {
@@ -660,9 +697,10 @@ impl Interp<'_> {
     fn bigint_order(&self, l: &V, r: &V) -> R<Option<Ordering>> {
         let as_big = |v: &V| -> R<Result<Rc<BigInt>, f64>> {
             Ok(match v {
+                // A string that is not an integer (or too long to be one) has no order with a BigInt.
                 V::Str(s) => match BigInt::from_js_string(s) {
-                    Some(b) => Ok(Rc::new(b)),
-                    None => Err(f64::NAN),
+                    Ok(b) => Ok(Rc::new(b)),
+                    Err(_) => Err(f64::NAN),
                 },
                 _ => match of(v) {
                     Some(b) => Ok(b),
@@ -722,19 +760,17 @@ impl Interp<'_> {
                 let p = self.to_primitive(&a(0))?;
                 match &p {
                     V::Num(x) => match BigInt::from_f64(*x) {
-                        Some(b) => Ok(value(b)),
+                        Some(b) => self.checked(b),
                         None => self.bigint_range_error(&format!(
                             "The number {} cannot be converted to a BigInt because it is not an integer",
                             super::value::num_to_str(*x)
                         )),
                     },
                     V::Bool(b) => Ok(value(BigInt::from_u64(*b as u64))),
-                    V::Str(s) => match BigInt::from_js_string(s) {
-                        Some(b) => Ok(value(b)),
-                        None => Err(Ctl::Throw(
-                            self.error("SyntaxError", &format!("Cannot convert {s} to a BigInt")),
-                        )),
-                    },
+                    V::Str(s) => {
+                        let b = self.string_to_bigint(s)?;
+                        self.checked(b)
+                    }
                     _ if is_bigint(&p) => Ok(p),
                     _ => Err(Ctl::Throw(self.error(
                         "TypeError",
@@ -745,11 +781,15 @@ impl Interp<'_> {
             "BigInt.asIntN" | "BigInt.asUintN" => {
                 let bits = self.to_index(&a(0))?;
                 let x = self.to_bigint(&a(1))?;
-                Ok(value(if name == "BigInt.asIntN" {
-                    x.as_int_n(bits)
+                let out = if name == "BigInt.asIntN" {
+                    Some(x.as_int_n(bits))
                 } else {
                     x.as_uint_n(bits)
-                }))
+                };
+                match out {
+                    Some(b) => self.checked(b),
+                    None => self.bigint_range_error("Maximum BigInt size exceeded"),
+                }
             }
             "bigint.toString" | "bigint.valueOf" => {
                 let Some(b) = of(this) else {
@@ -783,13 +823,23 @@ impl Interp<'_> {
         }
         match &p {
             V::Bool(b) => Ok(Rc::new(BigInt::from_u64(*b as u64))),
-            V::Str(s) => BigInt::from_js_string(s)
-                .map(Rc::new)
-                .ok_or_else(|| Ctl::Throw(self.error("SyntaxError", &format!("Cannot convert {s} to a BigInt")))),
+            V::Str(s) => self.string_to_bigint(s).map(Rc::new),
             _ => Err(Ctl::Throw(self.error(
                 "TypeError",
                 &format!("Cannot convert {} to a BigInt", self.describe(&p)),
             ))),
+        }
+    }
+
+    /// StringToBigInt as `BigInt("…")` throws for it: a `SyntaxError` for text that is not an integer, a
+    /// `RangeError` for one too large to hold.
+    fn string_to_bigint(&self, s: &str) -> R<BigInt> {
+        match BigInt::from_js_string(s) {
+            Ok(b) => Ok(b),
+            Err(NotBigInt::TooLarge) => self.bigint_range_error("Maximum BigInt size exceeded"),
+            Err(NotBigInt::Syntax) => Err(Ctl::Throw(
+                self.error("SyntaxError", &format!("Cannot convert {s} to a BigInt")),
+            )),
         }
     }
 
@@ -833,14 +883,36 @@ mod tests {
         assert_eq!(q.mul(&b("18446744073709551617")).add(&r), big);
         assert_eq!(b("255").to_string_radix(16), "ff");
         assert_eq!(BigInt::from_js_string("  0x1F ").unwrap(), b("31"));
-        assert_eq!(BigInt::from_js_string("-0x1F"), None);
+        assert_eq!(BigInt::from_js_string("-0x1F"), Err(super::NotBigInt::Syntax));
         assert_eq!(b("-5").shr(1).to_string_radix(10), "-3");
         assert_eq!(b("-1").bitwise(&b("255"), |x, y| x & y), b("255"));
         assert_eq!(b("-6").bitwise(&b("3"), |x, y| x | y), b("-5"));
         assert_eq!(b("255").as_int_n(8), b("-1"));
-        assert_eq!(b("-1").as_uint_n(64), b("18446744073709551615"));
+        assert_eq!(b("-1").as_uint_n(64), Some(b("18446744073709551615")));
         assert_eq!(b("9007199254740993").to_f64(), 9007199254740992.0);
         assert_eq!(BigInt::from_f64(1e20).unwrap(), b("100000000000000000000"));
         assert_eq!(b("10").cmp_f64(10.5), Some(std::cmp::Ordering::Less));
+    }
+
+    #[test]
+    fn sizes_past_the_limit_are_refused_before_the_work() {
+        use super::{NotBigInt, MAX_BITS};
+        // asIntN / asUintN with a huge width: nothing is allocated for it. A value that fits is itself; a negative
+        // one made positive in that many bits is refused.
+        let huge = (1u64 << 53) - 1;
+        assert_eq!(b("12345").as_uint_n(huge), Some(b("12345")));
+        assert_eq!(b("-12345").as_int_n(huge), b("-12345"));
+        assert_eq!(b("12345").as_int_n(huge), b("12345"));
+        assert_eq!(b("-1").as_uint_n(huge), None);
+        assert_eq!(b("-1").as_uint_n(MAX_BITS + 1), None);
+        // Text with more digits than the limit holds is refused without being read.
+        let digits = "9".repeat((MAX_BITS / 3 + 10) as usize);
+        assert_eq!(BigInt::from_js_string(&digits), Err(NotBigInt::TooLarge));
+        assert_eq!(
+            BigInt::parse(&"1".repeat((MAX_BITS + 2) as usize), 2),
+            Err(NotBigInt::TooLarge)
+        );
+        // The largest that fits still reads.
+        assert!(BigInt::parse(&"1".repeat(MAX_BITS as usize), 2).is_ok());
     }
 }

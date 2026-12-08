@@ -1473,8 +1473,14 @@ impl<'p> Interp<'p> {
                 let b = match parsed.get() {
                     Some(b) => b.clone(),
                     None => {
-                        let b = super::bigint::BigInt::parse(v, 10).ok_or_else(|| {
-                            Ctl::Throw(self.error("SyntaxError", &format!("{v} is not a BigInt literal")))
+                        // A literal too large to hold is refused as `BigInt("…")` refuses one.
+                        let b = super::bigint::BigInt::parse(v, 10).map_err(|e| {
+                            let kind = if e == super::bigint::NotBigInt::TooLarge {
+                                "RangeError"
+                            } else {
+                                "SyntaxError"
+                            };
+                            Ctl::Throw(self.error(kind, &format!("{v} is not a BigInt literal lyite can hold")))
                         })?;
                         parsed.get_or_init(|| Rc::new(b)).clone()
                     }

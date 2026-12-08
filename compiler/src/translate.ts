@@ -385,7 +385,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
       const p = programs.find((x) => x.getSourceFile(sf.fileName) === sf);
       if (!p || sf.isDeclarationFile) continue;
       const own = p === program && !/[\\/]node_modules[\\/]/.test(sf.fileName);
-      const found = [...p.getSyntacticDiagnostics(sf), ...(own ? p.getSemanticDiagnostics(sf).filter((d) => isEarlyError(d, sf)) : [])];
+      const found = [...p.getSyntacticDiagnostics(sf).filter((d) => !checkerIsWrong(d, sf)), ...(own ? p.getSemanticDiagnostics(sf).filter((d) => isEarlyError(d, sf)) : [])];
       for (const d of found) {
         if (d.category !== ts.DiagnosticCategory.Error) continue;
         const at = d.start ?? 0;
@@ -401,15 +401,21 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     // makes each file a module of its own, so a name declared in two of them is not declared twice.
     && !(d.code === 2451 && !ts.isExternalModule(sf))
     && !checkerIsWrong(d, sf);
-  // Where TypeScript's checker reports valid JavaScript as invalid, found by Test262's valid programs: a static
-  // method named `constructor` may be a generator or an accessor (only the instance constructor may not); `await`
-  // names a binding in a function inside a class static block; a private name read from a static method of the
-  // class that declares it (`static g() { return this.#f(); }`) is declared there.
+  // Where TypeScript reports valid JavaScript as invalid, found by Test262's valid programs: a static method named
+  // `constructor` may be a generator, async or an accessor (only the instance constructor may not); `await` names a
+  // binding in a function inside a class static block; a private name read from a static method of the class that
+  // declares it (`static g() { return this.#f(); }`) is declared there; a `var` statement may be labelled; and an
+  // identifier may use letters newer than TypeScript's Unicode tables.
   const checkerIsWrong = (d: ts.Diagnostic, sf: ts.SourceFile): boolean => {
+    if (d.code === 1127) return /^[\p{ID_Start}\p{ID_Continue}\u200c\u200d]/u.test(String.fromCodePoint(sf.text.codePointAt(d.start ?? 0) ?? 0));
     const at = nodeAt(sf, d.start ?? 0);
     if (!at) return false;
     const up = (test: (n: ts.Node) => boolean): ts.Node | undefined => { for (let n: ts.Node | undefined = at; n; n = n.parent) if (test(n)) return n; return undefined; };
-    if (d.code === 1341 || d.code === 1368) {
+    if (d.code === 1344) {
+      const labelled = up((n) => ts.isLabeledStatement(n));
+      return !!labelled && ts.isLabeledStatement(labelled) && ts.isVariableStatement(labelled.statement) && isVar(labelled.statement.declarationList);
+    }
+    if (d.code === 1341 || d.code === 1368 || (d.code === 1089 && at.getText(sf) === 'static')) {
       const member = up((n) => ts.isClassElement(n));
       return !!member && !!ts.getCombinedModifierFlags(member as ts.Declaration) && (ts.getCombinedModifierFlags(member as ts.Declaration) & ts.ModifierFlags.Static) !== 0;
     }

@@ -111,6 +111,26 @@ test('BigInt values: literals, arithmetic, comparison, conversion, typeof, and a
   }, async (dir) => { await sameAsReact(dir); });
 });
 
+test('a BigInt past the size limit is a RangeError, refused before the work: asUintN, BigInt() of long text, **', async () => {
+  await inDir({
+    'app.mjs': [
+      'function caught(f) { try { return typeof f(); } catch (e) { return e.constructor.name; } }',
+      'export function page() {',
+      '  return [',
+      '    caught(() => BigInt.asUintN(2 ** 53 - 1, -1n)), caught(() => BigInt.asIntN(2 ** 53 - 1, -1n)), caught(() => BigInt.asUintN(2 ** 53 - 1, 5n)),',
+      "    caught(() => BigInt('9'.repeat(100000))), caught(() => BigInt('0x' + 'f'.repeat(100000))), caught(() => BigInt('9'.repeat(1000))),",
+      '    caught(() => 3n ** 50000n), caught(() => 2n ** 40000n), caught(() => 2n ** 100n),',
+      '  ].join();',
+      '}',
+    ].join('\n'),
+  }, (dir) => {
+    const program = translated(dir);
+    assert.deepEqual(program.problems, []);
+    // A BigInt in JavaScript may be far larger; lyite's limit is 65536 bits.
+    assert.equal(lyite(dir, program), 'RangeError,bigint,bigint,RangeError,RangeError,bigint,RangeError,RangeError,bigint');
+  });
+});
+
 test('destructuring with computed names and rest elements that are patterns or places', async () => {
   await inDir({
     'app.mjs': [
