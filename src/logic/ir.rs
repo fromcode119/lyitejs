@@ -238,15 +238,18 @@ impl Program {
     /// Reads a program file. Its declarations stay in the file until they are used ([`LazyGlobal`]); the file
     /// stays open for that.
     pub fn load(path: &std::path::Path) -> Result<Program, String> {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        // Mapped, not read into the heap: the text is needed only while it is parsed (see `mapped.rs`).
+        let mapped = super::mapped::Mapped::of(&file).map_err(|e| format!("{}: {e}", path.display()))?;
+        let text = std::str::from_utf8(mapped.bytes())
+            .map_err(|e| format!("{}: stream did not contain valid UTF-8: {e}", path.display()))?;
         LOADING.with(|l| {
             *l.borrow_mut() = Some(Loading {
                 base: text.as_ptr() as usize,
                 file: Rc::new(file),
             })
         });
-        let program = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()));
+        let program = serde_json::from_str(text).map_err(|e| format!("{}: {e}", path.display()));
         LOADING.with(|l| *l.borrow_mut() = None);
         program
     }
