@@ -129,36 +129,22 @@ impl Re {
 
     /// Every match from the start, as a global (`g`) search finds them.
     pub fn captures_iter<'h>(&self, hay: &'h str) -> Vec<Caps<'h>> {
-        match &self.engine {
-            Engine::Linear(r) => r
-                .captures_iter(hay)
-                .map(|c| Caps {
-                    hay,
-                    spans: c.iter().map(|g| g.map(|g| (g.start(), g.end()))).collect(),
-                    named: self
-                        .names
-                        .iter()
-                        .map(|n| (n.clone(), c.name(n).map(|g| (g.start(), g.end()))))
-                        .collect(),
-                })
-                .collect(),
-            Engine::Full(_) => {
-                // JavaScript's loop: after an empty match the search moves on by one character.
-                let mut out = Vec::new();
-                let mut at = 0;
-                while at <= hay.len() {
-                    let Some(c) = self.captures_at(hay, at) else { break };
-                    let (s, e) = c.spans[0].unwrap();
-                    at = if e > s {
-                        e
-                    } else {
-                        e + hay[e..].chars().next().map_or(1, char::len_utf8)
-                    };
-                    out.push(c);
-                }
-                out
-            }
+        // JavaScript's loop, for both engines: each search starts where the last match ended, and after an empty
+        // match it moves on by one character. (The linear engine's own iterator also skips an empty match right
+        // where a longer one ended, which JavaScript reports: `"aaa".replace(/a*/g, "-")` is `"--"`.)
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at <= hay.len() {
+            let Some(c) = self.captures_at(hay, at) else { break };
+            let (s, e) = c.spans[0].unwrap();
+            at = if e > s {
+                e
+            } else {
+                e + hay[e..].chars().next().map_or(1, char::len_utf8)
+            };
+            out.push(c);
         }
+        out
     }
 
     pub fn find<'h>(&self, hay: &'h str) -> Option<M<'h>> {
