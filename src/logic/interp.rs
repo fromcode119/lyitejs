@@ -117,14 +117,19 @@ pub struct Interp<'p> {
     /// Bytes of strings and array slots this render has built, against [`RENDER_BUDGET`].
     allocated: Cell<usize>,
     /// How deep calls, conversions and rendering are nested, against [`MAX_DEPTH`].
-    depth: Cell<usize>,
+    pub(crate) depth: Cell<usize>,
     /// Objects `JSON.stringify` is inside of, to refuse a cycle as JavaScript does.
     pub visiting: RefCell<Vec<O>>,
     pub jobs: super::promise::Jobs,
     namespaces: RefCell<HashMap<String, V, foldhash::fast::RandomState>>,
     evaluated: RefCell<HashSet<String, foldhash::fast::RandomState>>,
     /// Where the native stack stood when this render began, to measure how much of it the render uses.
-    stack_base: Cell<usize>,
+    pub(crate) stack_base: Cell<usize>,
+    /// The generators whose bodies are running, innermost last: a `yield` stops the last one.
+    /// `None` marks an `async` function called from one, whose `await`s are its own.
+    pub(crate) running: RefCell<Vec<Option<Rc<super::generator::Gen>>>>,
+    /// Whether this world has made a generator: only then does a collection look for one still unfinished.
+    pub(crate) made_generator: Cell<bool>,
     pub react: super::render::ReactState,
     /// Object and array literals, made once per world as a module would hold them (see `E::Lit`).
     lits: RefCell<HashMap<usize, V, foldhash::fast::RandomState>>,
@@ -133,6 +138,8 @@ pub struct Interp<'p> {
     units: RefCell<Vec<KeptUnits>>,
     /// Values a host stored by name to pass to later renders without sending them again (see `World::keep`).
     pub kept: RefCell<Vec<(String, V)>>,
+    /// Whether the program has changed a built-in prototype (see `intrinsics`).
+    pub(crate) patched: Cell<bool>,
 }
 
 impl<'p> Interp<'p> {
@@ -160,10 +167,13 @@ impl<'p> Interp<'p> {
             namespaces: RefCell::new(HashMap::default()),
             evaluated: RefCell::new(HashSet::default()),
             stack_base: Cell::new(0),
+            running: RefCell::new(Vec::new()),
+            made_generator: Cell::new(false),
             react: Default::default(),
             lits: RefCell::new(HashMap::default()),
             units: RefCell::new(Vec::new()),
             kept: RefCell::new(Vec::new()),
+            patched: Cell::new(false),
         }
     }
 
@@ -256,6 +266,15 @@ impl<'p> Interp<'p> {
             return Ok(v);
         }
         if !self.busy.borrow_mut().insert(id.to_string()) {
+            let hoisted = self
+                .prog
+                .globals
+                .get(id)
+                .and_then(|g| g.get(self.prog).ok())
+                .is_some_and(|g| g.is_var);
+            if hoisted {
+                return Ok(V::Undef);
+            }
             return Err(Ctl::Throw(
                 self.error("ReferenceError", &format!("{id} is used before it is initialised")),
             ));
@@ -299,23 +318,28 @@ impl<'p> Interp<'p> {
         if let Some(v) = self.natives.borrow().get(name) {
             return v.clone();
         }
-        let v = V::Obj(O::new(Kind::Native(name, None), None));
+        let kind = if super::intrinsics::is_builtin_object(name) {
+            Kind::Builtin(name)
+        } else {
+            Kind::Native(name, None)
+        };
+        let o = O::new(kind, None);
+        let v = V::Obj(o.clone());
         self.natives.borrow_mut().insert(name, v.clone());
+        // Its own properties, which may name built-ins that name it in turn: it is found by then.
+        self.realize(name, &o);
         v
     }
 
     pub fn closure(&self, func: &Rc<Func>, cx: &Cx) -> V {
         let this = if func.arrow { Some(cx.this.clone()) } else { None };
         cx.scope.capture();
-        V::Obj(O::new(
-            Kind::Func(Rc::new(Closure {
-                func: func.clone(),
-                env: cx.scope.clone(),
-                this,
-                home: if func.arrow { cx.home.clone() } else { None },
-            })),
-            None,
-        ))
+        self.func_object(Closure {
+            func: func.clone(),
+            env: cx.scope.clone(),
+            this,
+            home: if func.arrow { cx.home.clone() } else { None },
+        })
     }
 
     // ---- classes ---------------------------------------------------------------------------------------------
@@ -352,10 +376,12 @@ impl<'p> Interp<'p> {
                 this: None,
                 home: Some(prototype.clone()),
             };
-            prototype.0.borrow_mut().props.insert(
-                super::props::intern(m),
-                Slot::Data(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))),
-            );
+            let method = self.func_object(clo);
+            prototype
+                .0
+                .borrow_mut()
+                .props
+                .insert(super::props::intern(m), Slot::Data(method));
         }
         for (g, f) in &c.getters {
             let clo = Closure {
@@ -376,7 +402,7 @@ impl<'p> Interp<'p> {
                 this: None,
                 home: Some(class_obj.clone()),
             };
-            class_obj.set_own(m, V::Obj(O::new(Kind::Func(Rc::new(clo)), None)));
+            class_obj.set_own(m, self.func_object(clo));
         }
         for (g, f) in &c.static_getters {
             let clo = Closure {
@@ -516,7 +542,14 @@ impl<'p> Interp<'p> {
         }
         let native = match &o.0.borrow().kind {
             Kind::Native(n, _) => Some(*n),
+            Kind::Func(c) if c.func.gen => return self.type_error("not a constructor"),
             Kind::Func(_) => None,
+            // `new` of a bound function constructs the function it calls, with the bound arguments first.
+            Kind::Bound(t, _, bargs) => {
+                let (t, mut all) = (t.clone(), bargs.clone());
+                all.extend(args);
+                return self.construct(&t, all);
+            }
             _ => return self.type_error("not a constructor"),
         };
         match native {
@@ -621,7 +654,7 @@ impl<'p> Interp<'p> {
             Kind::Func(c) => {
                 let c = c.clone();
                 drop(d);
-                self.run_closure(&c, this, args)
+                self.run_closure(f, &c, this, args)
             }
             Kind::Native(n, bound) => {
                 let (n, this) = (*n, bound.clone().unwrap_or(this));
@@ -643,6 +676,7 @@ impl<'p> Interp<'p> {
                 drop(d);
                 self.call(&t, this, args)
             }
+            Kind::Builtin("Function.prototype") => Ok(V::Undef),
             _ => {
                 drop(d);
                 self.type_error(format!("{} is not a function", self.describe(f)))
@@ -650,7 +684,8 @@ impl<'p> Interp<'p> {
         }
     }
 
-    pub fn run_closure(&self, clo: &Closure, this: V, args: Vec<V>) -> R<V> {
+    /// A call of `f`, whose closure is `clo`.
+    pub fn run_closure(&self, f: &V, clo: &Closure, this: V, args: Vec<V>) -> R<V> {
         let body = super::compile::Body::of_func(&clo.func);
         if let Some(params) = body.plain_params() {
             let scope = body.scope(self, &clo.func, &clo.env);
@@ -659,10 +694,10 @@ impl<'p> Interp<'p> {
             }
             return self.run_body(clo, body, this, scope);
         }
-        let _depth = self.enter()?;
         if clo.func.gen {
-            return self.unsupported("a generator function was called while rendering");
+            return self.call_generator(f, clo, this, args);
         }
+        let _depth = self.enter()?;
         let scope = self.fn_scope(&clo.func, &clo.env);
         let cx = Cx {
             scope,
@@ -675,12 +710,19 @@ impl<'p> Interp<'p> {
             cx.scope.declare(&Rc::from("arguments"), list);
         }
         self.bind_params(&clo.func.params, args, &cx)?;
-        let result = body.call(self, &cx);
-
         if clo.func.is_async {
+            // Inside a generator's body, the `await`s of an `async` function it calls are the function's own.
+            let inside = !self.running.borrow().is_empty();
+            if inside {
+                self.running.borrow_mut().push(None);
+            }
+            let result = body.call(self, &cx);
+            if inside {
+                self.running.borrow_mut().pop();
+            }
             return self.async_result(result);
         }
-        result
+        body.call(self, &cx)
     }
 
     /// A call whose arguments the caller already wrote into `scope` (see `compile::call`).
@@ -712,7 +754,7 @@ impl<'p> Interp<'p> {
         }
     }
 
-    fn bind_params(&self, params: &[super::ir::Param], args: Vec<V>, cx: &Cx) -> R<()> {
+    pub(crate) fn bind_params(&self, params: &[super::ir::Param], args: Vec<V>, cx: &Cx) -> R<()> {
         let mut args = args.into_iter();
         for p in params {
             if p.rest {
@@ -760,20 +802,29 @@ impl<'p> Interp<'p> {
                     return Err(Ctl::Throw(self.error("ReferenceError", &format!("{n} is not defined"))));
                 }
             }
-            Pat::Obj { props, rest } => {
+            Pat::Obj { props, rest, rp } => {
                 if v.is_nullish() {
                     return self.type_error("Cannot destructure undefined or null");
                 }
+                let mut taken: Vec<Rc<str>> = Vec::with_capacity(props.len());
                 for p in props {
+                    let key = match &p.computed {
+                        Some(k) => {
+                            let k = self.eval(k, cx)?;
+                            self.key(&k)?
+                        }
+                        None => p.key.clone(),
+                    };
                     // A plain object's own or inherited data property is read in place.
                     let plain = match &v {
-                        V::Obj(o) => o.plain_get(&p.key),
+                        V::Obj(o) => o.plain_get(&key),
                         _ => None,
                     };
                     let mut item = match plain {
                         Some(item) => item,
-                        None => self.get_str(&v, &p.key)?,
+                        None => self.get_str(&v, &key)?,
                     };
+                    taken.push(key);
                     if matches!(item, V::Undef) {
                         if let Some(d) = &p.def {
                             item = self.eval(d, cx)?;
@@ -781,12 +832,11 @@ impl<'p> Interp<'p> {
                     }
                     self.bind(&p.pat, item, cx, declare)?;
                 }
-                if let Some(r) = rest {
-                    let taken: Vec<&str> = props.iter().map(|p| &*p.key).collect();
+                if rest.is_some() || rp.is_some() {
                     let out = O::new(Kind::Plain, None);
                     if let V::Obj(o) = &v {
                         for k in o.keys() {
-                            if !taken.contains(&&*k) {
+                            if !taken.contains(&k) {
                                 let item = match o.plain_get(&k) {
                                     Some(item) => item,
                                     None => self.get_str(&v, &k)?,
@@ -795,20 +845,12 @@ impl<'p> Interp<'p> {
                             }
                         }
                     }
-                    self.bind(
-                        &Pat::Id {
-                            n: r.clone(),
-                            r: Default::default(),
-                        },
-                        V::Obj(out),
-                        cx,
-                        declare,
-                    )?;
+                    self.bind_rest(rest, rp, V::Obj(out), cx, declare)?;
                 }
             }
-            Pat::Arr { items, rest } => {
+            Pat::Arr { items, rest, rp } => {
                 // A short array, as `[key, value]` of `Object.entries`, is read in place.
-                if rest.is_none() {
+                if rest.is_none() && rp.is_none() {
                     let direct = match &v {
                         V::Obj(o) => match &o.0.borrow().kind {
                             Kind::Array(list) => Some(
@@ -834,34 +876,69 @@ impl<'p> Interp<'p> {
                         return Ok(());
                     }
                 }
-                let list = self.iterate(&v)?;
-                let mut it = list.into_iter();
-                for item in items {
-                    let mut x = it.next().unwrap_or(V::Undef);
-                    if let Some(item) = item {
-                        if matches!(x, V::Undef) {
-                            if let Some(d) = &item.def {
-                                x = self.eval(d, cx)?;
+                let has_rest = rest.is_some() || rp.is_some();
+                self.destructure(
+                    &v,
+                    items.len(),
+                    has_rest,
+                    |i, fetch| match &items[i] {
+                        Some(item) => {
+                            // A place (`o[k]`) is worked out before the value is read, as JavaScript does.
+                            let place = self.target_place(&item.pat, cx)?;
+                            let mut x = fetch()?;
+                            if matches!(x, V::Undef) {
+                                if let Some(d) = &item.def {
+                                    x = self.eval(d, cx)?;
+                                }
+                            }
+                            match place {
+                                Some((o, k)) => self.set_rc(&o, &k, x),
+                                None => self.bind(&item.pat, x, cx, declare),
                             }
                         }
-                        self.bind(&item.pat, x, cx, declare)?;
-                    }
-                }
-                if let Some(r) = rest {
-                    let rest: Vec<V> = it.collect();
-                    self.bind(
-                        &Pat::Id {
-                            n: r.clone(),
-                            r: Default::default(),
-                        },
-                        V::Obj(O::new(Kind::Array(rest), None)),
-                        cx,
-                        declare,
-                    )?;
-                }
+                        None => fetch().map(drop),
+                    },
+                    |collect| match (rp, rest) {
+                        (Some(p), _) => {
+                            let place = self.target_place(p, cx)?;
+                            let list = V::Obj(O::new(Kind::Array(collect()?), None));
+                            match place {
+                                Some((o, k)) => self.set_rc(&o, &k, list),
+                                None => self.bind(p, list, cx, declare),
+                            }
+                        }
+                        (None, Some(r)) => self.bind(
+                            &Pat::Id {
+                                n: r.clone(),
+                                r: Default::default(),
+                            },
+                            V::Obj(O::new(Kind::Array(collect()?), None)),
+                            cx,
+                            declare,
+                        ),
+                        (None, None) => Ok(()),
+                    },
+                )?;
             }
         }
         Ok(())
+    }
+
+    /// Binds what a pattern's `...rest` collected: to its name, or to the pattern or place it is.
+    fn bind_rest(&self, name: &Option<Rc<str>>, pat: &Option<Box<Pat>>, v: V, cx: &Cx, declare: bool) -> R<()> {
+        match (name, pat) {
+            (Some(n), _) => self.bind(
+                &Pat::Id {
+                    n: n.clone(),
+                    r: Default::default(),
+                },
+                v,
+                cx,
+                declare,
+            ),
+            (None, Some(p)) => self.bind(p, v, cx, declare),
+            (None, None) => Ok(()),
+        }
     }
 
     // ---- statements ------------------------------------------------------------------------------------------
@@ -932,19 +1009,14 @@ impl<'p> Interp<'p> {
                 }
             }
             S::Block { body, l } => self.block(body, l, cx),
-            S::ForOf { pat, of, body, l } => {
-                let items = self.iterate(&self.eval(of, cx)?)?;
-                for item in items {
+            S::ForOf { pat, of, body, l, aw } => {
+                let of = self.eval(of, cx)?;
+                self.for_of(&of, *aw, label, |item| {
                     let inner = self.scoped(cx, l);
                     let inner = inner.as_ref().unwrap_or(cx);
                     self.bind(pat, item, inner, true)?;
-                    match self.exec_body(body, inner) {
-                        Err(Ctl::Brk(None)) => break,
-                        Err(Ctl::Cont(l)) if continues(&l, label) => continue,
-                        other => other?,
-                    }
-                }
-                Ok(())
+                    self.exec_body(body, inner)
+                })
             }
             S::ForIn { pat, of, body, l } => {
                 let target = self.eval(of, cx)?;
@@ -1298,17 +1370,19 @@ impl<'p> Interp<'p> {
                 let v = self.eval(a, cx)?;
                 Ok(match &**op {
                     "!" => V::Bool(!v.truthy()),
-                    "-" => V::Num(-self.to_num(&v)?),
+                    "-" => self.negate(&v)?,
                     "+" => V::Num(self.to_num(&v)?),
-                    "~" => V::Num(!(to_i32(self.to_num(&v)?)) as f64),
+                    "~" => match self.bigint_not(&v) {
+                        Some(b) => b,
+                        None => V::Num(!(to_i32(self.to_num(&v)?)) as f64),
+                    },
                     _ => return self.unsupported(format!("operator {op}")),
                 })
             }
             E::Update { op, prefix, t } => {
-                let old = self.to_num(&self.eval(t, cx)?)?;
-                let new = if &**op == "++" { old + 1.0 } else { old - 1.0 };
-                self.assign_to(t, V::Num(new), cx)?;
-                Ok(V::Num(if *prefix { new } else { old }))
+                let (old, new) = self.step(&self.eval(t, cx)?, &**op == "++")?;
+                self.assign_to(t, new.clone(), cx)?;
+                Ok(if *prefix { new } else { old })
             }
             E::Seq { items } => {
                 let mut last = V::Undef;
@@ -1321,12 +1395,7 @@ impl<'p> Interp<'p> {
                 if let E::Get { o, p, .. } = &**t {
                     let o = self.eval(o, cx)?;
                     let k = self.key(&self.eval(p, cx)?)?;
-                    if let V::Obj(obj) = o {
-                        let mut d = obj.0.borrow_mut();
-                        if d.props.shift_remove(&k).is_some() {
-                            d.set_hidden(&k, false);
-                        }
-                    }
+                    return self.delete_value(&o, &k);
                 }
                 Ok(V::Bool(true))
             }
@@ -1371,6 +1440,25 @@ impl<'p> Interp<'p> {
                 let l = self.eval(a, cx)?;
                 let r = self.eval(b, cx)?;
                 self.binary(op, l, r)
+            }
+            E::Chain { op, items } => {
+                let Some((first, rest)) = items.split_first() else {
+                    return Ok(V::Undef);
+                };
+                let mut left = self.eval(first, cx)?;
+                for item in rest {
+                    left = match op.code {
+                        OpCode::And if !left.truthy() => return Ok(left),
+                        OpCode::Or if left.truthy() => return Ok(left),
+                        OpCode::Nullish if !left.is_nullish() => return Ok(left),
+                        OpCode::And | OpCode::Or | OpCode::Nullish => self.eval(item, cx)?,
+                        _ => {
+                            let right = self.eval(item, cx)?;
+                            self.binary(op, left, right)?
+                        }
+                    };
+                }
+                Ok(left)
             }
             E::Arr { items } => {
                 let mut out = Vec::with_capacity(items.len());
@@ -1427,9 +1515,27 @@ impl<'p> Interp<'p> {
                 Ok(V::Obj(o))
             }
             E::Fn { func } => Ok(self.closure(func, cx)),
-            E::Class { cls } => self.class(cls, cx, "", None),
+            E::Class { cls } => self.class(cls, cx, cls.name.as_deref().unwrap_or(""), None),
             E::El { ty, props, children } => self.element(ty, props, children, cx),
             E::Regex { src, flags } => self.regex_from(src, flags, true),
+            E::BigInt { v, parsed } => {
+                let b = match parsed.get() {
+                    Some(b) => b.clone(),
+                    None => {
+                        // A literal too large to hold is refused as `BigInt("…")` refuses one.
+                        let b = super::bigint::BigInt::parse(v, 10).map_err(|e| {
+                            let kind = if e == super::bigint::NotBigInt::TooLarge {
+                                "RangeError"
+                            } else {
+                                "SyntaxError"
+                            };
+                            Ctl::Throw(self.error(kind, &format!("{v} is not a BigInt literal lyite can hold")))
+                        })?;
+                        parsed.get_or_init(|| Rc::new(b)).clone()
+                    }
+                };
+                Ok(super::bigint::value((*b).clone()))
+            }
             E::Tpl { parts } => {
                 let mut out = String::new();
                 for p in parts {
@@ -1447,8 +1553,9 @@ impl<'p> Interp<'p> {
             }
             E::Await { v } => {
                 let value = self.eval(v, cx)?;
-                self.await_value(value)
+                self.await_any(value)
             }
+            E::Yield { v, d } => self.eval_yield(v.as_deref(), *d, cx),
             E::Import { ns: Some(ns), .. } => {
                 if let E::Ns { id } = &**ns {
                     self.evaluate_module(id)?;
@@ -1559,7 +1666,7 @@ impl<'p> Interp<'p> {
                 {
                     let from = s.0.borrow();
                     let simple = matches!(from.kind, Kind::Plain)
-                        && from.hidden.is_none()
+                        && from.attrs.is_none()
                         && from.props.iter().all(|(k, v)| {
                             matches!(v, Slot::Data(_))
                                 && !k.as_bytes().first().is_some_and(u8::is_ascii_digit)
@@ -1738,6 +1845,9 @@ impl<'p> Interp<'p> {
 
     // ---- operators -------------------------------------------------------------------------------------------
     pub fn binary(&self, op: &str, l: V, r: V) -> R<V> {
+        if let Some(v) = self.bigint_binary(op, &l, &r)? {
+            return Ok(v);
+        }
         Ok(match op {
             "+" => {
                 let lp = self.to_primitive(&l)?;
@@ -1818,7 +1928,7 @@ impl<'p> Interp<'p> {
             if let Kind::Native(n, _) = &c.0.borrow().kind {
                 let d = o.0.borrow();
                 // An error answers through its prototype chain, as a class that extends one does.
-                let error_type = matches!(*n, "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError");
+                let error_type = *n != "Error" && super::intrinsics::ERROR_TYPES.contains(n);
                 if error_type || (*n == "Error" && !matches!(d.kind, Kind::Error)) {
                     drop(d);
                 } else {
@@ -1832,7 +1942,14 @@ impl<'p> Interp<'p> {
                         "Object" => true,
                         "URL" => d.props.contains_key("@@href"),
                         "Promise" => matches!(d.kind, Kind::Promise(_)),
+                        // A primitive in an object: `new Number(1)`, `Object('a')`, `Object(1n)`.
+                        "Number" => matches!(d.kind, Kind::Prim(V::Num(_))),
+                        "String" => matches!(d.kind, Kind::Prim(V::Str(_))),
+                        "Boolean" => matches!(d.kind, Kind::Prim(V::Bool(_))),
+                        "BigInt" => matches!(&d.kind, Kind::Prim(p) if super::bigint::is_bigint(p)),
                         "URLSearchParams" => d.props.contains_key("@@list"),
+                        "Request" => d.props.contains_key("@@request"),
+                        "Headers" => d.props.contains_key("@@headers"),
                         "Function" => matches!(
                             d.kind,
                             Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..)
@@ -1842,11 +1959,14 @@ impl<'p> Interp<'p> {
                 }
             }
         }
+        if cur.is_none() {
+            cur = v.obj().and_then(|o| self.proto_of(o));
+        }
         while let Some(p) = cur {
             if p.ptr_eq(&proto) {
                 return Ok(true);
             }
-            cur = p.0.borrow().proto.clone();
+            cur = self.proto_of(&p);
         }
         Ok(false)
     }
@@ -1854,9 +1974,32 @@ impl<'p> Interp<'p> {
     // ---- conversions -----------------------------------------------------------------------------------------
     pub fn to_primitive(&self, v: &V) -> R<V> {
         let V::Obj(o) = v else { return Ok(v.clone()) };
+        if super::bigint::is_bigint(v) {
+            return Ok(v.clone());
+        }
         let is_date = matches!(o.0.borrow().kind, Kind::Date(_));
         if is_date {
             return Ok(V::Str(self.to_str(v)?));
+        }
+        let prim = match &o.0.borrow().kind {
+            Kind::Prim(p) => Some(p.clone()),
+            _ => None,
+        };
+        if let Some(p) = prim {
+            if !self.patched.get() {
+                return Ok(p);
+            }
+            // A wrapper's `valueOf` and `toString`, wherever they come from.
+            for name in ["valueOf", "toString"] {
+                let f = self.get_str(v, name)?;
+                if f.obj().is_some_and(|f| f.is_callable()) {
+                    let r = self.call(&f, v.clone(), vec![])?;
+                    if !matches!(r, V::Obj(_)) {
+                        return Ok(r);
+                    }
+                }
+            }
+            return self.type_error("Cannot convert object to primitive value");
         }
         // A class with its own toString / valueOf.
         for name in ["valueOf", "toString"] {
@@ -1867,7 +2010,23 @@ impl<'p> Interp<'p> {
                 }
             }
         }
+        if self.shadowed(o, "toString") {
+            // `toString` replaced by something that cannot be called, and `valueOf` gave no primitive.
+            return self.type_error("Cannot convert object to primitive value");
+        }
         Ok(V::Str(self.to_str(v)?))
+    }
+
+    /// Whether the object's own chain sets `name` to something that cannot be called, hiding the built-in one.
+    fn shadowed(&self, o: &O, name: &str) -> bool {
+        let mut cur = Some(o.clone());
+        while let Some(c) = cur {
+            if let Some(Slot::Data(f)) = c.own(name) {
+                return !f.obj().is_some_and(|x| x.is_callable());
+            }
+            cur = c.0.borrow().proto.clone();
+        }
+        false
     }
 
     fn user_method(&self, o: &O, name: &str) -> Option<V> {
@@ -1885,8 +2044,27 @@ impl<'p> Interp<'p> {
     }
 
     pub fn to_num(&self, v: &V) -> R<f64> {
+        if super::bigint::is_bigint(v) {
+            return Err(Ctl::Throw(
+                self.error("TypeError", "Cannot convert a BigInt value to a number"),
+            ));
+        }
         match v {
-            V::Obj(_) => Ok(self.to_primitive(v)?.num()),
+            // A number is asked of a date first, so it gives its time, not its text (`+date`, `new Date(date)`).
+            V::Obj(o) if matches!(o.0.borrow().kind, Kind::Date(_)) => match o.0.borrow().kind {
+                Kind::Date(t) => Ok(t),
+                _ => Ok(f64::NAN),
+            },
+            V::Obj(o) if matches!(o.0.borrow().kind, Kind::Symbol(_)) => {
+                self.type_error("Cannot convert a Symbol value to a number")
+            }
+            V::Obj(_) => {
+                let p = self.to_primitive(v)?;
+                if matches!(&p, V::Obj(o) if matches!(o.0.borrow().kind, Kind::Symbol(_))) {
+                    return self.type_error("Cannot convert a Symbol value to a number");
+                }
+                Ok(p.num())
+            }
             _ => Ok(v.num()),
         }
     }
@@ -1913,9 +2091,34 @@ impl<'p> Interp<'p> {
             V::Num(n) => Rc::from(num_to_str(*n)),
             V::Str(s) => s.clone(),
             V::Obj(o) => {
+                if let Some(b) = super::bigint::of(v) {
+                    return Ok(Rc::from(b.to_string_radix(10)));
+                }
                 if let Some(f) = self.user_method(o, "toString") {
                     let r = self.call(&f, v.clone(), vec![])?;
-                    return self.to_str(&r);
+                    if !matches!(r, V::Obj(_)) {
+                        return self.to_str(&r);
+                    }
+                    // `toString` gave an object: `valueOf` may still give a primitive.
+                    if let Some(f) = self.user_method(o, "valueOf") {
+                        let r = self.call(&f, v.clone(), vec![])?;
+                        if !matches!(r, V::Obj(_)) {
+                            return self.to_str(&r);
+                        }
+                    }
+                    return self.type_error("Cannot convert object to primitive value");
+                }
+                if self.shadowed(o, "toString") {
+                    if let Some(f) = self.user_method(o, "valueOf") {
+                        let r = self.call(&f, v.clone(), vec![])?;
+                        if !matches!(r, V::Obj(_)) {
+                            return self.to_str(&r);
+                        }
+                    }
+                    return self.type_error("Cannot convert object to primitive value");
+                }
+                if matches!(o.0.borrow().kind, Kind::Symbol(_)) {
+                    return self.type_error("Cannot convert a Symbol value to a string");
                 }
                 let kind_text = {
                     let d = o.0.borrow();
@@ -1931,7 +2134,11 @@ impl<'p> Interp<'p> {
                         Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..) => {
                             Ok("function () { [native code] }".into())
                         }
-                        Kind::Symbol(d) => Ok(format!("Symbol({d})")),
+                        Kind::Prim(p) => {
+                            let p = p.clone();
+                            drop(d);
+                            return self.to_str(&p);
+                        }
                         // An instance of a class that extends an error type is written as an error is.
                         _ if self.inherits_error(o) => Ok(String::new()),
                         _ => Ok("[object Object]".into()),
@@ -2029,13 +2236,9 @@ impl<'p> Interp<'p> {
                         .map(|c| V::Str(Rc::from(String::from_utf16_lossy(&[*c]))))
                         .unwrap_or(V::Undef));
                 }
-                Ok(super::builtins::method_for(target, key)
-                    .map(|n| V::Obj(O::new(Kind::Native(n, Some(target.clone())), None)))
-                    .unwrap_or(V::Undef))
+                self.prim_member(target, key)
             }
-            V::Num(_) | V::Bool(_) => Ok(super::builtins::method_for(target, key)
-                .map(|n| V::Obj(O::new(Kind::Native(n, Some(target.clone())), None)))
-                .unwrap_or(V::Undef)),
+            V::Num(_) | V::Bool(_) => self.prim_member(target, key),
             V::Obj(o) => {
                 // Built-in kinds first: an array's length and items, a proxy's trap, a map's size.
                 {
@@ -2054,96 +2257,141 @@ impl<'p> Interp<'p> {
                             drop(d);
                             let trap = self.get_str(&h, "get")?;
                             if trap.is_nullish() {
-                                return self.get_str(&t, key);
+                                return self.get_from(&t, key, receiver);
                             }
-                            return self.call(&trap, h, vec![t, V::str(key), receiver.clone()]);
+                            return self.call(&trap, h, vec![t, self.key_value(key), receiver.clone()]);
                         }
                         Kind::Map(m) if key == "size" => return Ok(V::Num(m.len() as f64)),
                         Kind::Set(s) if key == "size" => return Ok(V::Num(s.len() as f64)),
-                        // An own property of the same name (one defined on the object) comes first; `flags` then reads
-                        // the flags through the object, as `RegExp.prototype.flags` does.
+                        // `lastIndex` is the expression's own, kept in it until `defineProperty` gives it attributes.
+                        // The flags and `source` are `RegExp.prototype`'s accessors: answered here while no built-in
+                        // prototype has been changed, and `flags` through the accessor when the object has own
+                        // properties that could stand for a flag.
                         Kind::Regex(_, src, flags, last) if !d.props.contains_key(key) => {
-                            if key == "flags" && !d.props.is_empty() {
-                                drop(d);
-                                return self.regexp_flags(receiver);
+                            if key == "lastIndex" {
+                                return Ok(last.clone());
                             }
-                            if let Some(v) = super::regexp::member(src, flags, last, key) {
-                                return Ok(v);
+                            if !self.patched.get() {
+                                if key == "flags" && !d.props.is_empty() {
+                                    drop(d);
+                                    return self.call(&self.native("re.get.flags"), receiver.clone(), vec![]);
+                                }
+                                if let Some(v) = super::regexp::member(src, flags, key) {
+                                    return Ok(v);
+                                }
                             }
                         }
                         Kind::Class(c) => {
                             if key == "prototype" {
                                 return Ok(V::Obj(c.prototype.clone()));
                             }
-                            if key == "name" && !d.props.contains_key("name") {
+                            let gone = d.attrs.is_some() && d.stored_attr(key) & super::value::GONE != 0;
+                            if key == "name" && !d.props.contains_key("name") && !gone {
                                 return Ok(V::Str(c.name.clone()));
+                            }
+                            if key == "length" && !d.props.contains_key("length") && !gone {
+                                let n = c.cls.ctor.as_ref().map_or(0, |f| {
+                                    f.params.iter().take_while(|p| p.def.is_none() && !p.rest).count()
+                                });
+                                return Ok(V::Num(n as f64));
                             }
                         }
                         // A function's `length`: the parameters before the first with a default or the rest one.
-                        Kind::Func(c) if key == "length" && !d.props.contains_key("length") => {
-                            let n = c.func.params.iter().take_while(|p| p.def.is_none() && !p.rest).count();
-                            return Ok(V::Num(n as f64));
+                        Kind::Func(c) if (key == "length" || key == "name") && !d.props.contains_key(key) => {
+                            if d.attrs.is_none() {
+                                return Ok(if key == "length" {
+                                    let n = c.func.params.iter().take_while(|p| p.def.is_none() && !p.rest).count();
+                                    V::Num(n as f64)
+                                } else {
+                                    V::Str(c.func.name.clone().unwrap_or_else(|| Rc::from("")))
+                                });
+                            }
+                            drop(d);
+                            if let Some((Slot::Data(v), _)) = self.own_property(o, key)? {
+                                return Ok(v);
+                            }
+                            return self.get_from_chain(o, key, receiver);
                         }
-                        Kind::Func(_) if key == "prototype" => {
+                        Kind::Func(c) if key == "prototype" => {
                             if let Some(Slot::Data(v)) = d.props.get("prototype") {
                                 return Ok(v.clone());
+                            }
+                            if c.func.arrow || d.stored_attr("prototype") & super::value::GONE != 0 {
+                                drop(d);
+                                return self.get_from_chain(o, key, receiver);
                             }
                             drop(d);
                             let p = O::new(Kind::Plain, None);
                             p.set_own("constructor", target.clone());
                             p.hide("constructor");
                             o.set_own("prototype", V::Obj(p.clone()));
-                            o.hide("prototype");
+                            o.0.borrow_mut()
+                                .set_attr("prototype", super::value::NO_ENUM | super::value::NO_CONFIG);
                             return Ok(V::Obj(p));
+                        }
+                        Kind::Bound(..) if (key == "name" || key == "length") && !d.props.contains_key(key) => {
+                            drop(d);
+                            if let Some((Slot::Data(v), _)) = self.own_property(o, key)? {
+                                return Ok(v);
+                            }
+                            return self.get_from_chain(o, key, receiver);
+                        }
+                        Kind::Prim(V::Str(s)) => {
+                            let s = s.clone();
+                            if key == "length" || key.parse::<usize>().is_ok() {
+                                drop(d);
+                                return self.get_str(&V::Str(s), key);
+                            }
                         }
                         Kind::Native(n, _) => {
                             let n = *n;
-                            if !d.props.contains_key(key) {
+                            if !d.props.contains_key(key) && (d.attrs.is_none() || d.stored_attr(key) == 0) {
                                 drop(d);
                                 if let Some(v) = self.native_static(n, key)? {
                                     return Ok(v);
                                 }
-                                // What every function has: `call`, `apply`, `bind`.
-                                return Ok(super::builtins::method_for(target, key)
-                                    .map(|m| V::Obj(O::new(Kind::Native(m, Some(receiver.clone())), None)))
-                                    .unwrap_or(V::Undef));
+                            }
+                        }
+                        Kind::Builtin(n @ ("Intl" | "console")) => {
+                            let n = *n;
+                            if !d.props.contains_key(key) && (d.attrs.is_none() || d.stored_attr(key) == 0) {
+                                drop(d);
+                                if let Some(v) = self.native_static(n, key)? {
+                                    return Ok(v);
+                                }
                             }
                         }
                         _ => {}
                     }
                 }
-                let mut c = o.clone();
-                loop {
-                    // One borrow per object on the chain; only what is found is cloned.
-                    let next = {
-                        let d = c.0.borrow();
-                        match d.props.get(key) {
-                            Some(Slot::Data(v)) => return Ok(v.clone()),
-                            Some(Slot::Accessor(Some(g), _)) => {
-                                let g = g.clone();
-                                drop(d);
-                                return self.call(&g, receiver.clone(), vec![]);
-                            }
-                            Some(Slot::Accessor(None, _)) => return Ok(V::Undef),
-                            None => d.proto.clone(),
-                        }
-                    };
-                    match next {
-                        Some(p) => c = p,
-                        None => {
-                            // The end of the chain: what every object, function or array inherits.
-                            if let Some(n) = super::builtins::method_for(&V::Obj(c.clone()), key) {
-                                return Ok(V::Obj(O::new(Kind::Native(n, Some(receiver.clone())), None)));
-                            }
-                            if matches!(c.0.borrow().kind, Kind::Class(_)) {
-                                if let Some(n) = super::builtins::function_method(key) {
-                                    return Ok(V::Obj(O::new(Kind::Native(n, Some(receiver.clone())), None)));
-                                }
-                            }
-                            return Ok(V::Undef);
-                        }
+                self.get_from_chain(o, key, receiver)
+            }
+        }
+    }
+
+    /// `o[key]` read along the prototype chain, after what `get_from` answers for built-in kinds.
+    #[inline]
+    fn get_from_chain(&self, o: &O, key: &str, receiver: &V) -> R<V> {
+        let mut c = o.clone();
+        loop {
+            // One borrow per object on the chain; only what is found is cloned.
+            let next = {
+                let d = c.0.borrow();
+                match d.props.get(key) {
+                    Some(Slot::Data(v)) => return Ok(v.clone()),
+                    Some(Slot::Accessor(Some(g), _)) => {
+                        let g = g.clone();
+                        drop(d);
+                        return self.call(&g, receiver.clone(), vec![]);
                     }
+                    Some(Slot::Accessor(None, _)) => return Ok(V::Undef),
+                    None => d.proto.clone(),
                 }
+            };
+            match next {
+                Some(p) => c = p,
+                // The end of the chain: what every object, function or array inherits.
+                None => return self.inherited(&c, key, receiver),
             }
         }
     }
@@ -2173,7 +2421,7 @@ impl<'p> Interp<'p> {
                     | "hasIndices"
             );
         match base {
-            V::Str(_) | V::Num(_) | V::Bool(_) if !special => {
+            V::Str(_) | V::Num(_) | V::Bool(_) if !special && self.prim_fast() => {
                 Ok(super::builtins::method_for(base, key).map_or(Callee::Value(V::Undef), Callee::Native))
             }
             V::Obj(o) if !special && !matches!(o.0.borrow().kind, Kind::Proxy(..) | Kind::Native(..)) => {
@@ -2195,18 +2443,8 @@ impl<'p> Interp<'p> {
                     };
                     match next {
                         Some(p) => cur = p,
-                        None => {
-                            // The end of the chain: what every object, function or array inherits.
-                            if let Some(n) = super::builtins::method_for(&V::Obj(cur.clone()), key) {
-                                return Ok(Callee::Native(n));
-                            }
-                            if matches!(cur.0.borrow().kind, Kind::Class(_)) {
-                                if let Some(n) = super::builtins::function_method(key) {
-                                    return Ok(Callee::Native(n));
-                                }
-                            }
-                            return Ok(Callee::Value(V::Undef));
-                        }
+                        // The end of the chain: what every object, function or array inherits.
+                        None => return self.inherited_callee(&cur, key, base),
                     }
                 }
             }
@@ -2269,22 +2507,39 @@ impl<'p> Interp<'p> {
 
     pub fn has(&self, target: &V, key: &str) -> bool {
         let V::Obj(o) = target else { return false };
-        if let Kind::Array(items) = &o.0.borrow().kind {
-            if key == "length" {
+        match &o.0.borrow().kind {
+            Kind::Array(items) => {
+                if key == "length" {
+                    return true;
+                }
+                if let Ok(i) = key.parse::<usize>() {
+                    return i < items.len();
+                }
+            }
+            Kind::Prim(V::Str(s))
+                if key == "length" || key.parse::<usize>().is_ok_and(|i| i < s.encode_utf16().count()) =>
+            {
                 return true;
             }
-            if let Ok(i) = key.parse::<usize>() {
-                return i < items.len();
+            _ => {}
+        }
+        if matches!(key, "length" | "name") && matches!(o.0.borrow().kind, Kind::Func(_) | Kind::Class(_)) {
+            return true;
+        }
+        let mut cur = o.clone();
+        loop {
+            let next = {
+                let d = cur.0.borrow();
+                if d.props.contains_key(key) {
+                    return true;
+                }
+                d.proto.clone()
+            };
+            match next {
+                Some(p) => cur = p,
+                None => return self.inherits(&cur, key),
             }
         }
-        let mut cur = Some(o.clone());
-        while let Some(c) = cur {
-            if c.0.borrow().props.contains_key(key) {
-                return true;
-            }
-            cur = c.0.borrow().proto.clone();
-        }
-        false
     }
 
     pub fn set(&self, target: &V, key: &str, value: V) -> R<()> {
@@ -2304,12 +2559,17 @@ impl<'p> Interp<'p> {
                     self.describe(target)
                 ));
             }
-            return Ok(());
+            return self.type_error(format!(
+                "Cannot create property '{key}' on {} {}",
+                target.type_of(),
+                self.describe(target)
+            ));
         };
         {
             let mut d = o.0.borrow_mut();
             if d.frozen {
-                return Ok(());
+                drop(d);
+                return self.read_only(target, key);
             }
             if let Kind::Array(items) = &mut d.kind {
                 if key == "length" {
@@ -2320,6 +2580,13 @@ impl<'p> Interp<'p> {
                     if n as usize > items.len() + SPARSE_GAP {
                         return self.unsupported("growing an array by more than a million empty slots");
                     }
+                    if d.attrs.is_some() && d.stored_attr("length") & super::value::NO_WRITE != 0 {
+                        drop(d);
+                        return self.read_only(target, key);
+                    }
+                    let Kind::Array(items) = &mut d.kind else {
+                        unreachable!()
+                    };
                     self.charge((n as usize).saturating_sub(items.len()) * 16)?;
                     items.resize(n as usize, V::Undef);
                     return Ok(());
@@ -2329,21 +2596,74 @@ impl<'p> Interp<'p> {
                         return self.unsupported("writing far past the end of an array (a sparse array)");
                     }
                     if i >= items.len() {
+                        if d.closed || (d.attrs.is_some() && d.stored_attr("length") & super::value::NO_WRITE != 0) {
+                            drop(d);
+                            return self.type_error(format!("Cannot add property {key}, object is not extensible"));
+                        }
+                        let Kind::Array(items) = &mut d.kind else {
+                            unreachable!()
+                        };
                         self.charge((i + 1 - items.len()) * 16)?;
                         items.resize(i + 1, V::Undef);
                     }
+                    if d.attrs.is_some() && d.stored_attr(key) & super::value::NO_WRITE != 0 {
+                        drop(d);
+                        return self.read_only(target, key);
+                    }
+                    let Kind::Array(items) = &mut d.kind else {
+                        unreachable!()
+                    };
                     items[i] = value;
                     return Ok(());
                 }
             }
-            if let Kind::Proxy(..) = &d.kind {
-                return self.unsupported("writing through a Proxy");
+            match &d.kind {
+                Kind::Proxy(t, h) => {
+                    let (t, h) = (t.clone(), h.clone());
+                    drop(d);
+                    let trap = self.get_str(&h, "set")?;
+                    if trap.is_nullish() {
+                        return self.set_with(&t, key, held, value);
+                    }
+                    let ok = self.call(&trap, h, vec![t, self.key_value(key), value, target.clone()])?;
+                    if !ok.truthy() {
+                        return self.type_error(format!("'set' on proxy: trap returned falsish for property '{key}'"));
+                    }
+                    return Ok(());
+                }
+                Kind::Func(_) if matches!(key, "length" | "name") && !d.props.contains_key(key) => {
+                    drop(d);
+                    return self.read_only(target, key);
+                }
+                Kind::Prim(V::Str(_)) if key == "length" || key.parse::<usize>().is_ok() => {
+                    drop(d);
+                    return self.read_only(target, key);
+                }
+                k => self.touch(k),
             }
-            if let (Kind::Regex(_, _, _, last), "lastIndex") = (&mut d.kind, key) {
-                *last = value;
-                return Ok(());
+            let read_only = d.attrs.is_some() && d.stored_attr(key) & super::value::NO_WRITE != 0;
+            // `lastIndex` lives in the expression until `defineProperty` gives it attributes of its own; the flags
+            // and `source` are accessors of `RegExp.prototype` with no setter.
+            if matches!(d.kind, Kind::Regex(..)) && !d.props.contains_key(key) {
+                if key == "lastIndex" {
+                    if let Kind::Regex(_, _, _, last) = &mut d.kind {
+                        *last = value;
+                    }
+                    return Ok(());
+                }
+                if !self.patched.get() && super::regexp::member("", "", key).is_some() {
+                    drop(d);
+                    return self.type_error(format!(
+                        "Cannot set property {key} of {} which has only a getter",
+                        self.describe(target)
+                    ));
+                }
             }
             if let Some(slot @ Slot::Data(_)) = d.props.get_mut(key) {
+                if read_only {
+                    drop(d);
+                    return self.read_only(target, key);
+                }
                 *slot = Slot::Data(value);
                 return Ok(());
             }
@@ -2358,7 +2678,10 @@ impl<'p> Interp<'p> {
                     drop(d);
                     return match set {
                         Some(s) => self.call(&s, target.clone(), vec![value]).map(|_| ()),
-                        None => Ok(()),
+                        None => self.type_error(format!(
+                            "Cannot set property {key} of {} which has only a getter",
+                            self.describe(target)
+                        )),
                     };
                 }
                 match &d.proto {
@@ -2368,13 +2691,39 @@ impl<'p> Interp<'p> {
             };
             cur = next;
         }
+        if let Some(set) = self.inherited_setter(&cur, key) {
+            return match set {
+                Some(s) => self.call(&s, target.clone(), vec![value]).map(|_| ()),
+                None => self.type_error(format!(
+                    "Cannot set property {key} of {} which has only a getter",
+                    self.describe(target)
+                )),
+            };
+        }
         // Not an own property (that was written above) and no setter: a new one.
         let key = match held {
             Some(k) => k.clone(),
             None => super::props::intern(key),
         };
-        o.0.borrow_mut().props.push_new(key, Slot::Data(value));
+        let mut d = o.0.borrow_mut();
+        if d.closed {
+            drop(d);
+            return self.type_error(format!("Cannot add property {key}, object is not extensible"));
+        }
+        if d.attrs.is_some() {
+            // A property deleted from a built-in comes back as an ordinary one.
+            d.set_attr(&key, 0);
+        }
+        d.props.push_new(key, Slot::Data(value));
         Ok(())
+    }
+
+    /// An assignment to a read-only property, which the language refuses.
+    fn read_only<T>(&self, target: &V, key: &str) -> R<T> {
+        self.type_error(format!(
+            "Cannot assign to read only property '{key}' of {}",
+            self.describe(target)
+        ))
     }
 
     /// Everything a `for...of`, a spread or `Array.from` walks.
@@ -2392,19 +2741,10 @@ impl<'p> Interp<'p> {
                         .collect()),
                     _ => {
                         drop(d);
-                        let it = self.get_str(v, "@@Symbol.iterator")?;
-                        if it.is_nullish() {
-                            return self.type_error(format!("{} is not iterable", self.describe(v)));
-                        }
-                        let iterator = self.call(&it, v.clone(), vec![])?;
-                        let next = self.get_str(&iterator, "next")?;
+                        let mut iter = self.get_iter(v)?;
                         let mut out = Vec::new();
-                        loop {
-                            let r = self.call(&next, iterator.clone(), vec![])?;
-                            if self.get_str(&r, "done")?.truthy() {
-                                break;
-                            }
-                            out.push(self.get_str(&r, "value")?);
+                        while let Some(x) = self.iter_step(&mut iter)? {
+                            out.push(x);
                             if out.len() > 10_000_000 {
                                 return self.unsupported("an endless iterator");
                             }
@@ -2431,8 +2771,11 @@ impl<'p> Interp<'p> {
             props: Default::default(),
             proto: None,
             frozen: false,
+            closed: false,
+            bare: false,
             mark: Cell::new(0),
-            hidden: None,
+            attrs: None,
+            slot: Cell::new(super::value::NO_SLOT),
         }
     }
 }

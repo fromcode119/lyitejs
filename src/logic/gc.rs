@@ -48,38 +48,42 @@ impl Interp<'_> {
                 }
                 for slot in d.props.values() {
                     match slot {
-                        Slot::Data(v) => values.push(v.clone()),
-                        Slot::Accessor(g, s) => values.extend(g.iter().chain(s.iter()).cloned()),
+                        Slot::Data(v) => push(&mut values, v, epoch),
+                        Slot::Accessor(g, s) => g.iter().chain(s.iter()).for_each(|v| push(&mut values, v, epoch)),
                     }
                 }
                 if let Some(p) = &d.proto {
-                    values.push(V::Obj(p.clone()));
+                    push_object(&mut values, p, epoch);
                 }
                 match &d.kind {
-                    Kind::Array(items) | Kind::Set(items) => values.extend(items.iter().cloned()),
-                    Kind::Map(pairs) => values.extend(pairs.iter().flat_map(|(k, v)| [k.clone(), v.clone()])),
+                    Kind::Array(items) | Kind::Set(items) => items.iter().for_each(|v| push(&mut values, v, epoch)),
+                    Kind::Map(pairs) => pairs.iter().for_each(|(k, v)| {
+                        push(&mut values, k, epoch);
+                        push(&mut values, v, epoch);
+                    }),
                     Kind::Func(c) => {
-                        scopes.push(c.env.clone());
-                        values.extend(c.this.iter().cloned());
-                        values.extend(c.home.iter().map(|h| V::Obj(h.clone())));
+                        push_scope(&mut scopes, &c.env, epoch);
+                        c.this.iter().for_each(|v| push(&mut values, v, epoch));
+                        c.home.iter().for_each(|h| push_object(&mut values, h, epoch));
                     }
                     Kind::Class(c) => {
-                        scopes.push(c.env.clone());
-                        values.extend(c.parent.iter().cloned());
-                        values.push(V::Obj(c.prototype.clone()));
+                        push_scope(&mut scopes, &c.env, epoch);
+                        c.parent.iter().for_each(|v| push(&mut values, v, epoch));
+                        push_object(&mut values, &c.prototype, epoch);
                     }
-                    Kind::Native(_, Some(v)) => values.push(v.clone()),
+                    Kind::Native(_, Some(v)) | Kind::Prim(v) => push(&mut values, v, epoch),
                     Kind::Bound(f, this, args) => {
-                        values.push(f.clone());
-                        values.push(this.clone());
-                        values.extend(args.iter().cloned());
+                        push(&mut values, f, epoch);
+                        push(&mut values, this, epoch);
+                        args.iter().for_each(|v| push(&mut values, v, epoch));
                     }
                     Kind::Proxy(t, h) => {
-                        values.push(t.clone());
-                        values.push(h.clone());
+                        push(&mut values, t, epoch);
+                        push(&mut values, h, epoch);
                     }
                     Kind::Promise(state) => state.trace(&mut values),
                     Kind::Regex(_, _, _, last) => values.push(last.clone()),
+                    Kind::Generator(g) => g.trace(&mut values, &mut scopes),
                     _ => {}
                 }
                 continue;
@@ -88,9 +92,15 @@ impl Interp<'_> {
                 if s.mark.replace(epoch) == epoch {
                     continue;
                 }
-                values.extend(s.slots.borrow().iter().flatten().cloned());
-                values.extend(s.extra.borrow().iter().map(|(_, v)| v.clone()));
-                scopes.extend(s.parent.iter().cloned());
+                s.slots
+                    .borrow()
+                    .iter()
+                    .flatten()
+                    .for_each(|v| push(&mut values, v, epoch));
+                s.extra.borrow().iter().for_each(|(_, v)| push(&mut values, v, epoch));
+                if let Some(p) = &s.parent {
+                    push_scope(&mut scopes, p, epoch);
+                }
                 continue;
             }
             // An entry whose key is now reached keeps its value; marking that may reach more keys.
@@ -106,6 +116,11 @@ impl Interp<'_> {
             if values.is_empty() {
                 break;
             }
+        }
+        // A generator kept for a later render whose body has not finished holds values on its own stack, which no
+        // marking reaches: a block scope it is inside, a temporary. Nothing is freed while one is reachable.
+        if self.made_generator.get() && held_by_generator(heap, epoch) {
+            return 0;
         }
         for w in &reached_weak {
             // Decided before the container is borrowed to change it, since a key may be the container itself.
@@ -123,39 +138,89 @@ impl Interp<'_> {
         }
         heap.weak.borrow_mut().retain(|w| w.strong_count() > 0);
 
-        // Empty the unreachable, holding what comes out until no borrow is open, then let it all drop.
+        // Empty the unreachable, holding what comes out until no registry is borrowed, then let it all drop: each
+        // object and scope gives its place back as it goes. What comes out is moved, not dropped, so whatever held
+        // an emptied object still does until then. A place whose owner was freed while its registry was busy is
+        // given back here.
         let mut garbage = Vec::new();
         let mut freed = 0;
-        for w in heap.objects.borrow().iter() {
-            let Some(o) = w.upgrade() else { continue };
-            let mut d = o.borrow_mut();
-            if d.mark.get() == epoch {
-                continue;
+        {
+            let mut objects = heap.objects.borrow_mut();
+            let mut dead = Vec::new();
+            for (i, w) in objects.entries() {
+                let Some(o) = w.upgrade() else {
+                    dead.push(i);
+                    continue;
+                };
+                let mut d = o.borrow_mut();
+                if d.mark.get() == epoch {
+                    continue;
+                }
+                garbage.push((
+                    std::mem::replace(&mut d.kind, Kind::Plain),
+                    std::mem::take(&mut d.props),
+                    d.proto.take(),
+                ));
+                freed += 1;
             }
-            garbage.push((
-                std::mem::replace(&mut d.kind, Kind::Plain),
-                std::mem::take(&mut d.props),
-                d.proto.take(),
-            ));
-            freed += 1;
+            dead.into_iter().for_each(|i| objects.release(i));
         }
         let mut scope_garbage = Vec::new();
-        for w in heap.scopes.borrow().iter() {
-            let Some(s) = w.upgrade() else { continue };
-            if s.mark.get() == epoch {
-                continue;
+        {
+            let mut registry = heap.scopes.borrow_mut();
+            let mut dead = Vec::new();
+            for (i, w) in registry.entries() {
+                let Some(s) = w.upgrade() else {
+                    dead.push(i);
+                    continue;
+                };
+                if s.mark.get() == epoch {
+                    continue;
+                }
+                scope_garbage.push((
+                    std::mem::take(&mut *s.slots.borrow_mut()),
+                    std::mem::take(&mut *s.extra.borrow_mut()),
+                ));
+                freed += 1;
             }
-            scope_garbage.push((
-                std::mem::take(&mut *s.slots.borrow_mut()),
-                std::mem::take(&mut *s.extra.borrow_mut()),
-            ));
-            freed += 1;
+            dead.into_iter().for_each(|i| registry.release(i));
         }
         drop(garbage);
         drop(scope_garbage);
-        heap.objects.borrow_mut().retain(|w| w.strong_count() > 0);
-        heap.scopes.borrow_mut().retain(|w| w.strong_count() > 0);
         freed
+    }
+}
+
+/// Whether a reached generator may still run.
+#[cold]
+fn held_by_generator(heap: &Heap, epoch: u32) -> bool {
+    heap.objects.borrow().entries().any(|(_, w)| {
+        w.upgrade().is_some_and(|o| {
+            let d = o.borrow();
+            d.mark.get() == epoch && matches!(&d.kind, Kind::Generator(g) if g.unfinished())
+        })
+    })
+}
+
+/// Pushes `v` to be marked when it is an object not reached yet.
+#[inline]
+fn push(values: &mut Vec<V>, v: &V, epoch: u32) {
+    if let V::Obj(o) = v {
+        push_object(values, o, epoch);
+    }
+}
+
+#[inline]
+fn push_object(values: &mut Vec<V>, o: &O, epoch: u32) {
+    if o.0.borrow().mark.get() != epoch {
+        values.push(V::Obj(o.clone()));
+    }
+}
+
+#[inline]
+fn push_scope(scopes: &mut Vec<Rc<Scope>>, s: &Rc<Scope>, epoch: u32) {
+    if s.mark.get() != epoch {
+        scopes.push(s.clone());
     }
 }
 

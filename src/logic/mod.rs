@@ -2,14 +2,23 @@
 //! No JavaScript engine is involved: the program is a tree of statements and expressions, and the
 //! interpreter gives them JavaScript's meaning, as far as rendering code uses it.
 
+mod bigint;
 mod builtins;
 mod compile;
+mod fiber;
 mod gc;
+mod generator;
+mod host;
 pub mod interp;
 mod intl;
 mod intl_data;
+mod intl_number;
+mod intl_number_data;
+mod intrinsics;
 pub mod ir;
+mod iter;
 mod json_in;
+mod number_format;
 mod promise;
 mod props;
 mod regexp;
@@ -155,6 +164,10 @@ pub enum Unrendered {
     Rejected(String),
 }
 
+/// How much a heap grows past double before it is collected, so a world with almost nothing alive is not
+/// collected after every render.
+const MIN_GROWTH: usize = 1024;
+
 /// Values a world keeps at once; keeping one more forgets the one kept first.
 const MAX_KEPT: usize = 16;
 
@@ -241,14 +254,19 @@ impl World<'_> {
 
     /// Frees what renders left behind once the heap has doubled since the last collection. A server calls it
     /// after it has answered, so no request waits for the collector.
+    ///
+    /// The heap counts only what is alive: an object or scope reference counting frees leaves it at once. So it
+    /// grows by what a render leaves in cycles, and doubling is reached every few renders rather than after each.
     pub fn collect_if_grown(&self) {
-        if self.heap.len() > 2 * self.live.get() + 20_000 {
+        if self.heap.len() > 2 * self.live.get() + MIN_GROWTH {
             self.collect();
         }
     }
 
     /// Frees everything no longer reachable from the world. Returns how many objects and scopes went.
     pub fn collect(&self) -> usize {
+        // What the collection frees gives its place in the heap back, so the heap is the current one.
+        let _current = Heap::enter(&self.heap);
         let freed = self.interp.collect(&self.heap);
         self.live.set(self.heap.len());
         freed
@@ -276,10 +294,15 @@ fn call_values(interp: &Interp, entry: &str, args: Vec<V>) -> Result<String, Str
         let node = interp.call(&f, V::Undef, args)?;
         interp.run_jobs(None)?;
         let node = interp.await_value(node)?;
-        // What the entry returns: an element is rendered, a string is the answer, anything else is written as JSON.
+        // What the entry returns: an element (or a number, a BigInt, an array) is rendered, a string is the answer, any
+        // other object is written as JSON.
         match &node {
             V::Str(s) => Ok(s.to_string()),
-            V::Obj(o) if !matches!(o.0.borrow().kind, value::Kind::Element) && !o.is_array() => interp.json_text(&node),
+            V::Obj(o)
+                if !matches!(o.0.borrow().kind, value::Kind::Element | value::Kind::BigInt(_)) && !o.is_array() =>
+            {
+                interp.json_text(&node)
+            }
             _ => interp.render_to_string(&node),
         }
     };

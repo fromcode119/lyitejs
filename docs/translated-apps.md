@@ -36,6 +36,12 @@ $ lyite logic dist/program.json Page call.json expected.html  # or: identical / 
 
 Code that cannot be translated is listed with its file and line, and fails the build. `--allow-problems` writes the program anyway; a render that reaches such code then fails, even inside a `try`, instead of reading `undefined`.
 
+These are listed the same way:
+
+- **A program that is not valid JavaScript.** Every syntax error in a file the translation reads, and the ECMAScript early errors TypeScript's checker finds (`let a; let a;`, `break` outside a loop, `a || b ?? c`), are named as `invalid JavaScript`, as an engine refuses them before running a line. A type error is not one: a valid program with a type error translates.
+- **A declaration with no code behind it.** `declare function`, `declare const`, `declare class` and anything else that only a `.d.ts` describes is never run as if it were the code. When a package ships `X.js` beside `X.d.ts`, the JavaScript is what is translated; when it ships only the declaration, that is named.
+- **A string with a lone UTF-16 surrogate** (`'\uD800'`): a lyite string is Unicode text and cannot hold half of a pair.
+
 ## Built-ins the runtime does not have
 
 A JavaScript built-in the runtime does not implement is a problem like any other, named at translation with its file and line, instead of a render that fails, or reads `undefined` and goes on, when it reaches it:
@@ -60,6 +66,8 @@ As a safety net, a call the translation could not see that reaches a member a bu
 ## Built files
 
 The input can be the app's source or what its bundler built (`react/jsx-runtime` calls, class expressions, a module reading a file beside itself through `import.meta.url`): a server that holds only built files translates those. Files such a module reads are shipped in `program.data/files/`, and only they can be read.
+
+Packages are read as Node and bundlers read them: from the `node_modules` above the importer, through `exports` (patterns included), `module` or `main`, following re-exports into other packages. A CommonJS module (`module.exports`, `require`) runs once, when first read, and its `module.exports` is its default export, as Node imports it. A `require` made by `createRequire(import.meta.url)`, as a server bundle's banner makes one, knows the modules the file names with a literal.
 
 ## A prelude for shared code
 

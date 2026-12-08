@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use super::interp::{Interp, R};
 use super::regexp_syntax;
-use super::value::{Kind, O, V};
+use super::value::{Kind, Slot, O, V};
 
 pub enum Engine {
     Linear(regex::Regex),
@@ -301,11 +301,10 @@ pub fn escape_source(src: &str) -> String {
     out
 }
 
-/// What a regular expression object answers for `key` itself: its flags, its source and `lastIndex`.
-pub fn member(src: &str, flags: &str, last: &V, key: &str) -> Option<V> {
+/// What `RegExp.prototype`'s accessors answer for a regular expression: its flags and its source.
+pub fn member(src: &str, flags: &str, key: &str) -> Option<V> {
     let flag = |c: char| Some(V::Bool(flags.contains(c)));
     match key {
-        "lastIndex" => Some(last.clone()),
         "source" => Some(V::Str(Rc::from(escape_source(src)))),
         "flags" => Some(V::Str(Rc::from(canonical_flags(flags)))),
         "global" => flag('g'),
@@ -435,26 +434,6 @@ impl Interp<'_> {
         self.put_last_index(rx, V::Num(0.0))
     }
 
-    /// `RegExp.prototype.flags`: the flags `this` says it has, each read from it.
-    pub fn regexp_flags(&self, this: &V) -> R<V> {
-        let mut out = String::new();
-        for (key, c) in [
-            ("hasIndices", 'd'),
-            ("global", 'g'),
-            ("ignoreCase", 'i'),
-            ("multiline", 'm'),
-            ("dotAll", 's'),
-            ("unicode", 'u'),
-            ("unicodeSets", 'v'),
-            ("sticky", 'y'),
-        ] {
-            if self.get_str(this, key)?.truthy() {
-                out.push(c);
-            }
-        }
-        Ok(V::Str(Rc::from(out)))
-    }
-
     fn regex_this(&self, this: &V, method: &str) -> R<O> {
         match this {
             V::Obj(o) if matches!(o.0.borrow().kind, Kind::Regex(..)) => Ok(o.clone()),
@@ -466,7 +445,7 @@ impl Interp<'_> {
 
     fn object_this(&self, this: &V, method: &str) -> R<()> {
         match this {
-            V::Obj(_) => Ok(()),
+            v if is_object(v) => Ok(()),
             _ => self.type_error(format!(
                 "RegExp.prototype.{method} called on a value that is not an object"
             )),
@@ -477,11 +456,52 @@ impl Interp<'_> {
     /// the algorithms read (`exec`, `flags`, …), its `lastIndex` is a number, and it is not sticky.
     pub fn plain_regex(&self, v: &V) -> Option<O> {
         let V::Obj(o) = v else { return None };
-        let d = o.0.borrow();
-        match &d.kind {
-            Kind::Regex(_, _, flags, V::Num(_)) if d.props.is_empty() && !flags.contains('y') => Some(o.clone()),
-            _ => None,
+        {
+            let d = o.0.borrow();
+            match &d.kind {
+                Kind::Regex(_, _, flags, V::Num(_))
+                    if d.props.is_empty() && d.proto.is_none() && !flags.contains('y') => {}
+                _ => return None,
+            }
         }
+        self.regexp_prototype_unchanged().then(|| o.clone())
+    }
+
+    /// Whether what the algorithms read from `RegExp.prototype` is still the built-in: nothing is checked until a
+    /// script changes some built-in prototype.
+    fn regexp_prototype_unchanged(&self) -> bool {
+        if !self.patched.get() {
+            return true;
+        }
+        let Some(p) = self.native("RegExp.prototype").obj().cloned() else {
+            return false;
+        };
+        let d = p.0.borrow();
+        let is = |key: &str, native: &str| match d.props.get(key) {
+            Some(Slot::Data(V::Obj(f)) | Slot::Accessor(Some(V::Obj(f)), _)) => {
+                matches!(&f.0.borrow().kind, Kind::Native(n, _) if *n == native)
+            }
+            _ => false,
+        };
+        is("exec", "re.exec")
+            && is("flags", "re.get.flags")
+            && ["global", "unicode", "unicodeSets", "sticky", "hasIndices"]
+                .iter()
+                .all(|k| d.props.get(k).is_some_and(|s| matches!(s, Slot::Accessor(Some(V::Obj(f)), _) if matches!(&f.0.borrow().kind, Kind::Native(n, _) if n.strip_prefix("re.get.") == Some(*k)))))
+            && [
+                "@@Symbol.match",
+                "@@Symbol.matchAll",
+                "@@Symbol.replace",
+                "@@Symbol.search",
+                "@@Symbol.split",
+            ]
+            .iter()
+            .all(|k| match d.props.get(k) {
+                Some(Slot::Data(V::Obj(f))) => {
+                    matches!(&f.0.borrow().kind, Kind::Native(n, _) if n.strip_prefix("re.") == Some(*k))
+                }
+                _ => false,
+            })
     }
 
     /// The methods of `RegExp.prototype`.
@@ -550,9 +570,14 @@ impl Interp<'_> {
     /// moves past when the expression is global or sticky.
     pub fn regexp_builtin_exec(&self, o: &O, s: &Rc<str>) -> R<V> {
         let (re, flags) = parts(o);
-        let last = match &o.0.borrow().kind {
-            Kind::Regex(_, _, _, l) => l.clone(),
-            _ => V::Undef,
+        let last = {
+            let d = o.0.borrow();
+            match (d.props.get("lastIndex"), &d.kind) {
+                // Given attributes of its own by `defineProperty`.
+                (Some(Slot::Data(v)), _) => v.clone(),
+                (_, Kind::Regex(_, _, _, l)) => l.clone(),
+                _ => V::Undef,
+            }
         };
         let last = self.to_length(&last)?;
         let global = flags.contains('g');
@@ -599,7 +624,9 @@ impl Interp<'_> {
             if re.capture_names().next().is_none() {
                 return V::Undef;
             }
+            // A groups object has no prototype, so a name like `toString` is only ever a group.
             let g = O::new(Kind::Plain, None);
+            g.0.borrow_mut().bare = true;
             for n in re.capture_names() {
                 g.set_own(n, value(n));
             }
@@ -627,7 +654,7 @@ impl Interp<'_> {
         let builtin = matches!(&exec, V::Obj(f) if matches!(f.0.borrow().kind, Kind::Native("re.exec", _)));
         if !builtin && exec.type_of() == "function" {
             let result = self.call(&exec, r.clone(), vec![V::Str(s.clone())])?;
-            if !matches!(result, V::Obj(_) | V::Null) {
+            if !(is_object(&result) || matches!(result, V::Null)) {
                 return self.type_error("exec must return an object or null");
             }
             return Ok(result);
@@ -994,6 +1021,11 @@ impl Interp<'_> {
     }
 }
 
+/// An object in the language's sense: symbols and BigInts are kept as objects here but are primitives there.
+fn is_object(v: &V) -> bool {
+    matches!(v.type_of(), "object" | "function")
+}
+
 /// `SameValue`: `NaN` is itself, and `0` is not `-0`.
 fn same_value(a: &V, b: &V) -> bool {
     match (a, b) {
@@ -1023,6 +1055,9 @@ impl Interp<'_> {
     /// `IsRegExp`: an object whose `Symbol.match` says so, or a regular expression.
     fn is_regexp(&self, v: &V) -> R<bool> {
         let V::Obj(o) = v else { return Ok(false) };
+        if !is_object(v) {
+            return Ok(false);
+        }
         let m = self.get_str(v, "@@Symbol.match")?;
         if !matches!(m, V::Undef) {
             return Ok(m.truthy());
@@ -1063,7 +1098,7 @@ impl Interp<'_> {
             if name != "s.matchAll" && self.plain_regex(&pattern).is_some() {
                 return Ok(None);
             }
-            if let V::Obj(_) = pattern {
+            if is_object(&pattern) {
                 let method = self.get_str(&pattern, symbol)?;
                 if !method.is_nullish() {
                     if method.type_of() != "function" {

@@ -13,6 +13,25 @@ What changed in each version of lyite.js, newest first.
 - A call that reaches a member a built-in value does not have stops the render naming it
   (`String.prototype.isWellFormed is not implemented in lyite`) instead of a `TypeError` the app could catch and
   render a fallback for.
+- Server rendering matches React 19 where its own server tests and real libraries found a difference: a state
+  update during render renders the component again until it settles; React is one complete object however it is
+  reached (`React.version`, `{ ...React }`, a CommonJS `require('react')` in a bundle); `<select multiple>` with
+  an array value; custom elements' attributes; an empty `href` or `data`; the text of `<script>` and `<style>`;
+  children given as an iterable object; `cloneElement` of any object. `structuredClone`, `Request` and `Headers`
+  are there for code that renders on a server, and so are the UTC setters of `Date`; a date used as a number is
+  its time.
+- Generators run: `function*`, generator methods, `yield` anywhere an expression can stand, `yield*`, and
+  `return()`/`throw()` with the body's `finally` blocks. Each body runs on a small stack of its own that it stops
+  and continues on, so code that makes no generator pays nothing for them. `async` generators and `for await`
+  run too, an `await` in their body letting the caller carry on as JavaScript does. A world that keeps an
+  unfinished generator for a later render frees nothing between renders while it is reachable, since its stack
+  holds values no collection can see.
+- `for...of`, array destructuring and spread read an iterator one value at a time and close it when they leave
+  early, so an endless generator can be looped over until a `break`. A rest element may be a pattern
+  (`[a, ...[b, c]]`) or a property (`[...o.list] = xs`).
+- The `Iterator` global: `Iterator.from`, `Iterator.concat` and the helpers (`map`, `filter`, `take`, `drop`,
+  `flatMap`, `reduce`, `toArray`, `forEach`, `some`, `every`, `find`), and `EvalError`, `URIError` and
+  `AggregateError` reachable by name.
 
 ## 0.2.0 · 7 December 2026
 
@@ -55,6 +74,10 @@ What changed in each version of lyite.js, newest first.
 - `Intl.getCanonicalLocales`, `Intl.DisplayNames` for language names in English, and `Intl.Locale` with
   `maximize()`, answering as ICU does from Unicode CLDR 48: three-letter language codes such as `fil` are known,
   and the likely script of a language (`ar` → Arab, `zh-TW` → Hant) is found.
+- `Intl.NumberFormat` and `Number.prototype.toLocaleString` write numbers, percents, prices and compact numbers
+  as ICU 78 with CLDR 48 does, in every locale it knows: currency symbols, codes and names, accounting, grouping,
+  sign display, digit and rounding options, `format`, `formatToParts`, `resolvedOptions` and
+  `supportedLocalesOf`. Units, scientific notation and other rounding modes stop the render with a clear error.
 - A function body is made ready to run the first time it is called: each statement and expression becomes a
   small closure, so the tree is not walked again on every call. Calls write plain parameters straight into their
   slots and reuse a finished call's scope; objects built the same way share one shape, property names are

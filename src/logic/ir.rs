@@ -214,6 +214,10 @@ pub struct Global {
     #[serde(rename = "fn")]
     pub func: Option<Rc<Func>>,
     pub cls: Option<Rc<Cls>>,
+    /// A module-level `var`: read while its own initialiser runs (`var E = f(E || {})`), it is `undefined`, as a
+    /// hoisted `var` is, where a `let` or `const` is not initialised yet.
+    #[serde(default, rename = "var")]
+    pub is_var: bool,
 }
 
 #[derive(Deserialize)]
@@ -233,6 +237,9 @@ pub struct Func {
     /// Whether the function reads `arguments`, so the list is made only for one that does.
     #[serde(default)]
     pub args: bool,
+    /// The function's `name`: its own, or the one of the variable or key it is assigned to where it is written.
+    #[serde(default)]
+    pub name: Option<Rc<str>>,
     #[serde(skip)]
     pub layout: Lay,
 }
@@ -283,6 +290,9 @@ pub struct Cls {
     /// made in before its static parts run.
     #[serde(default, rename = "selfName")]
     pub self_name: Option<Rc<str>>,
+    /// The class's `name`: its own, or the variable's it is assigned to where it is written.
+    #[serde(default)]
+    pub name: Option<Rc<str>>,
     /// Legacy decorators of the class itself; one that returns a value replaces the class.
     #[serde(default)]
     pub decorators: Box<[E]>,
@@ -313,11 +323,17 @@ pub enum Pat {
     Obj {
         props: Box<[PatProp]>,
         rest: Option<Rc<str>>,
+        /// A `...rest` that is not a plain name: a place in an assignment (`({ ...o.p } = v)`).
+        #[serde(default)]
+        rp: Option<Box<Pat>>,
     },
     #[serde(rename = "arr")]
     Arr {
         items: Box<[Option<PatItem>]>,
         rest: Option<Rc<str>>,
+        /// A rest element that is itself a pattern or a place (`[a, ...[b, c]]`, `[...o.list] = xs`).
+        #[serde(default)]
+        rp: Option<Box<Pat>>,
     },
     /// In a destructuring assignment, any assignable place: `[a[i], a[j]] = [a[j], a[i]]`.
     #[serde(rename = "target")]
@@ -331,8 +347,12 @@ fn interned<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Rc<str>, D::Error>
 
 #[derive(Deserialize)]
 pub struct PatProp {
-    #[serde(deserialize_with = "interned")]
+    /// The property's name; empty when it is computed.
+    #[serde(default, deserialize_with = "interned")]
     pub key: Rc<str>,
+    /// A computed name (`{ [k]: v }`), evaluated each time the pattern binds, before the property is read.
+    #[serde(default, rename = "ck")]
+    pub computed: Option<E>,
     pub pat: Pat,
     pub def: Option<E>,
 }
@@ -388,6 +408,9 @@ pub enum S {
         body: Box<[S]>,
         #[serde(skip)]
         l: Lay,
+        /// `for await`: each step's result, and each value of a synchronous iterator, is awaited.
+        #[serde(default, rename = "await")]
+        aw: bool,
     },
     #[serde(rename = "for-in")]
     ForIn {
@@ -524,6 +547,10 @@ pub enum E {
     Logic { op: Op, a: Box<E>, b: Box<E> },
     #[serde(rename = "bin")]
     Bin { op: Op, a: Box<E>, b: Box<E> },
+    /// A long run of one operator, `a || b || c || …` or `a + b + c + …`, evaluated left to right as the nested
+    /// `bin` or `logic` nodes it stands for. Written flat so a run of hundreds does not nest hundreds deep.
+    #[serde(rename = "chain")]
+    Chain { op: Op, items: Box<[E]> },
     #[serde(rename = "arr")]
     Arr { items: Box<[E]> },
     #[serde(rename = "obj")]
@@ -560,10 +587,24 @@ pub enum E {
     },
     #[serde(rename = "regex")]
     Regex { src: Box<str>, flags: Box<str> },
+    /// A BigInt literal, its digits in base 10 (`-12`); read once, a new value each time it is evaluated.
+    #[serde(rename = "bigint")]
+    BigInt {
+        v: Box<str>,
+        #[serde(skip)]
+        parsed: OnceCell<Rc<super::bigint::BigInt>>,
+    },
     #[serde(rename = "tpl")]
     Tpl { parts: Box<[TplPart]> },
     #[serde(rename = "await")]
     Await { v: Box<E> },
+    /// `yield v`, or with `d` `yield* v`, inside a generator's body.
+    #[serde(rename = "yield")]
+    Yield {
+        v: Option<Box<E>>,
+        #[serde(default)]
+        d: bool,
+    },
     #[serde(rename = "import")]
     Import { a: Box<[E]>, ns: Option<Box<E>> },
     #[serde(rename = "ns")]
