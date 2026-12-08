@@ -10,7 +10,7 @@
 //! A stack is reserved address space with a guard page below it; the system commits a page only when it is first
 //! touched. Stacks of finished fibers are kept on the thread for reuse.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 /// The size of a fiber's stack. The interpreter keeps a render within [`super::interp::STACK_BUDGET`] of where
 /// its stack starts; this leaves room past that for native code between two of its checks.
@@ -212,7 +212,11 @@ impl Stack {
         if let Some(s) = SPARE.with(|s| s.borrow_mut().pop()) {
             return Some(s);
         }
-        arch::reserve(STACK_SIZE).map(Stack)
+        let s = arch::reserve(STACK_SIZE).map(Stack);
+        if s.is_some() {
+            RESERVED.with(|r| r.set(r.get() + 1));
+        }
+        s
     }
 
     fn top(&self) -> usize {
@@ -237,11 +241,19 @@ impl Stack {
 impl Drop for Stack {
     fn drop(&mut self) {
         arch::release(self.0, STACK_SIZE);
+        let _ = RESERVED.try_with(|r| r.set(r.get() - 1));
     }
 }
 
 thread_local! {
     static SPARE: RefCell<Vec<Stack>> = const { RefCell::new(Vec::new()) };
+    /// Stacks reserved on this thread and not yet released: in use or spare.
+    static RESERVED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How many fiber stacks this thread holds, in use or kept for the next fiber.
+pub fn stacks() -> usize {
+    RESERVED.with(Cell::get)
 }
 
 type Start = Box<dyn FnOnce(Suspender)>;
@@ -279,6 +291,11 @@ impl Fiber {
             stack: Some(stack),
             panic: None,
         }))))
+    }
+
+    /// Whether the function has started running.
+    pub fn started(&self) -> bool {
+        unsafe { (*self.0).start.is_none() }
     }
 
     /// What the function on the fiber stops with.

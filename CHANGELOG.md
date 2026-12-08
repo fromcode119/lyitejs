@@ -20,6 +20,10 @@ What changed in each version of lyite.js, newest first.
   render, stopped part way, is collected around like any other value: what its stopped body holds (the block
   it is in, a `for...of`'s iterator, the operands an expression had worked out before its `yield`) is kept
   where the collector reaches it, so one that never finishes does not keep a world from freeing its cycles.
+- A generator dropped part way (`const it = gen(); it.next()` on every render, never finished) is unwound
+  before the next render or collection: its stopped body is continued once with a signal no `catch` takes,
+  every frame gives up what it holds, and its stack goes back to be used again. No `finally` of it runs, as
+  a generator nobody continues never runs one. A world that ends does the same for the ones it still holds.
 - `for...of`, array destructuring and spread read an iterator one value at a time and close it when they leave
   early, so an endless generator can be looped over until a `break`. A rest element may be a pattern
   (`[a, ...[b, c]]`) or a property (`[...o.list] = xs`).

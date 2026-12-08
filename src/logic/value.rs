@@ -269,6 +269,10 @@ impl Scope {
     /// `None` when something still holds it (a closure made in it, the collector).
     pub fn recycle(mut scope: Rc<Scope>) -> Option<Rc<Scope>> {
         let s = Rc::get_mut(&mut scope)?;
+        // One the collector emptied (it was unreachable while something still held it) has no slots to use again.
+        if s.slots.get_mut().len() != s.layout.names.len() {
+            return None;
+        }
         for slot in s.slots.get_mut().iter_mut() {
             *slot = None;
         }

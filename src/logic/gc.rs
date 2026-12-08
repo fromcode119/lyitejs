@@ -17,6 +17,7 @@ use super::value::{Heap, Kind, Scope, Slot, O, V};
 impl Interp<'_> {
     /// Marks from the world's roots and empties the rest of `heap`. Returns how many objects and scopes were freed.
     pub fn collect(&self, heap: &Heap) -> usize {
+        self.unwind_abandoned();
         let mut values: Vec<V> = Vec::new();
         let mut scopes: Vec<Rc<Scope>> = vec![self.root.clone()];
         self.roots(&mut values);
@@ -131,6 +132,28 @@ impl Interp<'_> {
             }
         }
         heap.weak.borrow_mut().retain(|w| w.strong_count() > 0);
+
+        // A generator nothing reaches, stopped part way, has its body unwound before anything is emptied: its frames
+        // give up what they hold while it is all still whole.
+        let stopped: Vec<Rc<super::generator::Gen>> = heap
+            .objects
+            .borrow()
+            .entries()
+            .filter_map(|(_, w)| {
+                let o = w.upgrade()?;
+                let d = o.borrow();
+                match &d.kind {
+                    Kind::Generator(g) if d.mark.get() != epoch => Some(g.clone()),
+                    _ => None,
+                }
+            })
+            .collect();
+        for g in &stopped {
+            self.unwind_unreachable(g);
+        }
+        drop(stopped);
+        // What those bodies let go of may have been the last hold on other stopped generators.
+        self.unwind_abandoned();
 
         // Empty the unreachable, holding what comes out until no registry is borrowed, then let it all drop: each
         // object and scope gives its place back as it goes. What comes out is moved, not dropped, so whatever held

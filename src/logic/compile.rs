@@ -546,7 +546,7 @@ fn statement_at(s: &S, label: Option<&'static str>) -> St {
                         result = h.run(it, inner);
                     }
                 }
-                if let Some(f) = &fin {
+                if let (Some(f), false) = (&fin, matches!(result, Err(Ctl::Abandon))) {
                     // What the `try` ends with waits while the `finally` runs, which may stop a generator.
                     let _held = match &result {
                         Err(Ctl::Throw(v) | Ctl::Ret(v)) => Some(it.held.hold(v)),

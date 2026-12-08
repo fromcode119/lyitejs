@@ -32,6 +32,11 @@ use std::rc::Rc;
 use interp::{Ctl, Interp};
 use value::{Heap, V};
 
+/// How many native stacks generator bodies hold on this thread, running, stopped or kept for the next one.
+pub fn fiber_stacks() -> usize {
+    fiber::stacks()
+}
+
 /// A translated program, loaded once and rendered many times.
 pub struct Logic {
     program: ir::Program,
@@ -143,6 +148,16 @@ pub struct World<'p> {
     heap: Rc<Heap>,
     /// Objects and scopes alive after the last collection: the next one runs once the heap has doubled.
     live: Cell<usize>,
+}
+
+impl Drop for World<'_> {
+    fn drop(&mut self) {
+        // What the world kept is let go and what is left in cycles collected while the world is still whole, so a
+        // generator stopped in a cycle is unwound rather than left holding its stack.
+        let _current = Heap::enter(&self.heap);
+        self.interp.release_world();
+        self.interp.collect(&self.heap);
+    }
 }
 
 /// A value kept in a world by name, placed at `key` of argument `arg` when a render names it.
@@ -280,6 +295,8 @@ fn call(interp: &Interp, entry: &str, args: &[serde_json::Value]) -> Result<Stri
 }
 
 fn call_values(interp: &Interp, entry: &str, args: Vec<V>) -> Result<String, String> {
+    // Generators the last render dropped part way are unwound before this one starts.
+    interp.unwind_abandoned();
     let id = interp
         .prog
         .entries
@@ -313,6 +330,6 @@ fn call_values(interp: &Interp, entry: &str, args: Vec<V>) -> Result<String, Str
                 format!("uncaught {text}")
             }
         }
-        Ctl::Ret(_) | Ctl::Brk(_) | Ctl::Cont(_) => "control flow escaped a function".into(),
+        Ctl::Ret(_) | Ctl::Brk(_) | Ctl::Cont(_) | Ctl::Abandon => "control flow escaped a function".into(),
     })
 }

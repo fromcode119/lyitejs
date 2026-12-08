@@ -48,6 +48,8 @@ pub enum Resume {
     Next(V),
     Throw(V),
     Return(V),
+    /// Nothing reaches the generator any more: its stopped body unwinds (see [`Ctl::Abandon`]).
+    Abandon,
 }
 
 /// What a body stopped with.
@@ -86,6 +88,73 @@ pub struct Gen {
     /// For an array's, a map's, a set's or a string's iterator, which it is and what it has left to give.
     listing: Option<ListKind>,
     list: RefCell<Option<Iter>>,
+}
+
+thread_local! {
+    /// Stopped bodies of generators nothing reaches any more, each to be unwound at the next safe point: the start
+    /// of a render or of a collection (see [`Interp::unwind_abandoned`]).
+    static ABANDONED: RefCell<Vec<Abandoned>> = const { RefCell::new(Vec::new()) };
+    /// Whether a body is being unwound now: any stop it reaches answers [`Resume::Abandon`].
+    static UNWINDING: Cell<bool> = const { Cell::new(false) };
+    /// The numbers of the interpreters alive on this thread, and the next to give: a world is known by its number,
+    /// never by its address, which a later world may be given.
+    static WORLDS: RefCell<(usize, Vec<usize>)> = const { RefCell::new((0, Vec::new())) };
+}
+
+/// A number for a new interpreter, alive until [`close_world`].
+pub(crate) fn open_world() -> usize {
+    WORLDS.with(|w| {
+        let mut w = w.borrow_mut();
+        w.0 += 1;
+        let id = w.0;
+        w.1.push(id);
+        id
+    })
+}
+
+fn world_alive(id: usize) -> bool {
+    WORLDS.try_with(|w| w.borrow().1.contains(&id)).unwrap_or(false)
+}
+
+/// A stopped body whose generator is gone: what continuing it to its end needs.
+struct Abandoned {
+    world: usize,
+    fiber: Fiber,
+    depth: usize,
+    held: Frames,
+}
+
+impl Gen {
+    /// The stopped body, taken out to be unwound: `None` when it never started (its start is dropped as a value)
+    /// or has ended.
+    fn take_stopped(&self) -> Option<Abandoned> {
+        let fiber = self.fiber.borrow_mut().take()?;
+        if !fiber.started() {
+            return None;
+        }
+        Some(Abandoned {
+            world: self.world,
+            fiber,
+            depth: self.depth.get(),
+            held: Frames {
+                values: RefCell::new(self.held.values.take()),
+                at: RefCell::new(self.held.at.take()),
+                rel: Cell::new(self.held.rel.get()),
+            },
+        })
+    }
+}
+
+impl Drop for Gen {
+    fn drop(&mut self) {
+        // Dropped anywhere: in the middle of a property write, during a collection. The body is unwound later.
+        if let Some(a) = self.take_stopped() {
+            // A body whose world has ended is not continued: its stack goes back, what it holds stays.
+            if world_alive(a.world) {
+                let _ = ABANDONED.try_with(|q| q.borrow_mut().push(a));
+            }
+        }
+    }
 }
 
 /// The built-in lists with iterators of their own: each kind has its own prototype and `next`.
@@ -319,8 +388,8 @@ impl Held {
     }
 
     /// `g`'s body continues at call level `depth`: its frames become the ones kept.
-    fn enter(&self, g: &Gen, depth: usize) -> Saved {
-        let mine = self.swap_frames(&g.held);
+    fn enter(&self, held: &Frames, depth: usize) -> Saved {
+        let mine = self.swap_frames(held);
         Saved {
             on: self.on.replace(true),
             base: self.base.replace(depth),
@@ -330,11 +399,11 @@ impl Held {
     }
 
     /// `g`'s body stopped or ended: what its frames hold goes back into it.
-    fn leave(&self, g: &Gen, s: Saved) {
+    fn leave(&self, held: &Frames, s: Saved) {
         let theirs = self.swap_frames(&Frames::default());
-        g.held.values.replace(theirs.values.take());
-        g.held.at.replace(theirs.at.take());
-        g.held.rel.set(theirs.rel.get());
+        held.values.replace(theirs.values.take());
+        held.at.replace(theirs.at.take());
+        held.rel.set(theirs.rel.get());
         if let Some(f) = s.frames {
             self.swap_frames(&f);
         }
@@ -503,6 +572,87 @@ impl<'p> Interp<'p> {
 
     // ---- running a generator ---------------------------------------------------------------------------------
 
+    /// Unwinds the stopped bodies of this world's generators that nothing reaches any more: each is continued
+    /// once with [`Ctl::Abandon`], which every frame passes on, giving up what it holds, until the body ends and
+    /// its stack goes back to be used again. Runs where nothing is borrowed: before a render and a collection.
+    pub fn unwind_abandoned(&self) {
+        let me = self.world;
+        loop {
+            let next = ABANDONED.with(|q| {
+                let mut q = q.borrow_mut();
+                let at = q.iter().position(|a| a.world == me)?;
+                Some(q.swap_remove(at))
+            });
+            match next {
+                Some(a) => self.unwind(a),
+                None => return,
+            }
+        }
+    }
+
+    /// Unwinds `g`'s stopped body now: the collector found nothing reaches it.
+    pub(crate) fn unwind_unreachable(&self, g: &Gen) {
+        if let Some(a) = g.take_stopped() {
+            self.unwind(a);
+        }
+    }
+
+    /// Lets go of what this world keeps between renders, unwinding each generator body that lets go of, until
+    /// nothing more is let go. What is left is held only in cycles, for a collection to free.
+    pub(crate) fn release_world(&self) {
+        loop {
+            self.unwind_abandoned();
+            let globals = std::mem::take(&mut *self.globals.borrow_mut());
+            let natives = std::mem::take(&mut *self.natives.borrow_mut());
+            let kept = std::mem::take(&mut *self.kept.borrow_mut());
+            let lits = std::mem::take(&mut *self.lits.borrow_mut());
+            let namespaces = std::mem::take(&mut *self.namespaces.borrow_mut());
+            let any = globals.iter().any(Option::is_some)
+                || !natives.is_empty()
+                || !kept.is_empty()
+                || !lits.is_empty()
+                || !namespaces.is_empty();
+            drop((globals, natives, kept, lits, namespaces));
+            let queued = ABANDONED.with(|q| q.borrow().iter().any(|a| a.world == self.world));
+            if !any && !queued {
+                break;
+            }
+        }
+    }
+
+    /// Ends this world: what it keeps is let go (see [`Interp::release_world`]), and a body still stopped after
+    /// that, held in a cycle, has its stack given back without being continued.
+    pub(crate) fn close_world(&self) {
+        self.release_world();
+        let me = self.world;
+        WORLDS.with(|w| w.borrow_mut().1.retain(|&id| id != me));
+        let rest: Vec<Abandoned> = ABANDONED.with(|q| {
+            let mut q = q.borrow_mut();
+            let (mine, others) = std::mem::take(&mut *q).into_iter().partition(|a| a.world == me);
+            *q = others;
+            mine
+        });
+        drop(rest);
+    }
+
+    fn unwind(&self, mut a: Abandoned) {
+        // No generator is the running one: whatever the body stops at answers `Abandon`, and nothing it ends with
+        // is written anywhere.
+        self.running.borrow_mut().push(None);
+        let depth = self.depth.get();
+        let base = self.stack_base.get();
+        self.depth.set(depth + a.depth);
+        self.stack_base.set(a.fiber.top());
+        let held = self.held.enter(&a.held, depth);
+        let was = UNWINDING.with(|u| u.replace(true));
+        a.fiber.resume();
+        UNWINDING.with(|u| u.set(was));
+        self.held.leave(&a.held, held);
+        self.depth.set(depth);
+        self.stack_base.set(base);
+        self.running.borrow_mut().pop();
+    }
+
     fn generator_object(&self, brand: Brand, proto: O, scope: Option<Rc<Scope>>, roots: Vec<V>) -> (O, Rc<Gen>) {
         let g = Rc::new(Gen {
             state: Cell::new(State::Start),
@@ -512,7 +662,7 @@ impl<'p> Interp<'p> {
             input: RefCell::new(None),
             output: RefCell::new(None),
             depth: Cell::new(0),
-            world: self as *const Interp<'p> as usize,
+            world: self.world,
             scope,
             roots: RefCell::new(roots),
             underlying: None,
@@ -602,7 +752,7 @@ impl<'p> Interp<'p> {
             input: RefCell::new(None),
             output: RefCell::new(None),
             depth: Cell::new(0),
-            world: self as *const Interp<'p> as usize,
+            world: self.world,
             scope: None,
             roots: RefCell::new(roots),
             underlying: Some(underlying),
@@ -648,7 +798,7 @@ impl<'p> Interp<'p> {
 
     /// Continues `g`'s body with `msg` until it stops again.
     fn resume(&self, g: &Rc<Gen>, msg: Resume) -> R<Out> {
-        if g.world != self as *const Interp<'p> as usize {
+        if g.world != self.world {
             return self.type_error("a generator made by another render");
         }
         let Some(mut fiber) = g.fiber.borrow_mut().take() else {
@@ -663,9 +813,9 @@ impl<'p> Interp<'p> {
         let base = self.stack_base.get();
         self.depth.set(depth + g.depth.get());
         self.stack_base.set(fiber.top());
-        let held = self.held.enter(g, depth);
+        let held = self.held.enter(&g.held, depth);
         let finished = fiber.resume();
-        self.held.leave(g, held);
+        self.held.leave(&g.held, held);
         g.depth.set(self.depth.get().saturating_sub(depth));
         self.depth.set(depth);
         self.stack_base.set(base);
@@ -689,6 +839,10 @@ impl<'p> Interp<'p> {
         let s = {
             let running = self.running.borrow();
             let Some(Some(g)) = running.last() else {
+                // A body being unwound that tries to stop again is not continued: it goes on unwinding.
+                if UNWINDING.with(Cell::get) {
+                    return Resume::Abandon;
+                }
                 return Resume::Throw(self.error("SyntaxError", "yield outside a generator"));
             };
             g.output.replace(Some(out));
@@ -700,6 +854,8 @@ impl<'p> Interp<'p> {
         let running = self.running.borrow();
         match running.last() {
             Some(Some(g)) => g.input.take().unwrap_or(Resume::Next(V::Undef)),
+            // Continued by `unwind`: nothing will ever ask this body for a value again.
+            _ if UNWINDING.with(Cell::get) => Resume::Abandon,
             _ => Resume::Next(V::Undef),
         }
     }
@@ -732,6 +888,7 @@ impl<'p> Interp<'p> {
             Resume::Next(x) => Ok(x),
             Resume::Throw(e) => Err(Ctl::Throw(e)),
             Resume::Return(x) => Err(Ctl::Ret(x)),
+            Resume::Abandon => Err(Ctl::Abandon),
         }
     }
 
@@ -750,6 +907,7 @@ impl<'p> Interp<'p> {
             Resume::Next(x) => Ok(x),
             Resume::Throw(e) => Err(Ctl::Throw(e)),
             Resume::Return(x) => Err(Ctl::Ret(x)),
+            Resume::Abandon => Err(Ctl::Abandon),
         }
     }
 
@@ -781,6 +939,7 @@ impl<'p> Interp<'p> {
             Resume::Throw(e) => Err(Ctl::Throw(e)),
             // An `async` generator awaits the value it is asked to return with.
             Resume::Return(x) => Err(Ctl::Ret(self.gen_await(x)?)),
+            Resume::Abandon => Err(Ctl::Abandon),
         }
     }
 
@@ -813,6 +972,7 @@ impl<'p> Interp<'p> {
         let mut received = Resume::Next(V::Undef);
         loop {
             let r = match received {
+                Resume::Abandon => return Err(Ctl::Abandon),
                 Resume::Next(x) => settle(self.call(&next, iterator.clone(), vec![x])?)?,
                 Resume::Throw(x) => {
                     let m = self.get_str(&iterator, "throw")?;
@@ -858,6 +1018,7 @@ impl<'p> Interp<'p> {
         let mut received = Resume::Next(V::Undef);
         loop {
             let r = match received {
+                Resume::Abandon => return Err(Ctl::Abandon),
                 Resume::Next(x) => self.call(&next, iterator.clone(), vec![x])?,
                 Resume::Throw(x) => {
                     let m = self.get_str(&iterator, "throw")?;
@@ -945,6 +1106,7 @@ impl<'p> Interp<'p> {
                 return match msg {
                     Resume::Return(v) => Ok(self.iter_result(v, true)),
                     Resume::Throw(e) => Err(Ctl::Throw(e)),
+                    Resume::Abandon => Err(Ctl::Abandon),
                     Resume::Next(_) => unreachable!(),
                 };
             }
@@ -1400,7 +1562,7 @@ impl<'p> Interp<'p> {
             input: RefCell::new(None),
             output: RefCell::new(None),
             depth: Cell::new(0),
-            world: self as *const Interp<'p> as usize,
+            world: self.world,
             scope: None,
             roots: RefCell::new(Vec::new()),
             underlying: None,
@@ -1532,6 +1694,10 @@ impl<'p> Interp<'p> {
         let Iter::Obj { it, sync, .. } = i else {
             return completion;
         };
+        // A body being unwound runs nothing on its way out, not even an iterator's `return`.
+        if matches!(completion, Err(Ctl::Abandon)) {
+            return completion;
+        }
         let threw = matches!(&completion, Err(Ctl::Throw(_)));
         let m = match self.get_str(it, "return") {
             Ok(m) => m,
