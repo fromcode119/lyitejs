@@ -84,6 +84,8 @@ impl Interp<'_> {
             "Function" => Ok(self.native("parseInt")),
             "Symbol" => self.call_native("Symbol", V::Undef, vec![s("a")]),
             "Promise" => self.call_native("Promise.resolve", V::Undef, vec![V::Undef]),
+            // An abstract class: what inherits from its prototype is an iterator.
+            "Iterator" => self.sample_iterator(),
             "RegExp" => self.regex("a", ""),
             "Date" => self.construct(c, vec![V::Num(0.0)]),
             "URL" => self.construct(c, vec![s("https://example.com/")]),

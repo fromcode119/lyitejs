@@ -107,6 +107,8 @@ pub enum Kind {
     Context,
     Error,
     Promise(super::promise::PState),
+    /// A generator, an `async` generator or an iterator helper (see `generator.rs`).
+    Generator(Rc<super::generator::Gen>),
 }
 
 /// The names a scope declares, worked out once when the program is loaded (see `resolve.rs`): each has a slot.

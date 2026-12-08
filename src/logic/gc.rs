@@ -79,6 +79,7 @@ impl Interp<'_> {
                         values.push(h.clone());
                     }
                     Kind::Promise(state) => state.trace(&mut values),
+                    Kind::Generator(g) => g.trace(&mut values, &mut scopes),
                     _ => {}
                 }
                 continue;

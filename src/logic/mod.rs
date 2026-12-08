@@ -4,11 +4,14 @@
 
 mod builtins;
 mod compile;
+mod fiber;
 mod gc;
+mod generator;
 pub mod interp;
 mod intl;
 mod intl_data;
 pub mod ir;
+mod iter;
 mod json_in;
 mod promise;
 mod props;

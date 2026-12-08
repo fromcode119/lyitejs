@@ -71,12 +71,15 @@ fn pat_names(p: &Pat, out: &mut Vec<Rc<str>>) {
                 add(out, r);
             }
         }
-        Pat::Arr { items, rest } => {
+        Pat::Arr { items, rest, rp } => {
             for item in items.iter().flatten() {
                 pat_names(&item.pat, out);
             }
             if let Some(r) = rest {
                 add(out, r);
+            }
+            if let Some(p) = rp {
+                pat_names(p, out);
             }
         }
         Pat::Target { .. } => {}
@@ -197,12 +200,15 @@ impl Resolver<'_> {
                     }
                 }
             }
-            Pat::Arr { items, .. } => {
+            Pat::Arr { items, rp, .. } => {
                 for item in items.iter().flatten() {
                     self.pat(&item.pat);
                     if let Some(d) = &item.def {
                         self.expr(d);
                     }
+                }
+                if let Some(p) = rp {
+                    self.pat(p);
                 }
             }
             Pat::Target { t } => self.expr(t),
@@ -228,7 +234,7 @@ impl Resolver<'_> {
                 self.block(e, le);
             }
             S::Block { body, l } => self.block(body, l),
-            S::ForOf { pat, of, body, l } | S::ForIn { pat, of, body, l } => {
+            S::ForOf { pat, of, body, l, .. } | S::ForIn { pat, of, body, l } => {
                 self.expr(of);
                 let mut names = Vec::new();
                 pat_names(pat, &mut names);
@@ -367,6 +373,11 @@ impl Resolver<'_> {
                 self.func(func);
             }
             E::Spread { v } | E::Await { v } => self.expr(v),
+            E::Yield { v, .. } => {
+                if let Some(v) = v {
+                    self.expr(v);
+                }
+            }
             E::Fn { func } => self.func(func),
             E::Class { cls } => self.class(cls),
             E::El { ty, props, children } => {

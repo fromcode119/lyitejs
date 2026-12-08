@@ -685,6 +685,7 @@ impl<'p> Interp<'p> {
             "ReferenceError" => self.native("ReferenceError"),
             "SyntaxError" => self.native("SyntaxError"),
             "Promise" => self.native("Promise"),
+            "Iterator" => self.native("Iterator"),
             "Reflect" => self.native("Reflect"),
             "Proxy" => self.native("Proxy"),
             "Intl" => self.native("Intl"),
@@ -883,6 +884,11 @@ impl<'p> Interp<'p> {
         if let Some(x) = constant {
             return Ok(Some(V::Num(x)));
         }
+        if n == "Iterator" {
+            if let Some(v) = self.iterator_static(key) {
+                return Ok(Some(v));
+            }
+        }
         if n == "Symbol"
             && matches!(
                 key,
@@ -1009,7 +1015,7 @@ impl<'p> Interp<'p> {
                 self.define(inst, "stack", V::str(""));
                 Ok(())
             }
-            "Object" => Ok(()),
+            "Object" | "Iterator" => Ok(()),
             _ => self.init_react_instance(n, inst, args),
         }
     }
@@ -1018,6 +1024,7 @@ impl<'p> Interp<'p> {
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
         Ok(match n {
             "Intl.DisplayNames" | "Intl.Locale" => return self.construct_intl(n, &args),
+            "Iterator" => return self.type_error("Abstract class Iterator not directly constructable"),
             "Object" => V::Obj(O::new(Kind::Plain, None)),
             "Array" => match args.as_slice() {
                 [V::Num(len)] => {
@@ -1146,6 +1153,9 @@ impl<'p> Interp<'p> {
             "fs" => return self.fs_native(name, &args),
             "intl" => return self.intl_method(name, &this, &args),
             "promise" | "Promise" | "queueMicrotask" => return self.promise_native(name, &this, &args),
+            "gen" | "agen" | "helper" | "list" | "wrap" | "iter" | "Iterator" => {
+                return self.generator_native(name, &this, &args)
+            }
             _ => {}
         }
         Ok(match name {

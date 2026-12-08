@@ -117,14 +117,17 @@ pub struct Interp<'p> {
     /// Bytes of strings and array slots this render has built, against [`RENDER_BUDGET`].
     allocated: Cell<usize>,
     /// How deep calls, conversions and rendering are nested, against [`MAX_DEPTH`].
-    depth: Cell<usize>,
+    pub(crate) depth: Cell<usize>,
     /// Objects `JSON.stringify` is inside of, to refuse a cycle as JavaScript does.
     pub visiting: RefCell<Vec<O>>,
     pub jobs: super::promise::Jobs,
     namespaces: RefCell<HashMap<String, V, foldhash::fast::RandomState>>,
     evaluated: RefCell<HashSet<String, foldhash::fast::RandomState>>,
     /// Where the native stack stood when this render began, to measure how much of it the render uses.
-    stack_base: Cell<usize>,
+    pub(crate) stack_base: Cell<usize>,
+    /// The generators whose bodies are running, innermost last: a `yield` stops the last one.
+    /// `None` marks an `async` function called from one, whose `await`s are its own.
+    pub(crate) running: RefCell<Vec<Option<Rc<super::generator::Gen>>>>,
     pub react: super::render::ReactState,
     /// Object and array literals, made once per world as a module would hold them (see `E::Lit`).
     lits: RefCell<HashMap<usize, V, foldhash::fast::RandomState>>,
@@ -160,6 +163,7 @@ impl<'p> Interp<'p> {
             namespaces: RefCell::new(HashMap::default()),
             evaluated: RefCell::new(HashSet::default()),
             stack_base: Cell::new(0),
+            running: RefCell::new(Vec::new()),
             react: Default::default(),
             lits: RefCell::new(HashMap::default()),
             units: RefCell::new(Vec::new()),
@@ -307,15 +311,12 @@ impl<'p> Interp<'p> {
     pub fn closure(&self, func: &Rc<Func>, cx: &Cx) -> V {
         let this = if func.arrow { Some(cx.this.clone()) } else { None };
         cx.scope.capture();
-        V::Obj(O::new(
-            Kind::Func(Rc::new(Closure {
-                func: func.clone(),
-                env: cx.scope.clone(),
-                this,
-                home: if func.arrow { cx.home.clone() } else { None },
-            })),
-            None,
-        ))
+        self.func_object(Closure {
+            func: func.clone(),
+            env: cx.scope.clone(),
+            this,
+            home: if func.arrow { cx.home.clone() } else { None },
+        })
     }
 
     // ---- classes ---------------------------------------------------------------------------------------------
@@ -352,10 +353,12 @@ impl<'p> Interp<'p> {
                 this: None,
                 home: Some(prototype.clone()),
             };
-            prototype.0.borrow_mut().props.insert(
-                super::props::intern(m),
-                Slot::Data(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))),
-            );
+            let method = self.func_object(clo);
+            prototype
+                .0
+                .borrow_mut()
+                .props
+                .insert(super::props::intern(m), Slot::Data(method));
         }
         for (g, f) in &c.getters {
             let clo = Closure {
@@ -376,7 +379,7 @@ impl<'p> Interp<'p> {
                 this: None,
                 home: Some(class_obj.clone()),
             };
-            class_obj.set_own(m, V::Obj(O::new(Kind::Func(Rc::new(clo)), None)));
+            class_obj.set_own(m, self.func_object(clo));
         }
         for (g, f) in &c.static_getters {
             let clo = Closure {
@@ -516,6 +519,7 @@ impl<'p> Interp<'p> {
         }
         let native = match &o.0.borrow().kind {
             Kind::Native(n, _) => Some(*n),
+            Kind::Func(c) if c.func.gen => return self.type_error("not a constructor"),
             Kind::Func(_) => None,
             _ => return self.type_error("not a constructor"),
         };
@@ -621,7 +625,7 @@ impl<'p> Interp<'p> {
             Kind::Func(c) => {
                 let c = c.clone();
                 drop(d);
-                self.run_closure(&c, this, args)
+                self.run_closure(f, &c, this, args)
             }
             Kind::Native(n, bound) => {
                 let (n, this) = (*n, bound.clone().unwrap_or(this));
@@ -650,7 +654,8 @@ impl<'p> Interp<'p> {
         }
     }
 
-    pub fn run_closure(&self, clo: &Closure, this: V, args: Vec<V>) -> R<V> {
+    /// A call of `f`, whose closure is `clo`.
+    pub fn run_closure(&self, f: &V, clo: &Closure, this: V, args: Vec<V>) -> R<V> {
         let body = super::compile::Body::of_func(&clo.func);
         if let Some(params) = body.plain_params() {
             let scope = body.scope(self, &clo.func, &clo.env);
@@ -659,10 +664,10 @@ impl<'p> Interp<'p> {
             }
             return self.run_body(clo, body, this, scope);
         }
-        let _depth = self.enter()?;
         if clo.func.gen {
-            return self.unsupported("a generator function was called while rendering");
+            return self.call_generator(f, clo, this, args);
         }
+        let _depth = self.enter()?;
         let scope = self.fn_scope(&clo.func, &clo.env);
         let cx = Cx {
             scope,
@@ -675,12 +680,19 @@ impl<'p> Interp<'p> {
             cx.scope.declare(&Rc::from("arguments"), list);
         }
         self.bind_params(&clo.func.params, args, &cx)?;
-        let result = body.call(self, &cx);
-
         if clo.func.is_async {
+            // Inside a generator's body, the `await`s of an `async` function it calls are the function's own.
+            let inside = !self.running.borrow().is_empty();
+            if inside {
+                self.running.borrow_mut().push(None);
+            }
+            let result = body.call(self, &cx);
+            if inside {
+                self.running.borrow_mut().pop();
+            }
             return self.async_result(result);
         }
-        result
+        body.call(self, &cx)
     }
 
     /// A call whose arguments the caller already wrote into `scope` (see `compile::call`).
@@ -712,7 +724,7 @@ impl<'p> Interp<'p> {
         }
     }
 
-    fn bind_params(&self, params: &[super::ir::Param], args: Vec<V>, cx: &Cx) -> R<()> {
+    pub(crate) fn bind_params(&self, params: &[super::ir::Param], args: Vec<V>, cx: &Cx) -> R<()> {
         let mut args = args.into_iter();
         for p in params {
             if p.rest {
@@ -806,9 +818,9 @@ impl<'p> Interp<'p> {
                     )?;
                 }
             }
-            Pat::Arr { items, rest } => {
+            Pat::Arr { items, rest, rp } => {
                 // A short array, as `[key, value]` of `Object.entries`, is read in place.
-                if rest.is_none() {
+                if rest.is_none() && rp.is_none() {
                     let direct = match &v {
                         V::Obj(o) => match &o.0.borrow().kind {
                             Kind::Array(list) => Some(
@@ -834,31 +846,49 @@ impl<'p> Interp<'p> {
                         return Ok(());
                     }
                 }
-                let list = self.iterate(&v)?;
-                let mut it = list.into_iter();
-                for item in items {
-                    let mut x = it.next().unwrap_or(V::Undef);
-                    if let Some(item) = item {
-                        if matches!(x, V::Undef) {
-                            if let Some(d) = &item.def {
-                                x = self.eval(d, cx)?;
+                let has_rest = rest.is_some() || rp.is_some();
+                self.destructure(
+                    &v,
+                    items.len(),
+                    has_rest,
+                    |i, fetch| match &items[i] {
+                        Some(item) => {
+                            // A place (`o[k]`) is worked out before the value is read, as JavaScript does.
+                            let place = self.target_place(&item.pat, cx)?;
+                            let mut x = fetch()?;
+                            if matches!(x, V::Undef) {
+                                if let Some(d) = &item.def {
+                                    x = self.eval(d, cx)?;
+                                }
+                            }
+                            match place {
+                                Some((o, k)) => self.set_rc(&o, &k, x),
+                                None => self.bind(&item.pat, x, cx, declare),
                             }
                         }
-                        self.bind(&item.pat, x, cx, declare)?;
-                    }
-                }
-                if let Some(r) = rest {
-                    let rest: Vec<V> = it.collect();
-                    self.bind(
-                        &Pat::Id {
-                            n: r.clone(),
-                            r: Default::default(),
-                        },
-                        V::Obj(O::new(Kind::Array(rest), None)),
-                        cx,
-                        declare,
-                    )?;
-                }
+                        None => fetch().map(drop),
+                    },
+                    |collect| match (rp, rest) {
+                        (Some(p), _) => {
+                            let place = self.target_place(p, cx)?;
+                            let list = V::Obj(O::new(Kind::Array(collect()?), None));
+                            match place {
+                                Some((o, k)) => self.set_rc(&o, &k, list),
+                                None => self.bind(p, list, cx, declare),
+                            }
+                        }
+                        (None, Some(r)) => self.bind(
+                            &Pat::Id {
+                                n: r.clone(),
+                                r: Default::default(),
+                            },
+                            V::Obj(O::new(Kind::Array(collect()?), None)),
+                            cx,
+                            declare,
+                        ),
+                        (None, None) => Ok(()),
+                    },
+                )?;
             }
         }
         Ok(())
@@ -932,19 +962,14 @@ impl<'p> Interp<'p> {
                 }
             }
             S::Block { body, l } => self.block(body, l, cx),
-            S::ForOf { pat, of, body, l } => {
-                let items = self.iterate(&self.eval(of, cx)?)?;
-                for item in items {
+            S::ForOf { pat, of, body, l, aw } => {
+                let of = self.eval(of, cx)?;
+                self.for_of(&of, *aw, label, |item| {
                     let inner = self.scoped(cx, l);
                     let inner = inner.as_ref().unwrap_or(cx);
                     self.bind(pat, item, inner, true)?;
-                    match self.exec_body(body, inner) {
-                        Err(Ctl::Brk(None)) => break,
-                        Err(Ctl::Cont(l)) if continues(&l, label) => continue,
-                        other => other?,
-                    }
-                }
-                Ok(())
+                    self.exec_body(body, inner)
+                })
             }
             S::ForIn { pat, of, body, l } => {
                 let target = self.eval(of, cx)?;
@@ -1447,8 +1472,9 @@ impl<'p> Interp<'p> {
             }
             E::Await { v } => {
                 let value = self.eval(v, cx)?;
-                self.await_value(value)
+                self.await_any(value)
             }
+            E::Yield { v, d } => self.eval_yield(v.as_deref(), *d, cx),
             E::Import { ns: Some(ns), .. } => {
                 if let E::Ns { id } = &**ns {
                     self.evaluate_module(id)?;
@@ -2366,19 +2392,10 @@ impl<'p> Interp<'p> {
                         .collect()),
                     _ => {
                         drop(d);
-                        let it = self.get_str(v, "@@Symbol.iterator")?;
-                        if it.is_nullish() {
-                            return self.type_error(format!("{} is not iterable", self.describe(v)));
-                        }
-                        let iterator = self.call(&it, v.clone(), vec![])?;
-                        let next = self.get_str(&iterator, "next")?;
+                        let mut iter = self.get_iter(v)?;
                         let mut out = Vec::new();
-                        loop {
-                            let r = self.call(&next, iterator.clone(), vec![])?;
-                            if self.get_str(&r, "done")?.truthy() {
-                                break;
-                            }
-                            out.push(self.get_str(&r, "value")?);
+                        while let Some(x) = self.iter_step(&mut iter)? {
+                            out.push(x);
                             if out.len() > 10_000_000 {
                                 return self.unsupported("an endless iterator");
                             }

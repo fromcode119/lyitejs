@@ -13,6 +13,15 @@ What changed in each version of lyite.js, newest first.
 - A call that reaches a member a built-in value does not have stops the render naming it
   (`String.prototype.isWellFormed is not implemented in lyite`) instead of a `TypeError` the app could catch and
   render a fallback for.
+- Generators run: `function*`, generator methods, `yield` anywhere an expression can stand, `yield*`, and
+  `return()`/`throw()` with the body's `finally` blocks. Each body runs on a small stack of its own that it stops
+  and continues on, so code that makes no generator pays nothing for them. `async` generators and `for await`
+  run too, an `await` in their body letting the caller carry on as JavaScript does.
+- `for...of`, array destructuring and spread read an iterator one value at a time and close it when they leave
+  early, so an endless generator can be looped over until a `break`. A rest element may be a pattern
+  (`[a, ...[b, c]]`) or a property (`[...o.list] = xs`).
+- The `Iterator` global: `Iterator.from`, `Iterator.concat` and the helpers (`map`, `filter`, `take`, `drop`,
+  `flatMap`, `reduce`, `toArray`, `forEach`, `some`, `every`, `find`).
 
 ## 0.2.0 · 7 December 2026
 

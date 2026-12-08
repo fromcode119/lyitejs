@@ -318,6 +318,9 @@ pub enum Pat {
     Arr {
         items: Box<[Option<PatItem>]>,
         rest: Option<Rc<str>>,
+        /// A rest element that is itself a pattern or a place (`[a, ...[b, c]]`, `[...o.list] = xs`).
+        #[serde(default)]
+        rp: Option<Box<Pat>>,
     },
     /// In a destructuring assignment, any assignable place: `[a[i], a[j]] = [a[j], a[i]]`.
     #[serde(rename = "target")]
@@ -388,6 +391,9 @@ pub enum S {
         body: Box<[S]>,
         #[serde(skip)]
         l: Lay,
+        /// `for await`: each step's result, and each value of a synchronous iterator, is awaited.
+        #[serde(default, rename = "await")]
+        aw: bool,
     },
     #[serde(rename = "for-in")]
     ForIn {
@@ -564,6 +570,13 @@ pub enum E {
     Tpl { parts: Box<[TplPart]> },
     #[serde(rename = "await")]
     Await { v: Box<E> },
+    /// `yield v`, or with `d` `yield* v`, inside a generator's body.
+    #[serde(rename = "yield")]
+    Yield {
+        v: Option<Box<E>>,
+        #[serde(default)]
+        d: bool,
+    },
     #[serde(rename = "import")]
     Import { a: Box<[E]>, ns: Option<Box<E>> },
     #[serde(rename = "ns")]

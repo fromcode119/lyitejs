@@ -42,7 +42,7 @@ export type Program = {
 export type Link = Required<Pick<Program, 'exposed' | 'exposedBoot'>> & Pick<Program, 'modules'>;
 type Fn = { params: Param[]; body: Stmt[]; arrow?: boolean; name?: string; args?: boolean };
 type Param = { pat: Pattern; def?: Expr; rest?: boolean };
-type Pattern = { k: 'id'; n: string } | { k: 'target'; t: Expr } | { k: 'obj'; props: { key: string; pat: Pattern; def?: Expr }[]; rest?: string } | { k: 'arr'; items: ({ pat: Pattern; def?: Expr } | null)[]; rest?: string };
+type Pattern = { k: 'id'; n: string } | { k: 'target'; t: Expr } | { k: 'obj'; props: { key: string; pat: Pattern; def?: Expr }[]; rest?: string } | { k: 'arr'; items: ({ pat: Pattern; def?: Expr } | null)[]; rest?: string; rp?: Pattern };
 type Cls = { ext?: Expr; ctor?: Fn; fields: { n: string; v?: Expr }[]; methods: Record<string, Fn>; getters: Record<string, Fn>; statics: Record<string, Fn>; staticGetters: Record<string, Fn>; staticFields: { n: string; v?: Expr; block?: Stmt[] }[]; setters?: Record<string, Fn>; staticSetters?: Record<string, Fn>; assign?: boolean; memberDecorators?: { n: string; static: boolean; desc: boolean; ds: Expr[] }[]; decorators?: Expr[] };
 
 // A JSON module's value: its text, which the server parses only if a render reads it.
@@ -589,6 +589,8 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     if (n.kind === ts.SyntaxKind.NullKeyword) return { k: 'lit', v: null };
     if (n.kind === ts.SyntaxKind.ThisKeyword) return { k: 'this' };
     if (n.kind === ts.SyntaxKind.SuperKeyword) return { k: 'super' };
+    // `yield` is a reserved word in strict code, which a module is: never a name.
+    if (ts.isIdentifier(n) && n.text === 'yield') return problem(n, 'yield used as a name in strict code');
     if (ts.isIdentifier(n)) return n.text === 'undefined' ? { k: 'undef' } : resolveIdent(n, L);
     if (ts.isRegularExpressionLiteral(n)) { const m = /^\/(.*)\/([a-z]*)$/s.exec(n.text)!; return { k: 'regex', src: m[1], flags: m[2] }; }
     if (ts.isTemplateExpression(n)) return { k: 'tpl', parts: [n.head.text, ...n.templateSpans.flatMap((s) => [expr(s.expression, L), s.literal.text])] };
@@ -658,8 +660,29 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     }
     // Asynchronous code is translated as it is; the server refuses it only if a render actually reaches it.
     if (ts.isAwaitExpression(n)) return { k: 'await', v: expr(n.expression, L) };
+    // `yield` stops the generator's body where it is; `yield*` hands every step to another iterator.
+    if (ts.isYieldExpression(n)) {
+      const misplaced = yieldMisplaced(n);
+      if (misplaced) return problem(n, misplaced);
+      // `yield` then `*` on the next line: no line break may come between them.
+      if (!n.expression && ts.isBinaryExpression(n.parent) && n.parent.left === n && n.parent.operatorToken.kind === ts.SyntaxKind.AsteriskToken) return problem(n, 'yield* split across lines');
+    }
+    if (ts.isYieldExpression(n)) return { k: 'yield', ...(n.expression ? { v: expr(n.expression, L) } : {}), ...(n.asteriskToken ? { d: true } : {}) };
     if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword) return { k: 'import', a: args(n.arguments, L) };
     return problem(n, `unsupported expression ${ts.SyntaxKind[n.kind]}`);
+  };
+  // Why a `yield` cannot stand where it is written, or null: only the body of a generator may hold one.
+  const yieldMisplaced = (n: ts.YieldExpression): string | null => {
+    for (let p: ts.Node = n; p.parent; p = p.parent) {
+      const parent = p.parent;
+      if (ts.isPropertyDeclaration(parent) || ts.isClassStaticBlockDeclaration(parent)) return 'yield in a class field or static block';
+      if (ts.isFunctionLike(parent)) {
+        if (!(parent as ts.FunctionLikeDeclaration).asteriskToken) return 'yield outside a generator';
+        if (ts.isParameter(p)) return 'yield in the parameters of a generator';
+        return null;
+      }
+    }
+    return 'yield outside a generator';
   };
   // Whether a named function expression refers to itself by its name.
   const readsOwnName = (n: ts.FunctionExpression): boolean => {
@@ -680,6 +703,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   const args = (list: ts.NodeArray<ts.Expression>, L: Set<string>[]) => list.map((a) => ts.isSpreadElement(a) ? { k: 'spread', v: expr(a.expression, L) } : expr(a, L));
   const target = (n: ts.Expression, L: Set<string>[]): Expr => {
     if (ts.isParenthesizedExpression(n) || ts.isNonNullExpression(n) || ts.isAsExpression(n)) return target((n as any).expression, L);
+    if (ts.isIdentifier(n) && n.text === 'yield') return problem(n, 'yield used as a name in strict code');
     if (ts.isIdentifier(n)) return L.some((s) => s.has(n.text)) ? { k: 'var', n: n.text } : resolveIdent(n, L);
     if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) return expr(n, L);
     if (ts.isArrayLiteralExpression(n) || ts.isObjectLiteralExpression(n)) return { k: 'pattern', pat: assignPattern(n, L) };
@@ -691,13 +715,16 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     const withDefault = (e: ts.Expression) => ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.EqualsToken ? { pat: assignPattern(e.left, L), def: expr(e.right, L) } : { pat: assignPattern(e, L) };
     const restName = (e: ts.Expression): string | undefined => { if (ts.isIdentifier(e) && L.some((s) => s.has(e.text))) return e.text; problem(e, 'rest element that is not a local name'); return undefined; };
     if (ts.isArrayLiteralExpression(n)) {
-      const items: ({ pat: Pattern; def?: Expr } | null)[] = []; let rest: string | undefined;
+      const items: ({ pat: Pattern; def?: Expr } | null)[] = []; let rest: string | undefined; let rp: Pattern | undefined;
       for (const e of n.elements) {
+        if (ts.isSpreadElement(e) && (e !== n.elements[n.elements.length - 1] || n.elements.hasTrailingComma)) problem(e, 'rest element that is not last');
+        if (ts.isSpreadElement(e) && ts.isBinaryExpression(e.expression) && e.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken) problem(e, 'rest element with an initializer');
         if (ts.isOmittedExpression(e)) items.push(null);
-        else if (ts.isSpreadElement(e)) rest = restName(e.expression);
+        // A rest element that is a local name is assigned by name; any other place or pattern receives the array.
+        else if (ts.isSpreadElement(e)) { if (ts.isIdentifier(e.expression) && L.some((s) => s.has(e.expression.text))) rest = restName(e.expression); else rp = assignPattern(e.expression, L); }
         else items.push(withDefault(e));
       }
-      return { k: 'arr', items, rest };
+      return { k: 'arr', items, rest, ...(rp ? { rp } : {}) };
     }
     if (ts.isObjectLiteralExpression(n)) {
       const props: { key: string; pat: Pattern; def?: Expr }[] = []; let rest: string | undefined;
@@ -770,13 +797,16 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
       return { k: 'obj', props, rest };
     }
     if (ts.isArrayBindingPattern(n)) {
-      const items: ({ pat: Pattern; def?: Expr } | null)[] = []; let rest: string | undefined;
+      const items: ({ pat: Pattern; def?: Expr } | null)[] = []; let rest: string | undefined; let rp: Pattern | undefined;
       for (const e of n.elements) {
         if (ts.isOmittedExpression(e)) { items.push(null); continue; }
+        if (e.dotDotDotToken && (e !== n.elements[n.elements.length - 1] || n.elements.hasTrailingComma)) problem(e, 'rest element that is not last');
+        if (e.dotDotDotToken && e.initializer) problem(e, 'rest element with an initializer');
+        if (e.dotDotDotToken && !ts.isIdentifier(e.name)) { rp = pattern(e.name, L, declare); continue; }
         if (e.dotDotDotToken) { rest = (e.name as ts.Identifier).text; declare?.add(rest); continue; }
         items.push({ pat: pattern(e.name, L, declare), def: e.initializer ? expr(e.initializer, L) : undefined });
       }
-      return { k: 'arr', items, rest };
+      return { k: 'arr', items, rest, ...(rp ? { rp } : {}) };
     }
     problem(n, 'assignment pattern');
     return { k: 'id', n: '_' };
@@ -846,9 +876,11 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     if (ts.isForOfStatement(s) || ts.isForInStatement(s)) {
       const scope2 = new Set<string>(); const L2 = [...L, scope2];
       const init = s.initializer;
-      const pat: Pattern = !ts.isVariableDeclarationList(init) ? { k: 'id', n: (init as ts.Identifier).getText() }
+      // A head that is not a declaration assigns each value to a place or a pattern of places.
+      const pat: Pattern = !ts.isVariableDeclarationList(init) ? targets(assignPattern(init as ts.Expression, L))
         : movedVars.has(init) ? targets(pattern(init.declarations[0].name, L2, null)) : pattern(init.declarations[0].name, L2, scope2);
-      return [{ k: ts.isForOfStatement(s) ? 'for-of' : 'for-in', pat, of: expr(s.expression, L), body: sub(s.statement, L2) }];
+      const aw = ts.isForOfStatement(s) && s.awaitModifier ? { await: true } : {};
+      return [{ k: ts.isForOfStatement(s) ? 'for-of' : 'for-in', pat, of: expr(s.expression, L), body: sub(s.statement, L2), ...aw }];
     }
     if (ts.isForStatement(s)) {
       const scope2 = new Set<string>(); const L2 = [...L, scope2];
@@ -869,6 +901,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
       const scope2 = new Set<string>(); const L2 = [...L, scope2];
       return [{ k: 'switch', v: expr(s.expression, L), cases: s.caseBlock.clauses.map((c) => ({ test: ts.isCaseClause(c) ? expr(c.expression, L2) : null, body: c.statements.flatMap((x) => stmt(x, L2, scope2)) })) }];
     }
+    if (ts.isLabeledStatement(s) && s.label.text === 'yield') problem(s.label, 'yield used as a label in strict code');
     if (ts.isLabeledStatement(s)) return [{ k: 'label', label: s.label.text, body: stmt(s.statement, L, scope) }];
     if (ts.isFunctionDeclaration(s) && s.name) return [{ k: 'let', pat: { k: 'id', n: s.name.text }, v: { k: 'fn', fn: fn(s, L, false) } }];
     if (ts.isClassDeclaration(s) && s.name) return [{ k: 'let', pat: { k: 'id', n: s.name.text }, v: { k: 'class', cls: cls(s, L) } }];
@@ -880,7 +913,11 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   const targets = (p: Pattern): Pattern => {
     if (p.k === 'id') return { k: 'target', t: { k: 'var', n: p.n } };
     if (p.k === 'obj') return { ...p, props: p.props.map((x) => ({ ...x, pat: targets(x.pat) })) };
-    if (p.k === 'arr') return { ...p, items: p.items.map((x) => x && { ...x, pat: targets(x.pat) }) };
+    if (p.k === 'arr') {
+      // A rest name is assigned like the others: it becomes a rest place.
+      const rp = p.rp ? targets(p.rp) : p.rest ? targets({ k: 'id', n: p.rest }) : undefined;
+      return { ...p, items: p.items.map((x) => x && { ...x, pat: targets(x.pat) }), rest: undefined, ...(rp ? { rp } : {}) };
+    }
     return p;
   };
   const sub = (s: ts.Statement, L: Set<string>[]) => ts.isBlock(s) ? block(s.statements, L) : stmt(s, [...L, new Set()], new Set());
@@ -910,7 +947,9 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     }
     for (const m of n.members) {
       const isStatic = !!ts.getCombinedModifierFlags(m as ts.Declaration) && (ts.getCombinedModifierFlags(m as ts.Declaration) & ts.ModifierFlags.Static) !== 0;
-      const name = m.name ? (ts.isIdentifier(m.name) || ts.isPrivateIdentifier(m.name) || ts.isStringLiteral(m.name) ? (m.name as any).text : m.name.getText()) : '';
+      // A well-known symbol (`*[Symbol.iterator]()`) is the key the runtime reads it under.
+      const symbol = m.name && ts.isComputedPropertyName(m.name) && ts.isPropertyAccessExpression(m.name.expression) && ts.isIdentifier(m.name.expression.expression) && m.name.expression.expression.text === 'Symbol' ? `@@Symbol.${m.name.expression.name.text}` : undefined;
+      const name = symbol ?? (m.name ? (ts.isIdentifier(m.name) || ts.isPrivateIdentifier(m.name) || ts.isStringLiteral(m.name) ? (m.name as any).text : m.name.getText()) : '');
       const ds = ts.canHaveDecorators(m) ? ts.getDecorators(m) ?? [] : [];
       if (ds.length) {
         if (!o.experimentalDecorators) problem(m, 'standard (non-experimental) decorator');

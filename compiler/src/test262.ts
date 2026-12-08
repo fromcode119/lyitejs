@@ -30,6 +30,7 @@ type Result = { path: string; status: string; reason: string };
 /** The scope measured, in this order. A directory not present in the checkout is passed over. */
 const SCOPE = [
   ...['String', 'StringIteratorPrototype', 'Array', 'ArrayIteratorPrototype', 'Object', 'JSON', 'Number', 'Math', 'Map', 'MapIteratorPrototype', 'Set', 'SetIteratorPrototype', 'WeakMap', 'WeakSet', 'Promise', 'RegExp', 'RegExpStringIteratorPrototype', 'Date', 'Symbol', 'Function', 'Error', 'NativeErrors', 'AggregateError', 'Boolean', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'encodeURI', 'encodeURIComponent', 'decodeURI', 'decodeURIComponent', 'Infinity', 'NaN', 'undefined', 'global', 'Reflect', 'Proxy', 'Iterator', 'GeneratorPrototype'].map((d) => `built-ins/${d}`),
+  ...['GeneratorFunction', 'AsyncGeneratorFunction', 'AsyncGeneratorPrototype', 'AsyncIteratorPrototype', 'AsyncFromSyncIteratorPrototype'].map((d) => `built-ins/${d}`),
   'intl402',
   'language',
 ];
