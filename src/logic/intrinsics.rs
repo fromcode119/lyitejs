@@ -653,6 +653,7 @@ impl Interp<'_> {
         if let Kind::Builtin(n) = kind {
             if n.ends_with(".prototype") {
                 self.patched.set(true);
+                self.proto_epoch.set(self.proto_epoch.get() + 1);
             }
         }
     }
@@ -889,7 +890,7 @@ impl Interp<'_> {
                 _ => None,
             },
             Kind::Regex(.., last) if key == "lastIndex" => {
-                Some((Slot::Data(last.clone()), NO_ENUM | NO_CONFIG | frozen))
+                Some((Slot::Data(last.value()), NO_ENUM | NO_CONFIG | frozen))
             }
             Kind::Native(n, Some(_)) if !gone && matches!(key, "length" | "name") => {
                 let n = *n;

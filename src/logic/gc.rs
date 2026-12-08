@@ -84,7 +84,7 @@ impl Interp<'_> {
                         push(&mut values, h, epoch);
                     }
                     Kind::Promise(state) => state.trace(&mut values),
-                    Kind::Regex(_, _, _, last) => values.push(last.clone()),
+                    Kind::Regex(_, _, _, super::value::LastIndex::Value(last)) => values.push((**last).clone()),
                     Kind::Generator(g) => g.trace(&mut values, &mut scopes),
                     _ => {}
                 }
