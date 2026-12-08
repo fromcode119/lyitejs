@@ -99,16 +99,32 @@ fn compose_pair(a: u32, b: u32) -> Option<u32> {
 }
 
 /// `s` in normalization form `form`.
-pub fn normalize(s: &str, form: Form) -> Option<String> {
-    let first = s.bytes().position(|b| b >= 0x80)?;
+/// `Ok(None)` when it is `s` already; `Err` with the UTF-16 length reached when the result would be longer than `limit`
+/// code units, found while decomposing, before the text it expands to is held: one character can become eighteen.
+pub fn normalize(s: &str, form: Form, limit: usize) -> Result<Option<String>, usize> {
+    let Some(first) = s.bytes().position(|b| b >= 0x80) else {
+        return Ok(None);
+    };
     if form == Form::Nfc && s.chars().all(|c| (c as u32) < 0x300) {
-        return None;
+        return Ok(None);
     }
     let compat = form.compat();
+    // A composed form can come out shorter than its decomposition: that is held to a bound, the result to `limit`.
+    let bound = if form.composed() {
+        limit.saturating_mul(3)
+    } else {
+        limit
+    };
     let mut cps: Vec<u32> = Vec::with_capacity(s.len());
     cps.extend(s[..first].bytes().map(u32::from));
+    let mut units = first;
     for c in s[first..].chars() {
+        let at = cps.len();
         decompose(c as u32, compat, &mut cps);
+        units += cps[at..].iter().map(|&c| if c > 0xffff { 2 } else { 1 }).sum::<usize>();
+        if units > bound {
+            return Err(units);
+        }
     }
     // Canonical order: each run of marks sorted, stably, by class.
     let mut i = 0;
@@ -125,13 +141,13 @@ pub fn normalize(s: &str, form: Form) -> Option<String> {
     }
     if form.composed() {
         cps = compose(&cps);
+        let units = cps.iter().map(|&c| if c > 0xffff { 2 } else { 1 }).sum::<usize>();
+        if units > limit {
+            return Err(units);
+        }
     }
     let out: String = cps.iter().filter_map(|&c| char::from_u32(c)).collect();
-    if out == s {
-        None
-    } else {
-        Some(out)
-    }
+    Ok(if out == s { None } else { Some(out) })
 }
 
 /// The canonical composition of a decomposed, canonically ordered sequence.
@@ -159,4 +175,29 @@ fn compose(cps: &[u32]) -> Vec<u32> {
         out.push(c);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_expanding_string_is_refused_past_the_limit_while_it_decomposes() {
+        // U+FDFA is eighteen code units in NFKD and NFKC; U+1D160 (four in NFD) is two units each.
+        let s = "\u{fdfa}".repeat(1000);
+        for form in [Form::Nfkd, Form::Nfkc] {
+            assert_eq!(
+                normalize(&s, form, 18_000).map(|o| o.map(|o| o.encode_utf16().count())),
+                Ok(Some(18_000))
+            );
+            assert!(normalize(&s, form, 17_999).is_err());
+        }
+        let s = "\u{1d160}".repeat(1000);
+        assert_eq!(
+            normalize(&s, Form::Nfd, 6_000).map(|o| o.map(|o| o.encode_utf16().count())),
+            Ok(Some(6_000))
+        );
+        assert_eq!(normalize(&s, Form::Nfd, 5_999), Err(6_000));
+        assert_eq!(normalize("abc", Form::Nfkd, 1), Ok(None));
+    }
 }

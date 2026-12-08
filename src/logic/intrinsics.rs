@@ -43,6 +43,10 @@ pub fn is_builtin_object(name: &str) -> bool {
             | "Reflect"
             | "Intl"
             | "Intl.NumberFormat.prototype"
+            | "Intl.DateTimeFormat.prototype"
+            | "Intl.PluralRules.prototype"
+            | "Intl.RelativeTimeFormat.prototype"
+            | "Intl.ListFormat.prototype"
             | "Intl.Locale.prototype"
             | "console"
     ) || super::typed::is_typed_object(name)
@@ -126,6 +130,18 @@ pub fn native_length(name: &str) -> Option<u8> {
         "Intl.getCanonicalLocales" | "Intl.NumberFormat.supportedLocalesOf" | "intl.nf.formatToParts" => 1,
         "Intl.NumberFormat" | "intl.nf.resolvedOptions" | "intl.nf.format.get" => 0,
         "intl.nf.formatRange" => 2,
+        "Intl.DateTimeFormat.supportedLocalesOf" | "intl.dtf.formatToParts" => 1,
+        "Intl.DateTimeFormat" | "intl.dtf.resolvedOptions" | "intl.dtf.format.get" => 0,
+        "intl.dtf.format" => 1,
+        "intl.dtf.formatRange" | "intl.dtf.formatRangeToParts" => 2,
+        "Intl.PluralRules" | "intl.pr.resolvedOptions" => 0,
+        "Intl.PluralRules.supportedLocalesOf" | "intl.pr.select" => 1,
+        "intl.pr.selectRange" => 2,
+        "Intl.RelativeTimeFormat" | "intl.rtf.resolvedOptions" => 0,
+        "Intl.RelativeTimeFormat.supportedLocalesOf" => 1,
+        "intl.rtf.format" | "intl.rtf.formatToParts" => 2,
+        "Intl.ListFormat" | "intl.lf.resolvedOptions" => 0,
+        "Intl.ListFormat.supportedLocalesOf" | "intl.lf.format" | "intl.lf.formatToParts" => 1,
         "console.log" => 0,
         "o.hasOwnProperty" | "o.isPrototypeOf" | "o.propertyIsEnumerable" => 1,
         "o.toString" | "o.toLocaleString" | "o.valueOf" => 0,
@@ -512,6 +528,80 @@ impl Interp<'_> {
                 put(o, "DisplayNames", self.native("Intl.DisplayNames"), METHOD);
                 put(o, "Locale", self.native("Intl.Locale"), METHOD);
                 put(o, "NumberFormat", self.native("Intl.NumberFormat"), METHOD);
+                put(o, "DateTimeFormat", self.native("Intl.DateTimeFormat"), METHOD);
+                put(o, "PluralRules", self.native("Intl.PluralRules"), METHOD);
+                put(o, "RelativeTimeFormat", self.native("Intl.RelativeTimeFormat"), METHOD);
+                put(o, "ListFormat", self.native("Intl.ListFormat"), METHOD);
+            }
+            "Intl.ListFormat" => self.ctor(o, "Intl.ListFormat.prototype", &["Intl.ListFormat.supportedLocalesOf"]),
+            "Intl.ListFormat.prototype" => {
+                o.0.borrow_mut().proto = self.native("Object.prototype").obj().cloned();
+                put(o, "constructor", self.native("Intl.ListFormat"), METHOD);
+                put(o, "format", self.native("intl.lf.format"), METHOD);
+                put(o, "formatToParts", self.native("intl.lf.formatToParts"), METHOD);
+                put(o, "resolvedOptions", self.native("intl.lf.resolvedOptions"), METHOD);
+                put(o, "@@Symbol.toStringTag", V::str("Intl.ListFormat"), NO_ENUM | NO_WRITE);
+            }
+            "Intl.RelativeTimeFormat" => self.ctor(
+                o,
+                "Intl.RelativeTimeFormat.prototype",
+                &["Intl.RelativeTimeFormat.supportedLocalesOf"],
+            ),
+            "Intl.RelativeTimeFormat.prototype" => {
+                o.0.borrow_mut().proto = self.native("Object.prototype").obj().cloned();
+                put(o, "constructor", self.native("Intl.RelativeTimeFormat"), METHOD);
+                put(o, "format", self.native("intl.rtf.format"), METHOD);
+                put(o, "formatToParts", self.native("intl.rtf.formatToParts"), METHOD);
+                put(o, "resolvedOptions", self.native("intl.rtf.resolvedOptions"), METHOD);
+                put(
+                    o,
+                    "@@Symbol.toStringTag",
+                    V::str("Intl.RelativeTimeFormat"),
+                    NO_ENUM | NO_WRITE,
+                );
+            }
+            "Intl.PluralRules" => self.ctor(
+                o,
+                "Intl.PluralRules.prototype",
+                &["Intl.PluralRules.supportedLocalesOf"],
+            ),
+            "Intl.PluralRules.prototype" => {
+                o.0.borrow_mut().proto = self.native("Object.prototype").obj().cloned();
+                put(o, "constructor", self.native("Intl.PluralRules"), METHOD);
+                put(o, "select", self.native("intl.pr.select"), METHOD);
+                put(o, "selectRange", self.native("intl.pr.selectRange"), METHOD);
+                put(o, "resolvedOptions", self.native("intl.pr.resolvedOptions"), METHOD);
+                put(
+                    o,
+                    "@@Symbol.toStringTag",
+                    V::str("Intl.PluralRules"),
+                    NO_ENUM | NO_WRITE,
+                );
+            }
+            "Intl.DateTimeFormat" => self.ctor(
+                o,
+                "Intl.DateTimeFormat.prototype",
+                &["Intl.DateTimeFormat.supportedLocalesOf"],
+            ),
+            "Intl.DateTimeFormat.prototype" => {
+                o.0.borrow_mut().proto = self.native("Object.prototype").obj().cloned();
+                put(o, "constructor", self.native("Intl.DateTimeFormat"), METHOD);
+                self.getter(o, "format", "intl.dtf.format.get");
+                put(o, "formatToParts", self.native("intl.dtf.formatToParts"), METHOD);
+                put(o, "resolvedOptions", self.native("intl.dtf.resolvedOptions"), METHOD);
+                put(o, "formatRange", self.native("intl.dtf.formatRange"), METHOD);
+                put(
+                    o,
+                    "formatRangeToParts",
+                    self.native("intl.dtf.formatRangeToParts"),
+                    METHOD,
+                );
+                put(
+                    o,
+                    "@@Symbol.toStringTag",
+                    V::str("Intl.DateTimeFormat"),
+                    NO_ENUM | NO_WRITE,
+                );
             }
             "Intl.NumberFormat" => self.ctor(
                 o,
@@ -892,7 +982,12 @@ impl Interp<'_> {
             }
             Kind::Func(c) if !gone => match key {
                 "length" => {
-                    let n = c.func.params.iter().take_while(|p| p.def.is_none() && !p.rest).count();
+                    let n = c
+                        .func
+                        .params()
+                        .iter()
+                        .take_while(|p| p.def.is_none() && !p.rest)
+                        .count();
                     Some((Slot::Data(V::Num(n as f64)), META | frozen))
                 }
                 "name" => Some((
@@ -904,7 +999,7 @@ impl Interp<'_> {
             Kind::Class(c) => match key {
                 "length" if !gone => {
                     let n = c.cls.ctor.as_ref().map_or(0, |f| {
-                        f.params.iter().take_while(|p| p.def.is_none() && !p.rest).count()
+                        f.params().iter().take_while(|p| p.def.is_none() && !p.rest).count()
                     });
                     Some((Slot::Data(V::Num(n as f64)), META | frozen))
                 }
@@ -1920,6 +2015,10 @@ impl Interp<'_> {
                             | "TextEncoder"
                             | "TextDecoder"
                             | "WeakRef"
+                            | "Intl.DateTimeFormat"
+                            | "Intl.PluralRules"
+                            | "Intl.RelativeTimeFormat"
+                            | "Intl.ListFormat"
                     )
                     || super::typed::TYPED.contains(n)
             }

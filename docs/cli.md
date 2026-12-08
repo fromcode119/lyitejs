@@ -13,7 +13,7 @@ One command line tool, `lyite`, with nine commands: four for templates, three fo
 $ lyite render <templates> <template> <data.json>
 $ lyite parity <templates> <template> <data.json> <expected.html>   # exit 1 and the first difference
 $ lyite bench  <templates> <template> <data.json> <runs>
-$ lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--program program.json]
+$ lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--max-shared-bytes n] [--program program.json]
 $ lyite page        <page dir> [data.json]                    # a compiled page's HTML
 $ lyite page-parity <page dir> <data.json> <expected.html>
 $ lyite page-bench  <page dir> <runs>

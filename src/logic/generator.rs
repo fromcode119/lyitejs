@@ -715,7 +715,7 @@ impl<'p> Interp<'p> {
             let list = V::Obj(O::new(Kind::Array(args.clone()), None));
             cx.scope.declare(&Rc::from("arguments"), list);
         }
-        self.bind_params(&clo.func.params, args, &cx)?;
+        self.bind_params(clo.func.params(), args, &cx)?;
         let is_async = clo.func.is_async;
         let proto = match self.get_str(f, "prototype")? {
             V::Obj(o) => o,

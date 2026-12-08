@@ -67,6 +67,25 @@ impl Drop for EndOfThread {
     }
 }
 
+/// Asks the system allocator of a long-running server to give memory back instead of growing to the largest request
+/// it has seen: glibc raises its threshold for what it maps separately each time such a block is freed, so after one
+/// large request body every later one is cut from the arena and stays in the process. Other systems are left alone.
+pub fn return_memory_to_system() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        const M_TRIM_THRESHOLD: i32 = -1;
+        const M_MMAP_THRESHOLD: i32 = -3;
+        // SAFETY: `mallopt` only sets two tuning values of the allocator.
+        unsafe {
+            mallopt(M_MMAP_THRESHOLD, 128 << 10);
+            mallopt(M_TRIM_THRESHOLD, 256 << 10);
+        }
+    }
+}
+
 /// Makes this thread keep small freed blocks for reuse, for the rest of its life. For a thread that renders;
 /// it has an effect only when [`Small`] is the global allocator.
 pub fn keep_freed_blocks() {

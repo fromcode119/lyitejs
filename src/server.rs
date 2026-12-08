@@ -45,6 +45,8 @@ pub struct ServeOptions {
     /// The token a client must send as `Authorization: Bearer <token>` to change a page (store a computed output,
     /// reload). `None` turns page changes off.
     pub write_token: Option<String>,
+    /// The text of the values stored with `PUT /shared/<name>` that is kept at once, in bytes.
+    pub max_shared_bytes: usize,
     /// A translated program (`program.json`, with its `program.data/` beside it) served at `POST /logic/<entry>`.
     pub program: Option<PathBuf>,
     /// What the program reads as `process.env`.
@@ -69,6 +71,7 @@ impl Default for ServeOptions {
             max_results: crate::program::DEFAULT_MAX_RESULTS,
             finish: None,
             write_token: None,
+            max_shared_bytes: DEFAULT_MAX_SHARED_BYTES,
             program: None,
             program_env: serde_json::json!({}),
         }
@@ -76,26 +79,53 @@ impl Default for ServeOptions {
 }
 
 const MAX_HEADER_BYTES: usize = 16 << 10;
-/// Shared values kept at once; storing one more forgets the one stored first.
+/// Shared values kept at once; storing one more forgets the one used longest ago.
 const MAX_SHARED: usize = 32;
+/// The text of the shared values kept at once, in bytes; storing past it forgets the ones used longest ago (the
+/// one just stored stays). The host stores a value it finds forgotten again.
+pub const DEFAULT_MAX_SHARED_BYTES: usize = 8 << 20;
 
-/// Values a client stored with `PUT /shared/<name>` and names in a render's `"shared"`, newest last.
+/// Values a client stored with `PUT /shared/<name>` and names in a render's `"shared"`, the one used last at the end.
 #[derive(Default)]
 struct Shared {
-    values: std::collections::BTreeMap<String, Arc<serde_json::Value>>,
+    values: std::collections::BTreeMap<String, (Arc<crate::frozen::Frozen>, usize)>,
     order: std::collections::VecDeque<String>,
+    bytes: usize,
 }
 
 impl Shared {
-    fn put(&mut self, name: String, value: serde_json::Value) {
-        self.order.retain(|stored| stored != &name);
+    fn put(&mut self, name: String, value: crate::frozen::Frozen, bytes: usize, max_bytes: usize) {
+        self.forget(&name);
         self.order.push_back(name.clone());
-        self.values.insert(name, Arc::new(value));
-        while self.order.len() > MAX_SHARED {
+        self.values.insert(name, (Arc::new(value), bytes));
+        self.bytes += bytes;
+        while self.order.len() > 1 && (self.order.len() > MAX_SHARED || self.bytes > max_bytes) {
             if let Some(oldest) = self.order.pop_front() {
-                self.values.remove(&oldest);
+                if let Some((_, size)) = self.values.remove(&oldest) {
+                    self.bytes -= size;
+                }
             }
         }
+        crate::frozen::forget_unused();
+    }
+
+    fn forget(&mut self, name: &str) {
+        self.order.retain(|stored| stored != name);
+        if let Some((_, size)) = self.values.remove(name) {
+            self.bytes -= size;
+        }
+    }
+
+    /// The value stored under `name`, now the one used last.
+    fn use_value(&mut self, name: &str) -> Option<Arc<crate::frozen::Frozen>> {
+        let (value, _) = self.values.get(name)?;
+        let value = value.clone();
+        if let Some(at) = self.order.iter().position(|stored| stored == name) {
+            if let Some(used) = self.order.remove(at) {
+                self.order.push_back(used);
+            }
+        }
+        Some(value)
     }
 }
 
@@ -724,13 +754,13 @@ fn route(
         if let Some(program) = program {
             return route_keep(&request, name, program, options);
         }
-        let value: serde_json::Value = match serde_json::from_slice(&request.body) {
+        let value = match crate::frozen::Frozen::from_slice(&request.body) {
             Ok(value) => value,
             Err(error) => return Response::text(400, format!("body is not JSON: {error}")),
         };
         return match shared.write() {
             Ok(mut stored) => {
-                stored.put(name.to_string(), value);
+                stored.put(name.to_string(), value, request.body.len(), options.max_shared_bytes);
                 Response::text(204, "")
             }
             Err(_) => Response::text(500, "shared values unavailable"),
@@ -785,13 +815,13 @@ fn route(
             // (never sent, or forgotten to make room) is 409, so the client stores it and renders again.
             let mut values = Vec::new();
             if let Some(names) = input.get("shared").and_then(|s| s.as_object()) {
-                let Ok(stored) = shared.read() else {
+                let Ok(mut stored) = shared.write() else {
                     return Response::text(500, "shared values unavailable");
                 };
                 for (key, name) in names {
                     let name = name.as_str().unwrap_or("");
-                    match stored.values.get(name) {
-                        Some(value) => values.push((key.clone(), value.clone())),
+                    match stored.use_value(name) {
+                        Some(value) => values.push((key.clone(), value)),
                         None => return Response::text(409, format!("shared value not stored: {name}")),
                     }
                 }
@@ -811,7 +841,7 @@ fn route(
             let result: Result<(String, &'static str), (bool, String)> = match state.read() {
                 Ok(loaded) if wants_report => loaded
                     .renderer
-                    .render_report_with(template, data, values, &track)
+                    .render_report_frozen(template, data, values, &track)
                     .map_err(failed)
                     .and_then(|report| serde_json::to_string(&report).map_err(|e| (false, e.to_string())))
                     .map(|body| (body, "application/json")),

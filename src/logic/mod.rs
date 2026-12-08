@@ -6,6 +6,7 @@ mod bigint;
 mod builtins;
 mod collection;
 mod compile;
+mod date_format;
 mod fiber;
 mod gc;
 mod generator;
@@ -13,20 +14,34 @@ mod host;
 pub mod interp;
 mod intl;
 mod intl_data;
+mod intl_date;
+mod intl_date_data;
+mod intl_interval;
+mod intl_list_data;
 mod intl_number;
 mod intl_number_data;
+mod intl_plural_data;
+mod intl_relative_data;
+mod intl_tz;
+mod intl_tz_data;
+mod intl_zone;
+mod intl_zone_data;
 mod intrinsics;
 pub mod ir;
 mod iter;
 mod json_in;
+mod lazy;
+mod list_format;
 mod normalize;
 mod normalize_data;
 mod number_format;
+mod plural_rules;
 mod promise;
 mod props;
 mod regexp;
 mod regexp_syntax;
 pub mod registry;
+mod relative_time;
 mod render;
 mod resolve;
 mod table;
@@ -117,12 +132,14 @@ impl Logic {
                 program.version
             ));
         }
-        program.global_index = program
-            .globals
-            .keys()
-            .enumerate()
-            .map(|(i, id)| (id.clone(), i))
-            .collect();
+        program.global_index = std::rc::Rc::new(
+            program
+                .globals
+                .keys()
+                .enumerate()
+                .map(|(i, id)| (id.clone(), i))
+                .collect(),
+        );
         resolve::program(&program);
         Ok(Logic { program })
     }

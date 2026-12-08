@@ -443,3 +443,13 @@ test('strings with a lone surrogate: made, joined, read by code unit, compared, 
   T(() => Object.entries(h + "b").length);
 `));
 });
+
+test('normalize of a string that expands past the longest string a render may make stops the render before building it', async () => {
+  // U+FDFA is eighteen code units in NFKD: this many of them is just past 32 MB, as many code units.
+  const { lyite } = await both(`export function page() {
+  const s = '\\u{FDFA}'.repeat(Math.ceil(((32 << 20) + 2) / 18));
+  return String(s.normalize('NFKD').length);
+}
+`);
+  assert.match(lyite, /^FAILED .*a string longer than 32 MB/s);
+});

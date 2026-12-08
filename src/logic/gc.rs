@@ -92,6 +92,7 @@ impl Interp<'_> {
                         }
                         super::typed::Bytes::Buffer(_) => {}
                     },
+                    Kind::Intl(s) => s.format.borrow().iter().for_each(|v| push(&mut values, v, epoch)),
                     _ => {}
                 }
                 continue;
