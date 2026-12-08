@@ -414,6 +414,48 @@ test('a component library runs as in React: its modules\' top-level code, useId,
   }
 });
 
+test('string and regular-expression built-ins answer as JavaScript does, in ASCII text and beyond it', async () => {
+  const cli = path.join(here, '..', 'src', 'cli.ts');
+  const dir = fs.mkdtempSync(path.join(here, '.strings-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'app.mjs'), [
+      "import { jsx } from 'react/jsx-runtime';",
+      'const AT = [undefined, -1, 0, 1, 2.7, 3, 99, NaN, -99];',
+      "const NEEDLES = ['', 'a', 'b', 'ab', 'ñ', '😀', 'zz'];",
+      'function row(s) {',
+      '  const out = [];',
+      '  for (const i of AT) {',
+      '    out.push(s.charAt(i), s.charCodeAt(i), s.at(i), s.slice(i), s.slice(1, i), s.substring(i), s.substring(i, 1), s.substr(i, 2));',
+      '    for (const n of NEEDLES) out.push(s.indexOf(n, i), s.lastIndexOf(n, i), s.startsWith(n, i), s.endsWith(n, i));',
+      '  }',
+      '  for (const n of NEEDLES) out.push(s.indexOf(n), s.lastIndexOf(n), s.startsWith(n), s.endsWith(n), s.includes(n));',
+      '  out.push(s.trim(), s.trimStart(), s.trimEnd(), s.toLowerCase(), s.toUpperCase());',
+      '  out.push(s[0], s[1], s[5], s[99], s.length);',
+      '  const g = /b/g; out.push(g.test(s), g.lastIndex, g.test(s), g.lastIndex, g.test(s), g.lastIndex);',
+      '  out.push(/(a)(b)?/.test(s), /^(?:x|A)/i.test(s), /c$/.test(s));',
+      "  out.push(s.replace(/b/g, '[$&]'), s.replace(/a|ñ/, (m, at) => m + at), s.replace(/(a)/g, '<$1>'), s.replace(/x*/g, '-'));",
+      '  out.push(s.split(/b/), s.split(/(b)/), s.match(/b/g), s.match(/b/), s.search(/c/));',
+      '  return out;',
+      '}',
+      "export function page(texts) { return jsx('main', { children: JSON.stringify(texts.map(row)) }); }",
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { allowJs: true, module: 'esnext', moduleResolution: 'bundler', target: 'es2022' }, include: ['*.mjs'] }));
+    fs.writeFileSync(path.join(dir, 'build.json'), JSON.stringify({ tsconfig: 'tsconfig.json', entries: [{ file: 'app.mjs', export: 'page' }], out: 'out/program.json' }));
+    const log = execFileSync(process.execPath, [cli, 'build', path.join(dir, 'build.json')], { encoding: 'utf8' });
+    assert.doesNotMatch(log, /could not be translated/);
+    const { renderToString } = await import('react-dom/server');
+    const { page } = await import(pathToFileURL(path.join(dir, 'app.mjs')).href);
+    const texts = ['', 'abc', '  Ab bA\t', 'añbécb', 'ABab', 'b'.repeat(70) + 'é', '\u00a0x\ufeff'];
+    const expected = renderToString(page(texts));
+    fs.writeFileSync(path.join(dir, 'expected.html'), expected);
+    fs.writeFileSync(path.join(dir, 'call.json'), JSON.stringify({ args: [texts], env: {}, now: 0 }));
+    const out = execFileSync(LYITE, ['logic', path.join(dir, 'out', 'program.json'), 'page', path.join(dir, 'call.json'), path.join(dir, 'expected.html')], { encoding: 'utf8' });
+    assert.match(out, /^identical/, `${out}\nReact: ${expected}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('a program built against a prelude uses what the prelude exposes, translated once', async () => {
   const cli = path.join(here, '..', 'src', 'cli.ts');
   const dir = fs.mkdtempSync(path.join(here, '.prelude-'));

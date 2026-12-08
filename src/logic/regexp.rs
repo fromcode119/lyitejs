@@ -35,10 +35,13 @@ impl<'h> M<'h> {
     }
 }
 
+/// The byte spans of a match and its groups; a pattern with a few groups keeps them without allocating.
+type Spans = smallvec::SmallVec<[Option<(usize, usize)>; 4]>;
+
 /// A match and its groups, as byte spans of the text.
 pub struct Caps<'h> {
     hay: &'h str,
-    spans: Vec<Option<(usize, usize)>>,
+    spans: Spans,
     named: Vec<(String, Option<(usize, usize)>)>,
 }
 
@@ -97,6 +100,12 @@ impl Re {
 
     pub fn captures_at<'h>(&self, hay: &'h str, start: usize) -> Option<Caps<'h>> {
         match &self.engine {
+            // Without groups, only where the match is is wanted: the DFA finds that without the capturing engine.
+            Engine::Linear(r) if r.captures_len() == 1 => r.find_at(hay, start).map(|m| Caps {
+                hay,
+                spans: smallvec::smallvec![Some((m.start(), m.end()))],
+                named: Vec::new(),
+            }),
             Engine::Linear(r) => r.captures_at(hay, start).map(|c| Caps {
                 hay,
                 spans: c.iter().map(|g| g.map(|g| (g.start(), g.end()))).collect(),
@@ -147,16 +156,52 @@ impl Re {
         out
     }
 
-    pub fn find<'h>(&self, hay: &'h str) -> Option<M<'h>> {
-        self.captures(hay).and_then(|c| c.get(0))
+    /// Where the first match at or after `start` is, without its groups: the linear engine finds that with its
+    /// DFA alone.
+    pub fn find_at<'h>(&self, hay: &'h str, start: usize) -> Option<M<'h>> {
+        let (start, end) = match &self.engine {
+            Engine::Linear(r) => r.find_at(hay, start).map(|m| (m.start(), m.end()))?,
+            Engine::Full(r) => {
+                if start > hay.len() {
+                    return None;
+                }
+                r.find_from(hay, start).next().map(|m| (m.start(), m.end()))?
+            }
+        };
+        Some(M { hay, start, end })
     }
 
+    pub fn find<'h>(&self, hay: &'h str) -> Option<M<'h>> {
+        self.find_at(hay, 0)
+    }
+
+    /// Every match from the start, without groups, as a global (`g`) search finds them (the loop of
+    /// `captures_iter`).
     pub fn find_iter<'h>(&self, hay: &'h str) -> Vec<M<'h>> {
-        self.captures_iter(hay).iter().filter_map(|c| c.get(0)).collect()
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at <= hay.len() {
+            let Some(m) = self.find_at(hay, at) else { break };
+            at = if m.end > m.start {
+                m.end
+            } else {
+                m.end + hay[m.end..].chars().next().map_or(1, char::len_utf8)
+            };
+            out.push(m);
+        }
+        out
     }
 
     pub fn is_match(&self, hay: &str) -> bool {
-        self.find(hay).is_some()
+        self.is_match_at(hay, 0)
+    }
+
+    /// Whether the pattern matches at or after `start`, without finding where.
+    pub fn is_match_at(&self, hay: &str, start: usize) -> bool {
+        match &self.engine {
+            Engine::Linear(r) => r.is_match_at(hay, start),
+            Engine::Full(r) => start <= hay.len() && r.find_from(hay, start).next().is_some(),
+        }
     }
 }
 
