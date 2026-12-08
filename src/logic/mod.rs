@@ -26,6 +26,7 @@ mod intl_list_data;
 mod intl_notation_data;
 mod intl_number;
 mod intl_number_data;
+mod intl_numbering_data;
 mod intl_plural_data;
 mod intl_relative_data;
 mod intl_tz;

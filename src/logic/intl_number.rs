@@ -144,6 +144,7 @@ type Rules = Rc<Vec<(Plural, Rule)>>;
 thread_local! {
     static RULES: RefCell<HashMap<&'static str, Rules>> = RefCell::new(HashMap::new());
     static LOCALES: RefCell<HashMap<&'static str, Rc<Locale>>> = RefCell::new(HashMap::new());
+    static NUMBERED: RefCell<HashMap<(&'static str, &'static str), Rc<Locale>>> = RefCell::new(HashMap::new());
 }
 
 fn find<T: Copy>(table: &[(&str, T)], key: &str) -> Option<T> {
@@ -401,9 +402,9 @@ fn compact_forms(text: &'static str) -> Vec<Compact> {
 
 /// A locale's compact currency forms (`intl_notation_data`), each sample's plural form found by the locale's
 /// own rules with the magnitude removed as the exponent, as ICU selects them.
-fn currency_compact_forms(tag: &'static str) -> Vec<Compact> {
+fn currency_compact_forms(tag: &'static str, own: Option<&'static str>) -> Vec<Compact> {
     use super::intl_notation_data::{CURRENCY_COMPACT, SAMPLES};
-    let Some(text) = chain(tag).into_iter().find_map(|t| find(&CURRENCY_COMPACT, t)) else {
+    let Some(text) = own.or_else(|| chain(tag).into_iter().find_map(|t| find(&CURRENCY_COMPACT, t))) else {
         return Vec::new();
     };
     text.split('|')
@@ -465,6 +466,10 @@ pub struct Locale {
     digits: Option<Vec<char>>,
     /// Decimal, group, minus, plus, percent, NaN, infinity.
     sym: [&'static str; 7],
+    /// The marks before and after a plus sign, when they are not the minus sign's (`\u{200f}+` next to `\u{61c}-`).
+    plus_marks: Option<(&'static str, &'static str)>,
+    /// The exponent separator of scientific notation: `E`, `×10^`.
+    exponent: &'static str,
     /// Primary and secondary grouping of decimal, percent, currency, alphabetic currency, accounting and
     /// alphabetic accounting numbers.
     grouping: [(usize, usize); 6],
@@ -478,15 +483,13 @@ pub struct Locale {
     compact: [Vec<Compact>; 2],
     /// Compact currency forms, read when first needed: `¤# [k]`, `~` and its own negative after it.
     currency_compact: OnceCell<Vec<Compact>>,
+    /// The compact currency forms of a numbering system that has its own, in place of the locale's.
+    currency_compact_text: Option<&'static str>,
 }
 
 impl Locale {
-    /// The exponent separator of scientific notation: `E`, `×10^`.
     fn exponent_symbol(&self) -> &'static str {
-        chain(self.tag)
-            .into_iter()
-            .find_map(|t| find(&super::intl_notation_data::EXPONENT, t))
-            .unwrap_or("E")
+        self.exponent
     }
 
     /// The sign of an approximate number: `~`, `≈`, `約`.
@@ -506,7 +509,23 @@ impl Locale {
     }
 
     fn currency_compact(&self) -> &[Compact] {
-        self.currency_compact.get_or_init(|| currency_compact_forms(self.tag))
+        self.currency_compact
+            .get_or_init(|| currency_compact_forms(self.tag, self.currency_compact_text))
+    }
+
+    /// The minus sign as the decimal pattern writes it, with its marks: `-`, `\u{61c}-`, `\u{200e}-\u{200e}`.
+    fn minus_with_marks(&self) -> String {
+        let negative = self.patterns[0][1];
+        let prefix = &negative[..negative.find('#').unwrap_or(0)];
+        match prefix.split_once('-') {
+            Some((before, after)) => {
+                let marks = |t: &str| t.chars().all(|c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}'));
+                let before = &before[before.trim_end_matches(['\u{200e}', '\u{200f}', '\u{61c}']).len()..];
+                let after = if marks(after) { after } else { "" };
+                format!("{before}-{after}")
+            }
+            None => "-".into(),
+        }
     }
 
     pub fn decimal_symbol(&self) -> &'static str {
@@ -526,19 +545,114 @@ pub fn locale(tag: &'static str) -> Rc<Locale> {
     if let Some(l) = LOCALES.with(|c| c.borrow().get(tag).cloned()) {
         return l;
     }
-    let lines: Vec<&Vec<&'static str>> = chain(tag).iter().filter_map(|t| records().get(t)).collect();
-    let field = |i: usize| -> &'static str {
-        lines
-            .iter()
-            .find_map(|f| f.get(i).copied().filter(|v| !v.is_empty()))
-            .unwrap_or("")
+    let l = Rc::new(build(tag, field_of(tag, 0), |i| field_of(tag, i)));
+    LOCALES.with(|c| c.borrow_mut().insert(tag, l.clone()));
+    l
+}
+
+/// A locale written with a numbering system: its own when `numbering` is the locale's or is not one Node writes
+/// with (`latn` or a decimal system), otherwise that system's symbols and patterns as ICU finds them.
+pub fn locale_in(tag: &'static str, numbering: &str) -> Rc<Locale> {
+    let own = locale(tag);
+    let Some(nu) = numbering_name(numbering).filter(|nu| *nu != own.numbering) else {
+        return own;
     };
-    let numbering = field(0);
+    if let Some(l) = NUMBERED.with(|c| c.borrow().get(&(tag, nu)).cloned()) {
+        return l;
+    }
+    let l = Rc::new(build(tag, nu, |i| match i {
+        1..=10 | EXPONENT_FIELD => numbered_field(tag, nu, i),
+        // A numbering system's own compact forms are rare (`lo` with `laoo`): stored on the chain or the locale's.
+        _ => chain(tag)
+            .into_iter()
+            .find_map(|t| stored_field(t, nu, i))
+            .unwrap_or_else(|| field_of(tag, i)),
+    }));
+    NUMBERED.with(|c| c.borrow_mut().insert((tag, nu), l.clone()));
+    l
+}
+
+/// A numbering system Node writes with, by its own name: `latn` or one of the decimal systems.
+fn numbering_name(name: &str) -> Option<&'static str> {
+    if name == "latn" {
+        return Some("latn");
+    }
+    let i = data::DIGITS.binary_search_by(|(k, _)| (*k).cmp(name)).ok()?;
+    Some(data::DIGITS[i].0)
+}
+
+/// Where the exponent separator is in a numbering system's record; a locale's own is in `intl_notation_data`.
+const EXPONENT_FIELD: usize = 13;
+/// Where a numbering system's own compact currency forms are; a locale's own are in `intl_notation_data`.
+const CURRENCY_COMPACT_FIELD: usize = 14;
+
+/// Field `i` of a locale's own record, inherited along its chain.
+fn field_of(tag: &'static str, i: usize) -> &'static str {
+    if i == EXPONENT_FIELD {
+        return chain(tag)
+            .into_iter()
+            .find_map(|t| find(&super::intl_notation_data::EXPONENT, t))
+            .unwrap_or("E");
+    }
+    chain(tag)
+        .iter()
+        .filter_map(|t| records().get(t))
+        .find_map(|f| f.get(i).copied().filter(|v| !v.is_empty()))
+        .unwrap_or("")
+}
+
+fn numbered_records() -> &'static HashMap<&'static str, Vec<&'static str>> {
+    static MAP: OnceLock<HashMap<&'static str, Vec<&'static str>>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        super::intl_numbering_data::NUMBERING_LOCALES
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split('\t');
+                // The numbering system field is not stored: field 1 is the first after the key.
+                let key = fields.next()?;
+                Some((key, std::iter::once("").chain(fields).collect()))
+            })
+            .collect()
+    })
+}
+
+/// Field `i` stored for `tag` written with the numbering system `nu`.
+fn stored_field(tag: &str, nu: &str, i: usize) -> Option<&'static str> {
+    numbered_records()
+        .get(format!("{tag}@{nu}").as_str())
+        .and_then(|f| f.get(i).copied())
+        .filter(|v| !v.is_empty())
+}
+
+/// Field `i` of a locale written with the numbering system `nu`, found as `intl_numbering_data` describes.
+fn numbered_field(tag: &'static str, nu: &'static str, i: usize) -> &'static str {
+    let stored = |t: &str| stored_field(t, nu, i);
+    for t in chain(tag) {
+        if let Some(v) = stored(t) {
+            return v;
+        }
+        if field_of(t, 0) == nu {
+            return field_of(t, i);
+        }
+    }
+    if let Some(v) = stored("") {
+        return v;
+    }
+    if nu != "latn" {
+        return numbered_field(tag, "latn", i);
+    }
+    field_of(tag, i)
+}
+
+/// A locale from the fields of its record.
+fn build(tag: &'static str, numbering: &'static str, field: impl Fn(usize) -> &'static str) -> Locale {
     let digits = find(data::DIGITS, numbering).map(|d| d.chars().collect());
     let mut sym = [""; 7];
-    for (slot, value) in sym.iter_mut().zip(field(1).split('|')) {
+    let mut symbols = field(1).split('|');
+    for (slot, value) in sym.iter_mut().zip(symbols.by_ref()) {
         *slot = value;
     }
+    let plus_marks = symbols.next().map(|before| (before, symbols.next().unwrap_or("")));
     let mut grouping = [(0, 0); 6];
     let mut min_grouping = 1;
     for (i, g) in field(2).split('|').enumerate() {
@@ -547,9 +661,11 @@ pub fn locale(tag: &'static str) -> Rc<Locale> {
             _ => min_grouping = g.parse().unwrap_or(1),
         }
     }
-    let l = Rc::new(Locale {
+    Locale {
         tag,
         numbering,
+        plus_marks,
+        exponent: field(EXPONENT_FIELD),
         digits,
         sym,
         grouping,
@@ -566,9 +682,8 @@ pub fn locale(tag: &'static str) -> Rc<Locale> {
         names: plural_pairs(field(10)),
         compact: [compact_forms(field(11)), compact_forms(field(12))],
         currency_compact: OnceCell::new(),
-    });
-    LOCALES.with(|c| c.borrow_mut().insert(tag, l.clone()));
-    l
+        currency_compact_text: Some(field(CURRENCY_COMPACT_FIELD)).filter(|t| !t.is_empty()),
+    }
 }
 
 // ---- currencies -------------------------------------------------------------------------------------------------
@@ -1430,7 +1545,14 @@ impl Format {
                 base + usize::from(next.is_some_and(|ch| !symbol_or_space(ch)))
             }
         };
-        let cur_sep = cur.as_ref().and_then(|c| c.sep).unwrap_or(loc.currency_sep);
+        // A currency with a format of its own (`€1,234.56` in `en-150`) keeps its separators and patterns in another
+        // numbering system, with that system's minus sign.
+        let own = locale(loc.tag);
+        let numbered = !std::ptr::eq(own.as_ref(), loc) && cur.as_ref().is_some_and(|c| !c.patterns.is_empty());
+        let cur_sep =
+            cur.as_ref()
+                .and_then(|c| c.sep)
+                .unwrap_or(if numbered { own.currency_sep } else { loc.currency_sep });
         let (decimal, group) = if self.style == Style::Currency {
             (cur_sep[0], cur_sep[1])
         } else {
@@ -1572,8 +1694,7 @@ impl Format {
                     });
                     if shift < 0 {
                         // The minus sign as a negative number starts, its marks included.
-                        let negative = loc.patterns[0][1];
-                        for c in negative[..negative.find('#').unwrap_or(0)].chars() {
+                        for c in loc.minus_with_marks().chars() {
                             let (kind, text) = match c {
                                 '-' => ("exponentMinusSign", loc.sym[2].to_string()),
                                 c => ("literal", c.to_string()),
@@ -1690,24 +1811,42 @@ impl Format {
             // A pattern whose negative has no sign gets the whole sign symbol before it, marks included: `‎+؜0`.
             Some(true) => format!("{}{}", loc.patterns[0][1].split('#').next().unwrap_or("-"), pattern[0]),
         };
+        if numbered && self.display != Display::Name {
+            chosen = chosen.replacen(&own.minus_with_marks(), &loc.minus_with_marks(), 1);
+        }
         // The sign goes around the compact form (`-ද1.2`, `+mille`), unless CLDR gives the form its own
         // negative, marked `~`, which keeps it next to the number (`elfu -1.2`).
         if let (Some(c), true) = (compact_pattern, currency_compact) {
             // The whole pattern, with its own negative after `~` or `-` before it.
+            // The minus sign goes with its marks; a negative stored for the locale's own numbering system has
+            // the marks of that system's sign, which another system's replace.
             let (positive, negative) = c.split_once('~').unwrap_or((c, ""));
+            let minus = loc.minus_with_marks();
             chosen = match sign {
                 None if !approximately => positive.to_string(),
-                _ if !negative.is_empty() => negative.to_string(),
-                _ => format!("-{positive}"),
+                _ if !negative.is_empty() => negative.replacen(&locale(loc.tag).minus_with_marks(), &minus, 1),
+                _ => format!("{minus}{positive}"),
             };
         } else if let Some(c) = compact_pattern {
+            // A `-` of a compact pattern is the minus sign, marks and all (`miliãu\u{61c}-ita`).
+            let minus = loc.minus_with_marks();
+            let c = c.replace('-', &minus);
+            let signed = format!("{minus}#");
             chosen = match c.strip_prefix('~') {
                 // The sign stays with the number, and a currency name where it was: `yuro elfu 1.2`.
-                Some(own) if chosen.contains("-#") => chosen.replacen("-#", &own.replacen('#', "-#", 1), 1),
+                Some(own) if chosen.contains(&signed) => chosen.replacen(&signed, &own.replacen('#', &signed, 1), 1),
                 Some(own) => chosen.replacen('#', own, 1),
+                // The compact pattern stands for the whole decimal pattern but its sign: ICU writes no other text of it
+                // (`standart onluq kəsr`, the decimal pattern of Azerbaijani with Arabic digits).
                 None => {
+                    let decimal = self.style == Style::Decimal;
+                    let sign = |t: &str| -> String {
+                        t.chars()
+                            .filter(|c| !decimal || matches!(c, '-' | '\u{200e}' | '\u{200f}' | '\u{61c}'))
+                            .collect()
+                    };
                     let (before, after) = chosen.split_once('#').unwrap_or((&chosen, ""));
-                    format!("{before}{c}{after}")
+                    format!("{}{c}{}", sign(before), sign(after))
                 }
             };
         }
@@ -1786,12 +1925,36 @@ impl Format {
                             }
                         }
                     }
+                    // A plus sign with marks of its own has them in place of the minus sign's.
+                    let plus_marks = loc.plus_marks.filter(|_| sign == Some(true) && !approximately);
+                    if let Some((before, _)) = plus_marks {
+                        if let Some(n) = parts
+                            .last()
+                            .filter(|p| p.kind == "literal" && p.text.ends_with(marks_before))
+                        {
+                            let keep = n.text.len() - marks_before.len();
+                            let last = parts.len() - 1;
+                            parts[last].text.truncate(keep);
+                            if parts[last].text.is_empty() {
+                                parts.pop();
+                            }
+                        }
+                        literal.push_str(before);
+                        flush(&mut parts, &mut literal);
+                    }
                     // A `-` in a pattern with no sign shown is text of the pattern (`biliãu-ita`).
                     if sign.is_some() || !approximately {
                         parts.push(Part {
                             kind: sign_kind,
                             text: sign_text.into(),
                         });
+                    }
+                    if let Some((_, after)) = plus_marks {
+                        let rest: String = tokens[i + 1..].iter().collect();
+                        if !marks_after.is_empty() && rest.starts_with(marks_after) {
+                            i += marks_after.chars().count();
+                        }
+                        literal.push_str(after);
                     }
                 }
                 '%' if self.style == Style::Percent || percent_unit => {

@@ -111,6 +111,11 @@ fn intl_number_format_writes_ranges_as_node_does() {
     compare("intl-number-format-range.jsonl");
 }
 
+#[test]
+fn intl_number_format_writes_other_numbering_systems_as_node_does() {
+    compare("intl-number-format-numbering.jsonl");
+}
+
 /// Makes every call a fixture records again and compares what it gives with what Node gave.
 fn compare(fixture: &str) {
     let text = std::fs::read_to_string(format!("{}/tests/fixtures/{fixture}", env!("CARGO_MANIFEST_DIR"))).unwrap();

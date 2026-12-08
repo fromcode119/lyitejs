@@ -1,9 +1,7 @@
 //! `Intl.NumberFormat` and `Number.prototype.toLocaleString`: options read and checked as ECMA-402 and V8 read them,
-//! numbers and ranges written by `intl_number`. What it cannot write as Node does (a numbering system other than the
-//! locale's) is reported as not translatable rather than written differently.
+//! numbers and ranges written by `intl_number`, in the locale's numbering system or the one asked for.
 
 use super::interp::{Ctl, Interp, R};
-use super::intl::{invalid_tag_message, parse_tag, Parsed};
 use super::intl_number::{
     self as engine, Display, Format, Grouping, Notation, Num, RoundingMode, RoundingType, SignDisplay, Style,
 };
@@ -14,6 +12,9 @@ use std::rc::Rc;
 /// A formatter as it is kept on its object: the resolved locale and every resolved option.
 struct Resolved {
     locale: &'static str,
+    /// The numbering system the numbers are written with, and whether the locale names it (`ar-u-nu-arab`).
+    numbering: &'static str,
+    shown: bool,
     format: Format,
 }
 
@@ -21,7 +22,7 @@ impl Resolved {
     fn encode(&self) -> String {
         let f = &self.format;
         format!(
-            "{} {:?} {} {:?} {} {} {} {} {} {} {:?} {} {:?} {:?} {:?} {} {} {} {:?}",
+            "{} {:?} {} {:?} {} {} {} {} {} {} {:?} {} {:?} {:?} {:?} {} {} {} {:?} {} {}",
             self.locale,
             f.style,
             f.currency.as_deref().unwrap_or("-"),
@@ -40,7 +41,9 @@ impl Resolved {
             f.mode.name(),
             f.increment,
             f.unit.as_deref().unwrap_or("-"),
-            f.unit_width
+            f.unit_width,
+            self.numbering,
+            self.shown
         )
     }
 
@@ -50,6 +53,8 @@ impl Resolved {
         let n = |i: usize| p.get(i).and_then(|v| v.parse::<usize>().ok());
         Some(Resolved {
             locale,
+            numbering: engine::locale_in(locale, p.get(19)?).numbering,
+            shown: *p.get(20)? == "true",
             format: Format {
                 style: match *p.get(1)? {
                     "Percent" => Style::Percent,
@@ -177,47 +182,22 @@ impl Interp<'_> {
         Ok(Some(n.floor() as usize))
     }
 
-    /// The requested locales, canonicalised, as `CanonicalizeLocaleList` gives them to `Intl.NumberFormat`.
-    fn nf_locales(&self, locales: &V) -> R<Vec<String>> {
-        let items = match locales {
-            V::Undef => vec![],
-            V::Str(_) => vec![locales.clone()],
-            other => self.iterate(other)?,
-        };
-        let mut out: Vec<String> = Vec::new();
-        for item in &items {
-            if !matches!(item, V::Str(_) | V::Obj(_)) {
-                return self.type_error("Language ID should be string or object.");
-            }
-            let text = self.to_str(item)?;
-            let tag = match parse_tag(&text) {
-                Parsed::Tag(t) => t.to_string(),
-                Parsed::Invalid => return self.nf_range_error(&invalid_tag_message(&text)),
-                Parsed::Extension => return self.unsupported(format!("the locale {text}, which has an extension")),
-            };
-            if !out.contains(&tag) {
-                out.push(tag);
-            }
-        }
-        Ok(out)
-    }
-
     /// `Intl.NumberFormat.supportedLocalesOf(locales, options)`.
     pub fn nf_supported_locales(&self, locales: &V, options: &V) -> R<V> {
-        let requested = self.nf_locales(locales)?;
+        let requested = self.dtf_requested(locales)?;
         if !options.is_nullish() {
             self.nf_option(options, "localeMatcher", &["lookup", "best fit"])?;
         }
         let found = requested
             .iter()
-            .filter(|t| engine::resolve(t).is_some())
-            .map(|t| V::str(t))
+            .filter(|r| engine::resolve(&r.tag).is_some())
+            .map(|r| V::str(&r.text()))
             .collect();
         Ok(self.array(found))
     }
 
     fn nf_resolve(&self, locales: &V, options: &V) -> R<Resolved> {
-        let requested = self.nf_locales(locales)?;
+        let requested = self.dtf_requested(locales)?;
         let options = match options {
             // No options: an object with no prototype, so nothing set on `Object.prototype` is read as one.
             V::Undef => {
@@ -239,13 +219,19 @@ impl Interp<'_> {
                 return self.nf_range_error(&format!("Invalid numberingSystem : {nu}"));
             }
         }
-        let locale = requested.iter().find_map(|t| engine::resolve(t)).unwrap_or("en-US");
-        let data = engine::locale(locale);
-        if let Some(nu) = &numbering {
-            if !nu.eq_ignore_ascii_case(data.numbering) {
-                return self.unsupported(format!("Intl.NumberFormat with the numbering system {nu}"));
-            }
-        }
+        // ResolveLocale: the first requested locale with data, and its `nu` keyword. An option replaces the keyword,
+        // and a name that is not a numbering system Node writes with leaves the locale's own.
+        let (locale, keyword) = requested
+            .iter()
+            .find_map(|r| engine::resolve(&r.tag).map(|l| (l, r.keyword("nu"))))
+            .unwrap_or(("en-US", None));
+        let wanted = match &numbering {
+            Some(n) => Some(n.to_string()),
+            None => keyword.clone(),
+        };
+        let data = engine::locale_in(locale, wanted.as_deref().unwrap_or(""));
+        // The locale names the keyword when the formatter writes with it.
+        let shown = keyword.is_some_and(|k| k == data.numbering && numbering.as_deref().is_none_or(|o| *o == *k));
         let style = self.nf_option(&options, "style", &["decimal", "percent", "currency", "unit"])?;
         let currency = self.nf_option(&options, "currency", none)?;
         let style = match style.as_deref() {
@@ -343,6 +329,8 @@ impl Interp<'_> {
         };
         Ok(Resolved {
             locale,
+            numbering: data.numbering,
+            shown,
             format: Format {
                 style,
                 currency,
@@ -520,7 +508,7 @@ impl Interp<'_> {
 
     fn nf_format(&self, resolved: &Resolved, value: &V) -> R<engine::Formatted> {
         let x = self.nf_value(value)?;
-        let locale = engine::locale(resolved.locale);
+        let locale = engine::locale_in(resolved.locale, resolved.numbering);
         match resolved.format.format(&locale, &x) {
             Ok(formatted) => {
                 self.string_size(formatted.parts.iter().map(|p| p.text.len()).sum())?;
@@ -597,7 +585,7 @@ impl Interp<'_> {
                         return self.nf_range_error(&format!("Invalid {end} : {text}"));
                     }
                 }
-                let locale = engine::locale(r.locale);
+                let locale = engine::locale_in(r.locale, r.numbering);
                 let parts = match r.format.format_range(&locale, &x, &y) {
                     Ok(parts) => parts,
                     Err(what) => return self.unsupported(format!("Intl.NumberFormat: {what}")),
@@ -618,8 +606,12 @@ impl Interp<'_> {
         let f = &r.format;
         let o = O::new(Kind::Plain, None);
         let num = |n: usize| V::Num(n as f64);
-        o.set_own("locale", V::str(r.locale));
-        o.set_own("numberingSystem", V::str(engine::locale(r.locale).numbering));
+        if r.shown {
+            o.set_own("locale", V::str(&format!("{}-u-nu-{}", r.locale, r.numbering)));
+        } else {
+            o.set_own("locale", V::str(r.locale));
+        }
+        o.set_own("numberingSystem", V::str(r.numbering));
         o.set_own(
             "style",
             V::str(match f.style {
