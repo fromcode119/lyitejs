@@ -2042,13 +2042,7 @@ impl<'p> Interp<'p> {
             }
             "s.localeCompare" => {
                 let other = self.to_str(&a(0))?;
-                V::Num(
-                    match s.to_lowercase().cmp(&other.to_lowercase()).then(utf16_cmp(&s, &other)) {
-                        std::cmp::Ordering::Less => -1.0,
-                        std::cmp::Ordering::Equal => 0.0,
-                        std::cmp::Ordering::Greater => 1.0,
-                    },
-                )
+                return self.locale_compare(&s, &other, &a(1), &a(2));
             }
             "s.normalize" => V::Str(s),
             "s.split" => {

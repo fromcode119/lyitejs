@@ -347,6 +347,39 @@ impl Interp<'_> {
             .clone()
     }
 
+    /// `String.prototype.localeCompare`, as ICU's root collation orders text, which English does not tailor: for
+    /// printable ASCII in English or the default locale, without options. Anything else is refused by name rather
+    /// than ordered differently.
+    pub fn locale_compare(&self, a: &str, b: &str, locales: &V, options: &V) -> R<V> {
+        if !matches!(options, V::Undef) {
+            return self.unsupported("String.prototype.localeCompare with options");
+        }
+        let first = match locales {
+            V::Undef => None,
+            V::Str(s) => Some(s.clone()),
+            other => self.iterate(other)?.first().map(|v| self.to_str(v)).transpose()?,
+        };
+        if let Some(locale) = first {
+            let english = matches!(parse_tag(&locale), Parsed::Tag(ref t) if t.language == "en")
+                && !locale.to_ascii_lowercase().contains("-u-");
+            if !english {
+                return self.unsupported(format!("String.prototype.localeCompare in {locale}"));
+            }
+        }
+        // The same text is equal under every collation.
+        if a == b {
+            return Ok(V::Num(0.0));
+        }
+        match root_compare(a, b) {
+            Some(o) => Ok(V::Num(match o {
+                std::cmp::Ordering::Less => -1.0,
+                std::cmp::Ordering::Equal => 0.0,
+                std::cmp::Ordering::Greater => 1.0,
+            })),
+            None => self.unsupported("String.prototype.localeCompare of text that is not printable ASCII"),
+        }
+    }
+
     /// The methods and getters of `Intl.DisplayNames` and `Intl.Locale` instances.
     pub fn intl_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
         if name.starts_with("intl.nf.") {
@@ -399,4 +432,31 @@ impl Interp<'_> {
             _ => return self.unsupported(format!("{name}()")),
         })
     }
+}
+
+/// Printable ASCII in the order of the CLDR root collation (ICU 78.3), one group per primary weight: a letter and
+/// its capital differ only at the third level, where the small letter comes first.
+const ROOT_ASCII: [&str; 69] = [
+    " ", "_", "-", ",", ";", ":", "!", "?", ".", "'", "\"", "(", ")", "[", "]", "{", "}", "@", "*", "/", "\\", "&",
+    "#", "%", "`", "^", "+", "<", "=", ">", "|", "~", "$", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "aA",
+    "bB", "cC", "dD", "eE", "fF", "gG", "hH", "iI", "jJ", "kK", "lL", "mM", "nN", "oO", "pP", "qQ", "rR", "sS", "tT",
+    "uU", "vV", "wW", "xX", "yY", "zZ",
+];
+
+/// Two printable ASCII strings compared as the root collation compares them at its default strength: by primary
+/// weights over the whole string, then by case. `None` for any other character.
+fn root_compare(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    fn weights(s: &str) -> Option<(Vec<u8>, Vec<bool>)> {
+        let mut primary = Vec::with_capacity(s.len());
+        let mut upper = Vec::with_capacity(s.len());
+        for c in s.chars() {
+            let p = ROOT_ASCII.iter().position(|g| g.contains(c))?;
+            primary.push(p as u8);
+            upper.push(c.is_ascii_uppercase());
+        }
+        Some((primary, upper))
+    }
+    let (pa, ua) = weights(a)?;
+    let (pb, ub) = weights(b)?;
+    Some(pa.cmp(&pb).then(ua.cmp(&ub)))
 }
