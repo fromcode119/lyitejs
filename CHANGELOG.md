@@ -9,6 +9,8 @@ What changed in each version of lyite.js, newest first.
   object does not have, along a whole prototype chain, are answered without reading a key. A component library's
   style code (dynamic `in` checks, `for…in`, merges) runs about 6% fewer instructions, and a small site uses less
   memory.
+- Key hashes are seeded at random once per process, so keys taken from request data cannot be chosen to fall on
+  the same slots of an object's index. Nothing is ordered by hash, so output is the same under any seed.
 - `Intl.DateTimeFormat`, `Intl.PluralRules`, `Intl.RelativeTimeFormat` and `Intl.ListFormat` write what Node 22
   with ICU 78.3 and CLDR 48 writes, in every locale and time zone it knows, and `toLocaleString`,
   `toLocaleDateString` and `toLocaleTimeString` on a date go through the same formatter. Each is checked against

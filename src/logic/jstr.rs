@@ -9,11 +9,13 @@
 use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
 use std::borrow::Borrow;
 use std::cell::Cell;
+use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 /// What comes before the text.
 #[repr(C)]
@@ -37,11 +39,30 @@ const MAX_LEN: usize = (u32::MAX as usize) - HEAD;
 /// Shared text; cloning it adds an owner.
 pub struct Str(NonNull<Head>);
 
-/// The hash a string keeps, from its text alone: the same text always has the same one, never 0.
+/// The seed of every [`text_hash`] in this process, chosen at random the first time a text is hashed.
+///
+/// Keys come from request data, so with a seed anyone can read, texts could be picked that all fall on the same
+/// slots of an object's index and turn each lookup into a walk through all of them. A seed nobody outside the
+/// process knows leaves no way to pick them. Nothing is ever ordered by hash, so the seed changes no output.
+static SEED: OnceLock<u64> = OnceLock::new();
+
+#[inline]
+fn seed() -> u64 {
+    *SEED.get_or_init(|| RandomState::new().hash_one(0x6c79_6974_6521_7374_u64))
+}
+
+/// Fixes the seed of [`text_hash`] before anything is hashed, so a test can run the same program under two seeds and
+/// compare what it prints. Returns whether it was set: after the first hash the seed can no longer change.
+#[doc(hidden)]
+pub fn fix_seed_for_tests(seed: u64) -> bool {
+    SEED.set(seed).is_ok()
+}
+
+/// The hash a string keeps, from its text and this process's seed: within a process the same text always has the
+/// same one, never 0.
 #[inline]
 pub fn text_hash(s: &str) -> u32 {
-    const STATE: foldhash::fast::FixedState = foldhash::fast::FixedState::with_seed(0x6c79_6974_6521_7374);
-    let h = STATE.hash_one(s.as_bytes());
+    let h = foldhash::fast::FixedState::with_seed(seed()).hash_one(s.as_bytes());
     // Folded to 32 bits, the high half mixed in; 0 means "not worked out yet", so it is never the hash.
     (((h >> 32) ^ h) as u32) | 1
 }
