@@ -1,7 +1,7 @@
 //! A function's body made into instructions, in the order and with the effects the compiled closures have.
 
+use crate::logic::jstr::Str;
 use std::cell::OnceCell;
-use std::rc::Rc;
 
 use super::{Code, Method, Plan, Reg, I, K, NONE};
 use crate::logic::compile::{self, keep, NativeSite, StaticSite};
@@ -80,7 +80,7 @@ struct Emitter<'p> {
 }
 
 /// A property name written in the code.
-fn literal_key(p: &E) -> Option<&Rc<str>> {
+fn literal_key(p: &E) -> Option<&Str> {
     match p {
         E::Lit(Lit::Prim(V::Str(s))) => Some(s),
         _ => None,
@@ -185,11 +185,11 @@ impl Emitter<'_> {
         self.declared.get(reg as usize).copied().unwrap_or(true)
     }
 
-    fn name(&mut self, n: &Rc<str>) -> u32 {
+    fn name(&mut self, n: &Str) -> u32 {
         self.k(K::Name(keep(n)))
     }
 
-    fn key(&mut self, name: &Rc<str>) -> u32 {
+    fn key(&mut self, name: &Str) -> u32 {
         self.k(K::Key(V::Str(name.clone()), name.clone(), PropCache::new(name)))
     }
 
@@ -715,7 +715,7 @@ impl Emitter<'_> {
         }
     }
 
-    fn method(&mut self, key: &Rc<str>, obj: &E) -> u32 {
+    fn method(&mut self, key: &Str, obj: &E) -> u32 {
         self.k(K::Method(Box::new(Method {
             key: key.clone(),
             cache: PropCache::new(key),

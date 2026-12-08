@@ -8,7 +8,7 @@ use super::intl_number::{
     self as engine, Display, Format, Grouping, Notation, Num, RoundingMode, RoundingType, SignDisplay, Style,
 };
 use super::value::{Kind, O, V};
-use std::rc::Rc;
+use crate::logic::jstr::Str;
 
 /// A formatter as it is kept on its object: the resolved locale and every resolved option.
 struct Resolved {
@@ -133,7 +133,7 @@ impl Interp<'_> {
     }
 
     /// `GetOption` for a string option: absent is `None`, a value outside `allowed` a RangeError.
-    fn nf_option(&self, options: &V, key: &str, allowed: &[&str]) -> R<Option<Rc<str>>> {
+    fn nf_option(&self, options: &V, key: &str, allowed: &[&str]) -> R<Option<Str>> {
         let value = self.get_str(options, key)?;
         if matches!(value, V::Undef) {
             return Ok(None);
@@ -502,7 +502,7 @@ impl Interp<'_> {
     }
 
     fn nf_text(&self, resolved: &Resolved, value: &V) -> R<V> {
-        Ok(V::Str(Rc::from(self.nf_format(resolved, value)?.text())))
+        Ok(V::Str(Str::from(self.nf_format(resolved, value)?.text())))
     }
 
     /// `Number.prototype.toLocaleString(locales, options)`: a number format made for the call.
@@ -543,7 +543,7 @@ impl Interp<'_> {
                     .map(|p| {
                         let o = O::new(Kind::Plain, None);
                         o.set_own("type", V::str(p.kind));
-                        o.set_own("value", V::Str(Rc::from(p.text)));
+                        o.set_own("value", V::Str(Str::from(p.text)));
                         V::Obj(o)
                     })
                     .collect();

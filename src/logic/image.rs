@@ -18,6 +18,7 @@
 //! - a table: one 24-byte record per entry (`name offset u32`, `name length u32`, `place u64`, `length u32`,
 //!   `u32` unused), then a hash table of `u32` slots (entry + 1, 0 for none), a power of two long, probed linearly.
 
+use crate::logic::jstr::Str;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -47,7 +48,7 @@ pub enum Table {
 /// The text the index points into: the program file, or a program given as text.
 pub enum Source {
     File(Rc<File>),
-    Text(Rc<str>),
+    Text(Str),
 }
 
 impl Source {
@@ -170,7 +171,7 @@ impl Image {
     pub fn of_text(text: &str) -> Result<Image, String> {
         Ok(Image {
             bytes: Bytes::Made(make(text.as_bytes())?.into_boxed_slice()),
-            source: Source::Text(Rc::from(text)),
+            source: Source::Text(Str::from(text)),
         })
     }
 

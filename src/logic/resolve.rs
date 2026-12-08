@@ -6,6 +6,7 @@
 //! a `for` head, a `catch`, a `switch`, a class's static block. Whatever is not laid out (or is laid out wrongly)
 //! falls back to the lookup by name, which the interpreter checks before trusting a position.
 
+use crate::logic::jstr::Str;
 use std::rc::Rc;
 
 use super::ir::{Cls, Func, Global, Lay, Param, Pat, Program, TplPart, E, S};
@@ -44,7 +45,7 @@ struct Resolver {
     context: Option<Rc<Context>>,
     /// The names of the function being laid out that live in registers of the register machine, each with the
     /// number of layouts on the stack when it was declared and its register (see `vm`).
-    regs: Vec<(usize, Rc<str>, u32)>,
+    regs: Vec<(usize, Str, u32)>,
     /// The function being laid out, when the register machine runs it.
     vm: Option<Walk>,
 }
@@ -76,14 +77,14 @@ pub fn func(f: &Func, params: &[Param], body: &[S], context: Option<Rc<Context>>
     r.func_now(f, params, body);
 }
 
-fn add(out: &mut Vec<Rc<str>>, n: &Rc<str>) {
+fn add(out: &mut Vec<Str>, n: &Str) {
     if !out.iter().any(|m| m == n) {
         out.push(n.clone());
     }
 }
 
 /// The names a pattern declares.
-fn pat_names(p: &Pat, out: &mut Vec<Rc<str>>) {
+fn pat_names(p: &Pat, out: &mut Vec<Str>) {
     match p {
         Pat::Id { n, .. } => add(out, n),
         Pat::Obj { props, rest, rp } => {
@@ -113,7 +114,7 @@ fn pat_names(p: &Pat, out: &mut Vec<Rc<str>>) {
 }
 
 /// The names a statement list declares in the scope it runs in (a labelled body runs in the same scope).
-fn body_names(body: &[S], out: &mut Vec<Rc<str>>) {
+fn body_names(body: &[S], out: &mut Vec<Str>) {
     for s in body {
         match s {
             S::Let { pat, .. } => pat_names(pat, out),
@@ -136,7 +137,7 @@ impl Resolver {
 
     /// Lays out a scope and walks what runs in it. In a function the register machine runs, the names nothing else
     /// can see go to registers instead (`fixed` gives some of them theirs), and the scope keeps the rest.
-    fn scope_with(&mut self, lay: &Lay, names: Vec<Rc<str>>, fixed: &[(Rc<str>, u32)], walk: impl FnOnce(&mut Self)) {
+    fn scope_with(&mut self, lay: &Lay, names: Vec<Str>, fixed: &[(Str, u32)], walk: impl FnOnce(&mut Self)) {
         let mut regs = Vec::new();
         let names = match &mut self.vm {
             Some(w) if w.inside == 0 => {
@@ -178,7 +179,7 @@ impl Resolver {
         }
     }
 
-    fn scope(&mut self, lay: &Lay, names: Vec<Rc<str>>, walk: impl FnOnce(&mut Self)) {
+    fn scope(&mut self, lay: &Lay, names: Vec<Str>, walk: impl FnOnce(&mut Self)) {
         self.scope_with(lay, names, &[], walk)
     }
 
@@ -252,7 +253,7 @@ impl Resolver {
     fn func_now(&mut self, f: &Func, params: &[Param], body: &[S]) {
         let mut names = Vec::new();
         if f.args {
-            names.push(Rc::from("arguments"));
+            names.push(Str::from("arguments"));
         }
         for p in params {
             pat_names(&p.pat, &mut names);

@@ -9,6 +9,7 @@
 //! An `async` generator's `next()` answers a promise. Its body runs as far as it can at once, as an `async`
 //! function's does here; requests made while it runs (by the body itself) wait their turn, as JavaScript queues them.
 
+use crate::logic::jstr::Str;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -458,7 +459,7 @@ impl<'p> Interp<'p> {
                 Some(symbol) => format!("[{symbol}]"),
                 None => key.to_string(),
             };
-            put(f, "name", V::Str(Rc::from(name)), META);
+            put(f, "name", V::Str(Str::from(name)), META);
             put(f, "length", V::Num(len as f64), META);
         }
         put(o, key, f, METHOD);
@@ -609,6 +610,7 @@ impl<'p> Interp<'p> {
             self.unwind_abandoned();
             let globals = std::mem::take(&mut *self.globals.borrow_mut());
             let natives = std::mem::take(&mut *self.natives.borrow_mut());
+            self.natives_at.borrow_mut().clear();
             let kept = std::mem::take(&mut *self.kept.borrow_mut());
             let lits = std::mem::take(&mut *self.lits.borrow_mut());
             let namespaces = std::mem::take(&mut *self.namespaces.borrow_mut());
@@ -713,7 +715,7 @@ impl<'p> Interp<'p> {
         };
         if clo.func.args {
             let list = V::Obj(O::new(Kind::Array(args.clone()), None));
-            cx.scope.declare(&Rc::from("arguments"), list);
+            cx.scope.declare(&Str::from("arguments"), list);
         }
         self.bind_params(clo.func.params(), args, &cx)?;
         let is_async = clo.func.is_async;
@@ -1283,7 +1285,7 @@ impl<'p> Interp<'p> {
                     None => self
                         .to_str(this)?
                         .chars()
-                        .map(|c| V::Str(Rc::from(c.to_string())))
+                        .map(|c| V::Str(Str::from(c.to_string())))
                         .collect(),
                 };
                 Ok(self.list_iter(ListKind::String, Iter::List(chars.into_iter())))
@@ -1353,7 +1355,7 @@ impl<'p> Interp<'p> {
         match v {
             V::Str(s) => Some(Iter::List(
                 s.chars()
-                    .map(|c| V::Str(Rc::from(c.to_string())))
+                    .map(|c| V::Str(Str::from(c.to_string())))
                     .collect::<Vec<_>>()
                     .into_iter(),
             )),
@@ -1520,7 +1522,7 @@ impl<'p> Interp<'p> {
     }
 
     /// For a pattern that is a property place (`o[k]` in `[o[k]] = list`), the object and key, worked out now.
-    pub(crate) fn target_place(&self, pat: &super::ir::Pat, cx: &Cx) -> R<Option<(V, Rc<str>)>> {
+    pub(crate) fn target_place(&self, pat: &super::ir::Pat, cx: &Cx) -> R<Option<(V, Str)>> {
         let super::ir::Pat::Target { t } = pat else {
             return Ok(None);
         };

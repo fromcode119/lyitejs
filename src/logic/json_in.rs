@@ -2,8 +2,8 @@
 //! The result is what `V::from_json` makes of the same document: the same keys in the same order (a repeated
 //! key keeps the place of its first and the value of its last), numbers as `f64`, strings as they are.
 
+use crate::logic::jstr::Str;
 use std::fmt;
-use std::rc::Rc;
 
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
@@ -71,19 +71,19 @@ impl<'de> Visitor<'de> for ValVisitor {
 struct Key;
 
 impl<'de> DeserializeSeed<'de> for Key {
-    type Value = Rc<str>;
-    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Rc<str>, D::Error> {
+    type Value = Str;
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Str, D::Error> {
         d.deserialize_str(self)
     }
 }
 
 impl Visitor<'_> for Key {
-    type Value = Rc<str>;
+    type Value = Str;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("a string key")
     }
-    fn visit_str<E>(self, s: &str) -> Result<Rc<str>, E> {
+    fn visit_str<E>(self, s: &str) -> Result<Str, E> {
         Ok(intern(s))
     }
 }
@@ -290,7 +290,7 @@ mod tests {
             "u":"é😀\n\"q\"","big":123456789012345678901234567890,"u64":18446744073709551615,
             "neg":-9223372036854775808,"f":-1.5e-7,"nz":-0,"nzf":-0.0,"e":1E3,"tiny":5e-324,"dup":1,"x":0,"dup":2,
             "":"empty","arr":[-0,0.1,1e308,-123456789.123456789]}"#;
-        let heap = Rc::new(Heap::default());
+        let heap = std::rc::Rc::new(Heap::default());
         let _current = Heap::enter(&heap);
         let json: serde_json::Value = serde_json::from_str(text).unwrap();
         let expected = V::from_json(&json);
@@ -301,7 +301,7 @@ mod tests {
 
     #[test]
     fn reads_a_request_like_the_value_path() {
-        let heap = Rc::new(Heap::default());
+        let heap = std::rc::Rc::new(Heap::default());
         let _current = Heap::enter(&heap);
         let r = request_from_slice(
             br#"{"x":[1],"args":[{"a":1},[2]],"shared":[{"arg":0,"key":"k","name":"n"}],"now":12.5}"#,

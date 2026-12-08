@@ -3,6 +3,7 @@
 //! Anything a render reaches that is not here stops the render with a clear message instead of guessing.
 
 use super::regexp::{utf16_index, Caps, Re, Refused};
+use crate::logic::jstr::Str;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -831,7 +832,7 @@ impl<'p> Interp<'p> {
         };
         let path = super::url::percent_decode(path);
         match self.prog.read_file(&path) {
-            Ok(t) => Ok(V::Str(Rc::from(t))),
+            Ok(t) => Ok(V::Str(Str::from(t))),
             Err(e) => Err(Ctl::Throw(self.error("Error", &format!("ENOENT: {e}")))),
         }
     }
@@ -887,7 +888,7 @@ impl<'p> Interp<'p> {
             }
         };
         Ok(V::Obj(O::new(
-            Kind::Regex(re, Rc::from(src), Rc::from(flags), super::value::LastIndex::At(0)),
+            Kind::Regex(re, Str::from(src), Str::from(flags), super::value::LastIndex::At(0)),
             None,
         )))
     }
@@ -1005,7 +1006,7 @@ impl<'p> Interp<'p> {
             )
         {
             return Ok(Some(V::Obj(O::new(
-                Kind::Symbol(Rc::from(format!("Symbol.{key}"))),
+                Kind::Symbol(Str::from(format!("Symbol.{key}"))),
                 None,
             ))));
         }
@@ -1370,17 +1371,17 @@ impl<'p> Interp<'p> {
                     return self.type_error("Error.prototype.toString called on a value that is not an object");
                 }
                 let name = match self.get_str(&this, "name")? {
-                    V::Undef => Rc::from("Error"),
+                    V::Undef => Str::from("Error"),
                     v => self.to_str(&v)?,
                 };
                 let msg = match self.get_str(&this, "message")? {
-                    V::Undef => Rc::from(""),
+                    V::Undef => Str::from(""),
                     v => self.to_str(&v)?,
                 };
                 V::Str(match (name.is_empty(), msg.is_empty()) {
                     (true, _) => msg,
                     (_, true) => name,
-                    _ => Rc::from(format!("{name}: {msg}")),
+                    _ => Str::from(format!("{name}: {msg}")),
                 })
             }
             "sym.toString" | "sym.valueOf" | "sym.description" => {
@@ -1437,7 +1438,7 @@ impl<'p> Interp<'p> {
             "Function" => {
                 let body = match args.last() {
                     Some(v) => self.to_str(v)?,
-                    None => Rc::from(""),
+                    None => Str::from(""),
                 };
                 if body.trim().trim_end_matches(';') != "return this" || args.len() > 1 {
                     return self.unsupported("the Function constructor compiling code");
@@ -1490,7 +1491,9 @@ impl<'p> Interp<'p> {
             "Object.keys" => {
                 let keys = match &a(0) {
                     V::Obj(o) => self.own_keys(o)?,
-                    V::Str(s) => (0..s.encode_utf16().count()).map(|i| Rc::from(i.to_string())).collect(),
+                    V::Str(s) => (0..s.encode_utf16().count())
+                        .map(|i| Str::from(i.to_string()))
+                        .collect(),
                     V::Undef | V::Null => return self.type_error("Cannot convert undefined or null to object"),
                     _ => vec![],
                 };
@@ -1771,7 +1774,7 @@ impl<'p> Interp<'p> {
                 match self.json(&a(0), &indent, "")? {
                     Some(s) => {
                         self.string_size(s.len())?;
-                        V::Str(Rc::from(s))
+                        V::Str(Str::from(s))
                     }
                     None => V::Undef,
                 }
@@ -1810,12 +1813,12 @@ impl<'p> Interp<'p> {
                     V::Undef => String::new(),
                     d => self.to_str(&d)?.to_string(),
                 };
-                V::Obj(O::new(Kind::Symbol(Rc::from(format!("{desc}#{}", *c))), None))
+                V::Obj(O::new(Kind::Symbol(Str::from(format!("{desc}#{}", *c))), None))
             }
             "URL.canParse" => return self.url_can_parse(args),
             "Symbol.for" => self.registered_symbol(&self.to_str(&a(0))?),
             "RegExp.escape" => match a(0) {
-                V::Str(s) => V::Str(Rc::from(regexp_escape(&s))),
+                V::Str(s) => V::Str(Str::from(regexp_escape(&s))),
                 v => return self.type_error(format!("RegExp.escape requires a string, got {}", self.describe(&v))),
             },
             "RegExp" => self.regexp_construct(&a(0), &a(1), true)?,
@@ -1857,7 +1860,7 @@ impl<'p> Interp<'p> {
                         out.push_str(&format!("%{b:02X}"));
                     }
                 }
-                V::Str(Rc::from(out))
+                V::Str(Str::from(out))
             }
             "decodeURIComponent" | "decodeURI" => {
                 let decode = |s: &str| -> R<String> {
@@ -1912,7 +1915,7 @@ impl<'p> Interp<'p> {
                         flush(&mut run, &mut out)?;
                         V::from_units(&out)
                     }
-                    None => V::Str(Rc::from(decode(&self.to_str(&a(0))?)?)),
+                    None => V::Str(Str::from(decode(&self.to_str(&a(0))?)?)),
                 }
             }
             "Object.prototype" | "Array.prototype" | "Math" | "JSON" | "Reflect" | "Intl" | "console" => {
@@ -2041,7 +2044,7 @@ impl<'p> Interp<'p> {
         })
     }
 
-    fn this_str(&self, this: &V) -> R<Rc<str>> {
+    fn this_str(&self, this: &V) -> R<Str> {
         if this.is_nullish() {
             return self.type_error("String method called on null or undefined");
         }
@@ -2173,15 +2176,15 @@ impl<'p> Interp<'p> {
             "s.toLowerCase" | "s.toLocaleLowerCase" => {
                 if s.is_ascii() {
                     if s.bytes().any(|b| b.is_ascii_uppercase()) {
-                        V::Str(Rc::from(s.to_ascii_lowercase()))
+                        V::Str(Str::from(s.to_ascii_lowercase()))
                     } else {
                         V::Str(s)
                     }
                 } else {
-                    V::Str(Rc::from(s.to_lowercase()))
+                    V::Str(Str::from(s.to_lowercase()))
                 }
             }
-            "s.toUpperCase" | "s.toLocaleUpperCase" => V::Str(Rc::from(s.to_uppercase())),
+            "s.toUpperCase" | "s.toLocaleUpperCase" => V::Str(Str::from(s.to_uppercase())),
             // Both strings are whole characters, so one starts (or ends) with the other in UTF-16 units exactly
             // when it does in UTF-8 bytes; only a position inside the text needs counting in units.
             "s.startsWith" => {
@@ -2374,14 +2377,14 @@ impl<'p> Interp<'p> {
                 }
                 self.string_size(s.len().saturating_mul(n as usize))?;
                 self.charge(s.len().saturating_mul(n as usize))?;
-                V::Str(Rc::from(s.repeat(n as usize)))
+                V::Str(Str::from(s.repeat(n as usize)))
             }
             "s.concat" => {
                 let mut out = s.to_string();
                 for v in args {
                     out.push_str(&self.to_str(v)?);
                 }
-                V::Str(Rc::from(out))
+                V::Str(Str::from(out))
             }
             "s.localeCompare" => {
                 let other = self.to_str(&a(0))?;
@@ -2407,7 +2410,7 @@ impl<'p> Interp<'p> {
                         }
                         self.string_size(n.len())?;
                         self.charge(n.len())?;
-                        V::Str(Rc::from(n))
+                        V::Str(Str::from(n))
                     }
                     Ok(None) => V::Str(s),
                     Err(units) if units > MAX_STRING => {
@@ -2520,7 +2523,7 @@ impl<'p> Interp<'p> {
                                 };
                             }
                             out.push_str(&s[last..]);
-                            return Ok(V::Str(Rc::from(out)));
+                            return Ok(V::Str(Str::from(out)));
                         }
                         // Written as each match is found: a replacement function cannot change what a plain
                         // expression finds in the text, so nothing is collected first.
@@ -2560,7 +2563,7 @@ impl<'p> Interp<'p> {
                             };
                         }
                         out.push_str(&s[last..]);
-                        return Ok(V::Str(Rc::from(out)));
+                        return Ok(V::Str(Str::from(out)));
                     }
                 }
                 let needle = self.to_str(&pat)?;
@@ -2616,7 +2619,7 @@ impl<'p> Interp<'p> {
                     }
                 }
                 out.push_str(rest);
-                V::Str(Rc::from(out))
+                V::Str(Str::from(out))
             }
             // Only a plain regular expression reaches here (`string_regexp` has the rest).
             "s.match" | "s.search" => {
@@ -2649,7 +2652,7 @@ impl<'p> Interp<'p> {
 
     /// What a replacer function returns for one match: called with the match, its groups, where it starts and
     /// the whole text, which is passed as the same string rather than copied for every match.
-    fn called_replacement(&self, rep: &V, c: &Caps, s: &Rc<str>, at: usize) -> R<Rc<str>> {
+    fn called_replacement(&self, rep: &V, c: &Caps, s: &Str, at: usize) -> R<Str> {
         let mut args: Vec<V> = c
             .iter()
             .map(|g| g.map(|g| V::str(g.as_str())).unwrap_or(V::Undef))
@@ -2684,10 +2687,10 @@ impl<'p> Interp<'p> {
                         self.error("RangeError", "toFixed() digits argument must be between 0 and 100"),
                     ));
                 }
-                V::Str(Rc::from(to_fixed(x, d as usize)))
+                V::Str(Str::from(to_fixed(x, d as usize)))
             }
             "n.toString" => match a(0) {
-                V::Undef => V::Str(Rc::from(num_to_str(x))),
+                V::Undef => V::Str(Str::from(num_to_str(x))),
                 r => {
                     let radix = self.to_num(&r)?.trunc();
                     if !(2.0..=36.0).contains(&radix) {
@@ -2696,18 +2699,18 @@ impl<'p> Interp<'p> {
                         ));
                     }
                     if radix == 10.0 {
-                        V::Str(Rc::from(num_to_str(x)))
+                        V::Str(Str::from(num_to_str(x)))
                     } else {
-                        V::Str(Rc::from(to_radix(x, radix as u32)))
+                        V::Str(Str::from(to_radix(x, radix as u32)))
                     }
                 }
             },
             "n.toPrecision" => match a(0) {
-                V::Undef => V::Str(Rc::from(num_to_str(x))),
+                V::Undef => V::Str(Str::from(num_to_str(x))),
                 p => {
                     let p = self.to_num(&p)? as usize;
                     if x == 0.0 || !x.is_finite() {
-                        return Ok(V::Str(Rc::from(if x == 0.0 {
+                        return Ok(V::Str(Str::from(if x == 0.0 {
                             to_fixed(0.0, p.saturating_sub(1))
                         } else {
                             num_to_str(x)
@@ -2717,7 +2720,7 @@ impl<'p> Interp<'p> {
                     if e < -6 || e >= p as i32 {
                         return self.unsupported("toPrecision in exponent form");
                     }
-                    V::Str(Rc::from(to_fixed(x, (p as i32 - 1 - e).max(0) as usize)))
+                    V::Str(Str::from(to_fixed(x, (p as i32 - 1 - e).max(0) as usize)))
                 }
             },
             "n.toLocaleString" => return self.locale_number(x, &a(0), &a(1)),
@@ -2969,21 +2972,21 @@ impl<'p> Interp<'p> {
             ),
             "a.join" | "a.toString" => {
                 let sep = match a(0) {
-                    V::Undef => Rc::from(","),
+                    V::Undef => Str::from(","),
                     s if name == "a.join" => self.to_str(&s)?,
-                    _ => Rc::from(","),
+                    _ => Str::from(","),
                 };
                 let _depth = self.enter()?;
                 let mut parts = Vec::with_capacity(items.len());
                 let mut total = 0usize;
                 for i in &items {
-                    let part: Rc<str> = if i.is_nullish() { Rc::from("") } else { self.to_str(i)? };
+                    let part: Str = if i.is_nullish() { Str::from("") } else { self.to_str(i)? };
                     total = total.saturating_add(part.len() + sep.len());
                     self.string_size(total)?;
                     parts.push(part);
                 }
                 let joined = parts.join(&sep);
-                V::Str(Rc::from(joined))
+                V::Str(Str::from(joined))
             }
             "a.slice" => {
                 let start = rel(&a(0), items.len(), 0.0)?;
@@ -3286,9 +3289,9 @@ impl<'p> Interp<'p> {
                     }
                     return Err(Ctl::Throw(self.error("RangeError", "Invalid time value")));
                 }
-                V::Str(Rc::from(iso(t)))
+                V::Str(Str::from(iso(t)))
             }
-            "d.toString" => V::Str(Rc::from(date_to_string(t))),
+            "d.toString" => V::Str(Str::from(date_to_string(t))),
             "d.toLocaleDateString" | "d.toLocaleTimeString" | "d.toLocaleString" => {
                 let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
                 return self.date_to_locale(t, name, &a(0), &a(1));
@@ -3350,7 +3353,7 @@ fn short(s: &str) -> bool {
 }
 
 /// `part` of `s` as a new string, or `s` itself when it is all of it.
-fn same_or(s: &Rc<str>, part: &str) -> V {
+fn same_or(s: &Str, part: &str) -> V {
     if part.len() == s.len() {
         V::Str(s.clone())
     } else {
@@ -3359,7 +3362,7 @@ fn same_or(s: &Rc<str>, part: &str) -> V {
 }
 
 /// Units `start..end` of an ASCII string, which are its bytes.
-fn ascii_part(s: &Rc<str>, start: usize, end: usize) -> V {
+fn ascii_part(s: &Str, start: usize, end: usize) -> V {
     if start >= end {
         V::str("")
     } else {
@@ -3377,10 +3380,10 @@ pub fn regex_of(o: &O) -> Rc<Re> {
         _ => unreachable!(),
     }
 }
-fn regex_flags(o: &O) -> Rc<str> {
+fn regex_flags(o: &O) -> Str {
     match &o.0.borrow().kind {
         Kind::Regex(_, _, f, _) => f.clone(),
-        _ => Rc::from(""),
+        _ => Str::from(""),
     }
 }
 /// A replacement string for a string pattern: `$&`, `` $` ``, `$'` and `$$`.

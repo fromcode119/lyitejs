@@ -5,8 +5,8 @@ use super::interp::{Interp, R};
 use super::intl_list_data as data;
 use super::intl_number as engine;
 use super::value::{Kind, O, V};
+use crate::logic::jstr::Str;
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::OnceLock;
 
 const SERVICE: &str = "Intl.ListFormat";
@@ -87,7 +87,7 @@ fn is_hebrew(c: char) -> bool {
 }
 
 /// The list joined, as ICU builds it: parts of type `element` or `literal`.
-fn join(tag: &'static str, index: usize, items: &[Rc<str>]) -> Vec<(&'static str, String)> {
+fn join(tag: &'static str, index: usize, items: &[Str]) -> Vec<(&'static str, String)> {
     let [two, start, middle, end] = patterns(tag, index);
     let language = tag.split('-').next().unwrap_or(tag);
     let mut parts: Vec<(&'static str, String)> = Vec::new();
@@ -195,7 +195,7 @@ impl Interp<'_> {
     }
 
     /// `StringListFromIterable`.
-    fn lf_items(&self, list: &V) -> R<Vec<Rc<str>>> {
+    fn lf_items(&self, list: &V) -> R<Vec<Str>> {
         if matches!(list, V::Undef) {
             return Ok(Vec::new());
         }

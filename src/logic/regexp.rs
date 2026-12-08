@@ -4,6 +4,7 @@
 //! exponential time. What only a backtracking engine can do (lookahead, lookbehind, back-references) runs on an
 //! ECMAScript engine with JavaScript's own semantics; such patterns are written in an application's code.
 
+use crate::logic::jstr::Str;
 use std::rc::Rc;
 
 use super::interp::{Interp, R};
@@ -17,7 +18,7 @@ pub enum Engine {
 
 /// Named groups, each name once in the order it first appears, with the groups that carry it (two alternatives
 /// may each have a group of the same name).
-type Names = Rc<[(Rc<str>, Vec<usize>)]>;
+type Names = Rc<[(Str, Vec<usize>)]>;
 
 pub struct Re {
     engine: Engine,
@@ -305,8 +306,8 @@ pub fn escape_source(src: &str) -> String {
 pub fn member(src: &str, flags: &str, key: &str) -> Option<V> {
     let flag = |c: char| Some(V::Bool(flags.contains(c)));
     match key {
-        "source" => Some(V::Str(Rc::from(escape_source(src)))),
-        "flags" => Some(V::Str(Rc::from(canonical_flags(flags)))),
+        "source" => Some(V::Str(Str::from(escape_source(src)))),
+        "flags" => Some(V::Str(Str::from(canonical_flags(flags)))),
         "global" => flag('g'),
         "ignoreCase" => flag('i'),
         "multiline" => flag('m'),
@@ -400,11 +401,11 @@ impl Interp<'_> {
             None => (pattern.clone(), flags.clone(), false),
         };
         let src = match src {
-            V::Undef => Rc::from(""),
+            V::Undef => Str::from(""),
             v => self.to_str(&v)?,
         };
         let f = match f {
-            V::Undef => Rc::from(""),
+            V::Undef => Str::from(""),
             v => self.to_str(&v)?,
         };
         self.regex_from(&src, &f, trusted)
@@ -542,7 +543,7 @@ impl Interp<'_> {
                 self.object_this(this, "toString")?;
                 let src = self.get_str(this, "source")?;
                 let flags = self.get_str(this, "flags")?;
-                Ok(V::Str(Rc::from(format!(
+                Ok(V::Str(Str::from(format!(
                     "/{}/{}",
                     self.to_str(&src)?,
                     self.to_str(&flags)?
@@ -581,7 +582,7 @@ impl Interp<'_> {
 
     /// `RegExpBuiltinExec`: the match at or after `lastIndex` (exactly at it when sticky), which `lastIndex`
     /// moves past when the expression is global or sticky.
-    pub fn regexp_builtin_exec(&self, o: &O, s: &Rc<str>) -> R<V> {
+    pub fn regexp_builtin_exec(&self, o: &O, s: &Str) -> R<V> {
         let (re, flags) = parts(o);
         let last = {
             let d = o.0.borrow();
@@ -622,7 +623,7 @@ impl Interp<'_> {
     }
 
     /// The array `exec` returns: the match and its groups, `index`, `input`, `groups`, and with `d` `indices`.
-    pub fn match_result(&self, re: &Re, c: &Caps, s: &Rc<str>, indices: bool) -> V {
+    pub fn match_result(&self, re: &Re, c: &Caps, s: &Str, indices: bool) -> V {
         let items: Vec<V> = c
             .iter()
             .map(|g| g.map(|g| V::str(g.as_str())).unwrap_or(V::Undef))
@@ -662,7 +663,7 @@ impl Interp<'_> {
     }
 
     /// `RegExpExec`: the object's own `exec` when it has another, else the built-in one.
-    pub fn regexp_exec(&self, r: &V, s: &Rc<str>) -> R<V> {
+    pub fn regexp_exec(&self, r: &V, s: &Str) -> R<V> {
         let exec = self.get_str(r, "exec")?;
         let builtin = matches!(&exec, V::Obj(f) if matches!(f.0.borrow().kind, Kind::Native("re.exec", _)));
         if !builtin && exec.type_of() == "function" {
@@ -676,7 +677,7 @@ impl Interp<'_> {
         self.regexp_builtin_exec(&o, s)
     }
 
-    fn flags_of(&self, rx: &V) -> R<Rc<str>> {
+    fn flags_of(&self, rx: &V) -> R<Str> {
         let f = self.get_str(rx, "flags")?;
         self.to_str(&f)
     }
@@ -693,7 +694,7 @@ impl Interp<'_> {
     }
 
     /// `RegExp.prototype[Symbol.match]`.
-    fn regexp_match(&self, rx: &V, s: &Rc<str>) -> R<V> {
+    fn regexp_match(&self, rx: &V, s: &Str) -> R<V> {
         let flags = self.flags_of(rx)?;
         if !flags.contains('g') {
             return self.regexp_exec(rx, s);
@@ -720,7 +721,7 @@ impl Interp<'_> {
     }
 
     /// `RegExp.prototype[Symbol.matchAll]`: every match, read from a copy of the expression.
-    fn regexp_match_all(&self, rx: &V, s: &Rc<str>) -> R<V> {
+    fn regexp_match_all(&self, rx: &V, s: &Str) -> R<V> {
         let flags = self.flags_of(rx)?;
         let source = match rx {
             V::Obj(o) => match &o.0.borrow().kind {
@@ -798,7 +799,7 @@ impl Interp<'_> {
     }
 
     /// `RegExp.prototype[Symbol.search]`: where the first match starts; `lastIndex` is left as it was.
-    fn regexp_search(&self, rx: &V, s: &Rc<str>) -> R<V> {
+    fn regexp_search(&self, rx: &V, s: &Str) -> R<V> {
         if let Some(o) = self.plain_regex(rx) {
             let (re, _) = parts(&o);
             return Ok(V::Num(re.find(s).map_or(-1.0, |m| utf16_index(s, m.start()) as f64)));
@@ -819,7 +820,7 @@ impl Interp<'_> {
     }
 
     /// `RegExp.prototype[Symbol.replace]`.
-    fn regexp_replace(&self, rx: &V, s: &Rc<str>, replace: &V) -> R<V> {
+    fn regexp_replace(&self, rx: &V, s: &Str, replace: &V) -> R<V> {
         let functional = replace.type_of() == "function";
         let template = if functional { None } else { Some(self.to_str(replace)?) };
         let flags = self.flags_of(rx)?;
@@ -975,7 +976,7 @@ impl Interp<'_> {
     }
 
     /// `RegExp.prototype[Symbol.split]`.
-    fn regexp_split(&self, rx: &V, s: &Rc<str>, limit: &V) -> R<V> {
+    fn regexp_split(&self, rx: &V, s: &Str, limit: &V) -> R<V> {
         let flags = self.flags_of(rx)?;
         let unicode = flags.contains('u') || flags.contains('v');
         let sticky_flags = if flags.contains('y') {
@@ -983,7 +984,10 @@ impl Interp<'_> {
         } else {
             format!("{flags}y")
         };
-        let splitter = self.construct(&self.native("RegExp"), vec![rx.clone(), V::Str(Rc::from(sticky_flags))])?;
+        let splitter = self.construct(
+            &self.native("RegExp"),
+            vec![rx.clone(), V::Str(Str::from(sticky_flags))],
+        )?;
         let lim = match limit {
             V::Undef => u32::MAX,
             l => to_uint32(self.to_num(l)?),
@@ -1057,7 +1061,7 @@ pub fn to_uint32(n: f64) -> u32 {
     n.trunc().rem_euclid(4294967296.0) as u32
 }
 
-fn parts(o: &O) -> (Rc<Re>, Rc<str>) {
+fn parts(o: &O) -> (Rc<Re>, Str) {
     match &o.0.borrow().kind {
         Kind::Regex(re, _, flags, _) => (re.clone(), flags.clone()),
         _ => unreachable!("not a regular expression"),
@@ -1128,7 +1132,7 @@ impl Interp<'_> {
         }
         let s = self.to_str(this)?;
         let src = match pattern {
-            V::Undef => Rc::from(""),
+            V::Undef => Str::from(""),
             p => self.to_str(&p)?,
         };
         let rx = self.regex(&src, if name == "s.matchAll" { "g" } else { "" })?;

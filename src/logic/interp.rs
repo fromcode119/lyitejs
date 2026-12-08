@@ -1,6 +1,8 @@
 //! Runs the translated program with JavaScript's rules: scopes and closures, `this` and `super`, classes with
 //! fields, getters and static members, exceptions, optional chaining, destructuring and spreading.
 
+use super::props::Hashed;
+use crate::logic::jstr::Str;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -23,17 +25,30 @@ pub type R<T> = Result<T, Ctl>;
 
 thread_local! {
     /// What `typeof` answers, made once: the answer is compared far more often than it changes.
-    static TYPE_NAMES: [Rc<str>; 8] = ["undefined", "object", "boolean", "number", "string", "function", "symbol", "bigint"].map(Rc::from);
+    static TYPE_NAMES: [Str; 8] = ["undefined", "object", "boolean", "number", "string", "function", "symbol", "bigint"].map(Str::from);
 }
 
 /// The shared string for a `typeof` answer.
-pub(crate) fn type_name(t: &str) -> Rc<str> {
+pub(crate) fn type_name(t: &str) -> Str {
+    // Told apart by length and first letters, then checked: every answer `typeof` gives is one of these.
+    let b = t.as_bytes();
+    let i = match (b.len(), b.first(), b.get(1)) {
+        (9, _, _) => 0,
+        (6, Some(b'o'), _) => 1,
+        (7, _, _) => 2,
+        (6, Some(b'n'), _) => 3,
+        (6, Some(b's'), Some(b't')) => 4,
+        (8, _, _) => 5,
+        (6, Some(b's'), _) => 6,
+        _ => 7,
+    };
     TYPE_NAMES.with(|names| {
-        names
-            .iter()
-            .find(|n| &***n == t)
-            .cloned()
-            .unwrap_or_else(|| Rc::from(t))
+        let n = &names[i];
+        if n.as_str() == t {
+            n.clone()
+        } else {
+            Str::from(t)
+        }
     })
 }
 
@@ -105,7 +120,7 @@ pub(crate) enum Callee {
 }
 
 /// A string and its UTF-16 units.
-type KeptUnits = (Rc<str>, Rc<[u16]>);
+type KeptUnits = (Str, Rc<[u16]>);
 
 pub struct Interp<'p> {
     pub prog: &'p Program,
@@ -113,6 +128,9 @@ pub struct Interp<'p> {
     pub(crate) globals: RefCell<Vec<Option<V>>>,
     busy: RefCell<HashSet<String, foldhash::fast::RandomState>>,
     pub(crate) natives: RefCell<HashMap<&'static str, V, foldhash::fast::RandomState>>,
+    /// The same built-ins by the address of the name they were asked for with: a built-in is asked for by the
+    /// same static name again and again, and an address is found without hashing the text.
+    pub(crate) natives_at: RefCell<HashMap<*const u8, V, super::jstr::KeptHash>>,
     pub root: Rc<Scope>,
     /// `process.env` as the host gives it.
     pub env: V,
@@ -176,6 +194,7 @@ impl<'p> Interp<'p> {
             globals: RefCell::new(vec![None; prog.global_count()]),
             busy: RefCell::new(HashSet::default()),
             natives: RefCell::new(HashMap::default()),
+            natives_at: RefCell::new(HashMap::default()),
             root: Scope::root(),
             env,
             now: Cell::new(now),
@@ -333,8 +352,13 @@ impl<'p> Interp<'p> {
     }
 
     pub fn native(&self, name: &'static str) -> V {
-        if let Some(v) = self.natives.borrow().get(name) {
+        if let Some(v) = self.natives_at.borrow().get(&name.as_ptr()) {
             return v.clone();
+        }
+        if let Some(v) = self.natives.borrow().get(name) {
+            let v = v.clone();
+            self.natives_at.borrow_mut().insert(name.as_ptr(), v.clone());
+            return v;
         }
         let kind = if super::intrinsics::is_builtin_object(name) {
             Kind::Builtin(name)
@@ -381,7 +405,7 @@ impl<'p> Interp<'p> {
             env: cx.scope.clone(),
             parent: parent.clone(),
             prototype: prototype.clone(),
-            name: Rc::from(name),
+            name: Str::from(name),
             size: Cell::new(0),
         });
         let class_obj = O::new(Kind::Class(data), parent.as_ref().and_then(|p| p.obj().cloned()));
@@ -644,7 +668,7 @@ impl<'p> Interp<'p> {
                 // A constructor has its `arguments` like any function: `super(...arguments)` passes them on.
                 if ctor.args {
                     let list = V::Obj(O::new(Kind::Array(args.clone()), None));
-                    cx.scope.declare(&Rc::from("arguments"), list);
+                    cx.scope.declare(&Str::from("arguments"), list);
                 }
                 self.bind_params(ctor.params(), args, &cx)?;
                 let body = super::compile::Body::of_func(ctor);
@@ -782,7 +806,7 @@ impl<'p> Interp<'p> {
         };
         if clo.func.args {
             let list = V::Obj(O::new(Kind::Array(args.clone()), None));
-            cx.scope.declare(&Rc::from("arguments"), list);
+            cx.scope.declare(&Str::from("arguments"), list);
         }
         self.bind_params(clo.func.params(), args, &cx)?;
         if clo.func.is_async {
@@ -886,7 +910,7 @@ impl<'p> Interp<'p> {
                     return self.type_error("Cannot destructure undefined or null");
                 }
                 let _held = self.held.hold(&v);
-                let mut taken: Vec<Rc<str>> = Vec::with_capacity(props.len());
+                let mut taken: Vec<Str> = Vec::with_capacity(props.len());
                 for p in props {
                     let key = match &p.computed {
                         Some(k) => {
@@ -1002,7 +1026,7 @@ impl<'p> Interp<'p> {
     }
 
     /// Binds what a pattern's `...rest` collected: to its name, or to the pattern or place it is.
-    fn bind_rest(&self, name: &Option<Rc<str>>, pat: &Option<Box<Pat>>, v: V, cx: &Cx, declare: bool) -> R<()> {
+    fn bind_rest(&self, name: &Option<Str>, pat: &Option<Box<Pat>>, v: V, cx: &Cx, declare: bool) -> R<()> {
         match (name, pat) {
             (Some(n), _) => self.bind(
                 &Pat::Id {
@@ -1660,7 +1684,7 @@ impl<'p> Interp<'p> {
                     }
                 }
                 self.string_size(out.len())?;
-                Ok(V::Str(Rc::from(out)))
+                Ok(V::Str(Str::from(out)))
             }
             E::Await { v } => {
                 let value = self.eval(v, cx)?;
@@ -1683,7 +1707,7 @@ impl<'p> Interp<'p> {
     }
 
     /// An object's own keys, in order. A Proxy answers through its `ownKeys` trap, or with its target's keys.
-    pub fn own_keys(&self, o: &O) -> R<Vec<Rc<str>>> {
+    pub fn own_keys(&self, o: &O) -> R<Vec<Str>> {
         let proxy = match &o.0.borrow().kind {
             Kind::Proxy(t, h) => Some((t.clone(), h.clone())),
             _ => None,
@@ -1712,10 +1736,10 @@ impl<'p> Interp<'p> {
 
     /// The keys a `for…in` loop visits, in order: the object's own enumerable keys, then those of each prototype,
     /// a key seen at a nearer level (enumerable or not) never again.
-    pub(crate) fn for_in_keys(&self, target: &V) -> R<Vec<Rc<str>>> {
+    pub(crate) fn for_in_keys(&self, target: &V) -> R<Vec<Str>> {
         let o = match target {
             V::Obj(o) => o.clone(),
-            V::Str(s) => return Ok((0..self.utf16_len(s)).map(|i| Rc::from(i.to_string())).collect()),
+            V::Str(s) => return Ok((0..self.utf16_len(s)).map(|i| Str::from(i.to_string())).collect()),
             _ => return Ok(vec![]),
         };
         if o.0.borrow().proto.is_none() {
@@ -1724,7 +1748,7 @@ impl<'p> Interp<'p> {
             return Ok(keys);
         }
         let mut out = Vec::new();
-        let mut seen: HashSet<Rc<str>> = HashSet::new();
+        let mut seen: HashSet<Str> = HashSet::new();
         let mut cur = Some(o);
         while let Some(c) = cur {
             if matches!(c.0.borrow().kind, Kind::Proxy(..)) {
@@ -1753,7 +1777,9 @@ impl<'p> Interp<'p> {
     }
 
     /// Whether a `for…in` loop still visits `key`: a key deleted before its turn is skipped.
-    pub(crate) fn for_in_has(&self, target: &V, key: &str) -> bool {
+    pub(crate) fn for_in_has<'k>(&self, target: &V, key: impl Into<Hashed<'k>>) -> bool {
+        let hk = key.into();
+        let key = hk.text;
         let V::Obj(o) = target else { return true };
         let mut cur = Some(o.clone());
         while let Some(c) = cur {
@@ -1769,7 +1795,7 @@ impl<'p> Interp<'p> {
                 }
                 _ => {}
             }
-            if d.props.contains_key(key) {
+            if d.props.contains_key(&hk) {
                 return true;
             }
             cur = d.proto.clone();
@@ -2234,16 +2260,16 @@ impl<'p> Interp<'p> {
         false
     }
 
-    pub fn to_str(&self, v: &V) -> R<Rc<str>> {
+    pub fn to_str(&self, v: &V) -> R<Str> {
         Ok(match v {
-            V::Undef => Rc::from("undefined"),
-            V::Null => Rc::from("null"),
-            V::Bool(b) => Rc::from(if *b { "true" } else { "false" }),
-            V::Num(n) => Rc::from(num_to_str(*n)),
+            V::Undef => Str::from("undefined"),
+            V::Null => Str::from("null"),
+            V::Bool(b) => Str::from(if *b { "true" } else { "false" }),
+            V::Num(n) => Str::from(num_to_str(*n)),
             V::Str(s) => s.clone(),
             V::Obj(o) => {
                 if let Some(b) = super::bigint::of(v) {
-                    return Ok(Rc::from(b.to_string_radix(10)));
+                    return Ok(Str::from(b.to_string_radix(10)));
                 }
                 if let Some(u) = super::value::wtf_of(v) {
                     return Ok(super::value::lossy(&u));
@@ -2312,34 +2338,38 @@ impl<'p> Interp<'p> {
                         let mut total = 0usize;
                         let mut parts = Vec::with_capacity(items.len());
                         for i in items {
-                            let part: Rc<str> = if i.is_nullish() { Rc::from("") } else { self.to_str(&i)? };
+                            let part: Str = if i.is_nullish() {
+                                Str::from("")
+                            } else {
+                                self.to_str(&i)?
+                            };
                             total = total.saturating_add(part.len() + 1);
                             self.string_size(total)?;
                             parts.push(part);
                         }
-                        Rc::from(parts.join(","))
+                        Str::from(parts.join(","))
                     }
                     Ok(t) if t.is_empty() => {
                         let name = self.to_str(&self.get_str(v, "name")?)?;
                         let msg = self.to_str(&self.get_str(v, "message")?)?;
-                        Rc::from(if msg.is_empty() {
+                        Str::from(if msg.is_empty() {
                             name.to_string()
                         } else {
                             format!("{name}: {msg}")
                         })
                     }
-                    Ok(t) => Rc::from(t),
+                    Ok(t) => Str::from(t),
                 }
             }
         })
     }
 
-    pub fn key(&self, v: &V) -> R<Rc<str>> {
+    pub fn key(&self, v: &V) -> R<Str> {
         match v {
             V::Str(s) => Ok(s.clone()),
             V::Obj(o) => {
                 if let Kind::Symbol(d) = &o.0.borrow().kind {
-                    return Ok(Rc::from(format!("@@{d}")));
+                    return Ok(Str::from(format!("@@{d}")));
                 }
                 self.to_str(v)
             }
@@ -2379,7 +2409,7 @@ impl<'p> Interp<'p> {
             }
         }
         let k = self.key(key)?;
-        self.get_str(target, &k)
+        self.get_from_h(target, &Hashed::from(&k), target)
     }
 
     pub fn get_str(&self, target: &V, key: &str) -> R<V> {
@@ -2387,7 +2417,13 @@ impl<'p> Interp<'p> {
     }
 
     /// `target[key]` with `receiver` as `this` for getters (what `super.x` needs).
-    pub fn get_from(&self, target: &V, key: &str, receiver: &V) -> R<V> {
+    #[inline]
+    pub fn get_from<'k>(&self, target: &V, key: impl Into<Hashed<'k>>, receiver: &V) -> R<V> {
+        self.get_from_h(target, &key.into(), receiver)
+    }
+
+    fn get_from_h(&self, target: &V, hk: &Hashed<'_>, receiver: &V) -> R<V> {
+        let key = hk.text;
         match target {
             V::Undef | V::Null => self.type_error(format!(
                 "Cannot read properties of {} (reading '{key}')",
@@ -2450,7 +2486,7 @@ impl<'p> Interp<'p> {
                             drop(d);
                             let trap = self.get_str(&h, "get")?;
                             if trap.is_nullish() {
-                                return self.get_from(&t, key, receiver);
+                                return self.get_from_h(&t, hk, receiver);
                             }
                             return self.call(&trap, h, vec![t, self.key_value(key), receiver.clone()]);
                         }
@@ -2459,7 +2495,7 @@ impl<'p> Interp<'p> {
                             if let Some(v) = self.typed_get(o, key) {
                                 return Ok(v);
                             }
-                            return self.get_from_chain(o, key, receiver);
+                            return self.get_from_chain(o, hk, receiver);
                         }
                         Kind::Map(m) if key == "size" => return Ok(V::Num(m.len() as f64)),
                         Kind::Set(s) if key == "size" => return Ok(V::Num(s.len() as f64)),
@@ -2508,14 +2544,14 @@ impl<'p> Interp<'p> {
                                         .count();
                                     V::Num(n as f64)
                                 } else {
-                                    V::Str(c.func.name.clone().unwrap_or_else(|| Rc::from("")))
+                                    V::Str(c.func.name.clone().unwrap_or_else(|| Str::from("")))
                                 });
                             }
                             drop(d);
                             if let Some((Slot::Data(v), _)) = self.own_property(o, key)? {
                                 return Ok(v);
                             }
-                            return self.get_from_chain(o, key, receiver);
+                            return self.get_from_chain(o, hk, receiver);
                         }
                         Kind::Func(c) if key == "prototype" => {
                             if let Some(Slot::Data(v)) = d.props.get("prototype") {
@@ -2523,7 +2559,7 @@ impl<'p> Interp<'p> {
                             }
                             if c.func.arrow || c.func.method || d.stored_attr("prototype") & super::value::GONE != 0 {
                                 drop(d);
-                                return self.get_from_chain(o, key, receiver);
+                                return self.get_from_chain(o, hk, receiver);
                             }
                             drop(d);
                             let p = O::new(Kind::Plain, None);
@@ -2539,7 +2575,7 @@ impl<'p> Interp<'p> {
                             if let Some((Slot::Data(v), _)) = self.own_property(o, key)? {
                                 return Ok(v);
                             }
-                            return self.get_from_chain(o, key, receiver);
+                            return self.get_from_chain(o, hk, receiver);
                         }
                         Kind::Prim(V::Str(s)) => {
                             let s = s.clone();
@@ -2569,14 +2605,14 @@ impl<'p> Interp<'p> {
                         _ => {}
                     }
                 }
-                self.get_from_chain(o, key, receiver)
+                self.get_from_chain(o, hk, receiver)
             }
         }
     }
 
     /// `o[key]` read along the prototype chain, after what `get_from` answers for built-in kinds.
     #[inline]
-    fn get_from_chain(&self, o: &O, key: &str, receiver: &V) -> R<V> {
+    fn get_from_chain(&self, o: &O, key: &Hashed<'_>, receiver: &V) -> R<V> {
         let mut c = o.clone();
         loop {
             // One borrow per object on the chain; only what is found is cloned.
@@ -2596,14 +2632,20 @@ impl<'p> Interp<'p> {
             match next {
                 Some(p) => c = p,
                 // The end of the chain: what every object, function or array inherits.
-                None => return self.inherited(&c, key, receiver),
+                None => return self.inherited(&c, key.text, receiver),
             }
         }
     }
 
     /// The function a method call uses, without making a bound copy for a built-in method: what `base[key]` reads,
     /// or the name of the built-in method it would read.
-    pub(crate) fn method(&self, base: &V, key: &str) -> R<Callee> {
+    #[inline]
+    pub(crate) fn method<'k>(&self, base: &V, key: impl Into<Hashed<'k>>) -> R<Callee> {
+        self.method_h(base, &key.into())
+    }
+
+    fn method_h(&self, base: &V, hk: &Hashed<'_>) -> R<Callee> {
+        let key = hk.text;
         // What `get_from` answers before the prototype chain (lengths, items, a proxy's trap, a function's
         // `prototype`, a built-in's statics) is left to it.
         let special = key.as_bytes().first().is_some_and(u8::is_ascii_digit)
@@ -2635,7 +2677,7 @@ impl<'p> Interp<'p> {
                     // One borrow per object on the chain; only what is found is cloned.
                     let next = {
                         let d = cur.0.borrow();
-                        match d.props.get(key) {
+                        match d.props.get(hk) {
                             Some(Slot::Data(v)) => return Ok(Callee::Value(v.clone())),
                             Some(Slot::Accessor(Some(g), _)) => {
                                 let g = g.clone();
@@ -2653,22 +2695,24 @@ impl<'p> Interp<'p> {
                     }
                 }
             }
-            _ => Ok(Callee::Value(self.get_str(base, key)?)),
+            _ => Ok(Callee::Value(self.get_from_h(base, hk, base)?)),
         }
     }
 
     /// `method` at a place in the code that keeps a cache of where it found the method last time.
     #[inline]
-    pub(crate) fn method_cached(&self, base: &V, key: &str, cache: &PropCache) -> R<Callee> {
+    pub(crate) fn method_cached<'k>(&self, base: &V, key: impl Into<Hashed<'k>>, cache: &PropCache) -> R<Callee> {
         if let V::Obj(o) = base {
             if let Some(v) = o.cached_get(cache) {
                 return Ok(Callee::Value(v));
             }
-            if let Some(v) = cache.get_and_fill(o, key) {
+            let hk = key.into();
+            if let Some(v) = cache.get_and_fill(o, &hk) {
                 return Ok(Callee::Value(v));
             }
+            return self.method_h(base, &hk);
         }
-        self.method(base, key)
+        self.method_h(base, &key.into())
     }
 
     /// A Proxy's target and handler, when the value is one.
@@ -2683,9 +2727,11 @@ impl<'p> Interp<'p> {
     }
 
     /// `key in target`: a Proxy answers through its `has` trap, or with its target.
-    pub fn has_prop(&self, target: &V, key: &str) -> R<bool> {
+    pub fn has_prop<'k>(&self, target: &V, key: impl Into<Hashed<'k>>) -> R<bool> {
+        let hk = key.into();
+        let key = hk.text;
         let Some((t, h)) = self.proxy_parts(target) else {
-            return Ok(self.has(target, key));
+            return Ok(self.has_h(target, &hk));
         };
         let trap = self.get_str(&h, "has")?;
         if trap.is_nullish() {
@@ -2710,7 +2756,13 @@ impl<'p> Interp<'p> {
         Ok(Some(self.call(&trap, h, vec![t, V::str(key)])?))
     }
 
-    pub fn has(&self, target: &V, key: &str) -> bool {
+    #[inline]
+    pub fn has<'k>(&self, target: &V, key: impl Into<Hashed<'k>>) -> bool {
+        self.has_h(target, &key.into())
+    }
+
+    fn has_h(&self, target: &V, hk: &Hashed<'_>) -> bool {
+        let key = hk.text;
         let V::Obj(o) = target else { return false };
         match &o.0.borrow().kind {
             Kind::Bytes(_) => {
@@ -2740,7 +2792,7 @@ impl<'p> Interp<'p> {
         loop {
             let next = {
                 let d = cur.0.borrow();
-                if d.props.contains_key(key) {
+                if d.props.contains_key(hk) {
                     return true;
                 }
                 d.proto.clone()
@@ -2753,15 +2805,16 @@ impl<'p> Interp<'p> {
     }
 
     pub fn set(&self, target: &V, key: &str, value: V) -> R<()> {
-        self.set_with(target, key, None, value)
+        self.set_with(target, &Hashed::from(key), None, value)
     }
 
     /// `set` with a key the caller already holds, so a new property keeps it instead of allocating another.
-    pub fn set_rc(&self, target: &V, key: &Rc<str>, value: V) -> R<()> {
-        self.set_with(target, key, Some(key), value)
+    pub fn set_rc(&self, target: &V, key: &Str, value: V) -> R<()> {
+        self.set_with(target, &Hashed::from(key), Some(key), value)
     }
 
-    fn set_with(&self, target: &V, key: &str, held: Option<&Rc<str>>, value: V) -> R<()> {
+    fn set_with(&self, target: &V, hk: &Hashed<'_>, held: Option<&Str>, value: V) -> R<()> {
+        let key = hk.text;
         let V::Obj(o) = target else {
             if target.is_nullish() {
                 return self.type_error(format!(
@@ -2857,7 +2910,7 @@ impl<'p> Interp<'p> {
                     drop(d);
                     let trap = self.get_str(&h, "set")?;
                     if trap.is_nullish() {
-                        return self.set_with(&t, key, held, value);
+                        return self.set_with(&t, hk, held, value);
                     }
                     let ok = self.call(&trap, h, vec![t, self.key_value(key), value, target.clone()])?;
                     if !ok.truthy() {
@@ -2893,7 +2946,7 @@ impl<'p> Interp<'p> {
                     ));
                 }
             }
-            if let Some(slot @ Slot::Data(_)) = d.props.get_mut(key) {
+            if let Some(slot @ Slot::Data(_)) = d.props.get_mut(hk) {
                 if read_only {
                     drop(d);
                     return self.read_only(target, key);
@@ -2907,7 +2960,7 @@ impl<'p> Interp<'p> {
         loop {
             let next = {
                 let d = cur.0.borrow();
-                if let Some(Slot::Accessor(_, set)) = d.props.get(key) {
+                if let Some(Slot::Accessor(_, set)) = d.props.get(hk) {
                     let set = set.clone();
                     drop(d);
                     return match set {
@@ -3004,7 +3057,7 @@ impl<'p> Interp<'p> {
     /// Everything a `for...of`, a spread or `Array.from` walks.
     pub fn iterate(&self, v: &V) -> R<Vec<V>> {
         match v {
-            V::Str(s) => Ok(s.chars().map(|c| V::Str(Rc::from(c.to_string()))).collect()),
+            V::Str(s) => Ok(s.chars().map(|c| V::Str(Str::from(c.to_string()))).collect()),
             V::Obj(o) => {
                 let d = o.0.borrow();
                 match &d.kind {
@@ -3097,14 +3150,14 @@ pub fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 
 impl<'p> Interp<'p> {
     /// A string's UTF-16 units, kept for the few strings read last: the same string read again is not converted again.
-    pub(crate) fn units_of(&self, s: &Rc<str>) -> Rc<[u16]> {
+    pub(crate) fn units_of(&self, s: &Str) -> Rc<[u16]> {
         const KEPT: usize = 4;
         // A short string converts faster than it is looked up.
         if s.len() < 64 {
             return s.encode_utf16().collect();
         }
         let mut kept = self.units.borrow_mut();
-        if let Some(at) = kept.iter().position(|(k, _)| Rc::ptr_eq(k, s)) {
+        if let Some(at) = kept.iter().position(|(k, _)| Str::ptr_eq(k, s)) {
             let hit = kept.remove(at);
             let units = hit.1.clone();
             kept.push(hit);
@@ -3119,7 +3172,7 @@ impl<'p> Interp<'p> {
     }
 
     /// A string's `length`: its UTF-16 units, which an ASCII string has one per byte.
-    pub(crate) fn utf16_len(&self, s: &Rc<str>) -> usize {
+    pub(crate) fn utf16_len(&self, s: &Str) -> usize {
         if s.len() < 64 {
             // One unit for each character's first byte, and a second for a character of four bytes.
             return s
@@ -3144,7 +3197,7 @@ impl<'p> Interp<'p> {
                 ));
                 o.0.borrow_mut()
                     .props
-                    .insert(Rc::from(name.as_str()), super::promise::ns_slot(getter));
+                    .insert(Str::from(name.as_str()), super::promise::ns_slot(getter));
             }
         }
         o.set_own("@@Symbol.toStringTag", V::str("Module"));

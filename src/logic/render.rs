@@ -1,10 +1,10 @@
 //! React on the server, for translated components: elements, components with hooks, class components,
 //! context, and the HTML React's `renderToString` writes for them.
 
+use crate::logic::jstr::Str;
 use minijinja::Value as Mj;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
 
 use super::interp::{Ctl, Cx, Interp, R};
 use super::ir::E;
@@ -273,7 +273,7 @@ impl<'p> Interp<'p> {
         if let Some(v) = self.react.symbols.borrow().get(name) {
             return v.clone();
         }
-        let v = V::Obj(O::new(Kind::Symbol(Rc::from(name)), None));
+        let v = V::Obj(O::new(Kind::Symbol(Str::from(name)), None));
         self.react.symbols.borrow_mut().insert(name.to_string(), v.clone());
         v
     }
@@ -649,7 +649,7 @@ impl<'p> Interp<'p> {
                 *self.react.providers.borrow_mut() = providers;
                 *self.react.select.borrow_mut() = select;
                 self.react.last_text.set(last);
-                V::Str(Rc::from(html?))
+                V::Str(Str::from(html?))
             }
             "React.isValidElement" => V::Bool(self.element_parts(&a(0)).is_some()),
             "React.createContext" => {
@@ -846,7 +846,7 @@ impl<'p> Interp<'p> {
                     id.push_str(&radix32(n));
                 }
                 id.push(':');
-                V::Str(Rc::from(id))
+                V::Str(Str::from(id))
             }
             "React.useSyncExternalStore" => {
                 let get = if a(2).is_nullish() { a(1) } else { a(2) };
@@ -1329,7 +1329,7 @@ impl<'p> Interp<'p> {
         r
     }
 
-    fn symbol_name(v: &V) -> Option<Rc<str>> {
+    fn symbol_name(v: &V) -> Option<Str> {
         match v {
             V::Obj(o) => match &o.0.borrow().kind {
                 Kind::Symbol(n) => Some(n.clone()),

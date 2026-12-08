@@ -1,6 +1,7 @@
 //! The translated program, as the compiler writes it (`compiler/src/translate.ts`): every function, class
 //! and module value the entry components reach, as trees of expressions and statements.
 
+use crate::logic::jstr::Str;
 use indexmap::IndexMap;
 use serde::Deserialize;
 use std::cell::{OnceCell, RefCell};
@@ -49,7 +50,7 @@ pub struct Program {
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub enum SourceText {
-    Text(Rc<str>),
+    Text(Str),
     File { file: String },
 }
 
@@ -57,7 +58,7 @@ pub enum SourceText {
 struct SourceSet {
     dir: Option<std::path::PathBuf>,
     texts: OnceCell<Vec<SourceText>>,
-    read: RefCell<HashMap<u32, Rc<str>>>,
+    read: RefCell<HashMap<u32, Str>>,
 }
 
 /// Where a function's or class's text is: the program file it came from (0 for the program, 1 for its prelude, and
@@ -101,7 +102,7 @@ fn src<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Src>, D::Error> 
 
 impl Program {
     /// The text of a function or class, as it was written; `None` when the program does not carry it.
-    pub fn source_text(&self, src: Src) -> Option<Rc<str>> {
+    pub fn source_text(&self, src: Src) -> Option<Str> {
         let set = self.source_sets.get(src.set as usize)?;
         let texts = set.texts.get_or_init(|| {
             let image = &self.places.images()[src.set as usize];
@@ -115,11 +116,11 @@ impl Program {
             match cached {
                 Some(t) => t,
                 None => {
-                    let t: Rc<str> = match texts.get(src.file as usize)? {
+                    let t: Str = match texts.get(src.file as usize)? {
                         SourceText::Text(t) => t.clone(),
                         SourceText::File { file } => {
                             let path = set.dir.as_ref()?.join(file);
-                            Rc::from(std::fs::read_to_string(path).ok()?)
+                            Str::from(std::fs::read_to_string(path).ok()?)
                         }
                     };
                     set.read.borrow_mut().insert(src.file, t.clone());
@@ -127,7 +128,7 @@ impl Program {
                 }
             }
         };
-        text.get(src.start as usize..src.end as usize).map(Rc::from)
+        text.get(src.start as usize..src.end as usize).map(Str::from)
     }
 }
 
@@ -363,7 +364,7 @@ pub struct Func {
     pub args: bool,
     /// The function's `name`: its own, or the one of the variable or key it is assigned to where it is written.
     #[serde(default)]
-    pub name: Option<Rc<str>>,
+    pub name: Option<Str>,
     /// A method or accessor (`{ m() {} }`, a class's `get x()`): no constructor, so it has no `prototype`.
     #[serde(default)]
     pub method: bool,
@@ -430,7 +431,7 @@ impl Func {
 pub struct Computed {
     pub key: E,
     /// `m` a method, `g` a getter, `s` a setter.
-    pub kind: Rc<str>,
+    pub kind: Str,
     #[serde(rename = "static")]
     pub is_static: bool,
     pub f: Rc<Func>,
@@ -488,10 +489,10 @@ pub struct Cls {
     /// A class expression's own name (`class B` in `const A = class B {}`), bound to the class in the scope it is
     /// made in before its static parts run.
     #[serde(default, rename = "selfName")]
-    pub self_name: Option<Rc<str>>,
+    pub self_name: Option<Str>,
     /// The class's `name`: its own, or the variable's it is assigned to where it is written.
     #[serde(default)]
-    pub name: Option<Rc<str>>,
+    pub name: Option<Str>,
     /// Legacy decorators of the class itself; one that returns a value replaces the class.
     #[serde(default)]
     pub decorators: Box<[E]>,
@@ -515,14 +516,14 @@ pub enum Pat {
     #[serde(rename = "id")]
     Id {
         #[serde(deserialize_with = "name")]
-        n: Rc<str>,
+        n: Str,
         #[serde(skip)]
         r: OnceCell<Resolved>,
     },
     #[serde(rename = "obj")]
     Obj {
         props: Box<[PatProp]>,
-        rest: Option<Rc<str>>,
+        rest: Option<Str>,
         /// A `...rest` that is not a plain name: a place in an assignment (`({ ...o.p } = v)`).
         #[serde(default)]
         rp: Option<Box<Pat>>,
@@ -530,7 +531,7 @@ pub enum Pat {
     #[serde(rename = "arr")]
     Arr {
         items: Box<[Option<PatItem>]>,
-        rest: Option<Rc<str>>,
+        rest: Option<Str>,
         /// A rest element that is itself a pattern or a place (`[a, ...[b, c]]`, `[...o.list] = xs`).
         #[serde(default)]
         rp: Option<Box<Pat>>,
@@ -542,18 +543,18 @@ pub enum Pat {
 
 thread_local! {
     /// The names a program is written with (variables, globals, the ids of its declarations): each text once.
-    static NAMES: std::cell::RefCell<std::collections::HashSet<Rc<str>>> = std::cell::RefCell::new(std::collections::HashSet::new());
+    static NAMES: std::cell::RefCell<std::collections::HashSet<Str>> = std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
 /// A name of the program, shared with every other place that writes the same text.
-fn name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Rc<str>, D::Error> {
+fn name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Str, D::Error> {
     let s = <std::borrow::Cow<'de, str>>::deserialize(d)?;
     Ok(NAMES.with(|names| {
         let mut names = names.borrow_mut();
         match names.get(&*s) {
             Some(found) => found.clone(),
             None => {
-                let made: Rc<str> = Rc::from(&*s);
+                let made: Str = Str::from(&*s);
                 names.insert(made.clone());
                 made
             }
@@ -561,7 +562,7 @@ fn name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Rc<str>, D::Error> {
     }))
 }
 
-fn interned<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Rc<str>, D::Error> {
+fn interned<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Str, D::Error> {
     let s = <std::borrow::Cow<'de, str>>::deserialize(d)?;
     Ok(super::props::intern(&s))
 }
@@ -570,7 +571,7 @@ fn interned<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Rc<str>, D::Error>
 pub struct PatProp {
     /// The property's name; empty when it is computed.
     #[serde(default, deserialize_with = "interned")]
-    pub key: Rc<str>,
+    pub key: Str,
     /// A computed name (`{ [k]: v }`), evaluated each time the pattern binds, before the property is read.
     #[serde(default, rename = "ck")]
     pub computed: Option<E>,
@@ -710,7 +711,7 @@ pub enum E {
     #[serde(rename = "var")]
     Var {
         #[serde(deserialize_with = "name")]
-        n: Rc<str>,
+        n: Str,
         #[serde(skip)]
         r: OnceCell<Resolved>,
     },
@@ -721,22 +722,22 @@ pub enum E {
     #[serde(rename = "global")]
     Global {
         #[serde(deserialize_with = "name")]
-        n: Rc<str>,
+        n: Str,
     },
     #[serde(rename = "host")]
     Host {
         #[serde(deserialize_with = "name")]
-        n: Rc<str>,
+        n: Str,
     },
     #[serde(rename = "react")]
     React {
         #[serde(deserialize_with = "name")]
-        n: Rc<str>,
+        n: Str,
     },
     #[serde(rename = "ref")]
     Ref {
         #[serde(deserialize_with = "name")]
-        id: Rc<str>,
+        id: Str,
         /// The global's place, from `Program::global_index`.
         #[serde(skip)]
         g: OnceCell<usize>,
@@ -842,7 +843,7 @@ pub enum E {
     #[serde(rename = "ns")]
     Ns {
         #[serde(deserialize_with = "name")]
-        id: Rc<str>,
+        id: Str,
     },
     #[serde(rename = "pattern")]
     Pattern { pat: Pat },

@@ -2,7 +2,7 @@
 //! and relative http(s) URLs, opaque ones (`mailto:`, `data:`), path dot-segments, percent-encoding and
 //! form-encoded query strings. Hosts are taken as written, lower-cased (no international domain names).
 
-use std::rc::Rc;
+use crate::logic::jstr::Str;
 
 use super::interp::{Ctl, Interp, R};
 use super::value::{Kind, Slot, O, V};
@@ -445,7 +445,7 @@ impl<'p> Interp<'p> {
                 };
                 p.0.borrow_mut()
                     .props
-                    .insert(Rc::from(*g), Slot::Accessor(Some(get), set));
+                    .insert(Str::from(*g), Slot::Accessor(Some(get), set));
             }
             p.set_own("toString", self.native("url.get.href"));
             p.set_own("toJSON", self.native("url.get.href"));
@@ -463,7 +463,7 @@ impl<'p> Interp<'p> {
             p.set_own("@@Symbol.iterator", self.native("usp.entries"));
             p.0.borrow_mut()
                 .props
-                .insert(Rc::from("size"), Slot::Accessor(Some(self.native("usp.size")), None));
+                .insert(Str::from("size"), Slot::Accessor(Some(self.native("usp.size")), None));
         })
     }
 
@@ -480,7 +480,7 @@ impl<'p> Interp<'p> {
 
     fn store_parts(&self, url: &V, p: &Parts) {
         if let Some(o) = url.obj() {
-            o.set_own("@@href", V::Str(Rc::from(p.href())));
+            o.set_own("@@href", V::Str(Str::from(p.href())));
             if let Some(Slot::Data(params)) = o.own("@@params") {
                 if let Some(po) = params.obj() {
                     let list = p.query.as_deref().map(form_parse).unwrap_or_default();
@@ -526,7 +526,7 @@ impl<'p> Interp<'p> {
             let mut p = self.parts_of(&owner)?;
             p.query = if text.is_empty() { None } else { Some(text) };
             if let Some(oo) = owner.obj() {
-                oo.set_own("@@href", V::Str(Rc::from(p.href())));
+                oo.set_own("@@href", V::Str(Str::from(p.href())));
             }
         }
         Ok(())
@@ -582,7 +582,7 @@ impl<'p> Interp<'p> {
         };
         let o = O::new(Kind::Plain, Some(self.url_proto()));
         let url = V::Obj(o.clone());
-        o.set_own("@@href", V::Str(Rc::from(parts.href())));
+        o.set_own("@@href", V::Str(Str::from(parts.href())));
         let params = O::new(Kind::Plain, Some(self.params_proto()));
         params.set_own(
             "@@list",
@@ -639,7 +639,7 @@ impl<'p> Interp<'p> {
                     .unwrap_or_default(),
                 _ => return self.unsupported(name),
             };
-            return Ok(V::Str(Rc::from(text)));
+            return Ok(V::Str(Str::from(text)));
         }
         if let Some(field) = name.strip_prefix("url.set.") {
             let value = self.to_str(&a(0))?.to_string();
@@ -757,7 +757,7 @@ impl<'p> Interp<'p> {
                 self.store_list(this, list)?;
                 V::Undef
             }
-            "usp.toString" => V::Str(Rc::from(
+            "usp.toString" => V::Str(Str::from(
                 list.iter()
                     .map(|(k, v)| format!("{}={}", form_encode(k), form_encode(v)))
                     .collect::<Vec<_>>()
