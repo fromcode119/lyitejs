@@ -397,6 +397,7 @@ pub struct MemberDecorators {
 pub enum Pat {
     #[serde(rename = "id")]
     Id {
+        #[serde(deserialize_with = "name")]
         n: Rc<str>,
         #[serde(skip)]
         r: OnceCell<Resolved>,
@@ -420,6 +421,27 @@ pub enum Pat {
     /// In a destructuring assignment, any assignable place: `[a[i], a[j]] = [a[j], a[i]]`.
     #[serde(rename = "target")]
     Target { t: Box<E> },
+}
+
+thread_local! {
+    /// The names a program is written with (variables, globals, the ids of its declarations): each text once.
+    static NAMES: std::cell::RefCell<std::collections::HashSet<Rc<str>>> = std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// A name of the program, shared with every other place that writes the same text.
+fn name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Rc<str>, D::Error> {
+    let s = <std::borrow::Cow<'de, str>>::deserialize(d)?;
+    Ok(NAMES.with(|names| {
+        let mut names = names.borrow_mut();
+        match names.get(&*s) {
+            Some(found) => found.clone(),
+            None => {
+                let made: Rc<str> = Rc::from(&*s);
+                names.insert(made.clone());
+                made
+            }
+        }
+    }))
 }
 
 fn interned<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Rc<str>, D::Error> {
@@ -570,6 +592,7 @@ pub enum E {
     Untranslated { what: Box<str> },
     #[serde(rename = "var")]
     Var {
+        #[serde(deserialize_with = "name")]
         n: Rc<str>,
         #[serde(skip)]
         r: OnceCell<Resolved>,
@@ -579,14 +602,24 @@ pub enum E {
     #[serde(rename = "super")]
     Super,
     #[serde(rename = "global")]
-    Global { n: Box<str> },
+    Global {
+        #[serde(deserialize_with = "name")]
+        n: Rc<str>,
+    },
     #[serde(rename = "host")]
-    Host { n: Box<str> },
+    Host {
+        #[serde(deserialize_with = "name")]
+        n: Rc<str>,
+    },
     #[serde(rename = "react")]
-    React { n: Box<str> },
+    React {
+        #[serde(deserialize_with = "name")]
+        n: Rc<str>,
+    },
     #[serde(rename = "ref")]
     Ref {
-        id: Box<str>,
+        #[serde(deserialize_with = "name")]
+        id: Rc<str>,
         /// The global's place, from `Program::global_index`.
         #[serde(skip)]
         g: OnceCell<usize>,
@@ -690,7 +723,10 @@ pub enum E {
     #[serde(rename = "import")]
     Import { a: Box<[E]>, ns: Option<Box<E>> },
     #[serde(rename = "ns")]
-    Ns { id: Box<str> },
+    Ns {
+        #[serde(deserialize_with = "name")]
+        id: Rc<str>,
+    },
     #[serde(rename = "pattern")]
     Pattern { pat: Pat },
 }
