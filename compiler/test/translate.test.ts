@@ -506,3 +506,67 @@ test('for…in visits own then inherited enumerable keys, as JavaScript orders a
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a dynamically imported chunk evaluates the chunks it imports first, so their top-level decorators run', async () => {
+  const cli = path.join(here, '..', 'src', 'cli.ts');
+  const dir = fs.mkdtempSync(path.join(here, '.chunks-'));
+  try {
+    // What a bundler writes for a component whose `declare`d props are read through a legacy property decorator:
+    // the fields are gone, and the decorator installs a getter on the prototype from the chunk's top level.
+    fs.writeFileSync(path.join(dir, 'base.mjs'), [
+      "import { Component } from 'react';",
+      'export class View extends Component { constructor(props) { super(props); this.ready = true; } }',
+      'export function field(target, key) {',
+      '  Object.defineProperty(target, key, { configurable: true, enumerable: true, get() { return this.props?.[key]; } });',
+      '}',
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'window.mjs'), [
+      "import { jsx, jsxs } from 'react/jsx-runtime';",
+      "import { View, field } from './base.mjs';",
+      'var __defProp = Object.defineProperty;',
+      'var __getOwnPropDesc = Object.getOwnPropertyDescriptor;',
+      'var __decorateClass = (decorators, target, key, kind) => {',
+      '  var result = kind > 1 ? void 0 : kind ? __getOwnPropDesc(target, key) : target;',
+      '  for (var i = decorators.length - 1, decorator; i >= 0; i--)',
+      '    if (decorator = decorators[i]) result = (kind ? decorator(target, key, result) : decorator(result)) || result;',
+      '  if (kind && result) __defProp(target, key, result);',
+      '  return result;',
+      '};',
+      'class Window extends View {',
+      '  render() {',
+      "    const code = String(this.code ?? '').trim();",
+      '    if (!code) return null;',
+      "    const title = String(this.title ?? '').trim();",
+      "    return jsxs('div', { className: 'win', children: [title ? jsx('span', { children: title }) : null, jsx('pre', { children: code }), String(this.ready)] });",
+      '  }',
+      '}',
+      "__decorateClass([field], Window.prototype, 'title', 2);",
+      "__decorateClass([field], Window.prototype, 'code', 2);",
+      'export { Window };',
+    ].join('\n'));
+    // The chunk the app imports on demand; it imports the window chunk statically.
+    fs.writeFileSync(path.join(dir, 'section.mjs'), [
+      "import { jsx, jsxs } from 'react/jsx-runtime';",
+      "import { Window } from './window.mjs';",
+      "export function Section({ code }) { return jsxs('section', { children: [jsx('h2', { children: 'Commands' }), jsx(Window, { title: 'terminal', code })] }); }",
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'app.mjs'), [
+      "import { jsx } from 'react/jsx-runtime';",
+      "export async function page(code) { const { Section } = await import('./section.mjs'); return jsx(Section, { code }); }",
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { allowJs: true, module: 'esnext', moduleResolution: 'bundler', target: 'es2022' }, include: ['*.mjs'] }));
+    fs.writeFileSync(path.join(dir, 'build.json'), JSON.stringify({ tsconfig: 'tsconfig.json', entries: [{ file: 'app.mjs', export: 'page' }], out: 'out/program.json' }));
+    const log = execFileSync(process.execPath, [cli, 'build', path.join(dir, 'build.json')], { encoding: 'utf8' });
+    assert.doesNotMatch(log, /could not be translated/);
+    const { renderToString } = await import('react-dom/server');
+    const { page } = await import(pathToFileURL(path.join(dir, 'app.mjs')).href);
+    const expected = renderToString(await page('lyite build  '));
+    assert.match(expected, /<pre>lyite build<\/pre>/);
+    fs.writeFileSync(path.join(dir, 'expected.html'), expected);
+    fs.writeFileSync(path.join(dir, 'call.json'), JSON.stringify({ args: ['lyite build  '], env: {}, now: 0 }));
+    const out = execFileSync(LYITE, ['logic', path.join(dir, 'out', 'program.json'), 'page', path.join(dir, 'call.json'), path.join(dir, 'expected.html')], { encoding: 'utf8' });
+    assert.match(out, /^identical/, `${out}\nReact: ${expected}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
