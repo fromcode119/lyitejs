@@ -1833,6 +1833,8 @@ impl<'p> Interp<'p> {
                         "URL" => d.props.contains_key("@@href"),
                         "Promise" => matches!(d.kind, Kind::Promise(_)),
                         "URLSearchParams" => d.props.contains_key("@@list"),
+                        "Request" => d.props.contains_key("@@request"),
+                        "Headers" => d.props.contains_key("@@headers"),
                         "Function" => matches!(
                             d.kind,
                             Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..)
@@ -1886,6 +1888,11 @@ impl<'p> Interp<'p> {
 
     pub fn to_num(&self, v: &V) -> R<f64> {
         match v {
+            // A number is asked of a date first, so it gives its time, not its text (`+date`, `new Date(date)`).
+            V::Obj(o) if matches!(o.0.borrow().kind, Kind::Date(_)) => match o.0.borrow().kind {
+                Kind::Date(t) => Ok(t),
+                _ => Ok(f64::NAN),
+            },
             V::Obj(_) => Ok(self.to_primitive(v)?.num()),
             _ => Ok(v.num()),
         }

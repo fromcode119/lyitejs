@@ -5,6 +5,7 @@
 mod builtins;
 mod compile;
 mod gc;
+mod host;
 pub mod interp;
 mod intl;
 mod intl_data;
