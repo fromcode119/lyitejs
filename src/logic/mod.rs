@@ -18,6 +18,7 @@ mod intrinsics;
 pub mod ir;
 mod iter;
 mod json_in;
+mod lazy;
 mod number_format;
 mod promise;
 mod props;
@@ -108,12 +109,14 @@ impl Logic {
                 program.version
             ));
         }
-        program.global_index = program
-            .globals
-            .keys()
-            .enumerate()
-            .map(|(i, id)| (id.clone(), i))
-            .collect();
+        program.global_index = std::rc::Rc::new(
+            program
+                .globals
+                .keys()
+                .enumerate()
+                .map(|(i, id)| (id.clone(), i))
+                .collect(),
+        );
         resolve::program(&program);
         Ok(Logic { program })
     }

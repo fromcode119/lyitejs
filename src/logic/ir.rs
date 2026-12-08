@@ -7,6 +7,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use super::lazy::{self, Context, LazyBody};
 use super::value::{Layout, Resolved, V};
 
 /// The layout of a scope, filled in by the loader (`resolve.rs`); empty means no scope is made there.
@@ -19,7 +20,7 @@ pub struct Program {
     pub globals: HashMap<String, LazyGlobal>,
     /// Each global's place among the interpreter's module values, given when the program is loaded.
     #[serde(skip)]
-    pub global_index: HashMap<String, usize>,
+    pub global_index: Rc<HashMap<String, usize>>,
     #[serde(default)]
     pub problems: Vec<String>,
     /// Module namespaces (`import * as m`, `import()`), by module: each export and the value it stands for.
@@ -170,15 +171,10 @@ impl LazyGlobal {
         self.ready
             .get_or_init(|| {
                 let global: Global = match &self.source {
-                    GlobalSource::Text(raw) => serde_json::from_str(raw.get()),
+                    GlobalSource::Text(raw) => serde_json::from_str(raw.get()).map_err(|e| e.to_string()),
                     GlobalSource::File { file, at, len } => {
-                        use std::io::{Read, Seek, SeekFrom};
-                        let mut text = vec![0u8; *len];
-                        let mut f: &std::fs::File = file;
-                        f.seek(SeekFrom::Start(*at))
-                            .and_then(|_| f.read_exact(&mut text))
-                            .map_err(|e| format!("reading a declaration from the program file: {e}"))?;
-                        serde_json::from_slice(&text)
+                        let text = lazy::read_at(file, *at, *len)?;
+                        lazy::parse_at(file, *at, &text)
                     }
                 }
                 .map_err(|e| format!("a declaration of the program: {e}"))?;
@@ -227,7 +223,7 @@ pub struct Func {
     #[serde(skip)]
     pub compiled: OnceCell<super::compile::Body>,
     pub params: Box<[Param]>,
-    pub body: Box<[S]>,
+    body: LazyBody,
     #[serde(default)]
     pub arrow: bool,
     #[serde(default, rename = "async")]
@@ -244,7 +240,35 @@ pub struct Func {
     #[serde(default)]
     pub method: bool,
     #[serde(skip)]
-    pub layout: Lay,
+    pub(super) layout: Lay,
+}
+
+impl Func {
+    /// The statements of the body, read the first time they are asked for.
+    pub fn body(&self) -> &[S] {
+        self.force()
+    }
+
+    /// The layout of the scope a call makes, `None` for a function not laid out.
+    pub fn layout(&self) -> &Lay {
+        self.force();
+        &self.layout
+    }
+
+    /// Reads the body and lays out the function's scope, once: the first call, or the first time anything needs
+    /// to know what the function declares.
+    fn force(&self) -> &[S] {
+        let body = self.body.get();
+        if !self.body.laid_out.replace(true) {
+            super::resolve::func(self, body, self.body.context.take());
+        }
+        body
+    }
+
+    /// Records the scopes around the function; it is laid out when it is first used.
+    pub fn set_context(&self, ctx: Option<Rc<Context>>) {
+        self.body.context.set(ctx);
+    }
 }
 
 #[derive(Deserialize)]

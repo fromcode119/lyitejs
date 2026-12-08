@@ -798,7 +798,7 @@ impl<'p> Interp<'p> {
 
     /// The scope a call of `func` runs in: a new one when it declares names, its closure's own when it declares none.
     pub(crate) fn fn_scope(&self, func: &Func, env: &Rc<Scope>) -> Rc<Scope> {
-        match func.layout.get() {
+        match func.layout().get() {
             Some(l) if l.names.is_empty() => env.clone(),
             Some(l) => Scope::with_layout(env, l),
             None => Scope::child(env),

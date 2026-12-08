@@ -110,7 +110,7 @@ impl Body {
             let outer = GENERATOR.with(|g| g.replace(func.gen));
             let body = Body {
                 params: plain_params(func),
-                ..Body::of(&func.body)
+                ..Body::of(func.body())
             };
             GENERATOR.with(|g| g.set(outer));
             body
@@ -138,7 +138,7 @@ impl Body {
     /// Takes back the scope a call of `func` ran in.
     #[inline]
     pub fn release_call(&self, scope: Rc<Scope>, func: &Func) {
-        if func.layout.get().is_some_and(|l| !l.names.is_empty()) {
+        if func.layout().get().is_some_and(|l| !l.names.is_empty()) {
             self.release(scope);
         }
     }
@@ -191,7 +191,7 @@ fn plain_params(func: &Func) -> Option<Params> {
     if func.args || func.gen || func.is_async {
         return None;
     }
-    let layout = func.layout.get()?;
+    let layout = func.layout().get()?;
     let mut slots = Vec::with_capacity(func.params.len());
     let mut rest = None;
     let mut defaults = Vec::new();
