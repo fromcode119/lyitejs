@@ -57,7 +57,7 @@ pub fn exprs(p: &Program, list: &[E]) {
 }
 
 struct Resolver {
-    index: Rc<std::collections::HashMap<String, usize>>,
+    index: Rc<std::collections::HashMap<Rc<str>, usize>>,
     /// The layouts of the scopes around the code being walked, outermost first; only those that declare names,
     /// because only those become scopes.
     stack: Vec<Rc<Layout>>,

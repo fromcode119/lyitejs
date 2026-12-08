@@ -23,7 +23,7 @@ const MIN_LAZY: usize = 12;
 /// program's globals.
 pub struct Context {
     pub stack: Vec<Rc<Layout>>,
-    pub index: Rc<HashMap<String, usize>>,
+    pub index: Rc<HashMap<Rc<str>, usize>>,
 }
 
 thread_local! {

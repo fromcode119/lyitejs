@@ -17,10 +17,10 @@ pub type Lay = OnceCell<Rc<Layout>>;
 pub struct Program {
     pub version: u32,
     pub entries: HashMap<String, String>,
-    pub globals: HashMap<String, LazyGlobal>,
+    pub globals: HashMap<Rc<str>, LazyGlobal>,
     /// Each global's place among the interpreter's module values, given when the program is loaded.
     #[serde(skip)]
-    pub global_index: Rc<HashMap<String, usize>>,
+    pub global_index: Rc<HashMap<Rc<str>, usize>>,
     #[serde(default)]
     pub problems: Vec<String>,
     /// Module namespaces (`import * as m`, `import()`), by module: each export and the value it stands for.
@@ -124,7 +124,7 @@ impl Program {
 /// One loaded from text keeps the declaration's text until then.
 pub struct LazyGlobal {
     source: GlobalSource,
-    ready: OnceCell<Result<Global, String>>,
+    ready: OnceCell<Box<Result<Global, String>>>,
 }
 
 enum GlobalSource {
@@ -219,13 +219,16 @@ impl LazyGlobal {
     pub fn get(&self, prog: &Program) -> Result<&Global, String> {
         self.ready
             .get_or_init(|| {
-                let global: Global = self
-                    .source
-                    .parse()
-                    .map_err(|e| format!("a declaration of the program: {e}"))?;
-                super::resolve::global(prog, &global);
-                Ok(global)
+                Box::new((|| {
+                    let global: Global = self
+                        .source
+                        .parse()
+                        .map_err(|e| format!("a declaration of the program: {e}"))?;
+                    super::resolve::global(prog, &global);
+                    Ok(global)
+                })())
             })
+            .as_ref()
             .as_ref()
             .map_err(Clone::clone)
     }
