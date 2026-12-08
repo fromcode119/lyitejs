@@ -1957,7 +1957,7 @@ impl<'p> Interp<'p> {
                         let global = regex_flags(o).contains('g');
                         if global {
                             // The search starts at 0 and ends where nothing more is found, which sets it back to 0.
-                            self.set(&pat, "lastIndex", V::Num(0.0))?;
+                            self.clear_last_index(&pat)?;
                         }
                         // A template is read once, not once per match; one without `$` is copied as it is.
                         let template = if rep.type_of() == "function" {
@@ -2080,7 +2080,7 @@ impl<'p> Interp<'p> {
                     "s.search" => V::Num(re.find(&s).map(|m| utf16_index(&s, m.start()) as f64).unwrap_or(-1.0)),
                     _ if flags.contains('g') => {
                         let all: Vec<V> = re.find_iter(&s).into_iter().map(|m| V::str(m.as_str())).collect();
-                        self.set(&pat, "lastIndex", V::Num(0.0))?;
+                        self.clear_last_index(&pat)?;
                         if all.is_empty() {
                             V::Null
                         } else {

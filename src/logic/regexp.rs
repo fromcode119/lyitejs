@@ -26,6 +26,10 @@ pub struct Re {
     trusted: bool,
 }
 
+/// How large a pattern built from data may be: its source, and its translation and compiled program.
+const DATA_SOURCE_LIMIT: usize = 1 << 15;
+const DATA_LIMIT: usize = 1 << 20;
+
 /// Why a pattern does not compile.
 pub enum Refused {
     /// It is not a valid JavaScript pattern: a `SyntaxError`.
@@ -99,8 +103,16 @@ impl Re {
     /// such a pattern may run on the backtracking engine, so a pattern built from data runs in linear time or is
     /// refused. A pattern the linear engine expresses exactly runs there, whoever wrote it.
     pub fn new(src: &str, flags: &str, trusted: bool) -> Result<Re, Refused> {
+        // Patterns can come from data (`new RegExp(text)`): each is bounded in size, before it is read and as it
+        // is translated, as well as when it is compiled.
+        let limit = if trusted { 1 << 24 } else { DATA_LIMIT };
+        if !trusted && src.len() > DATA_SOURCE_LIMIT {
+            return Err(Refused::Unsupported(format!(
+                "regular expression built from data longer than {DATA_SOURCE_LIMIT} bytes"
+            )));
+        }
         regexp_syntax::validate(src, flags).map_err(Refused::Syntax)?;
-        let t = regexp_syntax::translate(src, flags);
+        let t = regexp_syntax::translate(src, flags, (!trusted).then_some(limit)).map_err(Refused::Unsupported)?;
         let names: Names = t.names.into();
         let full = || -> Result<Re, Refused> {
             let source = t.backtracking_source.as_deref().unwrap_or(src);
@@ -124,8 +136,6 @@ impl Re {
         if t.approximate && trusted {
             return full();
         }
-        // Patterns can come from data (`new RegExp(text)`): each is bounded in size.
-        let limit = if trusted { 1 << 24 } else { 1 << 20 };
         match regex::RegexBuilder::new(&t.rust)
             .size_limit(limit)
             .dfa_size_limit(limit)
@@ -411,6 +421,20 @@ impl Interp<'_> {
         self.set(rx, "lastIndex", v)
     }
 
+    /// `lastIndex` set to 0 after a global search of a plain regular expression; nothing to do when it is 0.
+    pub fn clear_last_index(&self, rx: &V) -> R<()> {
+        if let V::Obj(o) = rx {
+            let mut d = o.0.borrow_mut();
+            if !d.frozen {
+                if let Kind::Regex(_, _, _, last) = &mut d.kind {
+                    *last = V::Num(0.0);
+                    return Ok(());
+                }
+            }
+        }
+        self.put_last_index(rx, V::Num(0.0))
+    }
+
     /// `RegExp.prototype.flags`: the flags `this` says it has, each read from it.
     pub fn regexp_flags(&self, this: &V) -> R<V> {
         let mut out = String::new();
@@ -637,7 +661,7 @@ impl Interp<'_> {
         if let Some(o) = self.plain_regex(rx) {
             let (re, _) = parts(&o);
             let all: Vec<V> = re.find_iter(s).into_iter().map(|m| V::str(m.as_str())).collect();
-            self.put_last_index(rx, V::Num(0.0))?;
+            self.clear_last_index(rx)?;
             return Ok(if all.is_empty() { V::Null } else { self.array(all) });
         }
         let unicode = flags.contains('u') || flags.contains('v');

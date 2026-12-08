@@ -67,8 +67,9 @@ pub fn validate(src: &str, flags: &str) -> Result<(), String> {
         .map_err(|e| format!("Invalid regular expression: /{src}/{flags}: {e}"))
 }
 
-/// A valid pattern (see `validate`) in Rust's syntax.
-pub fn translate(src: &str, flags: &str) -> Translated {
+/// A valid pattern (see `validate`) in Rust's syntax. With `max_out`, a translation that grows past that many
+/// bytes is abandoned as soon as it does (classes are written out, so a short pattern can make a long one).
+pub fn translate(src: &str, flags: &str, max_out: Option<usize>) -> Result<Translated, String> {
     let c: Vec<char> = src.chars().collect();
     let unicode = flags.contains('u') || flags.contains('v');
     let (groups, names) = scan_groups(&c);
@@ -89,6 +90,7 @@ pub fn translate(src: &str, flags: &str) -> Translated {
         backtracks: false,
         approximate: false,
         respelled: Vec::new(),
+        max_out: max_out.unwrap_or(usize::MAX),
     };
     // With `u` or `v`, JavaScript folds case by Unicode's simple case folding, which is what Rust's `regex` does.
     // Without them it folds by `toUpperCase`, which this translation spells out in each class instead.
@@ -96,6 +98,12 @@ pub fn translate(src: &str, flags: &str) -> Translated {
         t.out.push_str("(?i)");
     }
     t.run();
+    if t.out.len() > t.max_out {
+        return Err(format!(
+            "regular expression /{src}/{flags} built from data: its translation is larger than {} bytes",
+            t.max_out
+        ));
+    }
     let backtracking_source = (!t.respelled.is_empty()).then(|| {
         let mut out = String::new();
         let mut at = 0;
@@ -107,13 +115,13 @@ pub fn translate(src: &str, flags: &str) -> Translated {
         out.extend(&t.c[at..]);
         out
     });
-    Translated {
+    Ok(Translated {
         rust: t.out,
         backtracks: t.backtracks,
         approximate: t.approximate,
         names: t.names,
         backtracking_source,
-    }
+    })
 }
 
 /// How many capturing groups there are, and the names of named ones with their group numbers.
@@ -249,6 +257,8 @@ struct Tr {
     approximate: bool,
     /// Spans of the source to spell differently for the ECMAScript engine.
     respelled: Vec<(usize, usize, String)>,
+    /// The longest translation wanted; past it, translating stops.
+    max_out: usize,
 }
 
 impl Tr {
@@ -258,6 +268,9 @@ impl Tr {
 
     fn run(&mut self) {
         while let Some(c) = self.peek(0) {
+            if self.out.len() > self.max_out {
+                return;
+            }
             match c {
                 '\\' => {
                     self.i += 1;
@@ -473,6 +486,16 @@ impl Tr {
     }
 
     fn emit_set(&mut self, set: &Set, negated: bool) {
+        // A set that holds most characters is written as the few it does not hold. Not where Rust folds case
+        // itself (`u` or `v` with `i`): there `[^…]` is the complement of the folded set, not the folded complement.
+        let complement;
+        let folded_by_rust = self.ic && self.unicode;
+        let (set, negated) = if !folded_by_rust && set.len() > 1 && negate(set).len() < set.len() {
+            complement = negate(set);
+            (&complement, !negated)
+        } else {
+            (set, negated)
+        };
         let mut body = String::new();
         for &(a, b) in set {
             // Surrogates are not characters of UTF-8 text.
@@ -728,6 +751,7 @@ impl Tr {
             backtracks: false,
             approximate: false,
             respelled: Vec::new(),
+            max_out: usize::MAX,
         }
     }
 
@@ -866,7 +890,10 @@ fn push_char(out: &mut String, ch: char) {
 
 fn push_class_char(out: &mut String, cp: u32) {
     match char::from_u32(cp) {
-        Some(ch) if ch.is_ascii_alphanumeric() => out.push(ch),
+        // Letters and other visible characters as themselves: shorter than an escape, and nothing in a class.
+        Some(ch) if ch.is_ascii_alphanumeric() || (!ch.is_ascii() && !ch.is_control() && !ch.is_whitespace()) => {
+            out.push(ch)
+        }
         _ => out.push_str(&format!("\\x{{{cp:X}}}")),
     }
 }
@@ -910,16 +937,21 @@ pub fn negate(s: &Set) -> Set {
 }
 
 fn intersect(a: &Set, b: &Set) -> Set {
+    // Both are sorted and disjoint: one pass over the two.
     let mut out = Vec::new();
-    for &(x, y) in a {
-        for &(p, q) in b {
-            let (lo, hi) = (x.max(p), y.min(q));
-            if lo <= hi {
-                out.push((lo, hi));
-            }
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        let (lo, hi) = (a[i].0.max(b[j].0), a[i].1.min(b[j].1));
+        if lo <= hi {
+            out.push((lo, hi));
+        }
+        if a[i].1 < b[j].1 {
+            i += 1;
+        } else {
+            j += 1;
         }
     }
-    normalize(out)
+    out
 }
 
 fn subtract(a: &Set, b: &Set) -> Set {
@@ -1068,23 +1100,23 @@ mod tests {
 
     fn rust(src: &str, flags: &str) -> String {
         validate(src, flags).unwrap();
-        translate(src, flags).rust
+        translate(src, flags, None).unwrap().rust
     }
 
     #[test]
     fn classes_mean_what_they_mean_in_javascript() {
-        assert_eq!(
-            rust("a.b", ""),
-            "a[\\x{0}-\\x{9}\\x{B}-\\x{C}\\x{E}-\\x{2027}\\x{202A}-\\x{10FFFF}]b"
-        );
+        assert_eq!(rust("a.b", ""), "a[^\\x{A}\\x{D}\\x{2028}-\\x{2029}]b");
+        // Annex B: a `{` that starts no quantifier is itself (Chakra's `/({([^}]*)})/g`).
+        assert_eq!(rust("({([^}]*)})", "g"), "(\\{([^\\x{7D}]*)\\})");
+        regex::Regex::new(&rust("({([^}]*)})", "g")).unwrap();
         assert_eq!(rust("\\d+", ""), "[0-9]+");
         assert_eq!(rust("[\\d-a]", ""), "[\\x{2D}0-9a]");
         assert_eq!(rust("a{", ""), "a\\{");
         assert_eq!(rust("\\cJ", ""), "\\x{A}");
         assert_eq!(rust("\\8", ""), "8");
         assert_eq!(rust("k", "i"), "[Kk]");
-        assert!(translate("(a)\\1", "").backtracks);
-        assert!(translate("^a$", "m").approximate);
+        assert!(translate("(a)\\1", "", None).unwrap().backtracks);
+        assert!(translate("^a$", "m", None).unwrap().approximate);
     }
 
     #[test]
@@ -1099,14 +1131,26 @@ mod tests {
     fn javascript_and_rust_repeat_differently_only_where_marked() {
         // An escaped `<` is a word boundary in Rust: JavaScript's `\<` and `<` are the character.
         assert_eq!(rust("(?<lt><)\\<", ""), "(<)<");
-        assert!(!translate("(\\d{3})+", "").approximate);
+        assert!(!translate("(\\d{3})+", "", None).unwrap().approximate);
         // Groups inside a repeated group, and a repeated group that can match nothing.
-        assert!(translate("((a+)?(b+)?)*", "").approximate);
-        assert!(translate("(a?b??)*", "").approximate);
-        assert!(!translate("(?:ab)*c", "").approximate);
+        assert!(translate("((a+)?(b+)?)*", "", None).unwrap().approximate);
+        assert!(translate("(a?b??)*", "", None).unwrap().approximate);
+        assert!(!translate("(?:ab)*c", "", None).unwrap().approximate);
         // A back-reference to a name two groups share refers to both.
-        let t = translate("(?:(?<x>a)|(?<x>b))\\k<x>", "");
+        let t = translate("(?:(?<x>a)|(?<x>b))\\k<x>", "", None).unwrap();
         assert_eq!(t.backtracking_source.as_deref(), Some("(?:(?<x>a)|(?<x>b))(?:\\1\\2)"));
+    }
+
+    #[test]
+    fn a_translation_stops_at_its_bound() {
+        let src = "\\p{L}".repeat(2000);
+        validate(&src, "u").unwrap();
+        let started = std::time::Instant::now();
+        assert!(translate(&src, "u", Some(1 << 20)).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // A set that holds most characters is written as the few it does not hold.
+        let not_letters = rust("\\P{L}", "u");
+        assert!(not_letters.starts_with("[^") && not_letters.len() < rust("\\p{L}", "u").len() + 2);
     }
 
     #[test]
