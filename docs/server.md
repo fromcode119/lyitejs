@@ -46,6 +46,8 @@ With `--pages <dir>`, [compiled pages](compiled-pages.md) are served from that d
 
 With `--program <program.json>`, a [translated app](translated-apps.md) is served at `POST /logic/<entry>` with `{"args": [...], "now": <ms since 1970>}`. The answer is what the entry returns: an element's HTML, a string as it is, anything else as JSON. A render that throws is 500, with what it threw on standard error.
 
+A large part of the arguments that rarely changes, such as a dictionary of translations or a site's configuration, is sent once with `PUT /shared/<name>`. On a server that runs a program the value is made into the program's own values once and kept, the 16 most recent by name. A render then names it in `"shared": [{"arg": 0, "key": "translations", "name": "<name>"}]`, which places it at `key` of argument `arg` before the entry is called, instead of sending and reading it again. A name not kept answers 409, so the client keeps it and renders again. Every render that names a value gets the same object, as a module-level value would be.
+
 - Its modules are evaluated by the first request and keep their state, as in a Node process; `--program-env <env.json>` is what it reads as `process.env`.
 - One thread runs the program, so requests render one at a time: one that waits longer than `--timeout` for its turn, or finds 64 already waiting, is answered 503 and not rendered.
 - A render that runs longer than `--timeout` holds that thread, so the process exits, for whoever started it to start it again.
