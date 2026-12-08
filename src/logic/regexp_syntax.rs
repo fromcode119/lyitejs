@@ -993,14 +993,28 @@ fn canonical(cp: u32) -> u32 {
     }
 }
 
+/// Where every character with a case mapping is: the rest of U+0000–U+1FFFF holds scripts without case (CJK,
+/// Hangul, private use, cuneiform, Tangut…), so the table below is built without reading it. A test checks
+/// that the whole range gives the same table.
+const CASED: &[(u32, u32)] = &[
+    (0, 0x33FF),
+    (0xA000, 0xABFF),
+    (0xFB00, 0x11FFF),
+    (0x16A00, 0x16FFF),
+    (0x1B000, 0x1FFFF),
+];
+
 /// Every character with a canonical form another character shares, as (canonical, character), sorted: the only
 /// characters a case-insensitive pattern without `u` adds to a class. Computed once for the process.
 fn legacy_folds() -> &'static [(u32, u32)] {
     static FOLDS: OnceLock<Vec<(u32, u32)>> = OnceLock::new();
     FOLDS.get_or_init(|| {
         let mut by: HashMap<u32, Vec<u32>> = HashMap::new();
-        // No character past U+1FFFF has a case mapping.
-        for cp in (0..0x20000).filter(|c| !(0xD800..=0xDFFF).contains(c)) {
+        for cp in CASED
+            .iter()
+            .flat_map(|&(a, b)| a..=b)
+            .filter(|c| !(0xD800..=0xDFFF).contains(c))
+        {
             let k = canonical(cp);
             if k != cp {
                 by.entry(k).or_default().push(cp);
@@ -1078,17 +1092,61 @@ fn property(body: &str) -> Option<Arc<Set>> {
     set
 }
 
+/// Ranges in which every character has the same value of every property a pattern can name: unassigned planes
+/// and private use, each without the two noncharacters that end its plane. A property holds for all of a range or
+/// for none of it, so the first character stands for the rest. A test checks this against the Unicode data.
+const UNIFORM: &[(u32, u32)] = &[
+    (0xE000, 0xF8FF),
+    (0x2FA20, 0x2FFFD),
+    (0x33480, 0x3FFFD),
+    (0x40000, 0x4FFFD),
+    (0x50000, 0x5FFFD),
+    (0x60000, 0x6FFFD),
+    (0x70000, 0x7FFFD),
+    (0x80000, 0x8FFFD),
+    (0x90000, 0x9FFFD),
+    (0xA0000, 0xAFFFD),
+    (0xB0000, 0xBFFFD),
+    (0xC0000, 0xCFFFD),
+    (0xD0000, 0xDFFFD),
+    (0xE1000, 0xEFFFD),
+    (0xF0000, 0xFFFFD),
+    (0x100000, 0x10FFFD),
+];
+
+/// Every character in order, with only the first of each `UNIFORM` range.
+fn sample_text() -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    TEXT.get_or_init(|| {
+        let mut text = String::new();
+        let mut cp = 0;
+        while cp <= MAX {
+            if let Some(ch) = char::from_u32(cp) {
+                text.push(ch);
+            }
+            cp = match UNIFORM.binary_search_by_key(&cp, |&(a, _)| a) {
+                Ok(i) => UNIFORM[i].1 + 1,
+                Err(_) => cp + 1,
+            };
+        }
+        text
+    })
+}
+
 fn property_set(body: &str) -> Option<Set> {
-    // The engine finds each run of characters that have the property in a text of every character in order: each
-    // run is one range.
+    // The engine finds each run of characters that have the property, in order, so each run is one range; a
+    // character that stands for a uniform range ends its run at the end of that range.
     let re = regress::Regex::with_flags(&format!("\\p{{{body}}}+"), "u").ok()?;
-    let mut all = String::with_capacity(4 * (MAX as usize));
-    all.extend((0..=MAX).filter_map(char::from_u32));
+    let text = sample_text();
     let mut set = Vec::new();
-    for m in re.find_iter(&all) {
-        let run = &all[m.start()..m.end()];
+    for m in re.find_iter(text) {
+        let run = &text[m.start()..m.end()];
         let first = run.chars().next()? as u32;
         let last = run.chars().next_back()? as u32;
+        let last = match UNIFORM.binary_search_by_key(&last, |&(a, _)| a) {
+            Ok(i) => UNIFORM[i].1,
+            Err(_) => last,
+        };
         set.push((first, last));
     }
     Some(normalize(set))
@@ -1168,5 +1226,118 @@ mod tests {
         let sigma = fold_legacy(vec![(0x3C3, 0x3C3)]);
         let has = |cp: u32| sigma.iter().any(|&(a, b)| a <= cp && cp <= b);
         assert!(has(0x3A3) && has(0x3C2) && has(0x3C3));
+    }
+
+    #[test]
+    fn uniform_ranges_hold_one_value_of_every_property() {
+        // ECMAScript's binary properties, but `Any` and `Assigned`, which only the general category decides.
+        const BINARY: &[&str] = &[
+            "ASCII",
+            "ASCII_Hex_Digit",
+            "Alphabetic",
+            "Bidi_Control",
+            "Bidi_Mirrored",
+            "Case_Ignorable",
+            "Cased",
+            "Changes_When_Casefolded",
+            "Changes_When_Casemapped",
+            "Changes_When_Lowercased",
+            "Changes_When_NFKC_Casefolded",
+            "Changes_When_Titlecased",
+            "Changes_When_Uppercased",
+            "Dash",
+            "Default_Ignorable_Code_Point",
+            "Deprecated",
+            "Diacritic",
+            "Emoji",
+            "Emoji_Component",
+            "Emoji_Modifier",
+            "Emoji_Modifier_Base",
+            "Emoji_Presentation",
+            "Extended_Pictographic",
+            "Extender",
+            "Grapheme_Base",
+            "Grapheme_Extend",
+            "Hex_Digit",
+            "IDS_Binary_Operator",
+            "IDS_Trinary_Operator",
+            "ID_Continue",
+            "ID_Start",
+            "Ideographic",
+            "Join_Control",
+            "Logical_Order_Exception",
+            "Lowercase",
+            "Math",
+            "Noncharacter_Code_Point",
+            "Pattern_Syntax",
+            "Pattern_White_Space",
+            "Quotation_Mark",
+            "Radical",
+            "Regional_Indicator",
+            "Sentence_Terminal",
+            "Soft_Dotted",
+            "Terminal_Punctuation",
+            "Unified_Ideograph",
+            "Uppercase",
+            "Variation_Selector",
+            "White_Space",
+            "XID_Continue",
+            "XID_Start",
+        ];
+        let any_binary = regress::Regex::with_flags(
+            &format!("[{}]", BINARY.iter().map(|p| format!("\\p{{{p}}}")).collect::<String>()),
+            "u",
+        )
+        .unwrap();
+        let all = |pattern: &str, text: &str| {
+            let re = regress::Regex::with_flags(&format!("^{pattern}*$"), "u").unwrap();
+            re.find(text).is_some()
+        };
+        for &(a, b) in UNIFORM {
+            let text: String = (a..=b).filter_map(char::from_u32).collect();
+            let category = if all("\\p{gc=Cn}", &text) { "Cn" } else { "Co" };
+            assert!(
+                all(&format!("\\p{{gc={category}}}"), &text),
+                "{a:X}-{b:X}: one general category"
+            );
+            assert!(
+                all("\\p{sc=Zzzz}", &text) && all("\\p{scx=Zzzz}", &text),
+                "{a:X}-{b:X}: no script"
+            );
+            assert!(any_binary.find(&text).is_none(), "{a:X}-{b:X}: a binary property");
+        }
+        // And the shortcut finds what reading every character finds.
+        for body in [
+            "L",
+            "Cn",
+            "Any",
+            "Assigned",
+            "Co",
+            "sc=Han",
+            "Noncharacter_Code_Point",
+            "C",
+        ] {
+            let re = regress::Regex::with_flags(&format!("\\p{{{body}}}+"), "u").unwrap();
+            let all: String = (0..=MAX).filter_map(char::from_u32).collect();
+            let mut slow = Vec::new();
+            for m in re.find_iter(&all) {
+                let run = &all[m.start()..m.end()];
+                slow.push((
+                    run.chars().next().unwrap() as u32,
+                    run.chars().next_back().unwrap() as u32,
+                ));
+            }
+            assert_eq!(property_set(body).unwrap(), normalize(slow), "\\p{{{body}}}");
+        }
+    }
+
+    #[test]
+    fn case_mappings_are_all_in_the_cased_ranges() {
+        for cp in (0..0x110000u32).filter(|c| !CASED.iter().any(|&(a, b)| (a..=b).contains(c))) {
+            assert_eq!(canonical(cp), cp, "U+{cp:04X}");
+            if let Some(ch) = char::from_u32(cp) {
+                assert!(ch.to_lowercase().eq([ch]), "U+{cp:04X}");
+            }
+        }
     }
 }

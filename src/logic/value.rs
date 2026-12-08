@@ -150,6 +150,32 @@ pub struct ClassData {
     pub size: Cell<u32>,
 }
 
+/// A regular expression's `lastIndex`: an index while it holds one, as it does unless a program writes some
+/// other value there.
+#[derive(Clone)]
+pub enum LastIndex {
+    At(usize),
+    Value(Box<V>),
+}
+
+impl LastIndex {
+    pub fn new(v: V) -> LastIndex {
+        match v {
+            V::Num(n) if n >= 0.0 && n.fract() == 0.0 && n.is_sign_positive() && n < 9007199254740992.0 => {
+                LastIndex::At(n as usize)
+            }
+            v => LastIndex::Value(Box::new(v)),
+        }
+    }
+
+    pub fn value(&self) -> V {
+        match self {
+            LastIndex::At(n) => V::Num(*n as f64),
+            LastIndex::Value(v) => (**v).clone(),
+        }
+    }
+}
+
 pub enum Kind {
     Plain,
     Array(Vec<V>),
@@ -158,8 +184,8 @@ pub enum Kind {
     /// A built-in function, with the value it was read from when it is a method.
     Native(&'static str, Option<V>),
     Bound(V, V, Vec<V>),
-    /// A regular expression: the compiled pattern, its source, its flags and `lastIndex`, which may hold any value.
-    Regex(Rc<Re>, Rc<str>, Rc<str>, V),
+    /// A regular expression: the compiled pattern, its source, its flags and `lastIndex`.
+    Regex(Rc<Re>, Rc<str>, Rc<str>, LastIndex),
     Map(Vec<(V, V)>),
     Set(Vec<V>),
     Date(f64),

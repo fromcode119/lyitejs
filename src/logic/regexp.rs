@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use super::interp::{Interp, R};
 use super::regexp_syntax;
-use super::value::{Kind, Slot, O, V};
+use super::value::{Kind, LastIndex, Slot, O, V};
 
 pub enum Engine {
     Linear(regex::Regex),
@@ -426,7 +426,7 @@ impl Interp<'_> {
             let mut d = o.0.borrow_mut();
             if !d.frozen {
                 if let Kind::Regex(_, _, _, last) = &mut d.kind {
-                    *last = V::Num(0.0);
+                    *last = LastIndex::At(0);
                     return Ok(());
                 }
             }
@@ -459,7 +459,7 @@ impl Interp<'_> {
         {
             let d = o.0.borrow();
             match &d.kind {
-                Kind::Regex(_, _, flags, V::Num(_))
+                Kind::Regex(_, _, flags, LastIndex::At(_))
                     if d.props.is_empty() && d.proto.is_none() && !flags.contains('y') => {}
                 _ => return None,
             }
@@ -469,10 +469,23 @@ impl Interp<'_> {
 
     /// Whether what the algorithms read from `RegExp.prototype` is still the built-in: nothing is checked until a
     /// script changes some built-in prototype.
+    #[inline]
     fn regexp_prototype_unchanged(&self) -> bool {
-        if !self.patched.get() {
+        // Checked again only after a built-in prototype has changed since the last check that found it unchanged.
+        let epoch = self.proto_epoch.get();
+        if self.regexp_checked.get() == epoch {
             return true;
         }
+        let unchanged = self.regexp_prototype_builtin();
+        if unchanged {
+            self.regexp_checked.set(epoch);
+        }
+        unchanged
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn regexp_prototype_builtin(&self) -> bool {
         let Some(p) = self.native("RegExp.prototype").obj().cloned() else {
             return false;
         };
@@ -575,7 +588,7 @@ impl Interp<'_> {
             match (d.props.get("lastIndex"), &d.kind) {
                 // Given attributes of its own by `defineProperty`.
                 (Some(Slot::Data(v)), _) => v.clone(),
-                (_, Kind::Regex(_, _, _, l)) => l.clone(),
+                (_, Kind::Regex(_, _, _, l)) => l.value(),
                 _ => V::Undef,
             }
         };
