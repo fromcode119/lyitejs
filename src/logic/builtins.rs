@@ -2044,7 +2044,22 @@ impl<'p> Interp<'p> {
                 let other = self.to_str(&a(0))?;
                 return self.locale_compare(&s, &other, &a(1), &a(2));
             }
-            "s.normalize" => V::Str(s),
+            "s.normalize" => {
+                let form = match a(0) {
+                    V::Undef => super::intl_norm::Form::Nfc,
+                    f => match super::intl_norm::Form::named(&self.to_str(&f)?) {
+                        Some(f) => f,
+                        None => {
+                            return self.range_error("The normalization form should be one of NFC, NFD, NFKC, NFKD.")
+                        }
+                    },
+                };
+                if s.is_ascii() {
+                    V::Str(s)
+                } else {
+                    V::str(&super::intl_norm::normalize(&s, form))
+                }
+            }
             "s.split" => {
                 let limit = match a(1) {
                     V::Undef => usize::MAX,

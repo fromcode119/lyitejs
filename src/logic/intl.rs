@@ -225,7 +225,7 @@ pub fn invalid_tag_message(text: &str) -> String {
 }
 
 impl Interp<'_> {
-    fn range_error<T>(&self, message: &str) -> R<T> {
+    pub(super) fn range_error<T>(&self, message: &str) -> R<T> {
         Err(Ctl::Throw(self.error("RangeError", message)))
     }
 
