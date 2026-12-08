@@ -290,8 +290,10 @@ fn time_text(locale: Locale, time: Time, p: &Parts) -> String {
 // ---- language tags: `Intl.getCanonicalLocales`, `Intl.DisplayNames` (languages, in English), `Intl.Locale` ----------
 
 use super::interp::Ctl;
-use super::intl_data::{ALIASES, ALIASES_IN_TAG, LIKELY, NAMES, REGION_SCRIPT, SCRIPT_REGION, UND_REGION, UND_SCRIPT};
-use super::value::{Kind, Slot, O};
+use super::intl_data::{
+    ALIASES, ALIASES_IN_TAG, LIKELY, NAMES, REGION_ALIASES, REGION_SCRIPT, SCRIPT_REGION, UND_REGION, UND_SCRIPT,
+};
+use super::value::{Kind, O};
 use std::rc::Rc;
 
 /// A language tag split into its parts, each in its canonical case.
@@ -383,7 +385,11 @@ pub fn parse_tag_as(text: &str, locale: bool) -> Parsed {
             i += 1;
         }
     }
-    for p in &rest[i..] {
+    for (k, p) in rest[i..].iter().enumerate() {
+        // A singleton opens an extension; one with nothing after it is not a tag at all.
+        if p.len() == 1 && i + k + 1 == rest.len() {
+            return Parsed::Invalid;
+        }
         if p.len() == 1 {
             return if p.bytes().all(|b| b.is_ascii_alphanumeric()) {
                 Parsed::Extension
@@ -416,6 +422,18 @@ pub fn parse_tag_as(text: &str, locale: bool) -> Parsed {
                 tag.region.get_or_insert_with(|| part.to_string());
             }
         }
+    }
+    // A deprecated or numeric region: with several replacements, the likely region of the language when it is one.
+    if let Some(list) = tag.region.as_deref().and_then(|r| find(REGION_ALIASES, r)) {
+        let first = list.split(' ').next().unwrap_or_default();
+        let base = Tag {
+            region: None,
+            variants: Vec::new(),
+            ..tag.clone()
+        };
+        let likely = maximize(&base).and_then(|m| m.region);
+        let region = likely.filter(|r| list.contains(' ') && list.split(' ').any(|o| o == r));
+        tag.region = Some(region.unwrap_or_else(|| first.to_string()));
     }
     Parsed::Tag(tag)
 }
@@ -475,6 +493,22 @@ pub fn language_name(code: &str) -> Option<&'static str> {
     find(NAMES, code)
 }
 
+/// What V8 says of a list's tag that is not one: a tag cut off after a dash or a singleton is "invalid", anything
+/// else "incorrect".
+pub fn invalid_tag_message(text: &str) -> String {
+    let parts: Vec<&str> = text.split('-').collect();
+    let first = parts[0];
+    let last = parts[parts.len() - 1];
+    let cut_off = parts.len() > 1
+        && (last.is_empty() || last.len() == 1)
+        && parts[1..parts.len() - 1].iter().all(|p| !p.is_empty());
+    if (alpha(first, 2..=3) || alpha(first, 5..=8)) && cut_off {
+        format!("Invalid language tag: {}", text.to_ascii_lowercase())
+    } else {
+        "Incorrect locale information provided".to_string()
+    }
+}
+
 impl Interp<'_> {
     fn range_error<T>(&self, message: &str) -> R<T> {
         Err(Ctl::Throw(self.error("RangeError", message)))
@@ -491,7 +525,11 @@ impl Interp<'_> {
         let text = self.to_str(value)?;
         match parse_tag_as(&text, locale) {
             Parsed::Tag(t) => Ok(t),
-            Parsed::Invalid => self.range_error("Incorrect locale information provided"),
+            Parsed::Invalid if locale && text.is_empty() => {
+                self.range_error("First argument to Intl.Locale constructor can't be empty or missing")
+            }
+            Parsed::Invalid if locale => self.range_error("Incorrect locale information provided"),
+            Parsed::Invalid => self.range_error(&invalid_tag_message(&text)),
             Parsed::Extension => self.unsupported(format!("the locale {text}, which has an extension")),
         }
     }
@@ -521,22 +559,7 @@ impl Interp<'_> {
                 return self.unsupported("new Intl.Locale() with options");
             }
             let tag = self.tag_of_as(&a(0), true)?;
-            let proto = self.cached_proto("Intl.Locale.prototype", |p| {
-                for key in ["language", "script", "region", "baseName"] {
-                    let getter = match key {
-                        "language" => self.native("intl.locale.language"),
-                        "script" => self.native("intl.locale.script"),
-                        "region" => self.native("intl.locale.region"),
-                        _ => self.native("intl.locale.baseName"),
-                    };
-                    p.0.borrow_mut()
-                        .props
-                        .insert(Rc::from(key), Slot::Accessor(Some(getter), None));
-                }
-                p.set_own("maximize", self.native("intl.locale.maximize"));
-                p.set_own("toString", self.native("intl.locale.toString"));
-            });
-            let o = O::new(Kind::Plain, Some(proto));
+            let o = O::new(Kind::Plain, self.native("Intl.Locale.prototype").obj().cloned());
             o.set_own("@@tag", V::str(&tag.to_string()));
             return Ok(V::Obj(o));
         }
@@ -586,6 +609,9 @@ impl Interp<'_> {
 
     /// The methods and getters of `Intl.DisplayNames` and `Intl.Locale` instances.
     pub fn intl_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
+        if name.starts_with("intl.nf.") {
+            return self.number_format_method(name, this, args);
+        }
         if name == "intl.displayNames.of" {
             let fallback = self.get_str(this, "@@fallback")?;
             if fallback.is_nullish() {

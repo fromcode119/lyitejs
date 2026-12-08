@@ -182,43 +182,11 @@ enum Progress {
     Kept,
 }
 
-/// The arguments, the kept values to place and the clock of a `POST /logic/<entry>` body, or why it is not one.
-/// `"shared": [{"arg": 0, "key": "translations", "name": "<stored name>"}]` places a value kept with `PUT /shared/<name>`
-/// at `key` of argument `arg`.
-fn logic_input(body: &[u8]) -> Result<(Vec<serde_json::Value>, Vec<crate::logic::Place>, f64), String> {
-    let mut input: serde_json::Value =
-        serde_json::from_slice(body).map_err(|error| format!("body is not JSON: {error}"))?;
-    let args = match input.get_mut("args").map(serde_json::Value::take) {
-        None => Vec::new(),
-        Some(serde_json::Value::Array(args)) => args,
-        Some(_) => return Err("\"args\" must be an array".to_string()),
-    };
-    let mut places = Vec::new();
-    match input.get("shared") {
-        None => {}
-        Some(serde_json::Value::Array(list)) => {
-            for item in list {
-                let arg = item.get("arg").and_then(|a| a.as_u64());
-                let key = item.get("key").and_then(|k| k.as_str());
-                let name = item.get("name").and_then(|n| n.as_str());
-                let (Some(arg), Some(key), Some(name)) = (arg, key, name) else {
-                    return Err("each of \"shared\" needs \"arg\", \"key\" and \"name\"".to_string());
-                };
-                places.push(crate::logic::Place {
-                    arg: arg as usize,
-                    key: key.to_string(),
-                    name: name.to_string(),
-                });
-            }
-        }
-        Some(_) => return Err("\"shared\" must be an array".to_string()),
-    }
-    let now = input.get("now").and_then(|n| n.as_f64()).unwrap_or_else(|| {
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0.0, |d| d.as_secs_f64() * 1e3)
-    });
-    Ok((args, places, now))
+/// The clock of a render whose body gives none: milliseconds since 1970.
+fn clock_now() -> f64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64() * 1e3)
 }
 
 /// Requests waiting for the program's thread; one more is answered 503 at once.
@@ -258,20 +226,15 @@ impl Program {
                     // A request that stopped waiting (it was answered 503) is not rendered.
                     if job.answer.send(Progress::Started).is_ok() {
                         let answer = match job.work {
-                            Work::Render { entry, body } => match logic_input(&body) {
-                                Ok((args, places, now)) => match world.render_with(&entry, &args, &places, now) {
-                                    Ok(html) => Progress::Done(Ok(html)),
-                                    Err(crate::logic::Unrendered::NotKept(name)) => Progress::NotKept(name),
-                                    Err(crate::logic::Unrendered::Failed(message)) => Progress::Done(Err(message)),
-                                },
-                                Err(message) => Progress::Rejected(message),
+                            Work::Render { entry, body } => match world.render_body(&entry, &body, clock_now) {
+                                Ok(html) => Progress::Done(Ok(html)),
+                                Err(crate::logic::Unrendered::NotKept(name)) => Progress::NotKept(name),
+                                Err(crate::logic::Unrendered::Failed(message)) => Progress::Done(Err(message)),
+                                Err(crate::logic::Unrendered::Rejected(message)) => Progress::Rejected(message),
                             },
-                            Work::Keep { name, body } => match serde_json::from_slice(&body) {
-                                Ok(value) => {
-                                    world.keep(&name, &value);
-                                    Progress::Kept
-                                }
-                                Err(error) => Progress::Rejected(format!("body is not JSON: {error}")),
+                            Work::Keep { name, body } => match world.keep_body(&name, &body) {
+                                Ok(()) => Progress::Kept,
+                                Err(message) => Progress::Rejected(message),
                             },
                         };
                         let _ = job.answer.send(answer);

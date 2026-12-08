@@ -2,6 +2,45 @@
 
 What changed in each version of lyite.js, newest first.
 
+## Unreleased
+
+- A JavaScript built-in the runtime does not implement is named when the app is translated, with its file and
+  line (`src/price.tsx:5 Intl.NumberFormat is not implemented in lyite`), and fails the build like any code that
+  cannot be translated. Globals, their static members, constructors in a namespace and the methods of their
+  instances are checked, by what TypeScript resolves a member to, so a method of the same name on a class of the
+  app is not named. What the runtime has is in `compiler/src/builtins.json`, written from the runtime's own answer
+  (`lyite builtins`, `node compiler/src/cli.ts builtins`) and checked by its tests.
+- A call that reaches a member a built-in value does not have stops the render naming it
+  (`String.prototype.isWellFormed is not implemented in lyite`) instead of a `TypeError` the app could catch and
+  render a fallback for.
+- Server rendering matches React 19 where its own server tests and real libraries found a difference: a state
+  update during render renders the component again until it settles; React is one complete object however it is
+  reached (`React.version`, `{ ...React }`, a CommonJS `require('react')` in a bundle); `<select multiple>` with
+  an array value; custom elements' attributes; an empty `href` or `data`; the text of `<script>` and `<style>`;
+  children given as an iterable object; `cloneElement` of any object. `structuredClone`, `Request` and `Headers`
+  are there for code that renders on a server, and so are the UTC setters of `Date`; a date used as a number is
+  its time.
+- Generators run: `function*`, generator methods, `yield` anywhere an expression can stand, `yield*`, and
+  `return()`/`throw()` with the body's `finally` blocks. Each body runs on a small stack of its own that it stops
+  and continues on, so code that makes no generator pays nothing for them. `async` generators and `for await`
+  run too, an `await` in their body letting the caller carry on as JavaScript does. A generator kept for a later
+  render, stopped part way, is collected around like any other value: what its stopped body holds (the block
+  it is in, a `for...of`'s iterator, the operands an expression had worked out before its `yield`) is kept
+  where the collector reaches it, so one that never finishes does not keep a world from freeing its cycles.
+- A generator dropped part way (`const it = gen(); it.next()` on every render, never finished) is unwound
+  before the next render or collection: its stopped body is continued once with a signal no `catch` takes,
+  every frame gives up what it holds, and its stack goes back to be used again. No `finally` of it runs, as
+  a generator nobody continues never runs one. A world that ends does the same for the ones it still holds.
+- `for...of`, array destructuring and spread read an iterator one value at a time and close it when they leave
+  early, so an endless generator can be looped over until a `break`. A rest element may be a pattern
+  (`[a, ...[b, c]]`) or a property (`[...o.list] = xs`).
+- The `Iterator` global: `Iterator.from`, `Iterator.concat` and the helpers (`map`, `filter`, `take`, `drop`,
+  `flatMap`, `reduce`, `toArray`, `forEach`, `some`, `every`, `find`), and `EvalError`, `URIError` and
+  `AggregateError` reachable by name.
+- `values()`, `keys()`, `entries()` and `[Symbol.iterator]()` of an array, a map, a set or a string answer an
+  iterator object with `next`, inheriting from its own `%ArrayIteratorPrototype%` (and the map's, set's and
+  string's) above `Iterator.prototype`, as JavaScript's do, instead of an array.
+
 ## 0.2.0 · 7 December 2026
 
 - Translated apps: React components in TypeScript, the helpers and classes they call and the libraries they
@@ -43,6 +82,10 @@ What changed in each version of lyite.js, newest first.
 - `Intl.getCanonicalLocales`, `Intl.DisplayNames` for language names in English, and `Intl.Locale` with
   `maximize()`, answering as ICU does from Unicode CLDR 48: three-letter language codes such as `fil` are known,
   and the likely script of a language (`ar` → Arab, `zh-TW` → Hant) is found.
+- `Intl.NumberFormat` and `Number.prototype.toLocaleString` write numbers, percents, prices and compact numbers
+  as ICU 78 with CLDR 48 does, in every locale it knows: currency symbols, codes and names, accounting, grouping,
+  sign display, digit and rounding options, `format`, `formatToParts`, `resolvedOptions` and
+  `supportedLocalesOf`. Units, scientific notation and other rounding modes stop the render with a clear error.
 - A function body is made ready to run the first time it is called: each statement and expression becomes a
   small closure, so the tree is not walked again on every call. Calls write plain parameters straight into their
   slots and reuse a finished call's scope; objects built the same way share one shape, property names are

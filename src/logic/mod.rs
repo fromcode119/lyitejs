@@ -2,16 +2,28 @@
 //! No JavaScript engine is involved: the program is a tree of statements and expressions, and the
 //! interpreter gives them JavaScript's meaning, as far as rendering code uses it.
 
+mod bigint;
 mod builtins;
 mod compile;
+mod fiber;
 mod gc;
+mod generator;
+mod host;
 pub mod interp;
 mod intl;
 mod intl_data;
+mod intl_number;
+mod intl_number_data;
+mod intrinsics;
 pub mod ir;
+mod iter;
+mod json_in;
+mod number_format;
 mod promise;
 mod props;
 mod regexp;
+mod regexp_syntax;
+pub mod registry;
 mod render;
 mod resolve;
 mod url;
@@ -22,6 +34,11 @@ use std::rc::Rc;
 
 use interp::{Ctl, Interp};
 use value::{Heap, V};
+
+/// How many native stacks generator bodies hold on this thread, running, stopped or kept for the next one.
+pub fn fiber_stacks() -> usize {
+    fiber::stacks()
+}
 
 /// A translated program, loaded once and rendered many times.
 pub struct Logic {
@@ -136,6 +153,16 @@ pub struct World<'p> {
     live: Cell<usize>,
 }
 
+impl Drop for World<'_> {
+    fn drop(&mut self) {
+        // What the world kept is let go and what is left in cycles collected while the world is still whole, so a
+        // generator stopped in a cycle is unwound rather than left holding its stack.
+        let _current = Heap::enter(&self.heap);
+        self.interp.release_world();
+        self.interp.collect(&self.heap);
+    }
+}
+
 /// A value kept in a world by name, placed at `key` of argument `arg` when a render names it.
 pub struct Place {
     pub arg: usize,
@@ -148,7 +175,13 @@ pub enum Unrendered {
     /// A value it names is not kept: the host stores it again and retries.
     NotKept(String),
     Failed(String),
+    /// The request body is not a render request.
+    Rejected(String),
 }
+
+/// How much a heap grows past double before it is collected, so a world with almost nothing alive is not
+/// collected after every render.
+const MIN_GROWTH: usize = 1024;
 
 /// Values a world keeps at once; keeping one more forgets the one kept first.
 const MAX_KEPT: usize = 16;
@@ -157,7 +190,7 @@ impl World<'_> {
     pub fn render(&self, entry: &str, args: &[serde_json::Value], now: f64) -> Result<String, String> {
         self.render_with(entry, args, &[], now).map_err(|e| match e {
             Unrendered::NotKept(name) => format!("value not kept: {name}"),
-            Unrendered::Failed(message) => message,
+            Unrendered::Failed(message) | Unrendered::Rejected(message) => message,
         })
     }
 
@@ -167,7 +200,18 @@ impl World<'_> {
     /// object, as a module-level value would be: a program that changes it sees the change next time.
     pub fn keep(&self, name: &str, value: &serde_json::Value) {
         let _current = Heap::enter(&self.heap);
-        let v = V::from_json(value);
+        self.store(name, V::from_json(value));
+    }
+
+    /// [`World::keep`] for a value given as JSON text, read straight into the world's values.
+    pub fn keep_body(&self, name: &str, body: &[u8]) -> Result<(), String> {
+        let _current = Heap::enter(&self.heap);
+        let v = json_in::value_from_slice(body).map_err(|error| format!("body is not JSON: {error}"))?;
+        self.store(name, v);
+        Ok(())
+    }
+
+    fn store(&self, name: &str, v: V) {
         let mut kept = self.interp.kept.borrow_mut();
         kept.retain(|(n, _)| n != name);
         if kept.len() >= MAX_KEPT {
@@ -186,6 +230,20 @@ impl World<'_> {
     ) -> Result<String, Unrendered> {
         let _current = Heap::enter(&self.heap);
         let values: Vec<V> = args.iter().map(V::from_json).collect();
+        self.render_values(entry, values, places, now)
+    }
+
+    /// Renders a `POST /logic/<entry>` body (see [`json_in::request_from_slice`]), reading its arguments straight
+    /// into the world's values. `now` is the clock to give when the body has none.
+    pub fn render_body(&self, entry: &str, body: &[u8], now: impl FnOnce() -> f64) -> Result<String, Unrendered> {
+        let _current = Heap::enter(&self.heap);
+        let request = json_in::request_from_slice(body).map_err(Unrendered::Rejected)?;
+        let now = request.now.unwrap_or_else(now);
+        self.render_values(entry, request.args, &request.places, now)
+    }
+
+    /// Renders with arguments already made into values, which belong to this world's heap; the heap is current.
+    fn render_values(&self, entry: &str, values: Vec<V>, places: &[Place], now: f64) -> Result<String, Unrendered> {
         {
             let kept = self.interp.kept.borrow();
             for place in places {
@@ -211,14 +269,19 @@ impl World<'_> {
 
     /// Frees what renders left behind once the heap has doubled since the last collection. A server calls it
     /// after it has answered, so no request waits for the collector.
+    ///
+    /// The heap counts only what is alive: an object or scope reference counting frees leaves it at once. So it
+    /// grows by what a render leaves in cycles, and doubling is reached every few renders rather than after each.
     pub fn collect_if_grown(&self) {
-        if self.heap.len() > 2 * self.live.get() + 20_000 {
+        if self.heap.len() > 2 * self.live.get() + MIN_GROWTH {
             self.collect();
         }
     }
 
     /// Frees everything no longer reachable from the world. Returns how many objects and scopes went.
     pub fn collect(&self) -> usize {
+        // What the collection frees gives its place in the heap back, so the heap is the current one.
+        let _current = Heap::enter(&self.heap);
         let freed = self.interp.collect(&self.heap);
         self.live.set(self.heap.len());
         freed
@@ -235,6 +298,8 @@ fn call(interp: &Interp, entry: &str, args: &[serde_json::Value]) -> Result<Stri
 }
 
 fn call_values(interp: &Interp, entry: &str, args: Vec<V>) -> Result<String, String> {
+    // Generators the last render dropped part way are unwound before this one starts.
+    interp.unwind_abandoned();
     let id = interp
         .prog
         .entries
@@ -246,10 +311,15 @@ fn call_values(interp: &Interp, entry: &str, args: Vec<V>) -> Result<String, Str
         let node = interp.call(&f, V::Undef, args)?;
         interp.run_jobs(None)?;
         let node = interp.await_value(node)?;
-        // What the entry returns: an element is rendered, a string is the answer, anything else is written as JSON.
+        // What the entry returns: an element (or a number, a BigInt, an array) is rendered, a string is the answer, any
+        // other object is written as JSON.
         match &node {
             V::Str(s) => Ok(s.to_string()),
-            V::Obj(o) if !matches!(o.0.borrow().kind, value::Kind::Element) && !o.is_array() => interp.json_text(&node),
+            V::Obj(o)
+                if !matches!(o.0.borrow().kind, value::Kind::Element | value::Kind::BigInt(_)) && !o.is_array() =>
+            {
+                interp.json_text(&node)
+            }
             _ => interp.render_to_string(&node),
         }
     };
@@ -268,6 +338,6 @@ fn call_values(interp: &Interp, entry: &str, args: Vec<V>) -> Result<String, Str
                 format!("uncaught {text}")
             }
         }
-        Ctl::Ret(_) | Ctl::Brk(_) | Ctl::Cont(_) => "control flow escaped a function".into(),
+        Ctl::Ret(_) | Ctl::Brk(_) | Ctl::Cont(_) | Ctl::Abandon => "control flow escaped a function".into(),
     })
 }

@@ -36,9 +36,38 @@ $ lyite logic dist/program.json Page call.json expected.html  # or: identical / 
 
 Code that cannot be translated is listed with its file and line, and fails the build. `--allow-problems` writes the program anyway; a render that reaches such code then fails, even inside a `try`, instead of reading `undefined`.
 
+These are listed the same way:
+
+- **A program that is not valid JavaScript.** Every syntax error in a file the translation reads, and the ECMAScript early errors TypeScript's checker finds (`let a; let a;`, `break` outside a loop, `a || b ?? c`), are named as `invalid JavaScript`, as an engine refuses them before running a line. A type error is not one: a valid program with a type error translates.
+- **A declaration with no code behind it.** `declare function`, `declare const`, `declare class` and anything else that only a `.d.ts` describes is never run as if it were the code. When a package ships `X.js` beside `X.d.ts`, the JavaScript is what is translated; when it ships only the declaration, that is named.
+- **A string with a lone UTF-16 surrogate** (`'\uD800'`): a lyite string is Unicode text and cannot hold half of a pair.
+
+## Built-ins the runtime does not have
+
+A JavaScript built-in the runtime does not implement is a problem like any other, named at translation with its file and line, instead of a render that fails, or reads `undefined` and goes on, when it reaches it:
+
+```terminal
+1 part(s) could not be translated:
+  src/price.tsx:5 Intl.NumberFormat is not implemented in lyite: new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' })
+```
+
+Globals (`BigInt`, `Uint8Array`), their static members (`Object.groupBy`, `Math.SQRT1_2`), constructors in a namespace (`Intl.NumberFormat`) and the methods of their instances (`String.prototype.isWellFormed`, `Set.prototype.union`) are all checked. A member is known by what TypeScript resolves it to, so `text.isWellFormed()` on a string is named and a method of the same name on a class of the app is not. Code that only asks whether a built-in is there (`typeof Intl.Segmenter === 'function'`, `if (Object.groupBy)`) or assigns one (a polyfill) is not named; what it then uses is.
+
+What the runtime has is in `compiler/src/builtins.json`. It is not written by hand: `node compiler/src/cli.ts builtins <lyite binary>` lists what the language's standard library declares and asks the runtime (`lyite builtins`), which reads each member as a render reads it. The runtime's tests fail when the file no longer says what it provides.
+
+What cannot be checked at translation:
+
+- A value typed `any` (`(Intl as any).NumberFormat`), and the code of a library that ships JavaScript: it has no types, so only what it reads from a global by name (`Intl.NumberFormat`, `BigInt`) is checked there.
+- Members of the host's objects (`URL`, `URLSearchParams`, the DOM): they are not part of the language's standard library.
+- A built-in that is there but does not take every option (a locale, a style): the render names it when it reaches it.
+
+As a safety net, a call the translation could not see that reaches a member a built-in value does not have (a string, a number, an array, a map, a date, a promise, or a global such as `Intl`) stops the render with the member's name, `String.prototype.isWellFormed is not implemented in lyite (called as text.isWellFormed)`, and no `catch` in the app takes it, so a fallback never renders a page that differs from what JavaScript renders.
+
 ## Built files
 
 The input can be the app's source or what its bundler built (`react/jsx-runtime` calls, class expressions, a module reading a file beside itself through `import.meta.url`): a server that holds only built files translates those. Files such a module reads are shipped in `program.data/files/`, and only they can be read.
+
+Packages are read as Node and bundlers read them: from the `node_modules` above the importer, through `exports` (patterns included), `module` or `main`, following re-exports into other packages. A package's own `#name` imports are read from its `imports`; where a condition names a Node-only file, `default` is taken first, as the runtime has no Node built-ins. A CommonJS module (`module.exports`, `require`) runs once, when first read, and its `module.exports` is its default export, as Node imports it. A `require` made by `createRequire(import.meta.url)`, as a server bundle's banner makes one, knows the modules the file names with a literal.
 
 ## A prelude for shared code
 

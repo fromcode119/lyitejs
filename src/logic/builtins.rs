@@ -2,9 +2,8 @@
 //! `Math`, `JSON`, regular expressions, `Map`/`Set`, dates in UTC, `Proxy`, `Reflect`, and URI coding.
 //! Anything a render reaches that is not here stops the render with a clear message instead of guessing.
 
-use super::regexp::{Caps, Re};
+use super::regexp::{utf16_index, Caps, Re, Refused};
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::interp::{to_i32, utf16_cmp, Ctl, Interp, R};
@@ -119,7 +118,17 @@ const SET_LIST: &[&str] = &[
     "set.entries",
     "set.forEach",
 ];
-const REGEX_LIST: &[&str] = &["re.test", "re.exec", "re.toString"];
+const REGEX_LIST: &[&str] = &[
+    "re.test",
+    "re.exec",
+    "re.toString",
+    "re.@@Symbol.match",
+    "re.@@Symbol.matchAll",
+    "re.@@Symbol.replace",
+    "re.@@Symbol.search",
+    "re.@@Symbol.split",
+];
+const SYMBOL_LIST: &[&str] = &["sym.toString", "sym.valueOf"];
 const DATE_LIST: &[&str] = &[
     "d.getTime",
     "d.valueOf",
@@ -153,6 +162,14 @@ const DATE_LIST: &[&str] = &[
     "d.setMinutes",
     "d.setSeconds",
     "d.setMilliseconds",
+    "d.getUTCMilliseconds",
+    "d.setUTCFullYear",
+    "d.setUTCMonth",
+    "d.setUTCDate",
+    "d.setUTCHours",
+    "d.setUTCMinutes",
+    "d.setUTCSeconds",
+    "d.setUTCMilliseconds",
 ];
 
 static STRING: Methods = Methods::new(STRING_LIST);
@@ -164,24 +181,78 @@ static MAP: Methods = Methods::new(MAP_LIST);
 static SET: Methods = Methods::new(SET_LIST);
 static REGEX: Methods = Methods::new(REGEX_LIST);
 static DATE: Methods = Methods::new(DATE_LIST);
+static SYMBOL: Methods = Methods::new(SYMBOL_LIST);
+
+/// The method lists of the built-in prototypes, as `builtins` names their members (`a.map`).
+pub struct Lists {
+    pub string: &'static [&'static str],
+    pub number: &'static [&'static str],
+    pub array: &'static [&'static str],
+    pub object: &'static [&'static str],
+    pub function: &'static [&'static str],
+    pub map: &'static [&'static str],
+    pub set: &'static [&'static str],
+    pub regex: &'static [&'static str],
+    pub date: &'static [&'static str],
+}
+
+pub fn lists() -> Lists {
+    Lists {
+        string: STRING_LIST,
+        number: NUMBER_LIST,
+        array: ARRAY_LIST,
+        object: OBJECT_LIST,
+        function: FUNCTION_LIST,
+        map: MAP_LIST,
+        set: SET_LIST,
+        regex: REGEX_LIST,
+        date: DATE_LIST,
+    }
+}
 
 /// A method list indexed by its method part: every entry is `<prefix>.<method>`, the prefix without a dot, and the
 /// first entry for a method is the one found, as a search of the list in order finds it.
 struct Methods {
     list: &'static [&'static str],
+    /// Bit `n` is set when a method name is `n` bytes long (bit 63: 63 or longer), so most keys that name no
+    /// method, an object's own property read through it, are told apart without hashing them.
+    lengths: u64,
     index: std::sync::OnceLock<foldhash::HashMap<&'static str, &'static str>>,
 }
 
 impl Methods {
     const fn new(list: &'static [&'static str]) -> Methods {
+        let mut lengths = 0u64;
+        let mut i = 0;
+        while i < list.len() {
+            let name = list[i].as_bytes();
+            let mut dot = 0;
+            while dot < name.len() && name[dot] != b'.' {
+                dot += 1;
+            }
+            lengths |= 1 << length_bit(name.len().saturating_sub(dot + 1));
+            i += 1;
+        }
         Methods {
             list,
+            lengths,
             index: std::sync::OnceLock::new(),
         }
     }
 }
 
+const fn length_bit(len: usize) -> usize {
+    if len < 63 {
+        len
+    } else {
+        63
+    }
+}
+
 fn find(methods: &'static Methods, key: &str) -> Option<&'static str> {
+    if methods.lengths & (1 << length_bit(key.len())) == 0 {
+        return None;
+    }
     let index = methods.index.get_or_init(|| {
         let mut index = foldhash::HashMap::default();
         for n in methods.list.iter().copied() {
@@ -197,7 +268,7 @@ fn find(methods: &'static Methods, key: &str) -> Option<&'static str> {
 /// Whether `name` is a built-in method read from a value: it keeps the value it was read from as `this`, which
 /// `call`, `apply` and `bind` replace, as they do for any method.
 fn is_method(name: &str) -> bool {
-    name == "b.toString"
+    matches!(name, "b.toString" | "b.valueOf")
         || [
             STRING_LIST,
             NUMBER_LIST,
@@ -208,43 +279,47 @@ fn is_method(name: &str) -> bool {
             SET_LIST,
             REGEX_LIST,
             DATE_LIST,
+            SYMBOL_LIST,
         ]
         .iter()
         .any(|list| list.contains(&name))
 }
 
-/// The built-in method every function has under `key` (`call`, `apply`, `bind`, …), when it has one.
-pub fn function_method(key: &str) -> Option<&'static str> {
-    find(&FUNCTION, key)
-}
-
 /// The built-in method a value has under `key`, when it has one.
 pub fn method_for(v: &V, key: &str) -> Option<&'static str> {
     match v {
-        V::Str(_) => find(&STRING, key),
-        V::Num(_) => find(&NUMBER, key),
-        V::Bool(_) => {
-            if key == "toString" || key == "valueOf" {
-                Some("b.toString")
-            } else {
-                None
-            }
-        }
-        V::Obj(o) => {
-            let d = o.0.borrow();
-            let own = match &d.kind {
-                Kind::Array(_) => find(&ARRAY, key),
-                Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..) => find(&FUNCTION, key),
-                Kind::Map(_) => find(&MAP, key),
-                Kind::Set(_) => find(&SET, key),
-                Kind::Regex(..) => find(&REGEX, key),
-                Kind::Date(_) => find(&DATE, key),
-                _ => None,
-            };
-            own.or_else(|| find(&OBJECT, key))
-        }
+        V::Str(_) => find(&STRING, key)
+            .or_else(|| (key == "@@Symbol.iterator").then_some("list.string"))
+            .or_else(|| find(&OBJECT, key)),
+        V::Num(_) => find(&NUMBER, key).or_else(|| find(&OBJECT, key)),
+        V::Bool(_) => match key {
+            "toString" => Some("b.toString"),
+            "valueOf" => Some("b.valueOf"),
+            _ => find(&OBJECT, key),
+        },
+        V::Obj(o) => kind_method(&o.0.borrow().kind, key),
         _ => None,
     }
+}
+
+/// The built-in method an object of this kind has under `key`, when it has one.
+#[inline]
+pub fn kind_method(kind: &Kind, key: &str) -> Option<&'static str> {
+    let own = match kind {
+        Kind::Prim(p) => return method_for(p, key),
+        Kind::Symbol(_) => find(&SYMBOL, key),
+        // Their own prototype chains hold their members.
+        Kind::Builtin(_) => return None,
+        Kind::Array(_) => find(&ARRAY, key),
+        Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..) => find(&FUNCTION, key),
+        Kind::Map(_) => find(&MAP, key),
+        Kind::Set(_) => find(&SET, key),
+        Kind::Regex(..) => find(&REGEX, key),
+        Kind::Date(_) => find(&DATE, key),
+        Kind::BigInt(_) => return super::bigint::method(key),
+        _ => None,
+    };
+    own.or_else(|| find(&OBJECT, key))
 }
 
 pub fn date_to_string(t: f64) -> String {
@@ -320,6 +395,10 @@ fn parse_date(s: &str) -> f64 {
     let Some(c) = re.captures(s.trim()) else {
         return f64::NAN;
     };
+    // The year zero has one form: `-000000` is not a date.
+    if c.get(1).is_some_and(|y| y.as_str() == "-000000") {
+        return f64::NAN;
+    }
     // An hours-only offset (`+00`, as Postgres writes it) is read by the legacy form with a space, not by ISO's `T`.
     if c.get(4).is_some_and(|t| t.as_str() == "T") && c.get(9).is_some_and(|z| z.as_str().len() == 3) {
         return f64::NAN;
@@ -367,117 +446,6 @@ fn iso(t: f64) -> String {
     format!("{year}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", mo + 1, d, h, mi, s, ms)
 }
 
-/// A JavaScript pattern in the syntax of Rust's `regex`: flags as inline groups, `\d`/`\w`/`\b` kept to
-/// ASCII as JavaScript has them. Lookaround and back-references do not exist there: such a pattern is refused.
-pub fn js_regex(src: &str, flags: &str) -> Result<String, String> {
-    let mut out = String::with_capacity(src.len() + 8);
-    let inline: String = flags.chars().filter(|c| matches!(c, 'i' | 'm' | 's')).collect();
-    if !inline.is_empty() {
-        out.push_str(&format!("(?{inline})"));
-    }
-    let chars: Vec<char> = src.chars().collect();
-    let mut i = 0;
-    let mut in_class = false;
-    // Whether the last item of the current class was a set (`\s`, `\w`, `\d`): a `-` beside one is literal.
-    let mut after_set = false;
-    let is_set = |c: Option<&char>| matches!(c, Some('d' | 'D' | 'w' | 'W' | 's' | 'S'));
-    while i < chars.len() {
-        let c = chars[i];
-        if in_class && c == '-' && (after_set || (chars.get(i + 1) == Some(&'\\') && is_set(chars.get(i + 2)))) {
-            out.push_str("\\-");
-            after_set = false;
-            i += 1;
-            continue;
-        }
-        if c == '\\' && i + 1 < chars.len() {
-            let n = chars[i + 1];
-            after_set = in_class && is_set(Some(&n));
-            match n {
-                'd' => out.push_str(if in_class { "0-9" } else { "[0-9]" }),
-                'D' => out.push_str(if in_class { "&&[^0-9]" } else { "[^0-9]" }),
-                'w' => out.push_str(if in_class { "A-Za-z0-9_" } else { "[A-Za-z0-9_]" }),
-                'W' => out.push_str("[^A-Za-z0-9_]"),
-                'b' if !in_class => out.push_str("(?-u:\\b)"),
-                'B' if !in_class => out.push_str("(?-u:\\B)"),
-                '/' => out.push('/'),
-                '1'..='9' if !in_class => return Err(format!("back-reference in /{src}/")),
-                'u' if chars.get(i + 2) == Some(&'{') => {
-                    let end = chars[i..]
-                        .iter()
-                        .position(|&c| c == '}')
-                        .map(|p| p + i)
-                        .ok_or("bad \\u{}")?;
-                    out.push_str("\\x{");
-                    out.extend(&chars[i + 3..end]);
-                    out.push('}');
-                    i = end + 1;
-                    continue;
-                }
-                'u' => {
-                    out.push_str("\\x{");
-                    out.extend(chars.iter().skip(i + 2).take(4));
-                    out.push('}');
-                    i += 6;
-                    continue;
-                }
-                'c' => return Err(format!("control escape in /{src}/")),
-                _ => {
-                    out.push('\\');
-                    out.push(n);
-                }
-            }
-            i += 2;
-            continue;
-        }
-        if in_class {
-            after_set = false;
-            if c == ']' {
-                in_class = false;
-            }
-            if c == '[' {
-                out.push_str("\\[");
-                i += 1;
-                continue;
-            }
-            out.push(c);
-            i += 1;
-            continue;
-        }
-        match c {
-            '[' => {
-                in_class = true;
-                out.push('[');
-                if chars.get(i + 1) == Some(&']') {
-                    // `[]` matches nothing; `[^]` matches anything.
-                    out.pop();
-                    out.push_str("[^\\x{0}-\\x{10FFFF}]");
-                    in_class = false;
-                    i += 2;
-                    continue;
-                }
-                if chars.get(i + 1) == Some(&'^') && chars.get(i + 2) == Some(&']') {
-                    out.pop();
-                    out.push_str("(?s:.)");
-                    in_class = false;
-                    i += 3;
-                    continue;
-                }
-            }
-            '(' if chars.get(i + 1) == Some(&'?') => {
-                let look: String = chars.iter().skip(i + 2).take(2).collect();
-                if look.starts_with('=') || look.starts_with('!') || look == "<=" || look == "<!" {
-                    return Err(format!("lookaround in /{src}/"));
-                }
-                out.push(c);
-            }
-            '$' if !flags.contains('m') => out.push_str("\\z"),
-            _ => out.push(c),
-        }
-        i += 1;
-    }
-    Ok(out)
-}
-
 /// JavaScript's own limits on string and array length (V8's string limit), so data cannot make a render
 /// allocate without bound.
 pub const MAX_STRING: usize = (1 << 29) - 24;
@@ -493,30 +461,9 @@ pub fn hex_byte(bytes: &[u8], at: usize) -> Option<u8> {
 }
 
 thread_local! {
-    static REGEX_CACHE: RefCell<HashMap<String, Rc<Re>>> = RefCell::new(HashMap::new());
+    static REGEX_CACHE: RefCell<foldhash::HashMap<String, Rc<Re>>> = RefCell::new(foldhash::HashMap::default());
 }
 
-fn utf16_index(s: &str, byte: usize) -> usize {
-    // Counted from the bytes without decoding: every byte that starts a character is one unit, and a character of
-    // four bytes is two (a surrogate pair). The loop has no branches, so it runs many bytes at a time.
-    s.as_bytes()[..byte]
-        .iter()
-        .map(|&b| usize::from(b & 0xc0 != 0x80) + usize::from(b >= 0xf0))
-        .sum()
-}
-fn byte_index(s: &str, unit: usize) -> usize {
-    if unit <= s.len() && s.as_bytes()[..unit].is_ascii() {
-        return unit;
-    }
-    let mut count = 0;
-    for (b, c) in s.char_indices() {
-        if count >= unit {
-            return b;
-        }
-        count += c.len_utf16();
-    }
-    s.len()
-}
 fn units(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
@@ -609,17 +556,6 @@ pub fn to_fixed(x: f64, digits: usize) -> String {
     }
 }
 
-fn group(int: &str, sep: &str) -> String {
-    let mut out = String::new();
-    for (i, c) in int.chars().enumerate() {
-        if i > 0 && (int.len() - i).is_multiple_of(3) {
-            out.push_str(sep);
-        }
-        out.push(c);
-    }
-    out
-}
-
 impl<'p> Interp<'p> {
     /// A built-in method without the value it was read from, so the `this` it is called with is the one used.
     fn unbound(&self, f: &V) -> V {
@@ -654,12 +590,17 @@ impl<'p> Interp<'p> {
             "WeakMap" => self.native("WeakMap"),
             "WeakSet" => self.native("WeakSet"),
             "Symbol" => self.native("Symbol"),
+            "BigInt" => self.native("BigInt"),
             "Error" => self.native("Error"),
             "TypeError" => self.native("TypeError"),
             "RangeError" => self.native("RangeError"),
             "ReferenceError" => self.native("ReferenceError"),
             "SyntaxError" => self.native("SyntaxError"),
+            "EvalError" => self.native("EvalError"),
+            "URIError" => self.native("URIError"),
+            "AggregateError" => self.native("AggregateError"),
             "Promise" => self.native("Promise"),
+            "Iterator" => self.native("Iterator"),
             "Reflect" => self.native("Reflect"),
             "Proxy" => self.native("Proxy"),
             "Intl" => self.native("Intl"),
@@ -720,6 +661,11 @@ impl<'p> Interp<'p> {
     pub fn host_value(&self, n: &str) -> V {
         match n {
             "queueMicrotask" => self.native("queueMicrotask"),
+            "structuredClone" => self.native("structuredClone"),
+            "Request" => self.native("Request"),
+            "Headers" => self.native("Headers"),
+            // For `instanceof Response`, which nothing made here is; a program cannot make one.
+            "Response" => self.native("Response"),
             "node:fs#readFileSync" | "fs#readFileSync" => self.native("fs.readFileSync"),
             "process" => {
                 let p = O::new(Kind::Plain, None);
@@ -742,29 +688,11 @@ impl<'p> Interp<'p> {
         let re = match cached {
             Some(r) => r,
             None => {
-                // Patterns can come from data (`new RegExp(text)`): each is bounded in size, and so is the cache.
-                let r = match js_regex(src, flags) {
-                    Ok(t) => match regex::RegexBuilder::new(&t)
-                        .size_limit(1 << 20)
-                        .dfa_size_limit(1 << 20)
-                        .build()
-                    {
-                        Ok(r) => Rc::new(Re::linear(r)),
-                        Err(e) => return self.unsupported(format!("regular expression /{src}/{flags}: {e}")),
-                    },
-                    // Lookaround and back-references: JavaScript's own semantics, on the backtracking engine.
-                    Err(e) if trusted && (e.starts_with("lookaround") || e.starts_with("back-reference")) => {
-                        match Re::full(src, flags) {
-                            Ok(r) => Rc::new(r),
-                            Err(e) => {
-                                return Err(Ctl::Throw(self.error(
-                                    "SyntaxError",
-                                    &format!("Invalid regular expression: /{src}/{flags}: {e}"),
-                                )))
-                            }
-                        }
-                    }
-                    Err(e) => return self.unsupported(format!("regular expression: {e}")),
+                // Patterns can come from data (`new RegExp(text)`): the cache is bounded, and so is each pattern.
+                let r = match Re::new(src, flags, trusted) {
+                    Ok(r) => Rc::new(r),
+                    Err(Refused::Syntax(e)) => return Err(Ctl::Throw(self.error("SyntaxError", &e))),
+                    Err(Refused::Unsupported(e)) => return self.unsupported(e),
                 };
                 REGEX_CACHE.with(|c| {
                     let mut c = c.borrow_mut();
@@ -776,19 +704,15 @@ impl<'p> Interp<'p> {
                 r
             }
         };
-        Ok(V::Obj(O::new(Kind::Regex(re, Rc::from(src), Rc::from(flags), 0), None)))
+        Ok(V::Obj(O::new(
+            Kind::Regex(re, Rc::from(src), Rc::from(flags), super::value::LastIndex::At(0)),
+            None,
+        )))
     }
 
     /// The prototype an error of the built-in type `name` has: its `constructor`, and `Error.prototype` above it.
     pub fn error_prototype(&self, name: &str) -> Option<O> {
-        let n = match name {
-            "Error" => "Error",
-            "TypeError" => "TypeError",
-            "RangeError" => "RangeError",
-            "ReferenceError" => "ReferenceError",
-            "SyntaxError" => "SyntaxError",
-            _ => return None,
-        };
+        let n = *super::intrinsics::ERROR_TYPES.iter().find(|n| **n == name)?;
         self.native_static(n, "prototype")
             .ok()
             .flatten()
@@ -800,6 +724,9 @@ impl<'p> Interp<'p> {
         if n.starts_with("React") {
             return self.react_static(n, key);
         }
+        if matches!(n, "Request" | "Headers") && key == "prototype" {
+            return Ok(Some(V::Obj(self.host_prototype(n))));
+        }
         // The prototype of an error type, so a class can extend it (`class ColorError extends Error`); the
         // constructor's `super(message)` sets the instance's message, name and stack.
         if key == "prototype" {
@@ -809,6 +736,9 @@ impl<'p> Interp<'p> {
                 "RangeError" => Some("RangeError.prototype"),
                 "ReferenceError" => Some("ReferenceError.prototype"),
                 "SyntaxError" => Some("SyntaxError.prototype"),
+                "EvalError" => Some("EvalError.prototype"),
+                "URIError" => Some("URIError.prototype"),
+                "AggregateError" => Some("AggregateError.prototype"),
                 _ => None,
             };
             if let Some(id) = proto {
@@ -821,12 +751,23 @@ impl<'p> Interp<'p> {
                     self.error_prototype("Error")
                 };
                 let p = O::new(Kind::Plain, parent);
+                let v = V::Obj(p.clone());
+                self.natives.borrow_mut().insert(id, v.clone());
+                p.set_own("constructor", self.native(n));
                 p.set_own("name", V::str(n));
                 p.set_own("message", V::str(""));
-                p.set_own("constructor", self.native(n));
-                let v = V::Obj(p);
-                self.natives.borrow_mut().insert(id, v.clone());
+                if n == "Error" {
+                    p.set_own("toString", self.native("e.toString"));
+                }
+                for k in ["constructor", "name", "message", "toString"] {
+                    p.hide(k);
+                }
                 return Ok(Some(v));
+            }
+        }
+        if key == "length" {
+            if let Some(len) = super::intrinsics::native_length(n) {
+                return Ok(Some(V::Num(len as f64)));
             }
         }
         // A built-in function's name: `TypeError.name`, `[].push.name`.
@@ -858,10 +799,24 @@ impl<'p> Interp<'p> {
         if let Some(x) = constant {
             return Ok(Some(V::Num(x)));
         }
+        if n == "Iterator" {
+            if let Some(v) = self.iterator_static(key) {
+                return Ok(Some(v));
+            }
+        }
         if n == "Symbol"
             && matches!(
                 key,
-                "iterator" | "asyncIterator" | "toPrimitive" | "toStringTag" | "hasInstance"
+                "iterator"
+                    | "asyncIterator"
+                    | "toPrimitive"
+                    | "toStringTag"
+                    | "hasInstance"
+                    | "match"
+                    | "matchAll"
+                    | "replace"
+                    | "search"
+                    | "split"
             )
         {
             return Ok(Some(V::Obj(O::new(
@@ -879,22 +834,6 @@ impl<'p> Interp<'p> {
             ("Function.prototype", "apply") => Some("f.apply"),
             ("Function.prototype", "bind") => Some("f.bind"),
             ("Function.prototype", "toString") => Some("f.toString"),
-            ("Object", "keys") => Some("Object.keys"),
-            ("Object", "values") => Some("Object.values"),
-            ("Object", "entries") => Some("Object.entries"),
-            ("Object", "assign") => Some("Object.assign"),
-            ("Object", "fromEntries") => Some("Object.fromEntries"),
-            ("Object", "freeze") => Some("Object.freeze"),
-            ("Object", "seal") => Some("Object.freeze"),
-            ("Object", "isFrozen") => Some("Object.isFrozen"),
-            ("Object", "create") => Some("Object.create"),
-            ("Object", "getPrototypeOf") => Some("Object.getPrototypeOf"),
-            ("Object", "setPrototypeOf") => Some("Object.setPrototypeOf"),
-            ("Object", "defineProperty") => Some("Object.defineProperty"),
-            ("Object", "getOwnPropertyNames") => Some("Object.keys"),
-            ("Object", "getOwnPropertyDescriptor") => Some("Object.getOwnPropertyDescriptor"),
-            ("Object", "getOwnPropertyDescriptors") => Some("Object.getOwnPropertyDescriptors"),
-            ("Object", "is") => Some("Object.is"),
             ("Object", "prototype") => Some("Object.prototype"),
             ("Object.prototype", "hasOwnProperty") => Some("o.hasOwnProperty"),
             ("Object.prototype", "toString") => Some("o.toString"),
@@ -903,58 +842,23 @@ impl<'p> Interp<'p> {
             ("Number", "isFinite") => Some("Number.isFinite"),
             ("Number", "isNaN") => Some("Number.isNaN"),
             ("Number", "isInteger") => Some("Number.isInteger"),
-            ("Number", "isSafeInteger") => Some("Number.isInteger"),
+            ("Number", "isSafeInteger") => Some("Number.isSafeInteger"),
             ("Number", "parseFloat") => Some("parseFloat"),
             ("Number", "parseInt") => Some("parseInt"),
             ("String", "fromCharCode") => Some("String.fromCharCode"),
             ("String", "fromCodePoint") => Some("String.fromCodePoint"),
-            ("Math", m) => match m {
-                "max" => Some("Math.max"),
-                "min" => Some("Math.min"),
-                "round" => Some("Math.round"),
-                "floor" => Some("Math.floor"),
-                "ceil" => Some("Math.ceil"),
-                "abs" => Some("Math.abs"),
-                "pow" => Some("Math.pow"),
-                "sqrt" => Some("Math.sqrt"),
-                "sign" => Some("Math.sign"),
-                "trunc" => Some("Math.trunc"),
-                "imul" => Some("Math.imul"),
-                "clz32" => Some("Math.clz32"),
-                "fround" => Some("Math.fround"),
-                "log" => Some("Math.log"),
-                "log10" => Some("Math.log10"),
-                "log2" => Some("Math.log2"),
-                "exp" => Some("Math.exp"),
-                "sin" => Some("Math.sin"),
-                "cos" => Some("Math.cos"),
-                "tan" => Some("Math.tan"),
-                "atan" => Some("Math.atan"),
-                "atan2" => Some("Math.atan2"),
-                "hypot" => Some("Math.hypot"),
-                "cbrt" => Some("Math.cbrt"),
-                "asin" => Some("Math.asin"),
-                "acos" => Some("Math.acos"),
-                "random" => Some("Math.random"),
-                _ => None,
-            },
-            ("JSON", "stringify") => Some("JSON.stringify"),
-            ("JSON", "parse") => Some("JSON.parse"),
             ("Date", "now") => Some("Date.now"),
             ("URL", "canParse") => Some("URL.canParse"),
             ("Date", "parse") => Some("Date.parse"),
             ("Date", "UTC") => Some("Date.UTC"),
             ("Symbol", "for") => Some("Symbol.for"),
-            ("Reflect", "get") => Some("Reflect.get"),
-            ("Reflect", "has") => Some("Reflect.has"),
+            ("BigInt", "asIntN") => Some("BigInt.asIntN"),
+            ("BigInt", "asUintN") => Some("BigInt.asUintN"),
             ("Intl", "getCanonicalLocales") => Some("Intl.getCanonicalLocales"),
             ("Intl", "DisplayNames") => Some("Intl.DisplayNames"),
             ("Intl", "Locale") => Some("Intl.Locale"),
-            ("Reflect", "getOwnPropertyDescriptor") => Some("Object.getOwnPropertyDescriptor"),
-            ("Reflect", "ownKeys") => Some("Object.keys"),
-            ("Reflect", "apply") => Some("Reflect.apply"),
-            ("Reflect", "getPrototypeOf") => Some("Object.getPrototypeOf"),
-            ("Reflect", "construct") => Some("Reflect.construct"),
+            ("Intl", "NumberFormat") => Some("Intl.NumberFormat"),
+            ("Intl.NumberFormat", "supportedLocalesOf") => Some("Intl.NumberFormat.supportedLocalesOf"),
             ("console", _) => Some("console.log"),
             ("Promise", "resolve") => Some("Promise.resolve"),
             ("Promise", "reject") => Some("Promise.reject"),
@@ -970,21 +874,39 @@ impl<'p> Interp<'p> {
         Ok(full.map(|f| self.native(f)))
     }
 
+    /// The `cause` an error's options give it.
+    fn error_options(&self, e: &V, options: &V) -> R<()> {
+        if let (V::Obj(o), V::Obj(_)) = (e, options) {
+            if self.has_prop(options, "cause")? {
+                o.set_own("cause", self.get_str(options, "cause")?);
+                o.hide("cause");
+            }
+        }
+        Ok(())
+    }
+
     pub fn init_native_instance(&self, n: &'static str, inst: &V, args: &[V]) -> R<()> {
         match n {
-            "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" => {
+            n if super::intrinsics::ERROR_TYPES.contains(&n) => {
                 let msg = match args.first() {
                     Some(m) if !matches!(m, V::Undef) => V::Str(self.to_str(m)?),
                     _ => V::str(""),
                 };
-                self.define(inst, "message", msg);
+                if !matches!(args.first(), None | Some(V::Undef)) {
+                    self.define(inst, "message", msg);
+                }
                 if !self.has(inst, "name") {
                     self.define(inst, "name", V::str(n));
                 }
                 self.define(inst, "stack", V::str(""));
+                if let V::Obj(o) = inst {
+                    o.hide("message");
+                    o.hide("stack");
+                }
+                self.error_options(inst, args.get(1).unwrap_or(&V::Undef))?;
                 Ok(())
             }
-            "Object" => Ok(()),
+            "Object" | "Iterator" => Ok(()),
             _ => self.init_react_instance(n, inst, args),
         }
     }
@@ -993,7 +915,12 @@ impl<'p> Interp<'p> {
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
         Ok(match n {
             "Intl.DisplayNames" | "Intl.Locale" => return self.construct_intl(n, &args),
-            "Object" => V::Obj(O::new(Kind::Plain, None)),
+            "Iterator" => return self.type_error("Abstract class Iterator not directly constructable"),
+            "Intl.NumberFormat" => return self.construct_number_format(&args),
+            "Object" => match a(0) {
+                V::Undef | V::Null => V::Obj(O::new(Kind::Plain, None)),
+                v => V::Obj(self.to_object(&v)?),
+            },
             "Array" => match args.as_slice() {
                 [V::Num(len)] => {
                     if *len < 0.0 || len.fract() != 0.0 || *len > MAX_ARRAY as f64 {
@@ -1020,7 +947,10 @@ impl<'p> Interp<'p> {
                         }
                     }
                 }
-                let o = O::new(Kind::Map(m), None);
+                let proto = (n == "WeakMap")
+                    .then(|| self.native("WeakMap.prototype").obj().cloned())
+                    .flatten();
+                let o = O::new(Kind::Map(m), proto);
                 if n == "WeakMap" {
                     super::value::Heap::weak_container(&o);
                 }
@@ -1035,7 +965,10 @@ impl<'p> Interp<'p> {
                         }
                     }
                 }
-                let o = O::new(Kind::Set(s), None);
+                let proto = (n == "WeakSet")
+                    .then(|| self.native("WeakSet.prototype").obj().cloned())
+                    .flatten();
+                let o = O::new(Kind::Set(s), proto);
                 if n == "WeakSet" {
                     super::value::Heap::weak_container(&o);
                 }
@@ -1064,38 +997,70 @@ impl<'p> Interp<'p> {
                 };
                 V::Obj(O::new(Kind::Date(t), None))
             }
-            "RegExp" => {
-                // Copying an existing RegExp keeps its trust; a string is data.
-                let (src, flags, trusted) = match a(0) {
-                    V::Obj(o) if matches!(o.0.borrow().kind, Kind::Regex(..)) => {
-                        let d = o.0.borrow();
-                        let Kind::Regex(re, s, f, _) = &d.kind else {
-                            unreachable!()
-                        };
-                        (s.to_string(), f.to_string(), re.is_full())
+            "RegExp" => self.regexp_construct(&a(0), &a(1), false)?,
+            "AggregateError" => {
+                let errors = self.iterate(&a(0))?;
+                let msg = match a(1) {
+                    V::Undef => None,
+                    m => Some(self.to_str(&m)?),
+                };
+                let e = self.error(n, msg.as_deref().unwrap_or(""));
+                if let V::Obj(o) = &e {
+                    if msg.is_none() {
+                        o.0.borrow_mut().props.shift_remove("message");
                     }
-                    v => (self.to_str(&v)?.to_string(), String::new(), false),
-                };
-                let flags = match a(1) {
-                    V::Undef => flags,
-                    f => self.to_str(&f)?.to_string(),
-                };
-                self.regex_from(&src, &flags, trusted)?
+                    o.set_own("errors", self.array(errors));
+                    for k in ["message", "stack", "errors"] {
+                        o.hide(k);
+                    }
+                }
+                self.error_options(&e, &a(2))?;
+                e
             }
-            "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" => {
+            n if super::intrinsics::ERROR_TYPES.contains(&n) => {
                 let msg = match a(0) {
-                    V::Undef => String::new(),
-                    m => self.to_str(&m)?.to_string(),
+                    V::Undef => None,
+                    m => Some(self.to_str(&m)?),
                 };
-                self.error(n, &msg)
+                let e = self.error(n, msg.as_deref().unwrap_or(""));
+                if let V::Obj(o) = &e {
+                    if msg.is_none() {
+                        o.0.borrow_mut().props.shift_remove("message");
+                    }
+                    for k in ["message", "stack"] {
+                        o.hide(k);
+                    }
+                }
+                self.error_options(&e, &a(1))?;
+                e
             }
-            "Proxy" => V::Obj(O::new(Kind::Proxy(a(0), a(1)), None)),
+            "Proxy" => {
+                if !matches!(a(0), V::Obj(_)) || !matches!(a(1), V::Obj(_)) {
+                    return self.type_error("Cannot create proxy with a non-object as target or handler");
+                }
+                V::Obj(O::new(Kind::Proxy(a(0), a(1)), None))
+            }
             "URL" | "URLSearchParams" => self.construct_url(n, &args)?,
+            "Request" => self.construct_request(&args)?,
+            "Headers" => self.construct_headers(&a(0))?,
+            "Response" => return self.unsupported("new Response()"),
             "Promise" => self.construct_promise(&args)?,
             "Symbol" => return self.type_error("Symbol is not a constructor"),
-            "String" => V::Str(self.to_str(&a(0))?),
-            "Number" => V::Num(self.to_num(&a(0))?),
-            "Boolean" => V::Bool(a(0).truthy()),
+            "BigInt" => return self.type_error("BigInt is not a constructor"),
+            "String" => {
+                let s = if args.is_empty() {
+                    V::str("")
+                } else {
+                    V::Str(self.to_str(&a(0))?)
+                };
+                V::Obj(O::new(Kind::Prim(s), None))
+            }
+            "Number" => {
+                let x = if args.is_empty() { 0.0 } else { self.number_of(&a(0))? };
+                V::Obj(O::new(Kind::Prim(V::Num(x)), None))
+            }
+            "Boolean" => V::Obj(O::new(Kind::Prim(V::Bool(a(0).truthy())), None)),
+            "Function" => return self.unsupported("new Function()"),
             _ => match self.construct_react_native(n, &args)? {
                 Some(v) => v,
                 None => return self.unsupported(format!("new {n}()")),
@@ -1115,70 +1080,93 @@ impl<'p> Interp<'p> {
             "a" => return self.array_method(name, &this, &args),
             "map" | "set" => return self.collection_method(name, &this, &args),
             "d" => return self.date_method(name, &this, &args),
-            "re" => return self.regex_method(name, &this, &args),
+            "re" if !name.starts_with("re.get.") => return self.regexp_method(name, &this, &args),
             "React" | "ReactDOM" | "hook" => return self.react_native(name, &this, &args),
+            "structuredClone" | "Request" | "Headers" | "Response" | "headers" | "signal" => {
+                return self.host_native(name, &this, &args)
+            }
             "url" | "usp" => return self.url_method(name, &this, &args),
             "fs" => return self.fs_native(name, &args),
             "intl" => return self.intl_method(name, &this, &args),
             "promise" | "Promise" | "queueMicrotask" => return self.promise_native(name, &this, &args),
+            "bigint" | "BigInt" => return self.bigint_native(name, &this, &args),
+            "Object" | "Reflect" | "o" | "species" | "re" => {
+                if let Some(v) = self.object_native(name, &this, &args)? {
+                    return Ok(v);
+                }
+            }
+            "gen" | "agen" | "helper" | "list" | "wrap" | "iter" | "Iterator" => {
+                return self.generator_native(name, &this, &args)
+            }
             _ => {}
         }
         Ok(match name {
-            "b.toString" => V::str(if this.truthy() { "true" } else { "false" }),
-            "o.hasOwnProperty" => {
-                let k = self.key(&a(0))?;
-                if let Some(d) = self.proxy_own_descriptor(&this, &k)? {
-                    return Ok(V::Bool(!d.is_nullish()));
-                }
-                V::Bool(match &this {
-                    V::Obj(o) => {
-                        let d = o.0.borrow();
-                        d.props.contains_key(&k)
-                            || matches!(&d.kind, Kind::Array(items) if k.parse::<usize>().map(|i| i < items.len()).unwrap_or(false))
+            "b.toString" | "b.valueOf" => {
+                let b = match &this {
+                    V::Bool(b) => *b,
+                    V::Obj(o) => match &o.0.borrow().kind {
+                        Kind::Prim(V::Bool(b)) => *b,
+                        _ => {
+                            return self.type_error(format!(
+                                "Boolean.prototype.{} requires that 'this' be a Boolean",
+                                &name[2..]
+                            ))
+                        }
+                    },
+                    _ => {
+                        return self.type_error(format!(
+                            "Boolean.prototype.{} requires that 'this' be a Boolean",
+                            &name[2..]
+                        ))
                     }
-                    _ => false,
+                };
+                if name == "b.valueOf" {
+                    V::Bool(b)
+                } else {
+                    V::str(if b { "true" } else { "false" })
+                }
+            }
+            "e.toString" => {
+                if !matches!(this, V::Obj(_)) {
+                    return self.type_error("Error.prototype.toString called on a value that is not an object");
+                }
+                let name = match self.get_str(&this, "name")? {
+                    V::Undef => Rc::from("Error"),
+                    v => self.to_str(&v)?,
+                };
+                let msg = match self.get_str(&this, "message")? {
+                    V::Undef => Rc::from(""),
+                    v => self.to_str(&v)?,
+                };
+                V::Str(match (name.is_empty(), msg.is_empty()) {
+                    (true, _) => msg,
+                    (_, true) => name,
+                    _ => Rc::from(format!("{name}: {msg}")),
                 })
             }
-            "o.propertyIsEnumerable" => V::Bool(
-                this.obj()
-                    .map(|o| {
-                        o.0.borrow()
-                            .props
-                            .contains_key(&self.key(&a(0)).unwrap_or_else(|_| Rc::from("")))
-                    })
-                    .unwrap_or(false),
-            ),
-            "o.isPrototypeOf" => {
-                let target = this.obj().cloned();
-                let mut cur = a(0).obj().and_then(|o| o.0.borrow().proto.clone());
-                let mut found = false;
-                while let (Some(c), Some(t)) = (cur.clone(), target.clone()) {
-                    if c.ptr_eq(&t) {
-                        found = true;
-                        break;
-                    }
-                    cur = c.0.borrow().proto.clone();
+            "sym.toString" | "sym.valueOf" | "sym.description" => {
+                let sym = match &this {
+                    V::Obj(o) if matches!(o.0.borrow().kind, Kind::Symbol(_)) => this.clone(),
+                    V::Obj(o) => match &o.0.borrow().kind {
+                        Kind::Prim(v @ V::Obj(_)) => v.clone(),
+                        _ => return self.type_error("Symbol.prototype method called on a value that is not a symbol"),
+                    },
+                    _ => return self.type_error("Symbol.prototype method called on a value that is not a symbol"),
+                };
+                match name {
+                    "sym.valueOf" => sym,
+                    "sym.toString" => V::Str(self.symbol_text(sym.obj().expect("a symbol"))),
+                    _ => match &sym.obj().expect("a symbol").0.borrow().kind {
+                        Kind::Symbol(d) => {
+                            let d = d
+                                .strip_prefix("Symbol.")
+                                .map_or_else(|| d.rsplit_once('#').map_or(&**d, |(x, _)| x), |_| &**d);
+                            V::str(d)
+                        }
+                        _ => V::Undef,
+                    },
                 }
-                V::Bool(found)
             }
-            "o.toString" => V::str(match &this {
-                V::Undef => "[object Undefined]",
-                V::Null => "[object Null]",
-                V::Obj(o) => match &o.0.borrow().kind {
-                    Kind::Array(_) => "[object Array]",
-                    Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..) => "[object Function]",
-                    Kind::Date(_) => "[object Date]",
-                    Kind::Regex(..) => "[object RegExp]",
-                    Kind::Error => "[object Error]",
-                    Kind::Map(_) => "[object Map]",
-                    Kind::Set(_) => "[object Set]",
-                    _ => "[object Object]",
-                },
-                V::Str(_) => "[object String]",
-                V::Num(_) => "[object Number]",
-                V::Bool(_) => "[object Boolean]",
-            }),
-            "o.valueOf" => this,
             "o.toLocaleString" => V::Str(self.to_str(&this)?),
             "f.call" => {
                 let mut rest = args.clone();
@@ -1241,10 +1229,6 @@ impl<'p> Interp<'p> {
                 }
                 self.array(items)
             }
-            "Object" => match a(0) {
-                V::Obj(_) => a(0),
-                _ => V::Obj(O::new(Kind::Plain, None)),
-            },
             "Object.keys" => {
                 let keys = match &a(0) {
                     V::Obj(o) => self.own_keys(o)?,
@@ -1314,80 +1298,6 @@ impl<'p> Interp<'p> {
                 }
                 V::Obj(o)
             }
-            "Object.freeze" => {
-                if let V::Obj(o) = &a(0) {
-                    o.0.borrow_mut().frozen = true;
-                }
-                a(0)
-            }
-            "Object.isFrozen" => V::Bool(a(0).obj().map(|o| o.0.borrow().frozen).unwrap_or(true)),
-            "Object.create" => V::Obj(O::new(Kind::Plain, a(0).obj().cloned())),
-            "Object.getPrototypeOf" => a(0)
-                .obj()
-                .and_then(|o| o.0.borrow().proto.clone())
-                .map(V::Obj)
-                .unwrap_or(V::Null),
-            "Object.setPrototypeOf" => {
-                if let V::Obj(o) = &a(0) {
-                    o.0.borrow_mut().proto = a(1).obj().cloned();
-                }
-                a(0)
-            }
-            "Object.defineProperty" => {
-                let (Some(o), desc) = (a(0).obj().cloned(), a(2)) else {
-                    return self.type_error("defineProperty on a primitive");
-                };
-                let k = self.key(&a(1))?;
-                let get = self.get_str(&desc, "get")?;
-                let set = self.get_str(&desc, "set")?;
-                if !get.is_nullish() || !set.is_nullish() {
-                    o.0.borrow_mut().props.insert(
-                        k,
-                        Slot::Accessor((!get.is_nullish()).then_some(get), (!set.is_nullish()).then_some(set)),
-                    );
-                } else {
-                    o.set_own(&k, self.get_str(&desc, "value")?);
-                }
-                a(0)
-            }
-            "Object.getOwnPropertyDescriptor" => {
-                let k = self.key(&a(1))?;
-                if let Some(d) = self.proxy_own_descriptor(&a(0), &k)? {
-                    return Ok(d);
-                }
-                match a(0).obj().and_then(|o| o.own(&k)) {
-                    Some(Slot::Data(v)) => {
-                        let d = O::new(Kind::Plain, None);
-                        d.set_own("value", v);
-                        d.set_own("writable", V::Bool(true));
-                        d.set_own("enumerable", V::Bool(true));
-                        d.set_own("configurable", V::Bool(true));
-                        V::Obj(d)
-                    }
-                    Some(Slot::Accessor(g, s)) => {
-                        let d = O::new(Kind::Plain, None);
-                        d.set_own("get", g.unwrap_or(V::Undef));
-                        d.set_own("set", s.unwrap_or(V::Undef));
-                        V::Obj(d)
-                    }
-                    None => V::Undef,
-                }
-            }
-            // Each own property's descriptor, by key (what `Object.defineProperties` takes back).
-            "Object.getOwnPropertyDescriptors" => {
-                let out = O::new(Kind::Plain, None);
-                if let V::Obj(o) = &a(0) {
-                    for k in self.own_keys(o)? {
-                        let d = self.call_native(
-                            "Object.getOwnPropertyDescriptor",
-                            V::Undef,
-                            vec![a(0), V::Str(k.clone())],
-                        )?;
-                        out.set_own(&k, d);
-                    }
-                }
-                V::Obj(out)
-            }
             "Object.is" => V::Bool(match (&a(0), &a(1)) {
                 (V::Num(x), V::Num(y)) => {
                     (x.is_nan() && y.is_nan()) || (x == y && x.is_sign_negative() == y.is_sign_negative())
@@ -1395,7 +1305,7 @@ impl<'p> Interp<'p> {
                 (x, y) => strict_eq(x, y),
             }),
             "String" => match a(0) {
-                V::Obj(o) if matches!(o.0.borrow().kind, Kind::Symbol(_)) => V::Str(self.to_str(&a(0))?),
+                V::Obj(o) if matches!(o.0.borrow().kind, Kind::Symbol(_)) => V::Str(self.symbol_text(&o)),
                 v if args.is_empty() => {
                     let _ = v;
                     V::str("")
@@ -1411,10 +1321,13 @@ impl<'p> Interp<'p> {
                     .filter_map(|v| char::from_u32(v.num() as u32))
                     .collect::<String>(),
             )),
-            "Number" => V::Num(if args.is_empty() { 0.0 } else { self.to_num(&a(0))? }),
+            "Number" => V::Num(if args.is_empty() { 0.0 } else { self.number_of(&a(0))? }),
             "Number.isFinite" => V::Bool(matches!(a(0), V::Num(n) if n.is_finite())),
             "Number.isNaN" => V::Bool(matches!(a(0), V::Num(n) if n.is_nan())),
             "Number.isInteger" => V::Bool(matches!(a(0), V::Num(n) if n.is_finite() && n.fract() == 0.0)),
+            "Number.isSafeInteger" => {
+                V::Bool(matches!(a(0), V::Num(n) if n.is_finite() && n.fract() == 0.0 && n.abs() <= 9007199254740991.0))
+            }
             "Boolean" => V::Bool(a(0).truthy()),
             "isNaN" => V::Bool(self.to_num(&a(0))?.is_nan()),
             "isFinite" => V::Bool(self.to_num(&a(0))?.is_finite()),
@@ -1528,6 +1441,20 @@ impl<'p> Interp<'p> {
                     "Math.atan" => x.atan(),
                     "Math.atan2" => x.atan2(y),
                     "Math.cbrt" => x.cbrt(),
+                    "Math.acosh" => x.acosh(),
+                    "Math.asinh" => {
+                        if x == 0.0 {
+                            x
+                        } else {
+                            x.asinh()
+                        }
+                    }
+                    "Math.atanh" => x.atanh(),
+                    "Math.cosh" => x.cosh(),
+                    "Math.sinh" => x.sinh(),
+                    "Math.tanh" => x.tanh(),
+                    "Math.expm1" => x.exp_m1(),
+                    "Math.log1p" => x.ln_1p(),
                     "Math.hypot" => {
                         let mut s = 0.0;
                         for v in &args {
@@ -1540,11 +1467,23 @@ impl<'p> Interp<'p> {
                 })
             }
             "Intl.getCanonicalLocales" => return self.canonical_locales(&a(0)),
+            // Unlike the newer constructors, `Intl.NumberFormat()` without `new` makes one too.
+            "Intl.NumberFormat" => return self.construct_number_format(&args),
+            "Intl.NumberFormat.supportedLocalesOf" => return self.nf_supported_locales(&a(0), &a(1)),
             "Intl.DisplayNames" | "Intl.Locale" => {
                 return self.type_error(format!("Constructor {name} requires 'new'"))
             }
             "JSON.stringify" => {
-                let indent = match a(2) {
+                // A number or string in an object counts as its value.
+                let space = match a(2) {
+                    V::Obj(o) => match &o.0.borrow().kind {
+                        Kind::Prim(V::Num(_)) => V::Num(a(2).num()),
+                        Kind::Prim(s @ V::Str(_)) => s.clone(),
+                        _ => V::Undef,
+                    },
+                    v => v,
+                };
+                let indent = match space {
                     V::Num(n) => " ".repeat(n.clamp(0.0, 10.0) as usize),
                     V::Str(s) => s.chars().take(10).collect(),
                     _ => String::new(),
@@ -1598,19 +1537,24 @@ impl<'p> Interp<'p> {
             }
             "URL.canParse" => return self.url_can_parse(&args),
             "Symbol.for" => self.registered_symbol(&self.to_str(&a(0))?),
-            "RegExp" => self.construct_native("RegExp", args, None)?,
-            "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" => {
-                self.construct_native(name, args, None)?
+            "RegExp" => self.regexp_construct(&a(0), &a(1), true)?,
+            n if super::intrinsics::ERROR_TYPES.contains(&n) => self.construct_native(name, args, None)?,
+            "Proxy.revocable" => {
+                let proxy = self.construct_native("Proxy", args, None)?;
+                let revoke = V::Obj(O::new(Kind::Native("Proxy.revoke", Some(proxy.clone())), None));
+                let out = O::new(Kind::Plain, None);
+                out.set_own("proxy", proxy);
+                out.set_own("revoke", revoke);
+                V::Obj(out)
             }
-            "Reflect.get" => self.get(&a(0), &a(1))?,
-            "Reflect.has" => V::Bool(self.has_prop(&a(0), &self.key(&a(1))?)?),
-            "Reflect.apply" => {
-                let list = self.iterate(&a(2))?;
-                return self.call(&a(0), a(1), list);
-            }
-            "Reflect.construct" => {
-                let list = self.iterate(&a(1))?;
-                return self.construct(&a(0), list);
+            "Proxy.revoke" => {
+                if let V::Obj(o) = &this {
+                    if let Kind::Proxy(t, h) = &mut o.0.borrow_mut().kind {
+                        *t = V::Null;
+                        *h = V::Null;
+                    }
+                }
+                V::Undef
             }
             "console.log" => V::Undef,
             "ns.export" => return self.namespace_export(&this),
@@ -1685,6 +1629,27 @@ impl<'p> Interp<'p> {
                 if v.type_of() == "function" || matches!(o.0.borrow().kind, Kind::Symbol(_)) {
                     return Ok(None);
                 }
+                let big = match &o.0.borrow().kind {
+                    Kind::BigInt(_) => true,
+                    Kind::Prim(p) => super::bigint::is_bigint(p),
+                    _ => false,
+                };
+                if big {
+                    return self.type_error("Do not know how to serialize a BigInt");
+                }
+                // A string, number or boolean in an object is written as its value.
+                let prim = match &o.0.borrow().kind {
+                    Kind::Prim(p @ (V::Str(_) | V::Num(_) | V::Bool(_))) => Some(p.clone()),
+                    _ => None,
+                };
+                if let Some(p) = prim {
+                    let p = match p {
+                        V::Num(_) => V::Num(self.to_num(v)?),
+                        V::Str(_) => V::Str(self.to_str(v)?),
+                        b => b,
+                    };
+                    return self.json(&p, indent, cur);
+                }
                 if self.visiting.borrow().iter().any(|x| x.ptr_eq(o)) {
                     return self.type_error("Converting circular structure to JSON");
                 }
@@ -1755,6 +1720,14 @@ impl<'p> Interp<'p> {
     }
 
     fn string_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
+        if matches!(
+            name,
+            "s.match" | "s.matchAll" | "s.replace" | "s.replaceAll" | "s.search" | "s.split"
+        ) {
+            if let Some(v) = self.string_regexp(name, this, args)? {
+                return Ok(v);
+            }
+        }
         let s = self.this_str(this)?;
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
         let u = || self.units_of(&s);
@@ -1774,26 +1747,71 @@ impl<'p> Interp<'p> {
         };
         Ok(match name {
             "s.toString" | "s.valueOf" => V::Str(s),
-            "s.trim" => V::str(s.trim_matches(js_space)),
-            "s.trimStart" => V::str(s.trim_start_matches(js_space)),
-            "s.trimEnd" => V::str(s.trim_end_matches(js_space)),
-            "s.toLowerCase" | "s.toLocaleLowerCase" => V::Str(Rc::from(s.to_lowercase())),
+            "s.trim" => same_or(&s, s.trim_matches(js_space)),
+            "s.trimStart" => same_or(&s, s.trim_start_matches(js_space)),
+            "s.trimEnd" => same_or(&s, s.trim_end_matches(js_space)),
+            "s.toLowerCase" | "s.toLocaleLowerCase" => {
+                if s.is_ascii() {
+                    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+                        V::Str(Rc::from(s.to_ascii_lowercase()))
+                    } else {
+                        V::Str(s)
+                    }
+                } else {
+                    V::Str(Rc::from(s.to_lowercase()))
+                }
+            }
             "s.toUpperCase" | "s.toLocaleUpperCase" => V::Str(Rc::from(s.to_uppercase())),
+            // Both strings are whole characters, so one starts (or ends) with the other in UTF-16 units exactly
+            // when it does in UTF-8 bytes; only a position inside the text needs counting in units.
             "s.startsWith" => {
                 let p = self.to_str(&a(0))?;
-                let all = u();
-                let at = clamp(int(&a(1), 0.0)?.max(0.0), all.len());
-                V::Bool(all[at..].starts_with(&units(&p)))
+                match a(1) {
+                    V::Undef => V::Bool(s.starts_with(&*p)),
+                    at => {
+                        let all = u();
+                        let at = clamp(int(&at, 0.0)?.max(0.0), all.len());
+                        V::Bool(all[at..].starts_with(&units(&p)))
+                    }
+                }
             }
             "s.endsWith" => {
                 let p = self.to_str(&a(0))?;
-                let all = u();
-                let end = clamp(int(&a(1), all.len() as f64)?.max(0.0), all.len());
-                V::Bool(all[..end].ends_with(&units(&p)))
+                match a(1) {
+                    V::Undef => V::Bool(s.ends_with(&*p)),
+                    end => {
+                        let all = u();
+                        let end = clamp(int(&end, all.len() as f64)?.max(0.0), all.len());
+                        V::Bool(all[..end].ends_with(&units(&p)))
+                    }
+                }
             }
             "s.includes" => {
                 let p = self.to_str(&a(0))?;
                 V::Bool(s.contains(&*p))
+            }
+            // In ASCII text a byte is a unit, so the search runs on the text itself. A long text searched from a
+            // position, as a loop over it does, keeps its units instead of being checked whole on every call.
+            "s.indexOf" | "s.lastIndexOf"
+                if (short(&s) || args.get(1).is_none_or(|v| matches!(v, V::Undef))) && s.is_ascii() =>
+            {
+                let p = self.to_str(&a(0))?;
+                let found = if name == "s.indexOf" {
+                    let from = clamp(int(&a(1), 0.0)?.max(0.0), s.len());
+                    s[from..].find(&*p).map(|i| i + from)
+                } else {
+                    let n = match a(1) {
+                        V::Undef => f64::NAN,
+                        v => self.to_num(&v)?,
+                    };
+                    let from = if n.is_nan() {
+                        s.len()
+                    } else {
+                        clamp(n.trunc().max(0.0), s.len())
+                    };
+                    s[..from.saturating_add(p.len()).min(s.len())].rfind(&*p)
+                };
+                V::Num(found.map(|i| i as f64).unwrap_or(-1.0))
             }
             "s.indexOf" | "s.lastIndexOf" => {
                 let p = units(&self.to_str(&a(0))?);
@@ -1803,11 +1821,26 @@ impl<'p> Interp<'p> {
                     (from..=all.len().saturating_sub(p.len()))
                         .find(|&i| all.len() >= p.len() && all[i..].starts_with(&p))
                 } else {
-                    (0..=all.len().saturating_sub(p.len()))
+                    // The search starts at `position` (all of the text when it is missing or not a number).
+                    let n = match a(1) {
+                        V::Undef => f64::NAN,
+                        v => self.to_num(&v)?,
+                    };
+                    let from = if n.is_nan() {
+                        all.len()
+                    } else {
+                        clamp(n.trunc().max(0.0), all.len())
+                    };
+                    (0..=from.min(all.len().saturating_sub(p.len())))
                         .rev()
                         .find(|&i| all.len() >= p.len() && all[i..].starts_with(&p))
                 };
                 V::Num(found.map(|i| i as f64).unwrap_or(-1.0))
+            }
+            "s.slice" if short(&s) && s.is_ascii() => {
+                let start = clamp(int(&a(0), 0.0)?, s.len());
+                let end = clamp(int(&a(1), s.len() as f64)?, s.len());
+                ascii_part(&s, start, end)
             }
             "s.slice" => {
                 let all = u();
@@ -1818,6 +1851,11 @@ impl<'p> Interp<'p> {
                 } else {
                     from_units(&all[start..end])
                 }
+            }
+            "s.substring" if short(&s) && s.is_ascii() => {
+                let st = int(&a(0), 0.0)?.max(0.0).min(s.len() as f64) as usize;
+                let en = int(&a(1), s.len() as f64)?.max(0.0).min(s.len() as f64) as usize;
+                ascii_part(&s, st.min(en), st.max(en))
             }
             "s.substring" => {
                 let all = u();
@@ -1831,6 +1869,20 @@ impl<'p> Interp<'p> {
                 let start = clamp(int(&a(0), 0.0)?, all.len());
                 let len = int(&a(1), all.len() as f64)?.max(0.0) as usize;
                 from_units(&all[start..start.saturating_add(len).min(all.len())])
+            }
+            "s.charAt" | "s.at" | "s.charCodeAt" if short(&s) && s.is_ascii() => {
+                let mut i = int(&a(0), 0.0)?;
+                if name == "s.at" && i < 0.0 {
+                    i += s.len() as f64;
+                }
+                let at = Some(i as usize).filter(|&at| i >= 0.0 && at < s.len());
+                match (name, at) {
+                    ("s.charCodeAt", Some(at)) => V::Num(f64::from(s.as_bytes()[at])),
+                    ("s.charCodeAt", None) => V::Num(f64::NAN),
+                    (_, Some(at)) => V::str(&s[at..at + 1]),
+                    ("s.at", None) => V::Undef,
+                    (_, None) => V::str(""),
+                }
             }
             "s.charAt" | "s.at" => {
                 let all = u();
@@ -1925,12 +1977,13 @@ impl<'p> Interp<'p> {
             "s.split" => {
                 let limit = match a(1) {
                     V::Undef => usize::MAX,
-                    l => self.to_num(&l)? as u32 as usize,
+                    l => super::regexp::to_uint32(self.to_num(&l)?) as usize,
                 };
                 let sep = a(0);
                 let mut parts: Vec<V> = match &sep {
                     V::Undef => vec![V::Str(s.clone())],
-                    V::Obj(o) if matches!(o.0.borrow().kind, Kind::Regex(..)) => {
+                    // Only a plain regular expression reaches here as one (`string_regexp` has the rest).
+                    V::Obj(o) if self.plain_regex(&sep).is_some() => {
                         let re = regex_of(o);
                         let mut out = Vec::new();
                         let mut last = 0;
@@ -1975,28 +2028,96 @@ impl<'p> Interp<'p> {
                 let pat = a(0);
                 let rep = a(1);
                 if let V::Obj(o) = &pat {
-                    if matches!(o.0.borrow().kind, Kind::Regex(..)) {
+                    if self.plain_regex(&pat).is_some() {
                         let re = regex_of(o);
                         let global = regex_flags(o).contains('g');
-                        if name == "s.replaceAll" && !global {
-                            return self.type_error("replaceAll must be called with a global RegExp");
+                        if global {
+                            // The search starts at 0 and ends where nothing more is found, which sets it back to 0.
+                            self.clear_last_index(&pat)?;
                         }
-                        let mut out = String::new();
+                        // A template is read once, not once per match; one without `$` is copied as it is.
+                        let template = if rep.type_of() == "function" {
+                            None
+                        } else {
+                            Some(self.to_str(&rep)?)
+                        };
+                        // A template without `$` uses no groups, so only where each match is is searched for.
+                        if let Some(t) = template.as_ref().filter(|t| !t.contains('$')) {
+                            // Written as each match is found: nothing is collected first.
+                            let Some(first) = re.find(&s) else {
+                                return Ok(V::Str(s));
+                            };
+                            let mut out = String::with_capacity(s.len());
+                            let mut last = 0;
+                            let mut found = Some(first);
+                            while let Some(m) = found {
+                                out.push_str(&s[last..m.start()]);
+                                out.push_str(t);
+                                last = m.end();
+                                found = if !global {
+                                    None
+                                } else {
+                                    // After an empty match the search moves on by one character.
+                                    let at = if m.end() > m.start() {
+                                        m.end()
+                                    } else {
+                                        m.end() + s[m.end()..].chars().next().map_or(1, char::len_utf8)
+                                    };
+                                    if at <= s.len() {
+                                        re.find_at(&s, at)
+                                    } else {
+                                        None
+                                    }
+                                };
+                            }
+                            out.push_str(&s[last..]);
+                            return Ok(V::Str(Rc::from(out)));
+                        }
+                        // Written as each match is found: a replacement function cannot change what a plain
+                        // expression finds in the text, so nothing is collected first.
+                        let Some(first) = re.captures(&s) else {
+                            return Ok(V::Str(s));
+                        };
+                        let mut out = String::with_capacity(s.len());
                         let mut last = 0;
-                        for c in re.captures_iter(&s) {
+                        // Where the match starts in UTF-16 units, counted on from the last match rather than
+                        // from the start of the text each time.
+                        let mut units = 0;
+                        let mut found = Some(first);
+                        while let Some(c) = found {
                             let m = c.get(0).unwrap();
                             out.push_str(&s[last..m.start()]);
-                            out.push_str(&self.replacement(&rep, &c, &s)?);
-                            last = m.end();
-                            if !global {
-                                break;
+                            units += utf16_index(&s[last..], m.start() - last);
+                            match &template {
+                                None => out.push_str(&self.called_replacement(&rep, &c, &s, units)?),
+                                Some(t) => expand_template(&mut out, t, &c, &s),
                             }
+                            units += utf16_index(&s[m.start()..], m.end() - m.start());
+                            last = m.end();
+                            found = if !global {
+                                None
+                            } else {
+                                // After an empty match the search moves on by one character.
+                                let at = if m.end() > m.start() {
+                                    m.end()
+                                } else {
+                                    m.end() + s[m.end()..].chars().next().map_or(1, char::len_utf8)
+                                };
+                                if at <= s.len() {
+                                    re.captures_at(&s, at)
+                                } else {
+                                    None
+                                }
+                            };
                         }
                         out.push_str(&s[last..]);
                         return Ok(V::Str(Rc::from(out)));
                     }
                 }
                 let needle = self.to_str(&pat)?;
+                if !needle.is_empty() && !s.contains(&*needle) {
+                    return Ok(V::Str(s));
+                }
                 let mut out = String::new();
                 let mut rest: &str = &s;
                 let mut offset = 0;
@@ -2031,7 +2152,11 @@ impl<'p> Interp<'p> {
                             offset += at + ch.len_utf8();
                             rest = &rest[at + ch.len_utf8()..];
                         } else {
+                            // The empty text is found once more at the very end, and then the search is over.
                             rest = "";
+                            if name == "s.replaceAll" {
+                                break;
+                            }
                         }
                     } else {
                         offset += step;
@@ -2044,143 +2169,59 @@ impl<'p> Interp<'p> {
                 out.push_str(rest);
                 V::Str(Rc::from(out))
             }
-            "s.match" | "s.matchAll" | "s.search" => {
-                let pat = match a(0) {
-                    V::Obj(o) if matches!(o.0.borrow().kind, Kind::Regex(..)) => V::Obj(o),
-                    V::Undef => self.regex("(?:)", "")?,
-                    other => self.regex(
-                        &regex_escape_src(&self.to_str(&other)?),
-                        if name == "s.matchAll" { "g" } else { "" },
-                    )?,
+            // Only a plain regular expression reaches here (`string_regexp` has the rest).
+            "s.match" | "s.search" => {
+                let pat = a(0);
+                let Some(o) = pat.obj().cloned() else {
+                    return self.unsupported(name);
                 };
-                let o = pat.obj().unwrap().clone();
                 let re = regex_of(&o);
-                let global = regex_flags(&o).contains('g');
+                let flags = regex_flags(&o);
                 match name {
                     "s.search" => V::Num(re.find(&s).map(|m| utf16_index(&s, m.start()) as f64).unwrap_or(-1.0)),
-                    "s.match" if global => {
+                    _ if flags.contains('g') => {
                         let all: Vec<V> = re.find_iter(&s).into_iter().map(|m| V::str(m.as_str())).collect();
+                        self.clear_last_index(&pat)?;
                         if all.is_empty() {
                             V::Null
                         } else {
                             self.array(all)
                         }
                     }
-                    "s.match" => match re.captures(&s) {
-                        Some(c) => self.match_array(&re, &c, &s),
+                    _ => match re.captures(&s) {
+                        Some(c) => self.match_result(&re, &c, &s, flags.contains('d')),
                         None => V::Null,
                     },
-                    _ => {
-                        let all: Vec<V> = re
-                            .captures_iter(&s)
-                            .into_iter()
-                            .map(|c| self.match_array(&re, &c, &s))
-                            .collect();
-                        self.array(all)
-                    }
                 }
             }
             _ => return self.unsupported(format!("String.prototype.{}", &name[2..])),
         })
     }
 
-    pub fn match_array(&self, re: &Re, c: &Caps, s: &str) -> V {
-        let items: Vec<V> = c
+    /// What a replacer function returns for one match: called with the match, its groups, where it starts and
+    /// the whole text, which is passed as the same string rather than copied for every match.
+    fn called_replacement(&self, rep: &V, c: &Caps, s: &Rc<str>, at: usize) -> R<Rc<str>> {
+        let mut args: Vec<V> = c
             .iter()
             .map(|g| g.map(|g| V::str(g.as_str())).unwrap_or(V::Undef))
             .collect();
-        let arr = O::new(Kind::Array(items), None);
-        arr.set_own("index", V::Num(utf16_index(s, c.get(0).unwrap().start()) as f64));
-        arr.set_own("input", V::str(s));
-        let names: Vec<&str> = re.capture_names().collect();
-        if names.is_empty() {
-            arr.set_own("groups", V::Undef);
-        } else {
-            let g = O::new(Kind::Plain, None);
-            for n in names {
-                g.set_own(n, c.name(n).map(|m| V::str(m.as_str())).unwrap_or(V::Undef));
-            }
-            arr.set_own("groups", V::Obj(g));
-        }
-        V::Obj(arr)
-    }
-
-    fn replacement(&self, rep: &V, c: &Caps, s: &str) -> R<String> {
-        let m = c.get(0).unwrap();
-        if rep.type_of() == "function" {
-            let mut args: Vec<V> = c
-                .iter()
-                .map(|g| g.map(|g| V::str(g.as_str())).unwrap_or(V::Undef))
-                .collect();
-            args.push(V::Num(utf16_index(s, m.start()) as f64));
-            args.push(V::str(s));
-            let r = self.call(rep, V::Undef, args)?;
-            return Ok(self.to_str(&r)?.to_string());
-        }
-        let template = self.to_str(rep)?;
-        let chars: Vec<char> = template.chars().collect();
-        let mut out = String::new();
-        let mut i = 0;
-        while i < chars.len() {
-            if chars[i] == '$' && i + 1 < chars.len() {
-                let n = chars[i + 1];
-                match n {
-                    '$' => {
-                        out.push('$');
-                        i += 2;
-                        continue;
-                    }
-                    '&' => {
-                        out.push_str(m.as_str());
-                        i += 2;
-                        continue;
-                    }
-                    '`' => {
-                        out.push_str(&s[..m.start()]);
-                        i += 2;
-                        continue;
-                    }
-                    '\'' => {
-                        out.push_str(&s[m.end()..]);
-                        i += 2;
-                        continue;
-                    }
-                    d if d.is_ascii_digit() => {
-                        let two: Option<usize> = chars
-                            .get(i + 2)
-                            .filter(|c| c.is_ascii_digit())
-                            .map(|c2| format!("{d}{c2}").parse().unwrap());
-                        if let Some(g) = two.filter(|g| *g > 0 && *g < c.len()) {
-                            out.push_str(c.get(g).map(|x| x.as_str()).unwrap_or(""));
-                            i += 3;
-                            continue;
-                        }
-                        let g = d.to_digit(10).unwrap() as usize;
-                        if g > 0 && g < c.len() {
-                            out.push_str(c.get(g).map(|x| x.as_str()).unwrap_or(""));
-                            i += 2;
-                            continue;
-                        }
-                    }
-                    '<' => {
-                        if let Some(end) = chars[i + 2..].iter().position(|&x| x == '>') {
-                            let gname: String = chars[i + 2..i + 2 + end].iter().collect();
-                            out.push_str(c.name(&gname).map(|x| x.as_str()).unwrap_or(""));
-                            i += 3 + end;
-                            continue;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            out.push(chars[i]);
-            i += 1;
-        }
-        Ok(out)
+        args.push(V::Num(at as f64));
+        args.push(V::Str(s.clone()));
+        let r = self.call(rep, V::Undef, args)?;
+        self.to_str(&r)
     }
 
     fn number_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
-        let x = this.num();
+        let x = match this {
+            V::Num(x) => *x,
+            V::Obj(o) if matches!(o.0.borrow().kind, Kind::Prim(V::Num(_))) => this.num(),
+            _ => {
+                return self.type_error(format!(
+                    "Number.prototype.{} requires that 'this' be a Number",
+                    &name[2..]
+                ))
+            }
+        };
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
         Ok(match name {
             "n.valueOf" => V::Num(x),
@@ -2237,79 +2278,7 @@ impl<'p> Interp<'p> {
                     V::Str(Rc::from(to_fixed(x, (p as i32 - 1 - e).max(0) as usize)))
                 }
             },
-            "n.toLocaleString" => {
-                let locale = match a(0) {
-                    V::Undef => "en-US".to_string(),
-                    l => self.to_str(&l)?.to_string(),
-                };
-                // Separators, and the fewest integer digits that are grouped: Bulgarian leaves 1234 whole.
-                let (group_sep, dec_sep, min_grouped) = match locale.split('-').next().unwrap_or("") {
-                    "en" => (",", ".", 4),
-                    "bg" => ("\u{a0}", ",", 5),
-                    _ => return self.unsupported(format!("number formatting for locale {locale}")),
-                };
-                let (mut min_frac, mut max_frac) = (0usize, 3usize);
-                let options = a(1);
-                if let V::Obj(o) = &options {
-                    for key in self.own_keys(o)? {
-                        let digits = |v: f64| (0.0..=100.0).contains(&v) && v.fract() == 0.0;
-                        let value = self.get_str(&options, &key)?;
-                        if matches!(value, V::Undef) {
-                            continue;
-                        }
-                        let v = self.to_num(&value)?;
-                        match &*key {
-                            "minimumFractionDigits" if digits(v) => min_frac = v as usize,
-                            "maximumFractionDigits" if digits(v) => max_frac = v as usize,
-                            _ => {
-                                return self
-                                    .unsupported(format!("Number.prototype.toLocaleString with the option {key}"));
-                            }
-                        }
-                    }
-                    let has = |k: &str| self.get_str(&options, k).map(|v| !matches!(v, V::Undef));
-                    if has("minimumFractionDigits")? && !has("maximumFractionDigits")? {
-                        max_frac = max_frac.max(min_frac);
-                    } else if !has("minimumFractionDigits")? {
-                        min_frac = min_frac.min(max_frac);
-                    }
-                    if min_frac > max_frac {
-                        return Err(Ctl::Throw(
-                            self.error("RangeError", "maximumFractionDigits value is out of range."),
-                        ));
-                    }
-                } else if !options.is_nullish() {
-                    return self.unsupported("Number.prototype.toLocaleString with options that are not an object");
-                }
-                if x.is_nan() {
-                    return Ok(V::str("NaN"));
-                }
-                if x.is_infinite() {
-                    return Ok(V::str(if x < 0.0 { "-∞" } else { "∞" }));
-                }
-                if x.abs() >= 1e21 {
-                    return self.unsupported("Number.prototype.toLocaleString of a number of 21 digits or more");
-                }
-                let fixed = to_fixed(x, max_frac);
-                let (int, frac) = fixed.split_once('.').unwrap_or((&fixed, ""));
-                let mut frac = frac.trim_end_matches('0').to_string();
-                while frac.len() < min_frac {
-                    frac.push('0');
-                }
-                let neg = x.is_sign_negative();
-                let digits = int.trim_start_matches('-');
-                let grouped = if digits.len() >= min_grouped {
-                    group(digits, group_sep)
-                } else {
-                    digits.to_string()
-                };
-                let mut s = format!("{}{}", if neg { "-" } else { "" }, grouped);
-                if !frac.is_empty() {
-                    s.push_str(dec_sep);
-                    s.push_str(&frac);
-                }
-                V::Str(Rc::from(s))
-            }
+            "n.toLocaleString" => return self.locale_number(x, &a(0), &a(1)),
             _ => return self.unsupported(format!("Number.prototype.{}", &name[2..])),
         })
     }
@@ -2359,6 +2328,13 @@ impl<'p> Interp<'p> {
                         })? as f64));
                     }
                     "a.pop" => return self.with_items(o, |v| v.pop().unwrap_or(V::Undef)),
+                    // An array's own values, read by index as the iterator goes, as JavaScript reads them.
+                    "a.values" => {
+                        return Ok(self.list_iter(
+                            super::generator::ListKind::Array,
+                            super::generator::Iter::Array(o.clone(), 0),
+                        ))
+                    }
                     "a.shift" => return self.with_items(o, |v| if v.is_empty() { V::Undef } else { v.remove(0) }),
                     "a.unshift" => {
                         self.charge(args.len() * 16)?;
@@ -2585,15 +2561,20 @@ impl<'p> Interp<'p> {
                 }
                 self.array(out)
             }
-            "a.keys" => self.array((0..items.len()).map(|i| V::Num(i as f64)).collect()),
-            "a.values" => self.array(items),
-            "a.entries" => {
-                let out = items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| self.array(vec![V::Num(i as f64), v.clone()]))
-                    .collect();
-                self.array(out)
+            "a.keys" | "a.values" | "a.entries" => {
+                let out: Vec<V> = match name {
+                    "a.keys" => (0..items.len()).map(|i| V::Num(i as f64)).collect(),
+                    "a.values" => items,
+                    _ => items
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| self.array(vec![V::Num(i as f64), v.clone()]))
+                        .collect(),
+                };
+                self.list_iter(
+                    super::generator::ListKind::Array,
+                    super::generator::Iter::List(out.into_iter()),
+                )
             }
             "a.push" => V::Num({
                 self.charge(args.len() * 16)?;
@@ -2708,6 +2689,19 @@ impl<'p> Interp<'p> {
         };
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
         let is_map = matches!(o.0.borrow().kind, Kind::Map(_));
+        let is_set = matches!(o.0.borrow().kind, Kind::Set(_));
+        if (name.starts_with("map.") && !is_map) || (name.starts_with("set.") && !is_set) {
+            return self.type_error(format!(
+                "Method {}.prototype.{} called on incompatible receiver {}",
+                if is_map || name.starts_with("map.") {
+                    "Map"
+                } else {
+                    "Set"
+                },
+                name.split_once('.').map_or(name, |(_, m)| m),
+                self.describe(this)
+            ));
+        }
         Ok(match name {
             "map.get" => match &o.0.borrow().kind {
                 Kind::Map(m) => m
@@ -2753,6 +2747,20 @@ impl<'p> Interp<'p> {
                 }
                 _ => false,
             }),
+            "map.size" | "set.size" => match &o.0.borrow().kind {
+                Kind::Map(m) if name == "map.size" => V::Num(m.len() as f64),
+                Kind::Set(items) if name == "set.size" => V::Num(items.len() as f64),
+                _ => {
+                    return self.type_error(format!(
+                        "get {}.size called on an incompatible receiver",
+                        if name == "map.size" {
+                            "Map.prototype"
+                        } else {
+                            "Set.prototype"
+                        }
+                    ))
+                }
+            },
             "map.clear" | "set.clear" => {
                 match &mut o.0.borrow_mut().kind {
                     Kind::Map(m) => m.clear(),
@@ -2767,7 +2775,7 @@ impl<'p> Interp<'p> {
                     Kind::Set(s) => s.iter().map(|v| (v.clone(), v.clone())).collect(),
                     _ => vec![],
                 };
-                let out = pairs
+                let out: Vec<V> = pairs
                     .into_iter()
                     .map(|(k, v)| match name.split('.').nth(1).unwrap() {
                         "keys" => k,
@@ -2775,7 +2783,12 @@ impl<'p> Interp<'p> {
                         _ => self.array(vec![k, v]),
                     })
                     .collect();
-                self.array(out)
+                let kind = if name.starts_with("map.") {
+                    super::generator::ListKind::Map
+                } else {
+                    super::generator::ListKind::Set
+                };
+                self.list_iter(kind, super::generator::Iter::List(out.into_iter()))
             }
             "map.forEach" | "set.forEach" => {
                 let pairs: Vec<(V, V)> = match &o.0.borrow().kind {
@@ -2791,55 +2804,6 @@ impl<'p> Interp<'p> {
             }
             _ => return self.unsupported(name),
         })
-    }
-
-    fn regex_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
-        let Some(o) = this.obj().cloned() else {
-            return self.type_error("not a RegExp");
-        };
-        let s = self.to_str(&args.first().cloned().unwrap_or(V::Undef))?;
-        let re = regex_of(&o);
-        let flags = regex_flags(&o);
-        let sticky_or_global = flags.contains('g') || flags.contains('y');
-        let last = match &o.0.borrow().kind {
-            Kind::Regex(_, _, _, l) => *l,
-            _ => 0,
-        };
-        if name == "re.toString" {
-            return Ok(V::Str(self.to_str(this)?));
-        }
-        let start = if sticky_or_global { byte_index(&s, last) } else { 0 };
-        if start > s.len() {
-            set_last(&o, 0);
-            return Ok(if name == "re.test" { V::Bool(false) } else { V::Null });
-        }
-        let found = re
-            .captures_at(&s, start)
-            .filter(|c| !flags.contains('y') || c.get(0).unwrap().start() == start);
-        match found {
-            Some(c) => {
-                if sticky_or_global {
-                    let m = c.get(0).unwrap();
-                    let end = if m.start() == m.end() {
-                        m.end() + s[m.end()..].chars().next().map(|c| c.len_utf8()).unwrap_or(1)
-                    } else {
-                        m.end()
-                    };
-                    set_last(&o, utf16_index(&s, end.min(s.len())) + usize::from(end > s.len()));
-                }
-                Ok(if name == "re.test" {
-                    V::Bool(true)
-                } else {
-                    self.match_array(&re, &c, &s)
-                })
-            }
-            None => {
-                if sticky_or_global {
-                    set_last(&o, 0);
-                }
-                Ok(if name == "re.test" { V::Bool(false) } else { V::Null })
-            }
-        }
     }
 
     fn date_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
@@ -2872,7 +2836,7 @@ impl<'p> Interp<'p> {
             "d.getHours" | "d.getUTCHours" => V::Num(field(3)),
             "d.getMinutes" | "d.getUTCMinutes" => V::Num(field(4)),
             "d.getSeconds" | "d.getUTCSeconds" => V::Num(field(5)),
-            "d.getMilliseconds" => V::Num(field(6)),
+            "d.getMilliseconds" | "d.getUTCMilliseconds" => V::Num(field(6)),
             "d.getDay" | "d.getUTCDay" => V::Num(if t.is_nan() { f64::NAN } else { weekday(t) as f64 }),
             "d.getTimezoneOffset" => V::Num(0.0),
             "d.toISOString" | "d.toJSON" => {
@@ -2907,69 +2871,38 @@ impl<'p> Interp<'p> {
                 return self.locale_date(parts, wants, &a(0), &a(1));
             }
             "d.setTime" => set(n(0)?),
-            "d.setFullYear" => set(make_time(
-                n(0)?,
-                field(1),
-                field(2),
-                field(3),
-                field(4),
-                field(5),
-                field(6),
-            )),
-            "d.setMonth" => set(make_time(
-                field(0),
-                n(0)?,
-                field(2),
-                field(3),
-                field(4),
-                field(5),
-                field(6),
-            )),
-            "d.setDate" => set(make_time(
-                field(0),
-                field(1),
-                n(0)?,
-                field(3),
-                field(4),
-                field(5),
-                field(6),
-            )),
-            "d.setHours" => set(make_time(
-                field(0),
-                field(1),
-                field(2),
-                n(0)?,
-                if args.len() > 1 { n(1)? } else { field(4) },
-                if args.len() > 2 { n(2)? } else { field(5) },
-                if args.len() > 3 { n(3)? } else { field(6) },
-            )),
-            "d.setMinutes" => set(make_time(
-                field(0),
-                field(1),
-                field(2),
-                field(3),
-                n(0)?,
-                field(5),
-                field(6),
-            )),
-            "d.setSeconds" => set(make_time(
-                field(0),
-                field(1),
-                field(2),
-                field(3),
-                field(4),
-                n(0)?,
-                field(6),
-            )),
-            "d.setMilliseconds" => set(make_time(
-                field(0),
-                field(1),
-                field(2),
-                field(3),
-                field(4),
-                field(5),
-                n(0)?,
-            )),
+            // The time zone is UTC, so each setter and its UTC form are one: the field it names and the optional
+            // ones after it, from the arguments given (`setUTCFullYear(2026, 2, 14)`), the rest from the date.
+            _ if name.starts_with("d.set") => {
+                let (first, count) = match name.trim_start_matches("d.set").trim_start_matches("UTC") {
+                    "FullYear" => (0, 3),
+                    "Month" => (1, 2),
+                    "Date" => (2, 1),
+                    "Hours" => (3, 4),
+                    "Minutes" => (4, 3),
+                    "Seconds" => (5, 2),
+                    "Milliseconds" => (6, 1),
+                    _ => return self.unsupported(format!("Date.prototype.{}", &name[2..])),
+                };
+                // Only `setFullYear` gives an invalid date a value, starting from time zero.
+                let base = if t.is_nan() && first == 0 { 0.0 } else { t };
+                let mut f = [f64::NAN; 7];
+                if !base.is_nan() {
+                    let c = civil(base);
+                    f = [c.0, c.1, c.2, c.3, c.4, c.5, c.6].map(|x| x as f64);
+                }
+                for i in 0..count {
+                    if i == 0 || i < args.len() {
+                        f[first + i] = n(i)?.trunc();
+                    }
+                }
+                let nt = make_time(f[0], f[1], f[2], f[3], f[4], f[5], f[6]);
+                set(if base.is_nan() || nt.abs() > 8.64e15 {
+                    f64::NAN
+                } else {
+                    nt
+                })
+            }
             _ => return self.unsupported(format!("Date.prototype.{}", &name[2..])),
         })
     }
@@ -2984,6 +2917,30 @@ impl DateKind for super::value::Data {
             Kind::Date(t) => *t,
             _ => f64::NAN,
         }
+    }
+}
+
+/// A string short enough to be read whole on every call: a longer one is indexed through its kept UTF-16 units,
+/// so a loop over it stays linear.
+fn short(s: &str) -> bool {
+    s.len() < 64
+}
+
+/// `part` of `s` as a new string, or `s` itself when it is all of it.
+fn same_or(s: &Rc<str>, part: &str) -> V {
+    if part.len() == s.len() {
+        V::Str(s.clone())
+    } else {
+        V::str(part)
+    }
+}
+
+/// Units `start..end` of an ASCII string, which are its bytes.
+fn ascii_part(s: &Rc<str>, start: usize, end: usize) -> V {
+    if start >= end {
+        V::str("")
+    } else {
+        same_or(s, &s[start..end])
     }
 }
 
@@ -3003,22 +2960,56 @@ fn regex_flags(o: &O) -> Rc<str> {
         _ => Rc::from(""),
     }
 }
-fn set_last(o: &O, v: usize) {
-    if let Kind::Regex(_, _, _, l) = &mut o.0.borrow_mut().kind {
-        *l = v;
-    }
-}
-fn regex_escape_src(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        if "\\^$.|?*+()[]{}/".contains(c) {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
-}
 /// A replacement string for a string pattern: `$&`, `` $` ``, `$'` and `$$`.
+/// A replacement template for one regular-expression match: `$$`, `$&`, `` $` ``, `$'`, `$1`–`$99` and `$<name>`
+/// are filled in, and everything else is copied.
+fn expand_template(out: &mut String, template: &str, c: &Caps, s: &str) {
+    let m = c.get(0).unwrap();
+    let t = template.as_bytes();
+    let mut i = 0;
+    let mut plain = 0;
+    while i < t.len() {
+        if t[i] != b'$' || i + 1 >= t.len() {
+            i += 1;
+            continue;
+        }
+        let taken: Option<(usize, &str)> = match t[i + 1] {
+            b'$' => Some((2, "$")),
+            b'&' => Some((2, m.as_str())),
+            b'`' => Some((2, &s[..m.start()])),
+            b'\'' => Some((2, &s[m.end()..])),
+            d if d.is_ascii_digit() => {
+                let one = usize::from(d - b'0');
+                let two = t
+                    .get(i + 2)
+                    .filter(|c| c.is_ascii_digit())
+                    .map(|c2| one * 10 + usize::from(c2 - b'0'))
+                    .filter(|g| *g > 0 && *g < c.len());
+                match two {
+                    Some(g) => Some((3, c.get(g).map(|x| x.as_str()).unwrap_or(""))),
+                    None if one > 0 && one < c.len() => Some((2, c.get(one).map(|x| x.as_str()).unwrap_or(""))),
+                    None => None,
+                }
+            }
+            b'<' if c.has_names() => template[i + 2..].find('>').map(|end| {
+                let name = &template[i + 2..i + 2 + end];
+                (3 + end, c.name(name).map(|x| x.as_str()).unwrap_or(""))
+            }),
+            _ => None,
+        };
+        match taken {
+            Some((width, text)) => {
+                out.push_str(&template[plain..i]);
+                out.push_str(text);
+                i += width;
+                plain = i;
+            }
+            None => i += 1,
+        }
+    }
+    out.push_str(&template[plain..]);
+}
+
 fn expand_simple(rep: &str, matched: &str, before: &str, after: &str) -> String {
     if !rep.contains('$') {
         return rep.to_string();

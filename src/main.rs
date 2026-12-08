@@ -1,6 +1,7 @@
 //! lyite render <templates> <template> <data.json>
 //! lyite parity <templates> <template> <data.json> <expected.html>
 //! lyite bench  <templates> <template> <data.json> <runs>
+//! lyite builtins <candidates.json|->   which of the built-ins asked about the runtime provides
 //! lyite page        <page dir> [data.json]
 //! lyite page-parity <page dir> <data.json> <expected.html>
 //! lyite page-bench  <page dir> <runs>
@@ -18,6 +19,7 @@ const USAGE: &str = "usage:
   lyite page-parity <page dir> <data.json> <expected.html>
   lyite page-bench  <page dir> <runs>
   lyite logic  <program.json> <entry> <call.json> [expected.html]
+  lyite builtins <candidates.json|->
   lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--write-token-file path] [--program program.json] [--program-env env.json]";
 
 fn render(dir: &str, template: &str, data_path: &str) -> Result<(lyite::Renderer, serde_json::Value, String), String> {
@@ -117,6 +119,18 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 html.len(),
                 per.as_secs_f64() * 1e3
             );
+            Ok(ExitCode::SUCCESS)
+        }
+        ("builtins", [file]) => {
+            let text = if file == "-" {
+                std::io::read_to_string(std::io::stdin()).map_err(|e| format!("stdin: {e}"))?
+            } else {
+                std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?
+            };
+            let candidates: lyite::logic::registry::Candidates =
+                serde_json::from_str(&text).map_err(|e| format!("{file}: {e}"))?;
+            let provided = lyite::logic::registry::probe(&candidates)?;
+            println!("{}", serde_json::to_string(&provided).map_err(|e| e.to_string())?);
             Ok(ExitCode::SUCCESS)
         }
         ("logic", [program, entry, call, rest @ ..]) if rest.len() <= 1 => {
