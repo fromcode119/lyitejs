@@ -456,3 +456,53 @@ test('a program built against a prelude uses what the prelude exposes, translate
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('for…in visits own then inherited enumerable keys, as JavaScript orders and skips them', async () => {
+  const cli = path.join(here, '..', 'src', 'cli.ts');
+  const dir = fs.mkdtempSync(path.join(here, '.for-in-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'app.mjs'), [
+      "import { jsx } from 'react/jsx-runtime';",
+      'const keys = (o) => { const out = []; for (const k in o) out.push(k); return out.join(","); };',
+      'class Base { constructor() { this.b = 1; } method() {} get acc() { return 1; } static s() {} }',
+      'class Child extends Base { constructor() { super(); this.c = 2; } other() {} }',
+      'export function page(n) {',
+      '  const out = [];',
+      "  const grand = { g: 1, shared: 'g', 2: 'two' };",
+      "  const parent = Object.create(grand); parent.p = 1; parent.shared = 'p'; parent[1] = 'one';",
+      "  Object.defineProperty(parent, 'hiddenParent', { value: 1 });",
+      "  Object.defineProperty(grand, 'hiddenParent', { value: 2, enumerable: true });",
+      "  const child = Object.create(parent); child.z = 1; child[10] = 'ten'; child.a = 2; child[n] = 'n';",
+      "  Object.defineProperty(child, 'hidden', { value: 3 });",
+      "  Object.defineProperty(child, 'shown', { value: 4, enumerable: true });",
+      "  Object.defineProperty(child, 'g', { value: 5, enumerable: false });",
+      '  out.push(keys(child), Object.keys(child).join(","), JSON.stringify(child), String(child.propertyIsEnumerable("hidden")));',
+      '  out.push(keys(new Child()), keys(Child), keys(Base.prototype), keys(function f() {}));',
+      '  const del = { a: 1, b: 2, c: 3, d: 4 }; const seen = [];',
+      '  for (const k in del) { seen.push(k); if (k === "a") { delete del.c; } }',
+      '  const delProto = Object.create({ x: 1, y: 2 }); delProto.own = 1; const seen2 = [];',
+      '  for (const k in delProto) { seen2.push(k); if (k === "own") delete Object.getPrototypeOf(delProto).y; }',
+      "  out.push(seen.join(','), seen2.join(','), keys([7, 8]), keys('ab'), keys(5), keys(null));",
+      '  const d = Object.getOwnPropertyDescriptor(child, "hidden"); out.push(String(d.enumerable), String(Object.getOwnPropertyDescriptor(child, "z").enumerable));',
+      '  const spread = { ...child }; out.push(Object.keys(spread).join(","));',
+      "  let tw = ''; outer: for (const k in { a: 1, b: 2 }) { for (const j in { x: 1, y: 2 }) { if (j === 'y') continue outer; tw += k + j; } } out.push(tw);",
+      "  return jsx('pre', { children: out.join('\\n') + topLevel });",
+      '}',
+    ].join('\n'));
+    // The tree walk runs code at the top of a module: the same loop there.
+    fs.appendFileSync(path.join(dir, 'app.mjs'), "\nconst top = Object.create({ up: 1, own: 0 }); top.own = 1; delete top.nothing;\nconst topKeys = [];\nfor (const k in top) topKeys.push(k);\nexport const topLevel = topKeys.join(',');\n");
+    fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { allowJs: true, module: 'esnext', moduleResolution: 'bundler', target: 'es2022' }, include: ['*.mjs'] }));
+    fs.writeFileSync(path.join(dir, 'build.json'), JSON.stringify({ tsconfig: 'tsconfig.json', entries: [{ file: 'app.mjs', export: 'page' }], out: 'out/program.json' }));
+    const log = execFileSync(process.execPath, [cli, 'build', path.join(dir, 'build.json')], { encoding: 'utf8' });
+    assert.doesNotMatch(log, /could not be translated/);
+    const { renderToString } = await import('react-dom/server');
+    const { page } = await import(pathToFileURL(path.join(dir, 'app.mjs')).href);
+    const expected = renderToString(page(3));
+    fs.writeFileSync(path.join(dir, 'expected.html'), expected);
+    fs.writeFileSync(path.join(dir, 'call.json'), JSON.stringify({ args: [3], env: {}, now: 0 }));
+    const out = execFileSync(LYITE, ['logic', path.join(dir, 'out', 'program.json'), 'page', path.join(dir, 'call.json'), path.join(dir, 'expected.html')], { encoding: 'utf8' });
+    assert.match(out, /^identical/, `${out}\nReact: ${expected}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

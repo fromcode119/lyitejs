@@ -1142,9 +1142,9 @@ impl<'p> Interp<'p> {
             "o.propertyIsEnumerable" => V::Bool(
                 this.obj()
                     .map(|o| {
-                        o.0.borrow()
-                            .props
-                            .contains_key(&self.key(&a(0)).unwrap_or_else(|_| Rc::from("")))
+                        let k = self.key(&a(0)).unwrap_or_else(|_| Rc::from(""));
+                        let d = o.0.borrow();
+                        d.props.contains_key(&k) && !d.is_hidden(&k)
                     })
                     .unwrap_or(false),
             ),
@@ -1340,13 +1340,20 @@ impl<'p> Interp<'p> {
                 let k = self.key(&a(1))?;
                 let get = self.get_str(&desc, "get")?;
                 let set = self.get_str(&desc, "set")?;
+                let enumerable = self.get_str(&desc, "enumerable")?;
+                let existed = o.0.borrow().props.contains_key(&k);
                 if !get.is_nullish() || !set.is_nullish() {
                     o.0.borrow_mut().props.insert(
-                        k,
+                        k.clone(),
                         Slot::Accessor((!get.is_nullish()).then_some(get), (!set.is_nullish()).then_some(set)),
                     );
                 } else {
                     o.set_own(&k, self.get_str(&desc, "value")?);
+                }
+                // A new property is enumerable only when the descriptor says so; an existing one keeps what it
+                // was unless the descriptor names it.
+                if !existed || !matches!(enumerable, V::Undef) {
+                    o.0.borrow_mut().set_hidden(&k, !enumerable.truthy());
                 }
                 a(0)
             }
@@ -1355,12 +1362,13 @@ impl<'p> Interp<'p> {
                 if let Some(d) = self.proxy_own_descriptor(&a(0), &k)? {
                     return Ok(d);
                 }
+                let enumerable = a(0).obj().is_some_and(|o| !o.0.borrow().is_hidden(&k));
                 match a(0).obj().and_then(|o| o.own(&k)) {
                     Some(Slot::Data(v)) => {
                         let d = O::new(Kind::Plain, None);
                         d.set_own("value", v);
                         d.set_own("writable", V::Bool(true));
-                        d.set_own("enumerable", V::Bool(true));
+                        d.set_own("enumerable", V::Bool(enumerable));
                         d.set_own("configurable", V::Bool(true));
                         V::Obj(d)
                     }
@@ -1368,6 +1376,8 @@ impl<'p> Interp<'p> {
                         let d = O::new(Kind::Plain, None);
                         d.set_own("get", g.unwrap_or(V::Undef));
                         d.set_own("set", s.unwrap_or(V::Undef));
+                        d.set_own("enumerable", V::Bool(enumerable));
+                        d.set_own("configurable", V::Bool(true));
                         V::Obj(d)
                     }
                     None => V::Undef,
@@ -1803,7 +1813,17 @@ impl<'p> Interp<'p> {
                     (from..=all.len().saturating_sub(p.len()))
                         .find(|&i| all.len() >= p.len() && all[i..].starts_with(&p))
                 } else {
-                    (0..=all.len().saturating_sub(p.len()))
+                    // The search starts at `position` (all of the text when it is missing or not a number).
+                    let n = match a(1) {
+                        V::Undef => f64::NAN,
+                        v => self.to_num(&v)?,
+                    };
+                    let from = if n.is_nan() {
+                        all.len()
+                    } else {
+                        clamp(n.trunc().max(0.0), all.len())
+                    };
+                    (0..=from.min(all.len().saturating_sub(p.len())))
                         .rev()
                         .find(|&i| all.len() >= p.len() && all[i..].starts_with(&p))
                 };
@@ -1981,16 +2001,36 @@ impl<'p> Interp<'p> {
                         if name == "s.replaceAll" && !global {
                             return self.type_error("replaceAll must be called with a global RegExp");
                         }
-                        let mut out = String::new();
+                        // A template is read once, not once per match; one without `$` is copied as it is.
+                        let template = if rep.type_of() == "function" {
+                            None
+                        } else {
+                            Some(self.to_str(&rep)?)
+                        };
+                        let matches = if global {
+                            re.captures_iter(&s)
+                        } else {
+                            re.captures(&s).into_iter().collect()
+                        };
+                        if matches.is_empty() {
+                            return Ok(V::Str(s));
+                        }
+                        let mut out = String::with_capacity(s.len());
                         let mut last = 0;
-                        for c in re.captures_iter(&s) {
+                        // Where the match starts in UTF-16 units, counted on from the last match rather than
+                        // from the start of the text each time.
+                        let mut units = 0;
+                        for c in &matches {
                             let m = c.get(0).unwrap();
                             out.push_str(&s[last..m.start()]);
-                            out.push_str(&self.replacement(&rep, &c, &s)?);
-                            last = m.end();
-                            if !global {
-                                break;
+                            units += utf16_index(&s[last..], m.start() - last);
+                            match &template {
+                                None => out.push_str(&self.called_replacement(&rep, c, &s, units)?),
+                                Some(t) if !t.contains('$') => out.push_str(t),
+                                Some(t) => expand_template(&mut out, t, c, &s),
                             }
+                            units += utf16_index(&s[m.start()..], m.end() - m.start());
+                            last = m.end();
                         }
                         out.push_str(&s[last..]);
                         return Ok(V::Str(Rc::from(out)));
@@ -2105,78 +2145,17 @@ impl<'p> Interp<'p> {
         V::Obj(arr)
     }
 
-    fn replacement(&self, rep: &V, c: &Caps, s: &str) -> R<String> {
-        let m = c.get(0).unwrap();
-        if rep.type_of() == "function" {
-            let mut args: Vec<V> = c
-                .iter()
-                .map(|g| g.map(|g| V::str(g.as_str())).unwrap_or(V::Undef))
-                .collect();
-            args.push(V::Num(utf16_index(s, m.start()) as f64));
-            args.push(V::str(s));
-            let r = self.call(rep, V::Undef, args)?;
-            return Ok(self.to_str(&r)?.to_string());
-        }
-        let template = self.to_str(rep)?;
-        let chars: Vec<char> = template.chars().collect();
-        let mut out = String::new();
-        let mut i = 0;
-        while i < chars.len() {
-            if chars[i] == '$' && i + 1 < chars.len() {
-                let n = chars[i + 1];
-                match n {
-                    '$' => {
-                        out.push('$');
-                        i += 2;
-                        continue;
-                    }
-                    '&' => {
-                        out.push_str(m.as_str());
-                        i += 2;
-                        continue;
-                    }
-                    '`' => {
-                        out.push_str(&s[..m.start()]);
-                        i += 2;
-                        continue;
-                    }
-                    '\'' => {
-                        out.push_str(&s[m.end()..]);
-                        i += 2;
-                        continue;
-                    }
-                    d if d.is_ascii_digit() => {
-                        let two: Option<usize> = chars
-                            .get(i + 2)
-                            .filter(|c| c.is_ascii_digit())
-                            .map(|c2| format!("{d}{c2}").parse().unwrap());
-                        if let Some(g) = two.filter(|g| *g > 0 && *g < c.len()) {
-                            out.push_str(c.get(g).map(|x| x.as_str()).unwrap_or(""));
-                            i += 3;
-                            continue;
-                        }
-                        let g = d.to_digit(10).unwrap() as usize;
-                        if g > 0 && g < c.len() {
-                            out.push_str(c.get(g).map(|x| x.as_str()).unwrap_or(""));
-                            i += 2;
-                            continue;
-                        }
-                    }
-                    '<' => {
-                        if let Some(end) = chars[i + 2..].iter().position(|&x| x == '>') {
-                            let gname: String = chars[i + 2..i + 2 + end].iter().collect();
-                            out.push_str(c.name(&gname).map(|x| x.as_str()).unwrap_or(""));
-                            i += 3 + end;
-                            continue;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            out.push(chars[i]);
-            i += 1;
-        }
-        Ok(out)
+    /// What a replacer function returns for one match: called with the match, its groups, where it starts and
+    /// the whole text, which is passed as the same string rather than copied for every match.
+    fn called_replacement(&self, rep: &V, c: &Caps, s: &Rc<str>, at: usize) -> R<Rc<str>> {
+        let mut args: Vec<V> = c
+            .iter()
+            .map(|g| g.map(|g| V::str(g.as_str())).unwrap_or(V::Undef))
+            .collect();
+        args.push(V::Num(at as f64));
+        args.push(V::Str(s.clone()));
+        let r = self.call(rep, V::Undef, args)?;
+        self.to_str(&r)
     }
 
     fn number_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
@@ -3019,6 +2998,55 @@ fn regex_escape_src(s: &str) -> String {
     out
 }
 /// A replacement string for a string pattern: `$&`, `` $` ``, `$'` and `$$`.
+/// A replacement template for one regular-expression match: `$$`, `$&`, `` $` ``, `$'`, `$1`–`$99` and `$<name>`
+/// are filled in, and everything else is copied.
+fn expand_template(out: &mut String, template: &str, c: &Caps, s: &str) {
+    let m = c.get(0).unwrap();
+    let t = template.as_bytes();
+    let mut i = 0;
+    let mut plain = 0;
+    while i < t.len() {
+        if t[i] != b'$' || i + 1 >= t.len() {
+            i += 1;
+            continue;
+        }
+        let taken: Option<(usize, &str)> = match t[i + 1] {
+            b'$' => Some((2, "$")),
+            b'&' => Some((2, m.as_str())),
+            b'`' => Some((2, &s[..m.start()])),
+            b'\'' => Some((2, &s[m.end()..])),
+            d if d.is_ascii_digit() => {
+                let one = usize::from(d - b'0');
+                let two = t
+                    .get(i + 2)
+                    .filter(|c| c.is_ascii_digit())
+                    .map(|c2| one * 10 + usize::from(c2 - b'0'))
+                    .filter(|g| *g > 0 && *g < c.len());
+                match two {
+                    Some(g) => Some((3, c.get(g).map(|x| x.as_str()).unwrap_or(""))),
+                    None if one > 0 && one < c.len() => Some((2, c.get(one).map(|x| x.as_str()).unwrap_or(""))),
+                    None => None,
+                }
+            }
+            b'<' => template[i + 2..].find('>').map(|end| {
+                let name = &template[i + 2..i + 2 + end];
+                (3 + end, c.name(name).map(|x| x.as_str()).unwrap_or(""))
+            }),
+            _ => None,
+        };
+        match taken {
+            Some((width, text)) => {
+                out.push_str(&template[plain..i]);
+                out.push_str(text);
+                i += width;
+                plain = i;
+            }
+            None => i += 1,
+        }
+    }
+    out.push_str(&template[plain..]);
+}
+
 fn expand_simple(rep: &str, matched: &str, before: &str, after: &str) -> String {
     if !rep.contains('$') {
         return rep.to_string();

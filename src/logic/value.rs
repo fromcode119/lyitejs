@@ -35,6 +35,33 @@ pub struct Data {
     pub frozen: bool,
     /// The last collection that found this object reachable.
     pub mark: Cell<u32>,
+    /// Own keys that are not enumerable (class members, `defineProperty` without `enumerable: true`): skipped by
+    /// `Object.keys`, spreads and `for…in`. Nearly every object has none.
+    #[allow(clippy::box_collection)]
+    pub hidden: Option<Box<Vec<Rc<str>>>>,
+}
+
+impl Data {
+    /// Whether own key `key` is not enumerable.
+    #[inline]
+    pub fn is_hidden(&self, key: &str) -> bool {
+        self.hidden.as_ref().is_some_and(|h| h.iter().any(|k| &**k == key))
+    }
+
+    /// Makes own key `key` enumerable or not.
+    pub fn set_hidden(&mut self, key: &str, hide: bool) {
+        match (&mut self.hidden, hide) {
+            (Some(h), true) if !h.iter().any(|k| &**k == key) => h.push(super::props::intern(key)),
+            (None, true) => self.hidden = Some(Box::new(vec![super::props::intern(key)])),
+            (Some(h), false) => {
+                h.retain(|k| &**k != key);
+                if h.is_empty() {
+                    self.hidden = None;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -315,6 +342,7 @@ impl O {
             proto,
             frozen: false,
             mark: Cell::new(0),
+            hidden: None,
         }))))
     }
     /// A plain object with these properties.
@@ -329,6 +357,7 @@ impl O {
             proto,
             frozen: false,
             mark: Cell::new(0),
+            hidden: None,
         }))))
     }
     /// A data property read along a chain of plain objects; `None` for anything else (an accessor, a built-in
@@ -420,6 +449,19 @@ impl O {
     }
     /// Own enumerable keys in JavaScript's order: integer keys ascending, then the rest as inserted.
     pub fn keys(&self) -> Vec<Rc<str>> {
+        let mut keys = self.all_keys();
+        let d = self.0.borrow();
+        if d.hidden.is_some() {
+            keys.retain(|k| !d.is_hidden(k));
+        }
+        keys
+    }
+    /// Hides own key `key` from enumeration.
+    pub fn hide(&self, key: &str) {
+        self.0.borrow_mut().set_hidden(key, true);
+    }
+    /// Own keys, enumerable or not, in JavaScript's order: integer keys ascending, then the rest as inserted.
+    pub fn all_keys(&self) -> Vec<Rc<str>> {
         let d = self.0.borrow();
         let mut ints: Vec<(u64, Rc<str>)> = Vec::new();
         let mut rest = Vec::new();
@@ -619,13 +661,12 @@ impl V {
             J::String(s) => V::str(s),
             J::Array(items) => V::Obj(O::new(Kind::Array(items.iter().map(V::from_json).collect()), None)),
             J::Object(map) => {
-                let o = O::new(Kind::Plain, None);
-                let props: Vec<(Rc<str>, Slot)> = map
-                    .iter()
-                    .map(|(k, v)| (super::props::intern(k), Slot::Data(V::from_json(v))))
-                    .collect();
-                o.0.borrow_mut().props.extend(props);
-                V::Obj(o)
+                // A JSON object's keys are distinct, so each is added without looking for it first.
+                let mut props = Props::with_capacity(map.len());
+                for (k, v) in map {
+                    props.push_new(super::props::intern(k), Slot::Data(V::from_json(v)));
+                }
+                V::Obj(O::with_props(props))
             }
         }
     }

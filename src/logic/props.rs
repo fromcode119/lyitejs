@@ -446,9 +446,19 @@ impl Props {
         let Props::Own(entries, index) = self else {
             unreachable!("made own above")
         };
-        let (_, slot) = entries.remove(i);
-        if index.is_some() {
-            *index = index_of_entries(entries);
+        let (removed, slot) = entries.remove(i);
+        if let Some(map) = index {
+            if entries.len() > SMALL {
+                // The keys after it move up one place.
+                map.remove(KeyText::of(&removed));
+                for (k, _) in &entries[i..] {
+                    if let Some(at) = map.get_mut(KeyText::of(k)) {
+                        *at -= 1;
+                    }
+                }
+            } else {
+                *index = None;
+            }
         }
         Some(slot)
     }
