@@ -440,7 +440,7 @@ impl<'p> Interp<'p> {
     // ---- intrinsics ------------------------------------------------------------------------------------------
 
     /// A built-in prototype made once per world: `init` fills it in.
-    fn gen_intrinsic(&self, name: &'static str, parent: Option<O>, init: impl FnOnce(&O)) -> O {
+    pub(crate) fn gen_intrinsic(&self, name: &'static str, parent: Option<O>, init: impl FnOnce(&O)) -> O {
         if let Some(V::Obj(o)) = self.natives.borrow().get(name) {
             return o.clone();
         }

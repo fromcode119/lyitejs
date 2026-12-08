@@ -87,6 +87,7 @@ const ARRAY_LIST: &[&str] = &[
     "a.at",
     "a.fill",
     "a.toString",
+    "a.toLocaleString",
     "a.toSorted",
     "a.toReversed",
     "a.with",
@@ -1052,6 +1053,10 @@ impl<'p> Interp<'p> {
             ("Intl", "RelativeTimeFormat") => Some("Intl.RelativeTimeFormat"),
             ("Intl.RelativeTimeFormat", "supportedLocalesOf") => Some("Intl.RelativeTimeFormat.supportedLocalesOf"),
             ("Intl", "ListFormat") => Some("Intl.ListFormat"),
+            ("Intl", "Segmenter") => Some("Intl.Segmenter"),
+            ("Intl.Segmenter", "supportedLocalesOf") => Some("Intl.Segmenter.supportedLocalesOf"),
+            ("Intl", "Collator") => Some("Intl.Collator"),
+            ("Intl.Collator", "supportedLocalesOf") => Some("Intl.Collator.supportedLocalesOf"),
             ("Intl.ListFormat", "supportedLocalesOf") => Some("Intl.ListFormat.supportedLocalesOf"),
             ("console", _) => Some("console.log"),
             ("Promise", "resolve") => Some("Promise.resolve"),
@@ -1131,6 +1136,8 @@ impl<'p> Interp<'p> {
             "Intl.PluralRules" => return self.construct_plural_rules(&args),
             "Intl.RelativeTimeFormat" => return self.construct_relative_time_format(&args),
             "Intl.ListFormat" => return self.construct_list_format(&args),
+            "Intl.Segmenter" => return self.construct_segmenter(&args),
+            "Intl.Collator" => return self.construct_collator(&args),
             "Object" => match a(0) {
                 V::Undef | V::Null => V::Obj(O::new(Kind::Plain, None)),
                 v => V::Obj(self.to_object(&v)?),
@@ -1745,11 +1752,16 @@ impl<'p> Interp<'p> {
             "Intl.PluralRules.supportedLocalesOf" => return self.pr_supported_locales(&a(0), &a(1)),
             "Intl.RelativeTimeFormat.supportedLocalesOf" => return self.rtf_supported_locales(&a(0), &a(1)),
             "Intl.ListFormat.supportedLocalesOf" => return self.lf_supported_locales(&a(0), &a(1)),
+            "Intl.Segmenter.supportedLocalesOf" => return self.segmenter_supported_locales(&a(0), &a(1)),
+            // Like `Intl.NumberFormat`, `Intl.Collator()` without `new` makes one too.
+            "Intl.Collator" => return self.construct_collator(args),
+            "Intl.Collator.supportedLocalesOf" => return self.collator_supported_locales(&a(0), &a(1)),
             "Intl.DisplayNames"
             | "Intl.Locale"
             | "Intl.PluralRules"
             | "Intl.RelativeTimeFormat"
-            | "Intl.ListFormat" => return self.type_error(format!("Constructor {name} requires 'new'")),
+            | "Intl.ListFormat"
+            | "Intl.Segmenter" => return self.type_error(format!("Constructor {name} requires 'new'")),
             "JSON.stringify" => {
                 // A number or string in an object counts as its value.
                 let space = match a(2) {
@@ -2984,6 +2996,25 @@ impl<'p> Interp<'p> {
                 }
                 let joined = parts.join(&sep);
                 V::Str(Rc::from(joined))
+            }
+            // ECMA-402: each element's own `toLocaleString`, given the locales and options.
+            "a.toLocaleString" => {
+                let _depth = self.enter()?;
+                let mut parts = Vec::with_capacity(items.len());
+                let mut total = 0usize;
+                for i in &items {
+                    let part: Rc<str> = if i.is_nullish() {
+                        Rc::from("")
+                    } else {
+                        let f = self.get_str(i, "toLocaleString")?;
+                        let s = self.call(&f, i.clone(), vec![a(0), a(1)])?;
+                        self.to_str(&s)?
+                    };
+                    total = total.saturating_add(part.len() + 1);
+                    self.string_size(total)?;
+                    parts.push(part);
+                }
+                V::Str(Rc::from(parts.join(",")))
             }
             "a.slice" => {
                 let start = rel(&a(0), items.len(), 0.0)?;

@@ -44980,3 +44980,7 @@
 {"g":1,"l":"zh-Hant","o":{"year":"numeric","month":"short"},"t":[1784118896789,1818678896789],"r":"2026/7至2027/8"}
 {"g":1,"l":"zh-Hant","o":{"year":"numeric","month":"short"},"t":[1767582245006,1784118896789],"r":"2026/1至2026/7"}
 {"gp":1,"l":"zh-Hant","o":{"year":"numeric","month":"short"},"t":[1784118896789,1784378096789],"same":"ja"}
+{"r1":1,"l":"en-u-nu-arab","o":{"numberingSystem":"invalid"},"r":"{\"locale\":\"en\",\"calendar\":\"gregory\",\"numberingSystem\":\"latn\",\"timeZone\":\"UTC\",\"year\":\"numeric\",\"month\":\"numeric\",\"day\":\"numeric\"}"}
+{"r1":1,"l":"en-u-nu-invalid","o":{"numberingSystem":"invalid2"},"r":"{\"locale\":\"en\",\"calendar\":\"gregory\",\"numberingSystem\":\"latn\",\"timeZone\":\"UTC\",\"year\":\"numeric\",\"month\":\"numeric\",\"day\":\"numeric\"}"}
+{"r1":1,"l":"en-u-nu-latn","o":{"numberingSystem":"arab"},"r":"{\"locale\":\"en\",\"calendar\":\"gregory\",\"numberingSystem\":\"arab\",\"timeZone\":\"UTC\",\"year\":\"numeric\",\"month\":\"numeric\",\"day\":\"numeric\"}"}
+{"r1":1,"l":"en-u-nu-arab","o":{"numberingSystem":"arab"},"r":"{\"locale\":\"en-u-nu-arab\",\"calendar\":\"gregory\",\"numberingSystem\":\"arab\",\"timeZone\":\"UTC\",\"year\":\"numeric\",\"month\":\"numeric\",\"day\":\"numeric\"}"}

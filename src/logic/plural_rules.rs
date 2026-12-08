@@ -97,6 +97,8 @@ fn digits_format(
         grouping: Grouping::Off,
         notation: Notation::Standard,
         sign: SignDisplay::Auto,
+        unit: None,
+        unit_width: super::intl_unit::Width::Short,
     }
 }
 
@@ -104,6 +106,10 @@ impl Interp<'_> {
     /// `Intl.PluralRules.supportedLocalesOf(locales, options)`.
     pub fn pr_supported_locales(&self, locales: &V, options: &V) -> R<V> {
         let requested = self.dtf_requested(locales)?;
+        // `CoerceOptionsToObject`: `undefined` is no options, `null` cannot be an object.
+        if matches!(options, V::Null) {
+            return self.type_error("Intl.PluralRules.supportedLocalesOf called on null or undefined");
+        }
         if !options.is_nullish() {
             self.dtf_option(options, "localeMatcher", &["lookup", "best fit"], SERVICE)?;
         }

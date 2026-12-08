@@ -2038,6 +2038,10 @@ impl<'p> Interp<'p> {
         })
     }
 
+    fn is_symbol(o: &O) -> bool {
+        matches!(o.0.borrow().kind, Kind::Symbol(_))
+    }
+
     fn loose_eq(&self, a: &V, b: &V) -> R<bool> {
         Ok(match (a, b) {
             (V::Undef | V::Null, V::Undef | V::Null) => true,
@@ -2049,7 +2053,23 @@ impl<'p> Interp<'p> {
             {
                 false
             }
-            (V::Obj(_), V::Obj(_)) => false,
+            // A symbol is a primitive held in an object: equal to an object only through what that converts to,
+            // and to no other primitive.
+            // The other side is converted once: only a symbol can then be equal, and a primitive held in an object
+            // (a BigInt) is not, so the comparison never turns back on itself.
+            (V::Obj(x), V::Obj(y)) => match (Self::is_symbol(x), Self::is_symbol(y)) {
+                (true, false) => match self.to_primitive(b)? {
+                    V::Obj(p) if Self::is_symbol(&p) => Rc::ptr_eq(&x.0, &p.0),
+                    _ => false,
+                },
+                (false, true) => match self.to_primitive(a)? {
+                    V::Obj(p) if Self::is_symbol(&p) => Rc::ptr_eq(&p.0, &y.0),
+                    _ => false,
+                },
+                _ => false,
+            },
+            (V::Obj(x), _) if Self::is_symbol(x) => false,
+            (_, V::Obj(y)) if Self::is_symbol(y) => false,
             (V::Obj(_), _) => self.loose_eq(&self.to_primitive(a)?, b)?,
             (_, V::Obj(_)) => self.loose_eq(a, &self.to_primitive(b)?)?,
             (V::Str(x), V::Str(y)) => x == y,
@@ -2078,30 +2098,34 @@ impl<'p> Interp<'p> {
                 {
                     drop(d);
                 } else {
-                    return Ok(match *n {
-                        "Array" => matches!(d.kind, Kind::Array(_)),
-                        "Map" => matches!(d.kind, Kind::Map(_)),
-                        "Set" => matches!(d.kind, Kind::Set(_)),
-                        "Date" => matches!(d.kind, Kind::Date(_)),
-                        "RegExp" => matches!(d.kind, Kind::Regex(..)),
-                        "Error" => true,
-                        "Object" => true,
-                        "URL" => d.props.contains_key("@@href"),
-                        "Promise" => matches!(d.kind, Kind::Promise(_)),
+                    let own = match *n {
+                        "Array" => Some(matches!(d.kind, Kind::Array(_))),
+                        "Map" => Some(matches!(d.kind, Kind::Map(_))),
+                        "Set" => Some(matches!(d.kind, Kind::Set(_))),
+                        "Date" => Some(matches!(d.kind, Kind::Date(_))),
+                        "RegExp" => Some(matches!(d.kind, Kind::Regex(..))),
+                        "Error" => Some(true),
+                        "Object" => Some(true),
+                        "URL" => Some(d.props.contains_key("@@href")),
+                        "Promise" => Some(matches!(d.kind, Kind::Promise(_))),
                         // A primitive in an object: `new Number(1)`, `Object('a')`, `Object(1n)`.
-                        "Number" => matches!(d.kind, Kind::Prim(V::Num(_))),
-                        "String" => matches!(d.kind, Kind::Prim(V::Str(_))),
-                        "Boolean" => matches!(d.kind, Kind::Prim(V::Bool(_))),
-                        "BigInt" => matches!(&d.kind, Kind::Prim(p) if super::bigint::is_bigint(p)),
-                        "URLSearchParams" => d.props.contains_key("@@list"),
-                        "Request" => d.props.contains_key("@@request"),
-                        "Headers" => d.props.contains_key("@@headers"),
-                        "Function" => matches!(
+                        "Number" => Some(matches!(d.kind, Kind::Prim(V::Num(_)))),
+                        "String" => Some(matches!(d.kind, Kind::Prim(V::Str(_)))),
+                        "Boolean" => Some(matches!(d.kind, Kind::Prim(V::Bool(_)))),
+                        "BigInt" => Some(matches!(&d.kind, Kind::Prim(p) if super::bigint::is_bigint(p))),
+                        "URLSearchParams" => Some(d.props.contains_key("@@list")),
+                        "Request" => Some(d.props.contains_key("@@request")),
+                        "Headers" => Some(d.props.contains_key("@@headers")),
+                        "Function" => Some(matches!(
                             d.kind,
                             Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..)
-                        ),
-                        _ => false,
-                    });
+                        )),
+                        // Any other constructor (`Intl.Segmenter`, …) answers through the prototype chain.
+                        _ => None,
+                    };
+                    if let Some(own) = own {
+                        return Ok(own);
+                    }
                 }
             }
         }
@@ -2125,13 +2149,41 @@ impl<'p> Interp<'p> {
                 return Ok(V::Num(v.num()));
             }
         }
-        self.to_primitive(v)
+        self.to_primitive_hint(v, "number")
     }
 
     pub fn to_primitive(&self, v: &V) -> R<V> {
+        self.to_primitive_hint(v, "default")
+    }
+
+    /// `ToPrimitive`'s first step: an object's own `[Symbol.toPrimitive]`, called with the hint.
+    fn exotic_to_primitive(&self, o: &O, v: &V, hint: &str) -> R<Option<V>> {
+        let Some(f) = self.user_method_got(o, "@@Symbol.toPrimitive")? else {
+            return Ok(None);
+        };
+        let r = self.call(&f, v.clone(), vec![V::str(hint)])?;
+        if !Self::is_primitive(&r) {
+            return self.type_error("Cannot convert object to primitive value");
+        }
+        Ok(Some(r))
+    }
+
+    /// Whether a value is a primitive: a symbol, a BigInt and a string with a lone surrogate are held in objects
+    /// here, and are primitives all the same.
+    fn is_primitive(v: &V) -> bool {
+        match v {
+            V::Obj(x) => matches!(x.0.borrow().kind, Kind::Symbol(_) | Kind::BigInt(_) | Kind::Wtf(_)),
+            _ => true,
+        }
+    }
+
+    fn to_primitive_hint(&self, v: &V, hint: &str) -> R<V> {
         let V::Obj(o) = v else { return Ok(v.clone()) };
-        if matches!(o.0.borrow().kind, Kind::BigInt(_) | Kind::Wtf(_)) {
+        if matches!(o.0.borrow().kind, Kind::BigInt(_) | Kind::Wtf(_) | Kind::Symbol(_)) {
             return Ok(v.clone());
+        }
+        if let Some(r) = self.exotic_to_primitive(o, v, hint)? {
+            return Ok(r);
         }
         let is_date = matches!(o.0.borrow().kind, Kind::Date(_));
         if is_date {
@@ -2150,7 +2202,7 @@ impl<'p> Interp<'p> {
                 let f = self.get_str(v, name)?;
                 if f.obj().is_some_and(|f| f.is_callable()) {
                     let r = self.call(&f, v.clone(), vec![])?;
-                    if !matches!(r, V::Obj(_)) {
+                    if Self::is_primitive(&r) {
                         return Ok(r);
                     }
                 }
@@ -2158,10 +2210,15 @@ impl<'p> Interp<'p> {
             return self.type_error("Cannot convert object to primitive value");
         }
         // A class with its own toString / valueOf.
-        for name in ["valueOf", "toString"] {
-            if let Some(f) = self.user_method(o, name) {
+        let order = if hint == "string" {
+            ["toString", "valueOf"]
+        } else {
+            ["valueOf", "toString"]
+        };
+        for name in order {
+            if let Some(f) = self.user_method_got(o, name)? {
                 let r = self.call(&f, v.clone(), vec![])?;
-                if !matches!(r, V::Obj(_)) {
+                if Self::is_primitive(&r) {
                     return Ok(r);
                 }
             }
@@ -2197,6 +2254,24 @@ impl<'p> Interp<'p> {
             cur = c.0.borrow().proto.clone();
         }
         None
+    }
+
+    /// `user_method`, where a getter is called to give the method, as `GetMethod` calls it.
+    fn user_method_got(&self, o: &O, name: &str) -> R<Option<V>> {
+        let mut cur = Some(o.clone());
+        while let Some(c) = cur {
+            match c.own(name) {
+                Some(Slot::Data(f)) => return Ok(f.obj().is_some_and(|x| x.is_callable()).then_some(f)),
+                Some(Slot::Accessor(get, _)) => {
+                    let Some(get) = get else { return Ok(None) };
+                    let f = self.call(&get, V::Obj(o.clone()), vec![])?;
+                    return Ok(f.obj().is_some_and(|x| x.is_callable()).then_some(f));
+                }
+                None => {}
+            }
+            cur = c.0.borrow().proto.clone();
+        }
+        Ok(None)
     }
 
     pub fn to_num(&self, v: &V) -> R<f64> {
@@ -2248,13 +2323,16 @@ impl<'p> Interp<'p> {
                 if let Some(u) = super::value::wtf_of(v) {
                     return Ok(super::value::lossy(&u));
                 }
-                if let Some(f) = self.user_method(o, "toString") {
+                if let Some(r) = self.exotic_to_primitive(o, v, "string")? {
+                    return self.to_str(&r);
+                }
+                if let Some(f) = self.user_method_got(o, "toString")? {
                     let r = self.call(&f, v.clone(), vec![])?;
                     if !matches!(r, V::Obj(_)) {
                         return self.to_str(&r);
                     }
                     // `toString` gave an object: `valueOf` may still give a primitive.
-                    if let Some(f) = self.user_method(o, "valueOf") {
+                    if let Some(f) = self.user_method_got(o, "valueOf")? {
                         let r = self.call(&f, v.clone(), vec![])?;
                         if !matches!(r, V::Obj(_)) {
                             return self.to_str(&r);
