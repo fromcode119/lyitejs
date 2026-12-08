@@ -157,7 +157,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
         if (match) target = pickCondition(own[match])?.split('*').join(specifier.slice(match.indexOf('*'), specifier.length - (match.length - match.indexOf('*') - 1)));
       }
       if (!target) return null;
-      return target.startsWith('.') ? codeFile(path.resolve(dir, target)) ?? jsBeside(path.resolve(dir, target)) : libraryEntryFile(target, path.join(dir, 'package.json'));
+      return target.startsWith('.') ? codeFile(path.resolve(dir, target)) ?? (fs.existsSync(path.resolve(dir, target)) ? jsBeside(path.resolve(dir, target)) : null) : libraryEntryFile(target, path.join(dir, 'package.json'));
     }
     const parts = specifier.split('/');
     const name = parts.slice(0, specifier.startsWith('@') ? 2 : 1).join('/');
@@ -188,7 +188,9 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
       }
     } else exp = sub === '.' ? (pkg.module ?? pkg.main ?? 'index.js') : sub;
     if (!exp) return null;
-    return codeFile(path.resolve(dir, exp)) ?? jsBeside(path.resolve(dir, exp));
+    // A package whose built files are not there (an unbuilt workspace package) has no code to read.
+    const at = path.resolve(dir, exp);
+    return codeFile(at) ?? (fs.existsSync(at) ? jsBeside(at) : null);
   };
   // The package's directory in the nearest `node_modules` above `fromFile` that has it.
   const packageDir = (name: string, fromFile: string): string | null => {
@@ -228,7 +230,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   };
   const libraryFile = (file: string): ts.SourceFile => {
     if (!libraryPrograms.has(file)) {
-      const p = ts.createProgram({ rootNames: [file], options: { allowJs: true, noEmit: true, noResolve: true, noLib: true, target: ts.ScriptTarget.Latest } });
+      const p = ts.createProgram({ rootNames: [file], options: { allowJs: true, noEmit: true, noResolve: true, noLib: true, types: [], target: ts.ScriptTarget.Latest } });
       programs.push(p);
       libraryPrograms.set(file, p.getSourceFile(file)!);
     }
