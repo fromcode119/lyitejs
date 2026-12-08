@@ -946,6 +946,11 @@ impl<'p> Interp<'p> {
                     let items = self.iterate(node)?;
                     return self.render_children(&items, out);
                 }
+                // A BigInt is text, its digits, as a number is.
+                if let Some(b) = super::bigint::of(node) {
+                    self.push_text(&b.to_string_radix(10), out);
+                    return Ok(());
+                }
                 if let Some((ty, props)) = self.element_parts(node) {
                     return self.render_element(&ty, &props, out);
                 }

@@ -2,6 +2,7 @@
 //! No JavaScript engine is involved: the program is a tree of statements and expressions, and the
 //! interpreter gives them JavaScript's meaning, as far as rendering code uses it.
 
+mod bigint;
 mod builtins;
 mod compile;
 mod gc;

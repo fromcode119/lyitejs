@@ -83,6 +83,7 @@ impl Interp<'_> {
             "Array" => Ok(self.array(Vec::new())),
             "Function" => Ok(self.native("parseInt")),
             "Symbol" => self.call_native("Symbol", V::Undef, vec![s("a")]),
+            "BigInt" => self.call_native("BigInt", V::Undef, vec![V::Num(1.0)]),
             "Promise" => self.call_native("Promise.resolve", V::Undef, vec![V::Undef]),
             "RegExp" => self.regex("a", ""),
             "Date" => self.construct(c, vec![V::Num(0.0)]),
@@ -112,6 +113,7 @@ impl Interp<'_> {
                 Kind::Regex(..) => "RegExp.prototype",
                 Kind::Promise(_) => "Promise.prototype",
                 Kind::Symbol(_) => "Symbol.prototype",
+                Kind::BigInt(_) => "BigInt.prototype",
                 // A global object or constructor (`Math`, `Intl`, `Array`, `Intl.Locale`) for its static members.
                 Kind::Native(n, None) if !n.contains('.') || n.starts_with("Intl.") => {
                     if n.chars().next().is_some_and(|c| c.is_ascii_uppercase()) || *n == "console" {

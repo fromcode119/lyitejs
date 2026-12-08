@@ -264,6 +264,7 @@ pub fn method_for(v: &V, key: &str) -> Option<&'static str> {
                 Kind::Set(_) => find(&SET, key),
                 Kind::Regex(..) => find(&REGEX, key),
                 Kind::Date(_) => find(&DATE, key),
+                Kind::BigInt(_) => return super::bigint::method(key),
                 _ => None,
             };
             own.or_else(|| find(&OBJECT, key))
@@ -679,6 +680,7 @@ impl<'p> Interp<'p> {
             "WeakMap" => self.native("WeakMap"),
             "WeakSet" => self.native("WeakSet"),
             "Symbol" => self.native("Symbol"),
+            "BigInt" => self.native("BigInt"),
             "Error" => self.native("Error"),
             "TypeError" => self.native("TypeError"),
             "RangeError" => self.native("RangeError"),
@@ -970,6 +972,8 @@ impl<'p> Interp<'p> {
             ("Date", "parse") => Some("Date.parse"),
             ("Date", "UTC") => Some("Date.UTC"),
             ("Symbol", "for") => Some("Symbol.for"),
+            ("BigInt", "asIntN") => Some("BigInt.asIntN"),
+            ("BigInt", "asUintN") => Some("BigInt.asUintN"),
             ("Reflect", "get") => Some("Reflect.get"),
             ("Reflect", "has") => Some("Reflect.has"),
             ("Intl", "getCanonicalLocales") => Some("Intl.getCanonicalLocales"),
@@ -1118,8 +1122,9 @@ impl<'p> Interp<'p> {
             "URL" | "URLSearchParams" => self.construct_url(n, &args)?,
             "Promise" => self.construct_promise(&args)?,
             "Symbol" => return self.type_error("Symbol is not a constructor"),
+            "BigInt" => return self.type_error("BigInt is not a constructor"),
             "String" => V::Str(self.to_str(&a(0))?),
-            "Number" => V::Num(self.to_num(&a(0))?),
+            "Number" => V::Num(self.number_of(&a(0))?),
             "Boolean" => V::Bool(a(0).truthy()),
             _ => match self.construct_react_native(n, &args)? {
                 Some(v) => v,
@@ -1146,6 +1151,7 @@ impl<'p> Interp<'p> {
             "fs" => return self.fs_native(name, &args),
             "intl" => return self.intl_method(name, &this, &args),
             "promise" | "Promise" | "queueMicrotask" => return self.promise_native(name, &this, &args),
+            "bigint" | "BigInt" => return self.bigint_native(name, &this, &args),
             _ => {}
         }
         Ok(match name {
@@ -1446,7 +1452,7 @@ impl<'p> Interp<'p> {
                     .filter_map(|v| char::from_u32(v.num() as u32))
                     .collect::<String>(),
             )),
-            "Number" => V::Num(if args.is_empty() { 0.0 } else { self.to_num(&a(0))? }),
+            "Number" => V::Num(if args.is_empty() { 0.0 } else { self.number_of(&a(0))? }),
             "Number.isFinite" => V::Bool(matches!(a(0), V::Num(n) if n.is_finite())),
             "Number.isNaN" => V::Bool(matches!(a(0), V::Num(n) if n.is_nan())),
             "Number.isInteger" => V::Bool(matches!(a(0), V::Num(n) if n.is_finite() && n.fract() == 0.0)),

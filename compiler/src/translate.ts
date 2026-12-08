@@ -15,7 +15,7 @@ export type Stmt = Record<string, unknown> & { k: string };
 export type Program = {
   version: 1;
   entries: Record<string, string>;
-  globals: Record<string, { init?: Expr; fn?: Fn; cls?: Cls }>;
+  globals: Record<string, { init?: Expr; fn?: Fn; cls?: Cls; var?: boolean }>;
   /** Module namespaces (`import * as m`, `import()`, `import.meta.glob`): each export and the value it stands for. */
   modules: Record<string, Record<string, Expr>>;
   /** What evaluating a module runs, in source order, the first time `import()` loads it. */
@@ -42,7 +42,8 @@ export type Program = {
 export type Link = Required<Pick<Program, 'exposed' | 'exposedBoot'>> & Pick<Program, 'modules'>;
 type Fn = { params: Param[]; body: Stmt[]; arrow?: boolean; name?: string; args?: boolean };
 type Param = { pat: Pattern; def?: Expr; rest?: boolean };
-type Pattern = { k: 'id'; n: string } | { k: 'target'; t: Expr } | { k: 'obj'; props: { key: string; pat: Pattern; def?: Expr }[]; rest?: string } | { k: 'arr'; items: ({ pat: Pattern; def?: Expr } | null)[]; rest?: string };
+type PatternProp = { key?: string; ck?: Expr; pat: Pattern; def?: Expr };
+type Pattern = { k: 'id'; n: string } | { k: 'target'; t: Expr } | { k: 'obj'; props: PatternProp[]; rest?: string; restPat?: Pattern } | { k: 'arr'; items: ({ pat: Pattern; def?: Expr } | null)[]; rest?: string; restPat?: Pattern };
 type Cls = { ext?: Expr; ctor?: Fn; fields: { n: string; v?: Expr }[]; methods: Record<string, Fn>; getters: Record<string, Fn>; statics: Record<string, Fn>; staticGetters: Record<string, Fn>; staticFields: { n: string; v?: Expr; block?: Stmt[] }[]; setters?: Record<string, Fn>; staticSetters?: Record<string, Fn>; assign?: boolean; memberDecorators?: { n: string; static: boolean; desc: boolean; ds: Expr[] }[]; decorators?: Expr[] };
 
 // A JSON module's value: its text, which the server parses only if a render reads it.
@@ -64,8 +65,17 @@ function readsArguments(f: ts.FunctionLikeDeclaration): boolean {
   return visit(f);
 }
 
+/**
+ * The TypeScript checker's findings that are ECMAScript early errors: TypeScript's own list of the grammar and binder
+ * errors it reports in plain JavaScript files (`plainJSErrors` in its program), less the four on that list that are
+ * not early errors: assigning to a private method (2803) throws only when it runs, a condition that compares objects
+ * by reference (2839) is a warning about valid code, a JSX element may repeat an attribute (17001; the last one
+ * wins), and a decorator rule (18036) belongs to TypeScript's experimental decorators.
+ */
+const EARLY_ERRORS = new Set([1005, 1009, 1013, 1014, 1029, 1030, 1031, 1042, 1044, 1048, 1049, 1053, 1054, 1089, 1090, 1091, 1097, 1100, 1101, 1102, 1104, 1105, 1106, 1107, 1111, 1113, 1114, 1115, 1116, 1123, 1155, 1156, 1162, 1171, 1172, 1174, 1182, 1184, 1186, 1188, 1189, 1190, 1191, 1193, 1197, 1200, 1210, 1211, 1214, 1215, 1248, 1255, 1258, 1262, 1308, 1312, 1325, 1341, 1344, 1358, 1359, 1368, 1450, 1451, 1473, 1474, 2451, 2462, 2480, 2492, 2501, 2528, 2566, 2633, 2752, 2753, 2852, 5076, 17000, 17012, 18006, 18007, 18012, 18013, 18016, 18038, 18041]);
+
 const NODE_BUILTINS = new Set(['fs', 'path', 'url', 'module', 'crypto', 'os', 'util', 'stream', 'events', 'http', 'https', 'zlib', 'child_process', 'worker_threads', 'buffer', 'assert', 'net', 'tls', 'vm', 'perf_hooks', 'async_hooks', 'process', 'readline', 'querystring', 'string_decoder', 'timers', 'dns']);
-const GLOBALS = new Set(['Proxy', 'Array', 'Function', 'Object', 'String', 'Number', 'Boolean', 'Math', 'JSON', 'Date', 'RegExp', 'Map', 'Set', 'Symbol', 'Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError', 'Promise', 'Reflect', 'Intl', 'URL', 'URLSearchParams', 'encodeURIComponent', 'decodeURIComponent', 'encodeURI', 'decodeURI', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'undefined', 'NaN', 'Infinity', 'globalThis', 'console', 'WeakMap', 'WeakSet']);
+const GLOBALS = new Set(['Proxy', 'Array', 'Function', 'Object', 'String', 'Number', 'Boolean', 'Math', 'JSON', 'Date', 'RegExp', 'Map', 'Set', 'Symbol', 'Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError', 'Promise', 'Reflect', 'Intl', 'URL', 'URLSearchParams', 'encodeURIComponent', 'decodeURIComponent', 'encodeURI', 'decodeURI', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'undefined', 'NaN', 'Infinity', 'globalThis', 'console', 'WeakMap', 'WeakSet', 'BigInt']);
 
 /**
  * `tsconfig` governs the whole program. An app made of several packages, each with its own path aliases (two
@@ -107,37 +117,82 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   // A library that ships only type declarations is translated from the JavaScript it actually runs: the file its
   // package.json exports for `import`, resolved for the specifier the app imported it by.
   const libraryPrograms = new Map<string, ts.SourceFile>();
-  // The file a library import resolves to, without reading it.
+  // The file a library import resolves to, without reading it: always JavaScript a package ships, never its type
+  // declarations, found as Node and bundlers find it. A relative path is tried as written, then with the extensions
+  // and index files a bundler tries. A package is looked up in the `node_modules` directories above the importer
+  // (not where TypeScript found its types: `@types/stylis` is not `stylis`), and its file taken from `exports`
+  // (patterns included), a subpath's own package.json, `module` or `main`.
   const libraryEntryFile = (specifier: string, fromFile: string): string | null => {
-    const resolved = ts.resolveModuleName(specifier, fromFile, { ...optionsFor(fromFile), moduleResolution: ts.ModuleResolutionKind.Bundler, allowJs: true }, ts.sys).resolvedModule;
-    if (!resolved) return null;
-    if (specifier.startsWith('.')) return resolved.resolvedFileName;
-    // The package's own directory, not the nearest package.json: a subpath may carry a stub of its own
-    // (`@emotion/react/jsx-runtime/package.json`), which names no exports and would hide the package's.
+    if (specifier.startsWith('.') || path.isAbsolute(specifier)) {
+      const found = codeFile(path.resolve(path.dirname(fromFile), specifier));
+      if (found) return found;
+      const resolved = ts.resolveModuleName(specifier, fromFile, { ...optionsFor(fromFile), moduleResolution: ts.ModuleResolutionKind.Bundler, allowJs: true }, ts.sys).resolvedModule;
+      return resolved ? jsBeside(resolved.resolvedFileName) : null;
+    }
     const parts = specifier.split('/');
     const name = parts.slice(0, specifier.startsWith('@') ? 2 : 1).join('/');
-    const isRoot = (d: string) => d.endsWith(path.sep + name.split('/').join(path.sep)) && fs.existsSync(path.join(d, 'package.json'));
-    let dir = path.dirname(resolved.resolvedFileName);
-    while (dir !== path.dirname(dir) && !isRoot(dir)) dir = path.dirname(dir);
-    if (!isRoot(dir)) {
-      dir = path.dirname(resolved.resolvedFileName);
-      while (dir !== path.dirname(dir) && !fs.existsSync(path.join(dir, 'package.json'))) dir = path.dirname(dir);
-    }
+    const dir = packageDir(name, fromFile) ?? typesFreePackageDir(specifier, fromFile);
+    if (!dir) return null;
     const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
     const sub = '.' + parts.slice(specifier.startsWith('@') ? 2 : 1).map((x) => '/' + x).join('');
     // A subpath of a package without `exports` that has a package.json of its own: its ES module build.
     const stub = !pkg.exports && sub !== '.' ? path.join(dir, sub, 'package.json') : '';
     if (stub && fs.existsSync(stub)) {
-      const s = JSON.parse(fs.readFileSync(stub, 'utf8'));
-      const file = s.module ?? s.main;
-      if (file) return path.resolve(path.dirname(stub), file);
+      const st = JSON.parse(fs.readFileSync(stub, 'utf8'));
+      const file = st.module ?? st.main;
+      if (file) return codeFile(path.resolve(path.dirname(stub), file));
     }
     // The package's own ES module build first (`module`, as bundlers read it): an `import` entry is often a
-    // wrapper that re-exports a CommonJS file, whose exports a translation cannot see. A list is tried in order.
+    // wrapper that re-exports a CommonJS file. A list is tried in order; `types` is never code.
     const pick = (e: any): string | undefined => typeof e === 'string' ? e : Array.isArray(e) ? e.map(pick).find(Boolean) : e && (pick(e.module) ?? pick(e.import) ?? pick(e.default) ?? pick(e.require) ?? pick(e.node));
-    const exp = pkg.exports ? pick(typeof pkg.exports === 'string' || !Object.keys(pkg.exports).some((k) => k.startsWith('.')) ? (sub === '.' ? pkg.exports : undefined) : pkg.exports[sub]) : (sub === '.' ? (pkg.module ?? pkg.main) : sub);
+    let exp: string | undefined;
+    if (pkg.exports) {
+      const conditionsOnly = typeof pkg.exports === 'string' || Array.isArray(pkg.exports) || !Object.keys(pkg.exports).some((k) => k.startsWith('.'));
+      if (conditionsOnly) exp = sub === '.' ? pick(pkg.exports) : undefined;
+      else if (Object.hasOwn(pkg.exports, sub)) exp = pick(pkg.exports[sub]);
+      else {
+        // `"./*": "./dist/*/index.js"`: the longest pattern whose parts around the `*` match.
+        const match = Object.keys(pkg.exports).filter((k) => k.includes('*') && sub.startsWith(k.slice(0, k.indexOf('*'))) && sub.endsWith(k.slice(k.indexOf('*') + 1))).sort((a, b) => b.length - a.length)[0];
+        if (match) {
+          const star = sub.slice(match.indexOf('*'), sub.length - (match.length - match.indexOf('*') - 1));
+          exp = pick(pkg.exports[match])?.split('*').join(star);
+        }
+      }
+    } else exp = sub === '.' ? (pkg.module ?? pkg.main ?? 'index.js') : sub;
     if (!exp) return null;
-    return path.resolve(dir, exp);
+    return codeFile(path.resolve(dir, exp)) ?? jsBeside(path.resolve(dir, exp));
+  };
+  // The package's directory in the nearest `node_modules` above `fromFile` that has it.
+  const packageDir = (name: string, fromFile: string): string | null => {
+    for (let d = path.dirname(fromFile); ; d = path.dirname(d)) {
+      const candidate = path.join(d, 'node_modules', name);
+      if (fs.existsSync(path.join(candidate, 'package.json'))) return candidate;
+      if (d === path.dirname(d)) return null;
+    }
+  };
+  // Where TypeScript resolves a package that no `node_modules` above the importer holds (a path alias): the
+  // directory of the nearest package.json above the file it resolves to, unless that is a package of types only.
+  const typesFreePackageDir = (specifier: string, fromFile: string): string | null => {
+    const resolved = ts.resolveModuleName(specifier, fromFile, { ...optionsFor(fromFile), moduleResolution: ts.ModuleResolutionKind.Bundler, allowJs: true }, ts.sys).resolvedModule;
+    if (!resolved || /[\\/]node_modules[\\/]@types[\\/]/.test(resolved.resolvedFileName)) return null;
+    let dir = path.dirname(resolved.resolvedFileName);
+    while (dir !== path.dirname(dir) && !fs.existsSync(path.join(dir, 'package.json'))) dir = path.dirname(dir);
+    return fs.existsSync(path.join(dir, 'package.json')) ? dir : null;
+  };
+  // A file of code at `p`, as a bundler finds one: the path itself, then with an extension, then its index file.
+  // A type declaration is never one.
+  const codeFile = (p: string): string | null => {
+    const isFile = (f: string) => !/\.d\.[mc]?ts$/.test(f) && fs.statSync(f, { throwIfNoEntry: false })?.isFile();
+    for (const f of [p, ...['.js', '.mjs', '.cjs', '.jsx', '.json'].map((x) => p + x), ...['index.js', 'index.mjs', 'index.cjs'].map((x) => path.join(p, x))]) if (isFile(f)) return f;
+    return null;
+  };
+  // The JavaScript a type declaration describes, beside it (`Stack.d.ts` for `Stack.js`); the declaration itself
+  // when there is none, which the translation then refuses as such.
+  const jsBeside = (file: string): string => {
+    const m = /^(.*)\.d\.([mc]?)ts$/.exec(file);
+    if (!m) return file;
+    for (const ext of m[2] ? [m[2] + 'js'] : ['js', 'mjs', 'jsx', 'cjs']) if (fs.existsSync(`${m[1]}.${ext}`)) return `${m[1]}.${ext}`;
+    return file;
   };
   const libraryEntry = (specifier: string, fromFile: string): ts.SourceFile | null => {
     const file = libraryEntryFile(specifier, fromFile);
@@ -154,8 +209,15 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   // One export of a library file, followed through `export { x } from`, `import x; export { x }` and
   // `export * from` to the declaration that makes it.
   const libraryExport = (specifier: string, fromFile: string, name: string, at: ts.Node, depth = 0): Expr => {
+    // React and the host's modules are what they are everywhere, however a library reaches them.
+    if (REACT_MODULES.has(specifier)) return { k: 'react', n: name };
+    if (isNodeBuiltin(specifier)) return { k: 'host', n: `${specifier}#${name}` };
+    if (linked(specifier)) return link!.modules[link!.exposed[specifier]]?.[name] ?? problem(at, `${specifier} as the prelude exposes it has no export ${name}`);
     const lib = libraryEntry(specifier, fromFile);
     if (!lib || depth > 32) return problem(at, `library ${specifier} has no runtime export ${name}`);
+    if (lib.isDeclarationFile) return problem(at, `only a type declaration is available (${path.relative(root, lib.fileName)}); the library must ship its source`);
+    // A CommonJS module, as Node imports one: its `module.exports` is the default export, and a name is read from it.
+    if (isCommonJs(lib)) return name === 'default' ? cjsExports(lib) : { k: 'get', o: cjsExports(lib), p: { k: 'lit', v: name } };
     const c = chk(lib);
     const libSym = c.getSymbolAtLocation(lib);
     const exp = libSym && c.getExportsOfModule(libSym).find((x) => x.name === name);
@@ -168,8 +230,12 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
         const imp = ts.isImportSpecifier(local) ? local.parent.parent.parent : local.parent;
         return libraryExport((imp.moduleSpecifier as ts.StringLiteral).text, lib.fileName, ts.isImportSpecifier(local) ? (local.propertyName ?? local.name).text : 'default', at, depth + 1);
       }
+      // `import * as m from './m.js'; export { m }`: the namespace of that module.
+      if (local && ts.isNamespaceImport(local)) return libraryModule((local.parent.parent.moduleSpecifier as ts.StringLiteral).text, lib.fileName, at);
       if (local) return declRef(local, at);
     }
+    // `export * as m from './m.js'`.
+    if (d && ts.isNamespaceExport(d)) return libraryModule((d.parent.moduleSpecifier as ts.StringLiteral).text, lib.fileName, at);
     if (d) return declRef(exp!.valueDeclaration ?? d, at);
     // `export * from './x.js'`: the first module that has the name.
     for (const st of lib.statements) {
@@ -182,6 +248,100 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     }
     return problem(at, `library ${specifier} has no runtime export ${name}`);
   };
+  // ---- a library module as a whole: its namespace, or a CommonJS module's exports ---------------------------------
+  // What `import * as m from 'lib'` or `require('lib')` gives: an ES module's namespace, each export followed to
+  // the code that makes it, or a CommonJS module's `module.exports`; React and the host's modules as everywhere.
+  const libraryModule = (specifier: string, fromFile: string, at: ts.Node): Expr => {
+    if (REACT_MODULES.has(specifier)) return { k: 'react', n: '*' };
+    if (isNodeBuiltin(specifier)) return { k: 'host', n: specifier };
+    if (linked(specifier)) return { k: 'ns', id: link!.exposed[specifier] };
+    const file = libraryEntryFile(specifier, fromFile);
+    if (!file) return problem(at, `library ${specifier} cannot be found from ${path.relative(root, fromFile)}`);
+    if (file.endsWith('.json')) return data(fs.readFileSync(file, 'utf8'));
+    // A stylesheet or other asset: nothing to read on the server.
+    if (!/\.(m|c)?[jt]sx?$/.test(file)) return { k: 'obj', props: [] };
+    const sf = libraryFile(file);
+    if (sf.isDeclarationFile) return problem(at, `only a type declaration is available (${path.relative(root, file)}); the library must ship its source`);
+    return isCommonJs(sf) ? cjsExports(sf) : libraryNamespace(sf, at);
+  };
+  // An ES module of a library as a namespace: every name it exports, its own and those it re-exports.
+  const libraryNamespace = (sf: ts.SourceFile, at: ts.Node): Expr => {
+    const id = path.relative(root, sf.fileName);
+    if (out.modules[id]) return { k: 'ns', id };
+    out.modules[id] = {};
+    const exports: Record<string, Expr> = {};
+    for (const name of libraryExportNames(sf, new Set())) exports[name] = libraryExport(sf.fileName, sf.fileName, name, at);
+    out.modules[id] = exports;
+    return { k: 'ns', id };
+  };
+  const libraryExportNames = (sf: ts.SourceFile, seen: Set<string>): string[] => {
+    if (seen.has(sf.fileName)) return [];
+    seen.add(sf.fileName);
+    const names = new Set<string>();
+    const exported = (st: ts.Statement) => ts.canHaveModifiers(st) && !!ts.getModifiers(st)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+    const isDefault = (st: ts.Statement) => ts.canHaveModifiers(st) && !!ts.getModifiers(st)?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword);
+    for (const st of sf.statements) {
+      if (ts.isExportAssignment(st)) names.add('default');
+      else if (ts.isExportDeclaration(st) && !st.isTypeOnly) {
+        if (st.exportClause && ts.isNamedExports(st.exportClause)) for (const e of st.exportClause.elements) { if (!e.isTypeOnly) names.add(e.name.text); }
+        else if (st.exportClause && ts.isNamespaceExport(st.exportClause)) names.add(st.exportClause.name.text);
+        else if (st.moduleSpecifier && ts.isStringLiteral(st.moduleSpecifier)) {
+          const target = libraryEntryFile(st.moduleSpecifier.text, sf.fileName);
+          if (target && /\.(m|c)?jsx?$/.test(target)) for (const n of libraryExportNames(libraryFile(target), seen)) if (n !== 'default') names.add(n);
+        }
+      } else if (exported(st)) {
+        if (isDefault(st)) names.add('default');
+        else if ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st)) && st.name) names.add(st.name.text);
+        else if (ts.isVariableStatement(st)) for (const d of st.declarationList.declarations) for (const n of declaredNames(d.name)) names.add(n);
+      }
+    }
+    return [...names];
+  };
+
+  // ---- CommonJS modules ----------------------------------------------------------------------------------------
+  // A library file with no `import` or `export` that uses `module`, `exports` or `require` is CommonJS: its code
+  // runs once, the first time something reads it, as the body of a function given `exports`, `require` and `module`
+  // (and `exports` as `this`), and what it leaves in `module.exports` is its value.
+  const isCommonJs = (sf: ts.SourceFile): boolean => {
+    if (sf.isDeclarationFile || !/\.(c?js|jsx)$/.test(sf.fileName)) return false;
+    if (sf.statements.some((st) => ts.isImportDeclaration(st) || ts.isExportDeclaration(st) || ts.isExportAssignment(st) || (ts.canHaveModifiers(st) && !!ts.getModifiers(st)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)))) return false;
+    return sf.fileName.endsWith('.cjs') || /\b(module|exports|require)\b/.test(sf.text);
+  };
+  const cjsExports = (sf: ts.SourceFile): Expr => {
+    const id = `${path.relative(root, sf.fileName)}#module.exports`;
+    if (out.globals[id]) return { k: 'ref', id };
+    out.globals[id] = {};
+    chk(sf);
+    translatedFiles.add(sf);
+    const scope = new Set<string>(['exports', 'require', 'module', 'arguments']);
+    const vars = nestedVars(sf.statements).filter((n) => !scope.has(n));
+    for (const n of vars) scope.add(n);
+    const body: Stmt[] = [...vars.map((n): Stmt => ({ k: 'let', pat: { k: 'id', n }, v: { k: 'undef' } })), ...block(sf.statements, [scope], scope)];
+    const code: Fn = { params: ['exports', 'require', 'module'].map((n) => ({ pat: { k: 'id', n } })), body };
+    const module: Expr = { k: 'var', n: 'module' };
+    const exportsOf: Expr = { k: 'get', o: module, p: { k: 'lit', v: 'exports' } };
+    out.globals[id] = { init: { k: 'call', f: { k: 'fn', fn: { params: [{ pat: { k: 'id', n: 'module' } }], arrow: true, body: [
+      { k: 'expr', v: { k: 'call', f: { k: 'get', o: { k: 'fn', fn: code }, p: { k: 'lit', v: 'call' } }, a: [exportsOf, exportsOf, requireFor(sf), module] } },
+      { k: 'ret', v: exportsOf },
+    ] } }, a: [{ k: 'obj', props: [{ k: 'prop', key: { k: 'lit', v: 'exports' }, v: { k: 'obj', props: [] } }] }] } };
+    return { k: 'ref', id };
+  };
+  // The `require` a module is given: each module it names with a literal (`require('./x')`, a bundle's
+  // `__require("react")`) is known here and read when the call is made; any other name throws, as Node's does
+  // for a module that is not there.
+  const requireFor = (sf: ts.SourceFile): Expr => {
+    const specs = new Map<string, ts.Node>();
+    const visit = (n: ts.Node): void => {
+      if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && /require$/i.test(n.expression.text) && n.arguments.length === 1 && ts.isStringLiteralLike(n.arguments[0]) && !specs.has(n.arguments[0].text)) specs.set(n.arguments[0].text, n);
+      ts.forEachChild(n, visit);
+    };
+    visit(sf);
+    const id: Expr = { k: 'var', n: 'id' };
+    const missing: Stmt = { k: 'throw', v: { k: 'new', f: { k: 'global', n: 'Error' }, a: [{ k: 'bin', op: '+', a: { k: 'bin', op: '+', a: { k: 'lit', v: "Cannot find module '" }, b: id }, b: { k: 'lit', v: "'" } }] } };
+    const cases = [...specs].map(([spec, at]) => ({ test: { k: 'lit', v: spec }, body: [{ k: 'ret', v: libraryModule(spec, sf.fileName, at) }] }));
+    return { k: 'fn', fn: { params: [{ pat: { k: 'id', n: 'id' } }], body: [{ k: 'switch', v: id, cases: [...cases, { test: null, body: [missing] }] }] } };
+  };
+
   const isNodeBuiltin = (m: string) => m.startsWith('node:') || NODE_BUILTINS.has(m.split('/')[0]);
   const out: Program = { version: 1, entries: {}, globals: {}, modules: {}, inits: {}, effects: {}, boot: {}, problems: [] };
   const queue: { id: string; decl: ts.Node }[] = [];
@@ -214,6 +374,62 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     visit(sf);
   };
 
+  // ---- early errors -------------------------------------------------------------------------------------------
+  // A program that is not valid JavaScript is refused, as an engine refuses it before running a line of it: every
+  // syntax error TypeScript's parser finds in a file the translation read, and of its checker's findings, only those
+  // that are ECMAScript early errors (EARLY_ERRORS). A type error is not one: a valid program with one still runs.
+  // A library's file is parsed on its own, without types, so only its syntax is checked.
+  const translatedFiles = new Set<ts.SourceFile>();
+  const reportEarlyErrors = () => {
+    for (const sf of translatedFiles) {
+      const p = programs.find((x) => x.getSourceFile(sf.fileName) === sf);
+      if (!p || sf.isDeclarationFile) continue;
+      const own = p === program && !/[\\/]node_modules[\\/]/.test(sf.fileName);
+      const found = [...p.getSyntacticDiagnostics(sf), ...(own ? p.getSemanticDiagnostics(sf).filter((d) => isEarlyError(d, sf)) : [])];
+      for (const d of found) {
+        if (d.category !== ts.DiagnosticCategory.Error) continue;
+        const at = d.start ?? 0;
+        const line = sf.getLineAndCharacterOfPosition(at).line + 1;
+        const text = sf.text.slice(at, at + Math.max(d.length ?? 0, 1)).slice(0, 80).replace(/\s+/g, ' ');
+        out.problems.push(`${path.relative(root, sf.fileName)}:${line} invalid JavaScript, TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ').replace(/: /g, ' - ')}: ${text}`);
+      }
+    }
+  };
+  const isEarlyError = (d: ts.Diagnostic, sf: ts.SourceFile): boolean =>
+    EARLY_ERRORS.has(d.code)
+    // A file that is not a module shares its top level with the other scripts of the TypeScript program; a bundle
+    // makes each file a module of its own, so a name declared in two of them is not declared twice.
+    && !(d.code === 2451 && !ts.isExternalModule(sf))
+    && !checkerIsWrong(d, sf);
+  // Where TypeScript's checker reports valid JavaScript as invalid, found by Test262's valid programs: a static
+  // method named `constructor` may be a generator or an accessor (only the instance constructor may not); `await`
+  // names a binding in a function inside a class static block; a private name read from a static method of the
+  // class that declares it (`static g() { return this.#f(); }`) is declared there.
+  const checkerIsWrong = (d: ts.Diagnostic, sf: ts.SourceFile): boolean => {
+    const at = nodeAt(sf, d.start ?? 0);
+    if (!at) return false;
+    const up = (test: (n: ts.Node) => boolean): ts.Node | undefined => { for (let n: ts.Node | undefined = at; n; n = n.parent) if (test(n)) return n; return undefined; };
+    if (d.code === 1341 || d.code === 1368) {
+      const member = up((n) => ts.isClassElement(n));
+      return !!member && !!ts.getCombinedModifierFlags(member as ts.Declaration) && (ts.getCombinedModifierFlags(member as ts.Declaration) & ts.ModifierFlags.Static) !== 0;
+    }
+    if (d.code === 1359 && at.getText(sf) === 'await') {
+      const boundary = up((n) => ts.isClassStaticBlockDeclaration(n) || (ts.isFunctionLike(n) && !ts.isArrowFunction(n)));
+      return !!boundary && !ts.isClassStaticBlockDeclaration(boundary);
+    }
+    if (d.code === 1111 && ts.isPrivateIdentifier(at)) {
+      return !!up((n) => ts.isClassLike(n) && n.members.some((m) => !!m.name && ts.isPrivateIdentifier(m.name) && m.name.text === at.text));
+    }
+    return false;
+  };
+  // The innermost node that holds a position.
+  const nodeAt = (sf: ts.SourceFile, pos: number): ts.Node | undefined => {
+    let found: ts.Node | undefined;
+    const visit = (n: ts.Node): void => { if (n.getStart(sf) <= pos && pos < n.getEnd()) { found = n; ts.forEachChild(n, visit); } };
+    ts.forEachChild(sf, visit);
+    return found;
+  };
+
   const where = (n: ts.Node) => { const sf = n.getSourceFile(); const p = sf.getLineAndCharacterOfPosition(n.getStart(sf)); return `${path.relative(root, sf.fileName)}:${p.line + 1}`; };
   // Reaching what could not be translated fails the render (`--allow-problems` writes the program anyway), so it
   // never passes for `undefined`.
@@ -237,6 +453,8 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     while (ts.isParenthesizedExpression(at.parent) || ts.isNonNullExpression(at.parent) || ts.isAsExpression(at.parent)) at = at.parent;
     const p = at.parent;
     if (ts.isTypeOfExpression(p) || ts.isDeleteExpression(p)) return true;
+    // Kept in a variable to be tested later, as a polyfill does (`var getSymbols = Object.getOwnPropertySymbols`).
+    if (ts.isVariableDeclaration(p) && p.initializer === at) return true;
     if (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) return true;
     if (ts.isBinaryExpression(p)) {
       const op = p.operatorToken.kind;
@@ -287,6 +505,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   // A declaration's global id, queued for translation the first time it is referenced.
   const idOf = (decl: ts.Node): string => {
     const sf = decl.getSourceFile();
+    translatedFiles.add(sf);
     const name = (decl as any).name?.getText?.() ?? 'default';
     const id = `${path.relative(root, sf.fileName)}#${name}@${decl.getStart(sf)}`;
     if (!queued.has(id)) { queued.add(id); queue.push({ id, decl }); }
@@ -337,7 +556,8 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
       const spec = (importDecl.parent.parent.moduleSpecifier as ts.StringLiteral).text;
       const file = moduleFile(spec, node.getSourceFile().fileName);
       if (file) return nsOf(file, node);
-      return problem(node, `namespace import of ${spec}, which ships only type declarations`);
+      // A package whose types TypeScript read: the namespace of the JavaScript it ships.
+      return libraryModule(spec, node.getSourceFile().fileName, node);
     }
     if (importDecl && (ts.isImportSpecifier(importDecl) || ts.isImportClause(importDecl))) {
       const real = (sym.flags & ts.SymbolFlags.Alias) ? chk(node).getAliasedSymbol(sym) : sym;
@@ -346,6 +566,8 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
       const mod = moduleOf(importDecl);
       const name = ts.isImportSpecifier(importDecl) ? (importDecl.propertyName ?? importDecl.name).text : 'default';
       // The server's own modules (`node:fs`, `path`) are not there: like a browser global, the name is absent.
+      // `createRequire(import.meta.url)`, as a server bundle's banner makes `require`: the modules this file names.
+      if (mod && /^(node:)?module$/.test(mod) && name === 'createRequire') return { k: 'fn', fn: { params: [], body: [{ k: 'ret', v: requireFor(node.getSourceFile()) }], arrow: true } };
       if (mod && isNodeBuiltin(mod)) return { k: 'host', n: `${mod}#${name}` };
       // A stylesheet imported for its text (`import css from './x.css'`, Vite's `?raw`).
       if (mod && name === 'default' && /\.css(\?raw)?$/.test(mod)) {
@@ -353,9 +575,12 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
         if (file) return { k: 'lit', v: fs.readFileSync(file, 'utf8') };
       }
       if (mod && INTRINSICS[mod]?.[name]) return { k: 'global', n: INTRINSICS[mod][name] };
-      if ((!realDecl || realDecl.getSourceFile().isDeclarationFile) && mod && !REACT_MODULES.has(mod)) return libraryExport(mod, node.getSourceFile().fileName, name, node);
+      if ((!realDecl || realDecl.getSourceFile().isDeclarationFile || isCommonJs(realDecl.getSourceFile())) && mod && !REACT_MODULES.has(mod)) return libraryExport(mod, node.getSourceFile().fileName, name, node);
       void imp;
     }
+    // `const React = require('react')` in JavaScript: TypeScript reads it as an import, but it is a variable
+    // whose value the call makes.
+    if (importDecl && ts.isVariableDeclaration(importDecl) && moduleVariable(importDecl) && !importDecl.getSourceFile().isDeclarationFile && (sym.flags & ts.SymbolFlags.Alias)) return declRef(importDecl, node);
     if (sym.flags & ts.SymbolFlags.Alias) sym = chk(node).getAliasedSymbol(sym);
     const decl = sym.valueDeclaration ?? sym.declarations?.[0];
     if (!decl) return GLOBALS.has(name) ? { k: 'global', n: name } : notDefined(name);
@@ -371,6 +596,14 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     return declRef(decl, node);
   };
   const declRef = (decl: ts.Node, node: ts.Node): Expr => {
+    // An overloaded function: its signatures come first, the one with a body is the code.
+    if (ts.isFunctionDeclaration(decl) && !decl.body && decl.name && !decl.getSourceFile().isDeclarationFile) {
+      const body = chk(decl).getSymbolAtLocation(decl.name)?.declarations?.find((d) => ts.isFunctionDeclaration(d) && d.body);
+      if (body) decl = body;
+    }
+    // A declaration with no code behind it (`declare function f(): void`, anything in a `.d.ts`) is never run as if it
+    // were the code: an empty function or `undefined` in its place would render silently wrong.
+    if (isAmbient(decl)) return problem(node, `only a type declaration is available (${path.relative(root, decl.getSourceFile().fileName)}); the library must ship its source`);
     if (ts.isFunctionDeclaration(decl) || ts.isClassDeclaration(decl) || moduleVariable(decl) || ts.isEnumDeclaration(decl) || ts.isExportAssignment(decl) || (ts.isBindingElement(decl) && moduleVariable(bindingRoot(decl))))
       return { k: 'ref', id: idOf(decl) };
     // A JSON module imported by its default export is its value.
@@ -380,6 +613,8 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     return problem(node, `unsupported reference to ${ts.SyntaxKind[decl.kind]}`);
   };
 
+  const isAmbient = (decl: ts.Node): boolean =>
+    decl.getSourceFile().isDeclarationFile || (ts.isFunctionDeclaration(decl) && !decl.body) || (!ts.isSourceFile(decl) && (ts.getCombinedModifierFlags(decl as ts.Declaration) & ts.ModifierFlags.Ambient) !== 0);
   const moduleVariable = (decl: ts.Node): boolean =>
     ts.isVariableDeclaration(decl) && ts.isVariableStatement(decl.parent.parent) && ts.isSourceFile(decl.parent.parent.parent);
   // The declaration a name in a destructuring pattern belongs to (`const { a: { b } } = v` for `b`).
@@ -406,6 +641,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     if (!/\.(m|c)?[jt]sx?$/.test(file)) return { k: 'ns', id };
     const sf = programs.map((p) => p.getSourceFile(file)).find(Boolean);
     if (!sf) return problem(at, `module ${id} is not in the TypeScript program`);
+    translatedFiles.add(sf);
     const c = chk(sf);
     const sym = c.getSymbolAtLocation(sf);
     const exports: Record<string, Expr> = {};
@@ -486,6 +722,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     if (!sf) return;
     // Its checker binds the file, so every node in it knows its parents (a library file is parsed on its own).
     chk(sf);
+    translatedFiles.add(sf);
     out.effects[id] = sf.statements.map(effect).filter((e): e is Expr => e !== null);
   };
   // The modules a file imports, as its compiled JavaScript does: TypeScript drops an import used only for types,
@@ -582,8 +819,10 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
       shipFilesBeside(n.getSourceFile());
       return { k: 'lit', v: 'file:///' + path.relative(root, file).split(path.sep).map(encodeURIComponent).join('/') };
     }
-    if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) return { k: 'lit', v: n.text };
+    if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) return stringLit(n.text, n);
     if (ts.isNumericLiteral(n)) return { k: 'lit', v: Number(n.text) };
+    // `0x1Fn`, `1_000n`: the digits in base 10, which the runtime reads as a BigInt.
+    if (ts.isBigIntLiteral(n)) return { k: 'bigint', v: BigInt(n.text.replace(/_/g, '').slice(0, -1)).toString() };
     if (n.kind === ts.SyntaxKind.TrueKeyword) return { k: 'lit', v: true };
     if (n.kind === ts.SyntaxKind.FalseKeyword) return { k: 'lit', v: false };
     if (n.kind === ts.SyntaxKind.NullKeyword) return { k: 'lit', v: null };
@@ -591,7 +830,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     if (n.kind === ts.SyntaxKind.SuperKeyword) return { k: 'super' };
     if (ts.isIdentifier(n)) return n.text === 'undefined' ? { k: 'undef' } : resolveIdent(n, L);
     if (ts.isRegularExpressionLiteral(n)) { const m = /^\/(.*)\/([a-z]*)$/s.exec(n.text)!; return { k: 'regex', src: m[1], flags: m[2] }; }
-    if (ts.isTemplateExpression(n)) return { k: 'tpl', parts: [n.head.text, ...n.templateSpans.flatMap((s) => [expr(s.expression, L), s.literal.text])] };
+    if (ts.isTemplateExpression(n)) return { k: 'tpl', parts: [templateText(n.head), ...n.templateSpans.flatMap((s) => [expr(s.expression, L), templateText(s.literal)])] };
     if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) {
       const missing = missingMember(n);
       if (missing) return problem(used(n), `${missing} is not implemented in lyite`);
@@ -631,6 +870,8 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
       const text = ts.tokenToString(op)!;
       if (/^(\+|-|\*|\/|%|\*\*|&&|\|\||\?\?|<<|>>|>>>|&|\||\^)=$/.test(text)) return { k: 'assign', op: text, t: target(n.left, L), v: expr(n.right, L) };
       if (op === ts.SyntaxKind.CommaToken) return { k: 'seq', items: [expr(n.left, L), expr(n.right, L)] };
+      const run = operatorRun(n);
+      if (run) return { k: 'chain', op: text, items: run.map((x) => expr(x, L)) };
       if (text === '&&' || text === '||' || text === '??') return { k: 'logic', op: text, a: expr(n.left, L), b: expr(n.right, L) };
       return { k: 'bin', op: text, a: expr(n.left, L), b: expr(n.right, L) };
     }
@@ -645,9 +886,12 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     // `String.raw` (or a name for it) applied to a template: the text as written, with the values in it.
     if (ts.isTaggedTemplateExpression(n) && isStringRaw(n.tag)) {
       const t = n.template;
-      if (ts.isNoSubstitutionTemplateLiteral(t)) return { k: 'lit', v: t.rawText ?? t.text };
-      return { k: 'tpl', parts: [t.head.rawText ?? t.head.text, ...t.templateSpans.flatMap((s) => [expr(s.expression, L), s.literal.rawText ?? s.literal.text])] };
+      // The raw text as the language reads it: each line break is `\n`.
+      const raw = (p: ts.TemplateLiteralLikeNode) => (p.rawText ?? p.text).replace(/\r\n?/g, '\n');
+      if (ts.isNoSubstitutionTemplateLiteral(t)) return { k: 'lit', v: raw(t) };
+      return { k: 'tpl', parts: [raw(t.head), ...t.templateSpans.flatMap((s) => [expr(s.expression, L), raw(s.literal)])] };
     }
+    if (ts.isTaggedTemplateExpression(n)) return taggedTemplate(n, L);
     if (ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n) || ts.isJsxFragment(n)) return jsx(n, L);
     if (ts.isSpreadElement(n)) return { k: 'spread', v: expr(n.expression, L) };
     if (ts.isClassExpression(n)) {
@@ -676,6 +920,53 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     const d = chk(tag).getSymbolAtLocation(tag)?.valueDeclaration;
     return !!d && ts.isVariableDeclaration(d) && !!d.initializer && !!(d.parent.flags & ts.NodeFlags.Const) && isStringRaw(d.initializer, depth + 1);
   };
+  // ---- strings the runtime cannot hold -------------------------------------------------------------------------
+  // A JavaScript string is UTF-16 and may hold half of a surrogate pair on its own (`'\uD800'`); a lyite string is
+  // Unicode text and cannot. Such a literal is named here, where it is written, instead of the program failing to load.
+  const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  const stringLit = (text: string, at: ts.Node): Expr => (LONE_SURROGATE.test(text) ? problem(at, 'a string with a lone UTF-16 surrogate, which lyite strings cannot hold') : { k: 'lit', v: text });
+  // A piece of a template's text: a string in the `tpl` parts, or the problem in its place.
+  const templateText = (p: ts.TemplateLiteralLikeNode): string | Expr => (LONE_SURROGATE.test(p.text) ? stringLit(p.text, p) : p.text);
+
+  // ---- long runs of one operator ------------------------------------------------------------------------------
+  // `a || b || c || …` parses as `((a || b) || c) || …`, one level deeper per operand; a program's loader reads
+  // nesting only so deep, and a parser's generated code can chain a hundred conditions. A run longer than
+  // LONG_RUN operands is written flat, as `chain`, evaluated left to right exactly as the nested form is.
+  const LONG_RUN = 16;
+  const operatorRun = (n: ts.BinaryExpression): ts.Expression[] | null => {
+    const kind = n.operatorToken.kind;
+    const operands: ts.Expression[] = [n.right];
+    let at: ts.Expression = n.left;
+    while (ts.isBinaryExpression(at) && at.operatorToken.kind === kind) { operands.push(at.right); at = at.left; }
+    operands.push(at);
+    return operands.length > LONG_RUN ? operands.reverse() : null;
+  };
+
+  // ---- tagged templates ----------------------------------------------------------------------------------------
+  // `tag\`a${x}b\`` calls the tag with the template's strings, then the values. The strings are one array per place
+  // in the source, made the first time that place runs and the same array every time after (GetTemplateObject): the
+  // cooked texts, frozen, with the raw texts as a frozen, non-enumerable `raw`. A text with an escape that is not
+  // valid cooks to `undefined`, as a tag may be given one (`String.raw\`\unicode\``).
+  const taggedTemplate = (n: ts.TaggedTemplateExpression, L: Set<string>[]): Expr => {
+    const t = n.template;
+    const pieces = ts.isNoSubstitutionTemplateLiteral(t) ? [t] : [t.head, ...t.templateSpans.map((s) => s.literal)];
+    const values = ts.isNoSubstitutionTemplateLiteral(t) ? [] : t.templateSpans.map((s) => expr(s.expression, L));
+    return { k: 'call', f: expr(n.tag, L), a: [templateObject(n, pieces), ...values] };
+  };
+  const templateObject = (n: ts.TaggedTemplateExpression, pieces: ts.TemplateLiteralLikeNode[]): Expr => {
+    const sf = n.getSourceFile();
+    const id = `${path.relative(root, sf.fileName)}#\`@${n.template.getStart(sf)}`;
+    if (!out.globals[id]) {
+      const invalid = (p: ts.TemplateLiteralLikeNode) => ((p as any).templateFlags ?? 0) & ts.TokenFlags.ContainsInvalidEscape;
+      const cooked: Expr[] = pieces.map((p) => (invalid(p) ? { k: 'undef' } : stringLit(p.text, p)));
+      // The raw text as written, with each line break made `\n`, as the language reads it.
+      const raw: Expr[] = pieces.map((p) => stringLit((p.rawText ?? p.text).replace(/\r\n?/g, '\n'), p));
+      const object = (name: string, a: Expr[]): Expr => ({ k: 'call', f: { k: 'get', o: { k: 'global', n: 'Object' }, p: { k: 'lit', v: name } }, a });
+      const strings = object('defineProperty', [{ k: 'arr', items: cooked }, { k: 'lit', v: 'raw' }, { k: 'obj', props: [{ k: 'prop', key: { k: 'lit', v: 'value' }, v: object('freeze', [{ k: 'arr', items: raw }]) }] }]);
+      out.globals[id] = { init: object('freeze', [strings]) };
+    }
+    return { k: 'ref', id };
+  };
   const isOptionalChain = (n: ts.Node) => !!(n.flags & ts.NodeFlags.OptionalChain);
   const args = (list: ts.NodeArray<ts.Expression>, L: Set<string>[]) => list.map((a) => ts.isSpreadElement(a) ? { k: 'spread', v: expr(a.expression, L) } : expr(a, L));
   const target = (n: ts.Expression, L: Set<string>[]): Expr => {
@@ -689,32 +980,47 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   const assignPattern = (n: ts.Expression, L: Set<string>[]): Pattern => {
     if (ts.isParenthesizedExpression(n)) return assignPattern(n.expression, L);
     const withDefault = (e: ts.Expression) => ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.EqualsToken ? { pat: assignPattern(e.left, L), def: expr(e.right, L) } : { pat: assignPattern(e, L) };
-    const restName = (e: ts.Expression): string | undefined => { if (ts.isIdentifier(e) && L.some((s) => s.has(e.text))) return e.text; problem(e, 'rest element that is not a local name'); return undefined; };
     if (ts.isArrayLiteralExpression(n)) {
-      const items: ({ pat: Pattern; def?: Expr } | null)[] = []; let rest: string | undefined;
+      const items: ({ pat: Pattern; def?: Expr } | null)[] = []; let rest: Pattern | undefined;
       for (const e of n.elements) {
         if (ts.isOmittedExpression(e)) items.push(null);
-        else if (ts.isSpreadElement(e)) rest = restName(e.expression);
+        else if (ts.isSpreadElement(e)) rest = assignPattern(e.expression, L);
         else items.push(withDefault(e));
       }
-      return { k: 'arr', items, rest };
+      return { k: 'arr', items, ...restOf(rest) };
     }
     if (ts.isObjectLiteralExpression(n)) {
-      const props: { key: string; pat: Pattern; def?: Expr }[] = []; let rest: string | undefined;
+      const props: PatternProp[] = []; let rest: Pattern | undefined;
       for (const p of n.properties) {
-        if (ts.isSpreadAssignment(p)) rest = restName(p.expression);
+        if (ts.isSpreadAssignment(p)) rest = assignPattern(p.expression, L);
         else if (ts.isShorthandPropertyAssignment(p)) props.push({ key: p.name.text, pat: assignPattern(p.name, L), def: p.objectAssignmentInitializer ? expr(p.objectAssignmentInitializer, L) : undefined });
-        else if (ts.isPropertyAssignment(p) && !ts.isComputedPropertyName(p.name)) props.push({ key: (p.name as ts.Identifier).text, ...withDefault(p.initializer) });
+        else if (ts.isPropertyAssignment(p)) props.push({ ...patternKey(p.name, L), ...withDefault(p.initializer) });
         else problem(p, 'destructuring member');
       }
-      return { k: 'obj', props, rest };
+      return { k: 'obj', props, ...restOf(rest) };
     }
     if (ts.isIdentifier(n) && L.some((s) => s.has(n.text))) return { k: 'id', n: n.text };
     return { k: 'target', t: target(n, L) };
   };
+  // ---- destructuring: computed names and rest patterns ---------------------------------------------------------
+  // The name a property of a pattern reads: written out (`{ a: x }`, `{ 'a-b': x }`, `{ 1: x }`), or computed
+  // (`{ [k]: x }`), which is evaluated when the pattern binds.
+  const patternKey = (name: ts.PropertyName, L: Set<string>[]): { key: string } | { ck: Expr } => {
+    if (ts.isComputedPropertyName(name)) return { ck: expr(name.expression, L) };
+    if (ts.isNumericLiteral(name)) return { key: String(Number(name.text)) };
+    if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name) || ts.isPrivateIdentifier(name)) return { key: name.text };
+    if (ts.isBigIntLiteral(name)) return { key: BigInt(name.text.slice(0, -1)).toString() };
+    problem(name, 'destructuring member');
+    return { key: '' };
+  };
+  // A `...rest` of a pattern: a plain name stays a name; anything else (`...[a, b]`, `...o.p`) is a pattern of its own.
+  const restOf = (rest: Pattern | undefined): { rest?: string; restPat?: Pattern } =>
+    !rest ? {} : rest.k === 'id' ? { rest: rest.n } : { restPat: rest };
+
   const propName = (name: ts.PropertyName, L: Set<string>[]): Expr => {
     if (ts.isIdentifier(name) || ts.isPrivateIdentifier(name)) return { k: 'lit', v: name.text };
-    if (ts.isStringLiteral(name) || ts.isNumericLiteral(name)) return { k: 'lit', v: name.text };
+    if (ts.isStringLiteral(name)) return stringLit(name.text, name);
+    if (ts.isNumericLiteral(name)) return { k: 'lit', v: name.text };
     if (ts.isComputedPropertyName(name)) return expr(name.expression, L);
     return problem(name, 'property name');
   };
@@ -761,22 +1067,22 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   const pattern = (n: ts.BindingName | ts.ObjectLiteralExpression | ts.ArrayLiteralExpression, L: Set<string>[], declare: Set<string> | null): Pattern => {
     if (ts.isIdentifier(n)) { declare?.add(n.text); return { k: 'id', n: n.text }; }
     if (ts.isObjectBindingPattern(n)) {
-      const props: { key: string; pat: Pattern; def?: Expr }[] = []; let rest: string | undefined;
+      const props: PatternProp[] = []; let rest: Pattern | undefined;
       for (const e of n.elements) {
-        if (e.dotDotDotToken) { rest = (e.name as ts.Identifier).text; declare?.add(rest); continue; }
-        const key = e.propertyName ? (e.propertyName as any).text : (e.name as ts.Identifier).text;
-        props.push({ key, pat: pattern(e.name, L, declare), def: e.initializer ? expr(e.initializer, L) : undefined });
+        if (e.dotDotDotToken) { rest = pattern(e.name, L, declare); continue; }
+        const key = e.propertyName ? patternKey(e.propertyName, L) : { key: (e.name as ts.Identifier).text };
+        props.push({ ...key, pat: pattern(e.name, L, declare), def: e.initializer ? expr(e.initializer, L) : undefined });
       }
-      return { k: 'obj', props, rest };
+      return { k: 'obj', props, ...restOf(rest) };
     }
     if (ts.isArrayBindingPattern(n)) {
-      const items: ({ pat: Pattern; def?: Expr } | null)[] = []; let rest: string | undefined;
+      const items: ({ pat: Pattern; def?: Expr } | null)[] = []; let rest: Pattern | undefined;
       for (const e of n.elements) {
         if (ts.isOmittedExpression(e)) { items.push(null); continue; }
-        if (e.dotDotDotToken) { rest = (e.name as ts.Identifier).text; declare?.add(rest); continue; }
+        if (e.dotDotDotToken) { rest = pattern(e.name, L, declare); continue; }
         items.push({ pat: pattern(e.name, L, declare), def: e.initializer ? expr(e.initializer, L) : undefined });
       }
-      return { k: 'arr', items, rest };
+      return { k: 'arr', items, ...restOf(rest) };
     }
     problem(n, 'assignment pattern');
     return { k: 'id', n: '_' };
@@ -879,8 +1185,10 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   // A declaring pattern as an assigning one: each name it declares becomes the variable of that name.
   const targets = (p: Pattern): Pattern => {
     if (p.k === 'id') return { k: 'target', t: { k: 'var', n: p.n } };
-    if (p.k === 'obj') return { ...p, props: p.props.map((x) => ({ ...x, pat: targets(x.pat) })) };
-    if (p.k === 'arr') return { ...p, items: p.items.map((x) => x && { ...x, pat: targets(x.pat) }) };
+    // A rest name becomes a place too: `{ restPat }` in place of the declared `rest`.
+    const rest = (q: { rest?: string; restPat?: Pattern }) => (q.rest !== undefined ? { rest: undefined, restPat: targets({ k: 'id', n: q.rest }) } : q.restPat ? { restPat: targets(q.restPat) } : {});
+    if (p.k === 'obj') return { ...p, props: p.props.map((x) => ({ ...x, pat: targets(x.pat) })), ...rest(p) };
+    if (p.k === 'arr') return { ...p, items: p.items.map((x) => x && { ...x, pat: targets(x.pat) }), ...rest(p) };
     return p;
   };
   const sub = (s: ts.Statement, L: Set<string>[]) => ts.isBlock(s) ? block(s.statements, L) : stmt(s, [...L, new Set()], new Set());
@@ -946,13 +1254,17 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     return c;
   };
 
+  // A module-level `var` reads as `undefined` inside its own initialiser (TypeScript's enum output,
+  // `var E = ((E2) => { ... })(E || {})`), where a `let` or `const` would not be initialised yet.
+  const hoistedVar = (decl: ts.VariableDeclaration): { var?: true } => (ts.isVariableDeclarationList(decl.parent) && isVar(decl.parent) ? { var: true } : {});
+
   // ---- module-level declarations -----------------------------------------------------------------------------
   const top = (id: string, decl: ts.Node) => {
     if (ts.isFunctionDeclaration(decl)) out.globals[id] = { fn: fn(decl, [], false) };
     else if (ts.isClassDeclaration(decl)) out.globals[id] = { cls: cls(decl, []) };
     else if (ts.isVariableDeclaration(decl)) {
       // A destructuring declaration holds the value it takes apart; each name it declares is read from that value.
-      out.globals[id] = { init: decl.initializer ? expr(decl.initializer, []) : { k: 'undef' } };
+      out.globals[id] = { init: decl.initializer ? expr(decl.initializer, []) : { k: 'undef' }, ...hoistedVar(decl) };
     } else if (ts.isBindingElement(decl)) {
       // The whole pattern is matched against the declaration's value, and this one name is kept: the value is made
       // once (the declaration is a global of its own), so a call that returns the helpers runs once, as in JavaScript.
@@ -1033,6 +1345,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     for (const file of [...libraryPrograms.keys()]) visitLib(file);
     while (queue.length) { const { id, decl } = queue.shift()!; top(id, decl); }
   }
+  reportEarlyErrors();
   const libBoot = libOrder.filter((id) => out.effects[id]?.length);
   if (libBoot.length) {
     const prelude = new Set(link?.exposedBoot ?? []);
