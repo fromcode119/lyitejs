@@ -87,11 +87,17 @@ fn expand(case: &mut Value, seen: &mut std::collections::HashMap<String, Value>)
 
 #[test]
 fn intl_relative_time_format_writes_what_node_writes() {
-    let text = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/intl-relative-time-format.jsonl"
-    ))
-    .unwrap();
+    compare("intl-relative-time-format.jsonl");
+}
+
+#[test]
+fn intl_relative_time_format_writes_other_numbering_systems_as_node_does() {
+    compare("intl-relative-time-format-numbering.jsonl");
+}
+
+/// Makes every call a fixture records again and compares what it gives with what Node gave.
+fn compare(fixture: &str) {
+    let text = std::fs::read_to_string(format!("{}/tests/fixtures/{fixture}", env!("CARGO_MANIFEST_DIR"))).unwrap();
     // Values are written as strings, so that -0 survives JSON: `Number(x[2])`.
     let value = call(global("Number"), vec![x(2)]);
     let format_one = program(call(get(format(), "format"), vec![value.clone(), x(3)]));

@@ -123,6 +123,14 @@ fn intl_state_cannot_be_read_forged_or_overwritten_from_script() {
             "none",
         ),
         (
+            "Collator",
+            json!(["en", {}]),
+            "resolvedOptions",
+            json!([null, null]),
+            "@@col",
+            "en\t9\tdefault\troot\tstandard\t9\t-\t-\t9",
+        ),
+        (
             "Locale",
             json!(["en-US", null]),
             "toString",

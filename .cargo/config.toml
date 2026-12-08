@@ -1,0 +1,3 @@
+# Tests and `cargo run` read ICU's collation data from the repository; a deployed binary reads it from beside itself.
+[env]
+LYITE_ICU_DATA = { value = "data/lyite-icu.dat", relative = true }

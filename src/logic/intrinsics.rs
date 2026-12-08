@@ -47,6 +47,8 @@ pub fn is_builtin_object(name: &str) -> bool {
             | "Intl.PluralRules.prototype"
             | "Intl.RelativeTimeFormat.prototype"
             | "Intl.ListFormat.prototype"
+            | "Intl.Segmenter.prototype"
+            | "Intl.Collator.prototype"
             | "Intl.Locale.prototype"
             | "console"
     ) || super::typed::is_typed_object(name)
@@ -129,7 +131,8 @@ pub fn native_length(name: &str) -> Option<u8> {
         "promise.catch" | "promise.finally" => 1,
         "Intl.getCanonicalLocales" | "Intl.NumberFormat.supportedLocalesOf" | "intl.nf.formatToParts" => 1,
         "Intl.NumberFormat" | "intl.nf.resolvedOptions" | "intl.nf.format.get" => 0,
-        "intl.nf.formatRange" => 2,
+        "intl.nf.formatRange" | "intl.nf.formatRangeToParts" => 2,
+        "intl.nf.format" => 1,
         "Intl.DateTimeFormat.supportedLocalesOf" | "intl.dtf.formatToParts" => 1,
         "Intl.DateTimeFormat" | "intl.dtf.resolvedOptions" | "intl.dtf.format.get" => 0,
         "intl.dtf.format" => 1,
@@ -141,7 +144,13 @@ pub fn native_length(name: &str) -> Option<u8> {
         "Intl.RelativeTimeFormat.supportedLocalesOf" => 1,
         "intl.rtf.format" | "intl.rtf.formatToParts" => 2,
         "Intl.ListFormat" | "intl.lf.resolvedOptions" => 0,
+        "Intl.Segmenter" | "intl.seg.resolvedOptions" => 0,
+        "Intl.Segmenter.supportedLocalesOf" | "intl.seg.segment" | "intl.segs.containing" => 1,
+        "intl.segs.iterator" | "intl.segit.next" => 0,
         "Intl.ListFormat.supportedLocalesOf" | "intl.lf.format" | "intl.lf.formatToParts" => 1,
+        "Intl.Collator" | "intl.col.resolvedOptions" | "intl.col.compare.get" => 0,
+        "Intl.Collator.supportedLocalesOf" => 1,
+        "intl.col.compare" => 2,
         "console.log" => 0,
         "o.hasOwnProperty" | "o.isPrototypeOf" | "o.propertyIsEnumerable" => 1,
         "o.toString" | "o.toLocaleString" | "o.valueOf" => 0,
@@ -184,7 +193,7 @@ pub fn native_length(name: &str) -> Option<u8> {
         n if n.starts_with("s.") => 1,
         "a.slice" | "a.splice" | "a.with" => 2,
         "a.entries" | "a.flat" | "a.keys" | "a.pop" | "a.reverse" | "a.shift" | "a.toReversed" | "a.toString"
-        | "a.values" => 0,
+        | "a.toLocaleString" | "a.values" => 0,
         n if n.starts_with("a.") => 1,
         n => return super::typed::native_length(n),
     })
@@ -208,6 +217,8 @@ pub(crate) fn short_name(name: &'static str) -> &'static str {
             _ => "get unicodeSets",
         },
         "sym.description" => "get description",
+        "intl.nf.format.get" | "intl.dtf.format.get" => "get format",
+        "intl.col.compare.get" => "get compare",
         // The functions that resolve or reject a promise have no name.
         "promise.resolve-fn" | "promise.reject-fn" => "",
         "re.@@Symbol.match" => "[Symbol.match]",
@@ -532,6 +543,24 @@ impl Interp<'_> {
                 put(o, "PluralRules", self.native("Intl.PluralRules"), METHOD);
                 put(o, "RelativeTimeFormat", self.native("Intl.RelativeTimeFormat"), METHOD);
                 put(o, "ListFormat", self.native("Intl.ListFormat"), METHOD);
+                put(o, "Segmenter", self.native("Intl.Segmenter"), METHOD);
+                put(o, "Collator", self.native("Intl.Collator"), METHOD);
+            }
+            "Intl.Collator" => self.ctor(o, "Intl.Collator.prototype", &["Intl.Collator.supportedLocalesOf"]),
+            "Intl.Collator.prototype" => {
+                o.0.borrow_mut().proto = self.native("Object.prototype").obj().cloned();
+                put(o, "constructor", self.native("Intl.Collator"), METHOD);
+                self.getter(o, "compare", "intl.col.compare.get");
+                put(o, "resolvedOptions", self.native("intl.col.resolvedOptions"), METHOD);
+                put(o, "@@Symbol.toStringTag", V::str("Intl.Collator"), NO_ENUM | NO_WRITE);
+            }
+            "Intl.Segmenter" => self.ctor(o, "Intl.Segmenter.prototype", &["Intl.Segmenter.supportedLocalesOf"]),
+            "Intl.Segmenter.prototype" => {
+                o.0.borrow_mut().proto = self.native("Object.prototype").obj().cloned();
+                put(o, "constructor", self.native("Intl.Segmenter"), METHOD);
+                put(o, "segment", self.native("intl.seg.segment"), METHOD);
+                put(o, "resolvedOptions", self.native("intl.seg.resolvedOptions"), METHOD);
+                put(o, "@@Symbol.toStringTag", V::str("Intl.Segmenter"), NO_ENUM | NO_WRITE);
             }
             "Intl.ListFormat" => self.ctor(o, "Intl.ListFormat.prototype", &["Intl.ListFormat.supportedLocalesOf"]),
             "Intl.ListFormat.prototype" => {
@@ -632,7 +661,12 @@ impl Interp<'_> {
                 put(o, "formatToParts", self.native("intl.nf.formatToParts"), METHOD);
                 put(o, "resolvedOptions", self.native("intl.nf.resolvedOptions"), METHOD);
                 put(o, "formatRange", self.native("intl.nf.formatRange"), METHOD);
-                put(o, "formatRangeToParts", self.native("intl.nf.formatRange"), METHOD);
+                put(
+                    o,
+                    "formatRangeToParts",
+                    self.native("intl.nf.formatRangeToParts"),
+                    METHOD,
+                );
                 put(
                     o,
                     "@@Symbol.toStringTag",
@@ -2019,6 +2053,8 @@ impl Interp<'_> {
                             | "Intl.PluralRules"
                             | "Intl.RelativeTimeFormat"
                             | "Intl.ListFormat"
+                            | "Intl.Segmenter"
+                            | "Intl.Collator"
                     )
                     || super::typed::TYPED.contains(n)
             }

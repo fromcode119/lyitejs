@@ -75,6 +75,12 @@ test('symbol-keyed properties: listed, copied and spread as JavaScript does', as
   T(() => Reflect.ownKeys({ [Symbol.for('q')]: 1 })[0] === Symbol.for('q'));
   T(() => Reflect.ownKeys({ [Symbol.iterator]: 1 })[0] === Symbol.iterator);
   T(() => Symbol('x') === Symbol('x'));
+  T(() => s == Object(s));
+  T(() => Object(s) == s);
+  T(() => s == Object(s2));
+  T(() => s == { valueOf: () => s });
+  T(() => s == { toString: () => s });
+  T(() => [s == Object(1n), Object(1n) == s, s == { valueOf: () => 1n }, s == [], s == {}].join());
   T(() => { Object.defineProperty(o, s2, { enumerable: false }); return [Reflect.ownKeys({ ...o }).length, Object.getOwnPropertySymbols(o).length]; });
   T(() => Reflect.ownKeys(new Proxy({}, { ownKeys: () => ['a', s] }))[1] === s);
   T(() => new Map([[s, 1]]).get(Object.getOwnPropertySymbols(o)[1]));

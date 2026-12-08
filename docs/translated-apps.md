@@ -65,7 +65,7 @@ As a safety net, a call the translation could not see that reaches a member a bu
 
 ## Intl
 
-A translated app formats dates, plurals, relative times, lists and numbers as Node 22 with ICU 78.3 and CLDR 48 does, in every locale and time zone it knows: the same text, parts and resolved options.
+A translated app formats dates, plurals, relative times, lists and numbers, and orders text, as Node 22 with ICU 78.3 and CLDR 48 does, in every locale and time zone it knows: the same text, parts, order and resolved options.
 
 | Built-in | What it covers |
 |---|---|
@@ -74,16 +74,19 @@ A translated app formats dates, plurals, relative times, lists and numbers as No
 | `Intl.RelativeTimeFormat` | every unit, style and `numeric` mode |
 | `Intl.ListFormat` | conjunction, disjunction and unit lists in every style |
 | `Intl.NumberFormat`, `Number.prototype.toLocaleString` | numbers, percents, currencies and compact numbers, every rounding mode and increment |
+| `Intl.Collator`, `String.prototype.localeCompare` | every locale and its collation types (`-u-co-phonebk`, `collation: 'stroke'`), `usage`, `sensitivity`, `ignorePunctuation`, `numeric`, `caseFirst`, `resolvedOptions`, `supportedLocalesOf` |
+| `String.prototype.normalize` | NFC, NFD, NFKC and NFKD |
 | `Intl.getCanonicalLocales`, `Intl.Locale`, `Intl.DisplayNames` | canonical tags, `maximize()`, language names in English |
 
 What is not there stops the render and names itself, so a page is never written differently from Node:
 
 - A calendar other than Gregorian and the locale's own (`-u-ca-japanese`, `calendar: 'buddhist'` in `en`).
 - A numbering system in `Intl.RelativeTimeFormat` other than the locale's own.
-- `Intl.Collator`, `Intl.Segmenter`, `Intl.DurationFormat` and `Intl.supportedValuesOf`.
-- `String.prototype.localeCompare` of text other than printable ASCII, in a locale other than English, or with options.
+- `Intl.Segmenter`, `Intl.DurationFormat` and `Intl.supportedValuesOf`.
 - In `Intl.NumberFormat`: units, scientific and engineering notation, and `formatRange`.
 - In `Intl.DisplayNames`: any locale but English, and types other than `language`.
+
+Collation reads ICU's own collation data, 3.4 MB, from `lyite-icu.dat`, which is not built into the binary: deploy it beside `lyite` or in `data/` next to the binary's directory (`<dir>/../data/lyite-icu.dat`); `LYITE_ICU_DATA` names another place. Every process on a machine maps the same file, so they share its pages. Without it, `Intl.Collator` and `localeCompare` stop the render and name the file.
 
 ## Built files
 

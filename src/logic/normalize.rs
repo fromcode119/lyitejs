@@ -42,7 +42,7 @@ const N_COUNT: u32 = V_COUNT * T_COUNT;
 const S_COUNT: u32 = L_COUNT * N_COUNT;
 
 /// The rank of `c`'s canonical combining class; 0 for a starter.
-fn ccc(c: u32) -> u8 {
+pub(super) fn ccc(c: u32) -> u8 {
     if c < 0x300 {
         return 0;
     }
@@ -56,7 +56,7 @@ fn decomposition(table: &'static [(u32, u16, u8)], pool: &'static [u32], c: u32)
 }
 
 /// Appends the full decomposition of `c`.
-fn decompose(c: u32, compat: bool, out: &mut Vec<u32>) {
+pub(super) fn decompose(c: u32, compat: bool, out: &mut Vec<u32>) {
     if (S_BASE..S_BASE + S_COUNT).contains(&c) {
         let s = c - S_BASE;
         out.push(L_BASE + s / N_COUNT);

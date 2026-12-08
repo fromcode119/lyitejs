@@ -138,6 +138,8 @@ fn decimal() -> Format {
         grouping: Grouping::Auto,
         notation: Notation::Standard,
         sign: SignDisplay::Auto,
+        unit: None,
+        unit_width: super::intl_unit::Width::Short,
     }
 }
 
@@ -145,6 +147,10 @@ impl Interp<'_> {
     /// `Intl.RelativeTimeFormat.supportedLocalesOf(locales, options)`.
     pub fn rtf_supported_locales(&self, locales: &V, options: &V) -> R<V> {
         let requested = self.dtf_requested(locales)?;
+        // `CoerceOptionsToObject`: `undefined` is no options, `null` cannot be an object.
+        if matches!(options, V::Null) {
+            return self.type_error("Intl.RelativeTimeFormat.supportedLocalesOf called on null or undefined");
+        }
         if !options.is_nullish() {
             self.dtf_option(options, "localeMatcher", &["lookup", "best fit"], SERVICE)?;
         }
@@ -250,13 +256,7 @@ impl Interp<'_> {
             )));
         };
         let unit_name = UNITS[u];
-        let loc = engine::locale(r.locale);
-        if r.numbering != loc.numbering {
-            return self.unsupported(format!(
-                "Intl.RelativeTimeFormat with the numbering system {}",
-                r.numbering
-            ));
-        }
+        let loc = engine::locale_in(r.locale, &r.numbering);
         let names = names(r.locale);
         if r.auto && x > -2.1 && x < 2.1 {
             // ICU allows 1% either side of -2…2.

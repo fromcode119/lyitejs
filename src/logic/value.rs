@@ -270,6 +270,10 @@ pub struct IntlState {
     pub service: &'static str,
     pub state: Str,
     pub format: RefCell<Option<V>>,
+    /// What a service works out once from `state` and keeps (a `Segments` object's boundaries); and where an
+    /// iterator over it is.
+    pub cache: RefCell<Option<Rc<dyn std::any::Any>>>,
+    pub cursor: std::cell::Cell<usize>,
 }
 
 impl IntlState {
@@ -278,6 +282,8 @@ impl IntlState {
             service,
             state: state.into(),
             format: RefCell::new(None),
+            cache: RefCell::new(None),
+            cursor: std::cell::Cell::new(0),
         })
     }
 }
