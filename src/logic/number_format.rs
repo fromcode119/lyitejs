@@ -95,7 +95,19 @@ impl Resolved {
                 increment: p.get(16)?.parse().ok()?,
             },
         })
+        .filter(|r| digits_in_range(&r.format))
     }
+}
+
+/// Whether digit options are ones the constructor can resolve to: integers 1 to 21, fractions up to 100,
+/// significant digits up to 21 and an increment of at most 5000.
+pub(super) fn digits_in_range(f: &Format) -> bool {
+    (1..=21).contains(&f.min_int)
+        && f.min_frac <= f.max_frac
+        && f.max_frac <= 100
+        && f.min_sig <= f.max_sig
+        && f.max_sig <= 21
+        && (1..=5000).contains(&f.increment)
 }
 
 /// The digit options of `SetNumberFormatDigitOptions`, resolved.
@@ -446,10 +458,7 @@ impl Interp<'_> {
     pub fn construct_number_format(&self, args: &[V]) -> R<V> {
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
         let resolved = self.nf_resolve(&a(0), &a(1))?;
-        let proto = self.native("Intl.NumberFormat.prototype").obj().cloned();
-        let o = O::new(Kind::Plain, proto);
-        o.set_own("@@nf", V::str(&resolved.encode()));
-        Ok(V::Obj(o))
+        Ok(self.intl_object("Intl.NumberFormat", "Intl.NumberFormat.prototype", resolved.encode()))
     }
 
     /// The mathematical value `format` takes: numbers as they are, strings read exactly as decimals.
@@ -503,17 +512,8 @@ impl Interp<'_> {
     }
 
     fn nf_of(&self, this: &V, method: &str) -> R<Resolved> {
-        let text = match this {
-            V::Obj(o) => o.own("@@nf"),
-            _ => None,
-        };
-        let Some(super::value::Slot::Data(V::Str(text))) = text else {
-            return self.type_error(format!(
-                "Method Intl.NumberFormat.prototype.{method} called on incompatible receiver {}",
-                self.describe(this)
-            ));
-        };
-        match Resolved::decode(&text) {
+        let state = self.intl_state(this, "Intl.NumberFormat", method)?;
+        match Resolved::decode(&state.state) {
             Some(r) => Ok(r),
             None => self.type_error("incompatible receiver"),
         }
@@ -524,16 +524,8 @@ impl Interp<'_> {
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
         match name {
             "intl.nf.format.get" => {
-                self.nf_of(this, "format")?;
-                if let V::Obj(o) = this {
-                    if let Some(super::value::Slot::Data(f)) = o.own("@@format") {
-                        return Ok(f);
-                    }
-                    let f = V::Obj(O::new(Kind::Native("intl.nf.format", Some(this.clone())), None));
-                    o.set_own("@@format", f.clone());
-                    return Ok(f);
-                }
-                self.type_error("incompatible receiver")
+                let state = self.intl_state(this, "Intl.NumberFormat", "format")?;
+                Ok(self.intl_bound_format(this, &state, "intl.nf.format"))
             }
             "intl.nf.format" => {
                 let r = self.nf_of(this, "format")?;

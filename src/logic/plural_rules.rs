@@ -6,7 +6,7 @@ use super::intl_number::{
     self as engine, Display, Format, Grouping, Notation, Num, Operands, Plural, RoundingMode, RoundingType,
     SignDisplay, Style,
 };
-use super::value::{Kind, Slot, O, V};
+use super::value::{Kind, O, V};
 
 const SERVICE: &str = "Intl.PluralRules";
 
@@ -39,6 +39,7 @@ impl Resolved {
     fn decode(text: &str) -> Option<Resolved> {
         let p: Vec<&str> = text.split(' ').collect();
         let n = |i: usize| p.get(i).and_then(|v| v.parse::<usize>().ok());
+        let (min_int, min_frac, max_frac, min_sig, max_sig) = (n(2)?, n(3)?, n(4)?, n(5)?, n(6)?);
         Some(Resolved {
             // `en-US`, the default when nothing requested is available, is kept as it is.
             locale: match *p.first()? {
@@ -47,11 +48,11 @@ impl Resolved {
             },
             ordinal: *p.get(1)? == "true",
             format: digits_format(
-                n(2)?,
-                n(3)?,
-                n(4)?,
-                n(5)?,
-                n(6)?,
+                min_int,
+                min_frac,
+                max_frac,
+                min_sig,
+                max_sig,
                 match *p.get(7)? {
                     "Significant" => RoundingType::Significant,
                     "MorePrecision" => RoundingType::MorePrecision,
@@ -63,6 +64,7 @@ impl Resolved {
                 *p.get(10)? == "true",
             ),
         })
+        .filter(|r| super::number_format::digits_in_range(&r.format))
     }
 }
 
@@ -151,24 +153,12 @@ impl Interp<'_> {
                 d.strip_if_integer,
             ),
         };
-        let proto = self.native("Intl.PluralRules.prototype").obj().cloned();
-        let o = O::new(Kind::Plain, proto);
-        o.set_own("@@pr", V::str(&resolved.encode()));
-        Ok(V::Obj(o))
+        Ok(self.intl_object(SERVICE, "Intl.PluralRules.prototype", resolved.encode()))
     }
 
     fn pr_of(&self, this: &V, method: &str) -> R<Resolved> {
-        let text = match this {
-            V::Obj(o) => o.own("@@pr"),
-            _ => None,
-        };
-        let Some(Slot::Data(V::Str(text))) = text else {
-            return self.type_error(format!(
-                "Method Intl.PluralRules.prototype.{method} called on incompatible receiver {}",
-                self.describe(this)
-            ));
-        };
-        match Resolved::decode(&text) {
+        let state = self.intl_state(this, SERVICE, method)?;
+        match Resolved::decode(&state.state) {
             Some(r) => Ok(r),
             None => self.type_error("incompatible receiver"),
         }

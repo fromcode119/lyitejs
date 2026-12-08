@@ -5,7 +5,7 @@ use super::interp::{Ctl, Interp, R};
 use super::intl_number::{self as engine, Display, Format, Grouping, Notation, Num, Operands, RoundingMode};
 use super::intl_number::{RoundingType, SignDisplay, Style};
 use super::intl_relative_data as data;
-use super::value::{Kind, Slot, O, V};
+use super::value::{Kind, O, V};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -111,7 +111,7 @@ impl Resolved {
         let p: Vec<&str> = text.split(' ').collect();
         Some(Resolved {
             locale: engine::resolve(p.first()?)?,
-            style: p.get(1)?.parse().ok()?,
+            style: p.get(1)?.parse().ok().filter(|s: &usize| *s < STYLES.len())?,
             auto: *p.get(2)? == "true",
             numbering: p.get(3)?.to_string(),
         })
@@ -209,26 +209,18 @@ impl Interp<'_> {
             auto: numeric.as_deref() == Some("auto"),
             numbering,
         };
-        let proto = self.native("Intl.RelativeTimeFormat.prototype").obj().cloned();
-        let o = O::new(Kind::Plain, proto);
-        o.set_own("@@rtf", V::str(&resolved.encode()));
-        o.set_own("@@rtfLocale", V::str(&locale_text));
-        Ok(V::Obj(o))
+        Ok(self.intl_object(
+            SERVICE,
+            "Intl.RelativeTimeFormat.prototype",
+            format!("{}\n{locale_text}", resolved.encode()),
+        ))
     }
 
     fn rtf_of(&self, this: &V, method: &str) -> R<(Resolved, Rc<str>)> {
-        let (text, locale) = match this {
-            V::Obj(o) => (o.own("@@rtf"), o.own("@@rtfLocale")),
-            _ => (None, None),
-        };
-        let (Some(Slot::Data(V::Str(text))), Some(Slot::Data(V::Str(locale)))) = (text, locale) else {
-            return self.type_error(format!(
-                "Method Intl.RelativeTimeFormat.prototype.{method} called on incompatible receiver {}",
-                self.describe(this)
-            ));
-        };
-        match Resolved::decode(&text) {
-            Some(r) => Ok((r, locale)),
+        let state = self.intl_state(this, SERVICE, method)?;
+        let (text, locale) = state.state.split_once('\n').unwrap_or((&state.state, ""));
+        match Resolved::decode(text) {
+            Some(r) => Ok((r, Rc::from(locale))),
             None => self.type_error("incompatible receiver"),
         }
     }

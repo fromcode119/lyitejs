@@ -9,7 +9,7 @@ use super::intl_interval;
 use super::intl_number as numbers;
 use super::intl_tz::{self as tz, Tz};
 use super::intl_zone;
-use super::value::{Kind, Slot, O, V};
+use super::value::{Kind, O, V};
 use std::rc::Rc;
 
 /// A formatter as it is kept on its object.
@@ -751,24 +751,12 @@ impl Interp<'_> {
     pub fn construct_date_format(&self, args: &[V]) -> R<V> {
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
         let r = self.dtf_resolve(&a(0), &a(1), Need::Any, Defaults::Date, "Intl.DateTimeFormat")?;
-        let proto = self.native("Intl.DateTimeFormat.prototype").obj().cloned();
-        let o = O::new(Kind::Plain, proto);
-        o.set_own("@@dtf", V::str(&r.encode()));
-        Ok(V::Obj(o))
+        Ok(self.intl_object("Intl.DateTimeFormat", "Intl.DateTimeFormat.prototype", r.encode()))
     }
 
     fn dtf_of(&self, this: &V, method: &str) -> R<Resolved> {
-        let text = match this {
-            V::Obj(o) => o.own("@@dtf"),
-            _ => None,
-        };
-        let Some(Slot::Data(V::Str(text))) = text else {
-            return self.type_error(format!(
-                "Method Intl.DateTimeFormat.prototype.{method} called on incompatible receiver {}",
-                self.describe(this)
-            ));
-        };
-        match Resolved::decode(&text) {
+        let state = self.intl_state(this, "Intl.DateTimeFormat", method)?;
+        match Resolved::decode(&state.state) {
             Some(r) => Ok(r),
             None => self.type_error("incompatible receiver"),
         }
@@ -839,16 +827,8 @@ impl Interp<'_> {
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
         match name {
             "intl.dtf.format.get" => {
-                self.dtf_of(this, "format")?;
-                if let V::Obj(o) = this {
-                    if let Some(Slot::Data(f)) = o.own("@@format") {
-                        return Ok(f);
-                    }
-                    let f = V::Obj(O::new(Kind::Native("intl.dtf.format", Some(this.clone())), None));
-                    o.set_own("@@format", f.clone());
-                    return Ok(f);
-                }
-                self.type_error("incompatible receiver")
+                let state = self.intl_state(this, "Intl.DateTimeFormat", "format")?;
+                Ok(self.intl_bound_format(this, &state, "intl.dtf.format"))
             }
             "intl.dtf.format" => {
                 let r = self.dtf_of(this, "format")?;

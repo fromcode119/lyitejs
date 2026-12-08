@@ -4,7 +4,7 @@
 use super::interp::{Interp, R};
 use super::intl_list_data as data;
 use super::intl_number as engine;
-use super::value::{Kind, Slot, O, V};
+use super::value::{Kind, O, V};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -173,33 +173,24 @@ impl Interp<'_> {
         let style = self.dtf_option(&options, "style", &STYLES, SERVICE)?;
         let t = TYPES.iter().position(|s| Some(*s) == kind.as_deref()).unwrap_or(0);
         let s = STYLES.iter().position(|v| Some(*v) == style.as_deref()).unwrap_or(0);
-        let proto = self.native("Intl.ListFormat.prototype").obj().cloned();
-        let o = O::new(Kind::Plain, proto);
-        o.set_own("@@lf", V::str(&format!("{locale} {t} {s}")));
-        Ok(V::Obj(o))
+        Ok(self.intl_object(SERVICE, "Intl.ListFormat.prototype", format!("{locale} {t} {s}")))
     }
 
     fn lf_of(&self, this: &V, method: &str) -> R<(&'static str, usize, usize)> {
-        let text = match this {
-            V::Obj(o) => o.own("@@lf"),
+        let state = self.intl_state(this, SERVICE, method)?;
+        let p: Vec<&str> = state.state.split(' ').collect();
+        let decoded = match (p.first().and_then(|l| engine::resolve(l)), p.get(1), p.get(2)) {
+            (Some(l), Some(t), Some(s)) => t
+                .parse::<usize>()
+                .ok()
+                .zip(s.parse::<usize>().ok())
+                .map(|(t, s)| (l, t, s)),
             _ => None,
         };
-        let decoded = match &text {
-            Some(Slot::Data(V::Str(t))) => {
-                let p: Vec<&str> = t.split(' ').collect();
-                match (p.first().and_then(|l| engine::resolve(l)), p.get(1), p.get(2)) {
-                    (Some(l), Some(t), Some(s)) => t.parse().ok().zip(s.parse().ok()).map(|(t, s)| (l, t, s)),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
+        // The state is only ever written by the constructor; the ranges are checked all the same.
         match decoded {
-            Some(d) => Ok(d),
-            None => self.type_error(format!(
-                "Method Intl.ListFormat.prototype.{method} called on incompatible receiver {}",
-                self.describe(this)
-            )),
+            Some((l, t, s)) if t < TYPES.len() && s < STYLES.len() => Ok((l, t, s)),
+            _ => self.type_error("incompatible receiver"),
         }
     }
 

@@ -8,7 +8,7 @@ use super::interp::Ctl;
 use super::intl_data::{
     ALIASES, ALIASES_IN_TAG, LIKELY, NAMES, REGION_ALIASES, REGION_SCRIPT, SCRIPT_REGION, UND_REGION, UND_SCRIPT,
 };
-use super::value::{Kind, O};
+use super::value::{IntlState, Kind, O};
 use std::rc::Rc;
 
 /// A language tag split into its parts, each in its canonical case.
@@ -274,9 +274,7 @@ impl Interp<'_> {
                 return self.unsupported("new Intl.Locale() with options");
             }
             let tag = self.tag_of_as(&a(0), true)?;
-            let o = O::new(Kind::Plain, self.native("Intl.Locale.prototype").obj().cloned());
-            o.set_own("@@tag", V::str(&tag.to_string()));
-            return Ok(V::Obj(o));
+            return Ok(self.intl_object("Intl.Locale", "Intl.Locale.prototype", tag.to_string()));
         }
         let first = match &a(0) {
             V::Undef => None,
@@ -317,9 +315,36 @@ impl Interp<'_> {
         let proto = self.cached_proto("Intl.DisplayNames.prototype", |p| {
             p.set_own("of", self.native("intl.displayNames.of"));
         });
-        let o = O::new(Kind::Plain, Some(proto));
-        o.set_own("@@fallback", V::str(fallback));
-        Ok(V::Obj(o))
+        Ok(V::Obj(O::new(
+            Kind::Intl(IntlState::new("Intl.DisplayNames", fallback)),
+            Some(proto),
+        )))
+    }
+
+    /// A new object of an `Intl` service: its prototype and its resolved state, kept where no script reaches it.
+    pub(super) fn intl_object(&self, service: &'static str, proto: &'static str, state: impl Into<Rc<str>>) -> V {
+        let proto = self.native(proto).obj().cloned();
+        V::Obj(O::new(Kind::Intl(IntlState::new(service, state)), proto))
+    }
+
+    /// The state of `this` when a constructor of `service` made it, or the TypeError V8 throws for another receiver.
+    pub(super) fn intl_state(&self, this: &V, service: &'static str, method: &str) -> R<Rc<IntlState>> {
+        match this.obj().and_then(|o| o.intl(service)) {
+            Some(s) => Ok(s),
+            None => self.type_error(format!(
+                "Method {service}.prototype.{method} called on incompatible receiver {}",
+                self.describe(this)
+            )),
+        }
+    }
+
+    /// The bound `format` function of an `Intl` object: made the first time it is read, the same one after.
+    pub(super) fn intl_bound_format(&self, this: &V, state: &IntlState, native: &'static str) -> V {
+        state
+            .format
+            .borrow_mut()
+            .get_or_insert_with(|| V::Obj(O::new(Kind::Native(native, Some(this.clone())), None)))
+            .clone()
     }
 
     /// The methods and getters of `Intl.DisplayNames` and `Intl.Locale` instances.
@@ -340,10 +365,9 @@ impl Interp<'_> {
             return self.list_format_method(name, this, args);
         }
         if name == "intl.displayNames.of" {
-            let fallback = self.get_str(this, "@@fallback")?;
-            if fallback.is_nullish() {
+            let Some(state) = this.obj().and_then(|o| o.intl("Intl.DisplayNames")) else {
                 return self.type_error("Method Intl.DisplayNames.prototype.of called on incompatible receiver");
-            }
+            };
             let code = self.to_str(&args.first().cloned().unwrap_or(V::Undef))?;
             let tag = self.tag_of(&V::Str(code.clone()))?;
             if code.contains('-') {
@@ -351,15 +375,14 @@ impl Interp<'_> {
             }
             return Ok(match language_name(&code.to_ascii_lowercase()) {
                 Some(n) => V::str(n),
-                None if &*self.to_str(&fallback)? == "code" => V::str(&tag.to_string()),
+                None if &*state.state == "code" => V::str(&tag.to_string()),
                 None => V::Undef,
             });
         }
-        let text = self.get_str(this, "@@tag")?;
-        if text.is_nullish() {
+        let Some(state) = this.obj().and_then(|o| o.intl("Intl.Locale")) else {
             return self.type_error(format!("{name} called on incompatible receiver"));
-        }
-        let Parsed::Tag(tag) = parse_tag_as(&self.to_str(&text)?, true) else {
+        };
+        let Parsed::Tag(tag) = parse_tag_as(&state.state, true) else {
             return self.type_error("incompatible receiver");
         };
         let opt = |v: &Option<String>| v.as_deref().map_or(V::Undef, V::str);
