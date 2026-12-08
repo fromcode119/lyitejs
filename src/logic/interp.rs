@@ -1673,6 +1673,7 @@ impl<'p> Interp<'p> {
             .into_iter()
             .filter_map(|k| match k {
                 V::Str(s) => Some(s),
+                V::Obj(ref o) if matches!(o.0.borrow().kind, Kind::Symbol(_)) => self.key(&k).ok(),
                 _ => None,
             })
             .collect())
@@ -1687,7 +1688,9 @@ impl<'p> Interp<'p> {
             _ => return Ok(vec![]),
         };
         if o.0.borrow().proto.is_none() {
-            return self.own_keys(&o);
+            let mut keys = self.own_keys(&o)?;
+            keys.retain(|k| !k.starts_with("@@"));
+            return Ok(keys);
         }
         let mut out = Vec::new();
         let mut seen: HashSet<Rc<str>> = HashSet::new();
@@ -1696,7 +1699,7 @@ impl<'p> Interp<'p> {
             if matches!(c.0.borrow().kind, Kind::Proxy(..)) {
                 // A proxy answers its own keys through its trap; what is above it is not looked at.
                 for k in self.own_keys(&c)? {
-                    if seen.insert(k.clone()) {
+                    if !k.starts_with("@@") && seen.insert(k.clone()) {
                         out.push(k);
                     }
                 }
@@ -1705,6 +1708,10 @@ impl<'p> Interp<'p> {
             let all = c.all_keys();
             let d = c.0.borrow();
             for k in all {
+                // A symbol key is never visited.
+                if k.starts_with("@@") {
+                    continue;
+                }
                 if seen.insert(k.clone()) && !d.is_hidden(&k) {
                     out.push(k);
                 }

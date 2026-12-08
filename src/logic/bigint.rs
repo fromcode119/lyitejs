@@ -512,9 +512,13 @@ pub fn of(v: &V) -> Option<Rc<BigInt>> {
 }
 
 /// Whether two objects are BigInts of the same value: `===` compares them as numbers, not as objects.
+/// Whether two objects that are not the same are still one value: two BigInts of one number, or two symbols of one
+/// key. A symbol is known by its key (`desc#n`, unique to each `Symbol()`), so the symbol a property key stands for
+/// can be made again from the key (`Reflect.ownKeys`, `Object.getOwnPropertySymbols`) and still be that symbol.
 pub fn same(x: &O, y: &O) -> bool {
     match (&x.0.borrow().kind, &y.0.borrow().kind) {
         (Kind::BigInt(a), Kind::BigInt(b)) => a == b,
+        (Kind::Symbol(a), Kind::Symbol(b)) => a == b,
         _ => false,
     }
 }

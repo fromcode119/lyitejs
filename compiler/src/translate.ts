@@ -1186,6 +1186,9 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   const fn = (n: ts.FunctionLikeDeclaration, outer: Set<string>[], arrow: boolean): Fn => {
     const scope = new Set<string>(['arguments']);
     const L = [...outer, scope];
+    // Every parameter is the function's own from the start: a default may read one written before or after it, which
+    // is a ReferenceError until that parameter has its value (its temporal dead zone), as in JavaScript.
+    for (const p of n.parameters) for (const name of declaredNames(p.name)) if (name !== 'this') scope.add(name);
     const params: Param[] = n.parameters.filter((p) => !(ts.isIdentifier(p.name) && p.name.text === 'this')).map((p) => ({ pat: pattern(p.name, L, scope), def: p.initializer ? expr(p.initializer, L) : undefined, rest: !!p.dotDotDotToken }));
     const isAsync = !!n.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
     if (isAsync || n.asteriskToken) {
@@ -1198,12 +1201,30 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     if (ts.isBlock(n.body)) {
       // A `var` inside a block, a loop or a `catch` belongs to the whole function: declared at its top, and
       // assigned where it is written. One at the top of the body is a declaration of the function's scope already.
-      const vars = [...new Set([...nestedVars(n.body.statements), ...readBefore(n.body.statements)])].filter((name) => !scope.has(name));
-      for (const name of vars) scope.add(name);
+      // A default that reads a name the body declares reads the one outside: the body's declarations are in a scope
+      // of their own, below the parameters', as JavaScript gives a function whose parameters have expressions.
+      const own = separateBody(n) ? new Set<string>() : scope;
+      const inner = own === scope ? L : [...L, own];
+      const vars = [...new Set([...nestedVars(n.body.statements), ...readBefore(n.body.statements)])].filter((name) => !scope.has(name) && !own.has(name));
+      for (const name of vars) own.add(name);
       const top: Stmt[] = vars.map((name) => ({ k: 'let', pat: { k: 'id', n: name }, v: { k: 'undef' } }));
-      return { params, body: [...top, ...block(n.body.statements, L, scope)], arrow, ...args };
+      // `var a;` naming a parameter declares nothing new: `a` keeps the argument (`let a` there would not compile).
+      const paramNames = new Set(n.parameters.flatMap((p) => declaredNames(p.name)));
+      const body = [...top, ...block(n.body.statements, inner, own)].filter((st) => !(st.k === 'let' && st.pat.k === 'id' && paramNames.has(st.pat.n) && st.v.k === 'undef'));
+      return { params, body: own === scope ? body : [{ k: 'block', body }], arrow, ...args };
     }
     return { params, body: [{ k: 'ret', v: expr(n.body, L) }], arrow, ...args };
+  };
+  // Whether a function's body must have a scope of its own: a parameter's default reads a name the body declares.
+  const separateBody = (n: ts.FunctionLikeDeclaration): boolean => {
+    if (!n.body || !ts.isBlock(n.body) || !n.parameters.some((p) => p.initializer)) return false;
+    const read = new Set<string>();
+    const walk = (x: ts.Node): void => { if (ts.isIdentifier(x)) read.add(x.text); ts.forEachChild(x, walk); };
+    for (const p of n.parameters) if (p.initializer) walk(p.initializer);
+    const params = new Set(n.parameters.flatMap((p) => declaredNames(p.name)));
+    const declared = new Set<string>(nestedVars(n.body.statements));
+    hoist(n.body.statements, declared);
+    return [...declared].some((name) => read.has(name) && !params.has(name));
   };
   const hoist = (list: ts.NodeArray<ts.Statement>, scope: Set<string>) => {
     for (const s of list) {

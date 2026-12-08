@@ -513,6 +513,116 @@ pub fn emotion_hash(s: &str) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
+/// `RegExp.escape`: the text as a pattern that matches exactly it, in any context a pattern can be placed.
+pub fn regexp_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for (i, c) in s.chars().enumerate() {
+        let n = c as u32;
+        if i == 0 && c.is_ascii_alphanumeric() {
+            out.push_str(&format!("\\x{n:02x}"));
+            continue;
+        }
+        match c {
+            '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{b}' => out.push_str("\\v"),
+            '\u{c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            _ if ",-=<>#&!%:;@~'`\"".contains(c) || (js_space(c) && n != 0x85) => {
+                if n <= 0xff {
+                    out.push_str(&format!("\\x{n:02x}"));
+                } else {
+                    let mut buf = [0u16; 2];
+                    for u in c.encode_utf16(&mut buf) {
+                        out.push_str(&format!("\\u{u:04x}"));
+                    }
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// `Number.prototype.toString(radix)` for a radix other than 10: the integer digits, then as many fractional
+/// digits as tell the number apart from its neighbours, rounded half to even (the digits V8 and SpiderMonkey give).
+pub fn to_radix(x: f64, radix: u32) -> String {
+    if x.is_nan() {
+        return "NaN".into();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "Infinity".into() } else { "-Infinity".into() };
+    }
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let r = radix as f64;
+    let negative = x < 0.0;
+    let value = x.abs();
+    let mut integer = value.floor();
+    let mut fraction = value - integer;
+    // Fractional digits are only worked out to the precision of the input: half the gap to the next double.
+    let next = f64::from_bits(value.to_bits() + 1);
+    let mut delta = (0.5 * (next - value)).max(f64::from_bits(1));
+    let mut frac: Vec<u8> = Vec::new();
+    if fraction >= delta {
+        loop {
+            fraction *= r;
+            delta *= r;
+            let digit = fraction as u32;
+            frac.push(DIGITS[digit as usize]);
+            fraction -= digit as f64;
+            if fraction > 0.5 || (fraction == 0.5 && digit & 1 == 1) {
+                if fraction + delta > 1.0 {
+                    // Round up, carrying through the digits already written.
+                    loop {
+                        let Some(c) = frac.pop() else {
+                            integer += 1.0;
+                            break;
+                        };
+                        let d = if c > b'9' { c - b'a' + 10 } else { c - b'0' } as u32;
+                        if d + 1 < radix {
+                            frac.push(DIGITS[d as usize + 1]);
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+            if fraction < delta {
+                break;
+            }
+        }
+    }
+    // The integer digits; those below the precision of a double are zeros.
+    let mut int: Vec<u8> = Vec::new();
+    let exponent = |v: f64| ((v.to_bits() >> 52) & 0x7ff) as i64 - 0x3ff - 52;
+    while exponent(integer / r) > 0 {
+        integer /= r;
+        int.push(b'0');
+    }
+    loop {
+        let rem = integer % r;
+        int.push(DIGITS[rem as usize]);
+        integer = (integer - rem) / r;
+        if integer <= 0.0 {
+            break;
+        }
+    }
+    if negative {
+        int.push(b'-');
+    }
+    int.reverse();
+    let mut out = String::from_utf8(int).unwrap_or_default();
+    if !frac.is_empty() {
+        out.push('.');
+        out.push_str(std::str::from_utf8(&frac).unwrap_or_default());
+    }
+    out
+}
+
 /// JavaScript's `Number.prototype.toFixed`: the exact decimal expansion rounded half up.
 pub fn to_fixed(x: f64, digits: usize) -> String {
     if !x.is_finite() {
@@ -1537,6 +1647,10 @@ impl<'p> Interp<'p> {
             }
             "URL.canParse" => return self.url_can_parse(&args),
             "Symbol.for" => self.registered_symbol(&self.to_str(&a(0))?),
+            "RegExp.escape" => match a(0) {
+                V::Str(s) => V::Str(Rc::from(regexp_escape(&s))),
+                v => return self.type_error(format!("RegExp.escape requires a string, got {}", self.describe(&v))),
+            },
             "RegExp" => self.regexp_construct(&a(0), &a(1), true)?,
             n if super::intrinsics::ERROR_TYPES.contains(&n) => self.construct_native(name, args, None)?,
             "Proxy.revocable" => {
@@ -2215,23 +2329,16 @@ impl<'p> Interp<'p> {
             "n.toString" => match a(0) {
                 V::Undef => V::Str(Rc::from(num_to_str(x))),
                 r => {
-                    let radix = self.to_num(&r)? as u32;
-                    if radix == 10 {
+                    let radix = self.to_num(&r)?.trunc();
+                    if !(2.0..=36.0).contains(&radix) {
+                        return Err(Ctl::Throw(
+                            self.error("RangeError", "toString() radix argument must be between 2 and 36"),
+                        ));
+                    }
+                    if radix == 10.0 {
                         V::Str(Rc::from(num_to_str(x)))
-                    } else if x.fract() == 0.0 && x.is_finite() && (2..=36).contains(&radix) {
-                        let mut n = x.abs() as u64;
-                        let mut digits = Vec::new();
-                        loop {
-                            digits.push(std::char::from_digit((n % radix as u64) as u32, radix).unwrap());
-                            n /= radix as u64;
-                            if n == 0 {
-                                break;
-                            }
-                        }
-                        let s: String = digits.iter().rev().collect();
-                        V::Str(Rc::from(if x < 0.0 { format!("-{s}") } else { s }))
                     } else {
-                        return self.unsupported("Number.prototype.toString with a fractional value and radix");
+                        V::Str(Rc::from(to_radix(x, radix as u32)))
                     }
                 }
             },

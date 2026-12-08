@@ -18,11 +18,12 @@ pub type Ex = Box<dyn Fn(&Interp<'_>, &Cx) -> R<V>>;
 type St = Box<dyn Fn(&Interp<'_>, &Cx) -> R<()>>;
 
 /// Where a call writes its arguments: the slot of each named parameter, the slot of a rest parameter, and the
-/// defaults, run in the function's own scope for a parameter that got `undefined`.
+/// defaults, run in the function's own scope for a parameter that got `undefined`, each with the place of its
+/// parameter in `slots`.
 pub struct Params {
     pub slots: Box<[u32]>,
     pub rest: Option<u32>,
-    defaults: Box<[(u32, Ex)]>,
+    defaults: Box<[(usize, Ex)]>,
 }
 
 impl Params {
@@ -43,15 +44,34 @@ impl Params {
         }
     }
 
-    /// Runs the default of each parameter that is `undefined`, in order, in the scope of the call.
+    /// Runs the default of each parameter that is `undefined`, in order, in the scope of the call. From the first
+    /// parameter with a default on, each one is bound in its turn and is uninitialised until then, so a default
+    /// that reads its own parameter or a later one throws a ReferenceError, as in JavaScript.
     #[inline]
     pub fn fill_defaults(&self, it: &Interp<'_>, cx: &Cx) -> R<()> {
-        for (k, def) in self.defaults.iter() {
-            let missing = matches!(cx.scope.slots.borrow()[*k as usize], Some(V::Undef) | None);
-            if missing {
-                let v = def(it, cx)?;
-                cx.scope.slots.borrow_mut()[*k as usize] = Some(v);
+        let Some(&(first, _)) = self.defaults.first() else {
+            return Ok(());
+        };
+        let mut later: smallvec::SmallVec<[Option<V>; 4]> = {
+            let mut s = cx.scope.slots.borrow_mut();
+            self.slots[first..]
+                .iter()
+                .chain(self.rest.iter())
+                .map(|&k| s[k as usize].take())
+                .collect()
+        };
+        let mut defaults = self.defaults.iter().peekable();
+        for (j, &k) in self.slots[first..].iter().enumerate() {
+            let mut v = later[j].take();
+            if let Some((_, def)) = defaults.next_if(|(i, _)| *i == first + j) {
+                if matches!(v, Some(V::Undef) | None) {
+                    v = Some(def(it, cx)?);
+                }
             }
+            cx.scope.slots.borrow_mut()[k as usize] = v;
+        }
+        if let Some(k) = self.rest {
+            cx.scope.slots.borrow_mut()[k as usize] = later.last_mut().and_then(Option::take);
         }
         Ok(())
     }
@@ -207,7 +227,7 @@ fn plain_params(func: &Func) -> Option<Params> {
             continue;
         }
         if let Some(def) = &p.def {
-            defaults.push((slot, expr(def)));
+            defaults.push((slots.len(), expr(def)));
         }
         slots.push(slot);
     }

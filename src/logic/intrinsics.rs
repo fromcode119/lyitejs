@@ -109,7 +109,7 @@ pub fn native_length(name: &str) -> Option<u8> {
         "JSON.stringify" => 3,
         "Date.now" => 0,
         "Date.parse" => 1,
-        "Symbol.for" | "Symbol.keyFor" => 1,
+        "Symbol.for" | "Symbol.keyFor" | "RegExp.escape" => 1,
         "Reflect.apply" | "Reflect.defineProperty" | "Reflect.set" => 3,
         "Reflect.construct"
         | "Reflect.deleteProperty"
@@ -283,6 +283,7 @@ impl Interp<'_> {
                     "Object.defineProperty",
                     "Object.defineProperties",
                     "Object.getOwnPropertyNames",
+                    "Object.getOwnPropertySymbols",
                     "Object.getOwnPropertyDescriptor",
                     "Object.getOwnPropertyDescriptors",
                     "Object.is",
@@ -345,7 +346,7 @@ impl Interp<'_> {
             "Set" => self.ctor(o, "Set.prototype", &[]),
             "WeakMap" => self.ctor(o, "WeakMap.prototype", &[]),
             "WeakSet" => self.ctor(o, "WeakSet.prototype", &[]),
-            "RegExp" => self.ctor(o, "RegExp.prototype", &[]),
+            "RegExp" => self.ctor(o, "RegExp.prototype", &["RegExp.escape"]),
             "Date" => self.ctor(o, "Date.prototype", &["Date.now", "Date.parse", "Date.UTC"]),
             "Proxy" => put(o, "revocable", self.native("Proxy.revocable"), METHOD),
             "Iterator" => {
@@ -1286,16 +1287,20 @@ impl Interp<'_> {
         V::Obj(d)
     }
 
-    /// A key as a value: a symbol's key (`@@…`) as the symbol, when it is a well-known one.
+    /// A key as a value: a symbol's key (`@@…`) as the symbol. A well-known symbol is the one `Symbol` holds; any
+    /// other is made again from its key, which makes it the same symbol (see `bigint::same`).
     pub(crate) fn key_value(&self, key: &str) -> V {
-        if let Some(name) = key.strip_prefix("@@Symbol.") {
+        let Some(sym) = key.strip_prefix("@@") else {
+            return V::str(key);
+        };
+        if let Some(name) = sym.strip_prefix("Symbol.") {
             if let Ok(V::Obj(s)) = self.get_str(&self.native("Symbol"), name) {
                 if matches!(s.0.borrow().kind, Kind::Symbol(_)) {
                     return V::Obj(s);
                 }
             }
         }
-        V::str(key)
+        V::Obj(O::new(Kind::Symbol(Rc::from(sym)), None))
     }
 
     /// `delete o[key]`: `false` when the property cannot be deleted.
@@ -1538,6 +1543,16 @@ impl Interp<'_> {
                 let o = self.to_object(&a(0))?;
                 let keys = self.own_property_keys(&o)?;
                 self.array(keys.into_iter().filter(|k| !k.starts_with("@@")).map(V::Str).collect())
+            }
+            "Object.getOwnPropertySymbols" => {
+                let o = self.to_object(&a(0))?;
+                let keys = self.own_property_keys(&o)?;
+                self.array(
+                    keys.iter()
+                        .filter(|k| k.starts_with("@@"))
+                        .map(|k| self.key_value(k))
+                        .collect(),
+                )
             }
             "Reflect.ownKeys" => {
                 let o = target("Reflect.ownKeys")?;
