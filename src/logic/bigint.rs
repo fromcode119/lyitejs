@@ -792,6 +792,15 @@ impl Interp<'_> {
                 }
             }
             "bigint.toString" | "bigint.valueOf" => {
+                // `Object(1n)` holds its BigInt the way `new Number(1)` holds its number.
+                let wrapped = match this {
+                    V::Obj(o) => match &o.0.borrow().kind {
+                        Kind::Prim(v) if is_bigint(v) => Some(v.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let this = &wrapped.unwrap_or_else(|| this.clone());
                 let Some(b) = of(this) else {
                     return Err(Ctl::Throw(self.error(
                         "TypeError",

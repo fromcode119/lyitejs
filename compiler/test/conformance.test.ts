@@ -116,6 +116,24 @@ test('BigInt values: literals, arithmetic, comparison, conversion, typeof, and a
   }, async (dir) => { await sameAsReact(dir); });
 });
 
+test('a BigInt is a primitive to the object built-ins: Object(), its prototype, JSON, setPrototypeOf, instanceof', async () => {
+  await inDir({
+    'app.mjs': [
+      "import { jsxs } from 'react/jsx-runtime';",
+      'function caught(f) { try { return String(f()); } catch (e) { return e.constructor.name; } }',
+      'export function page() {',
+      '  const w = Object(1n);',
+      '  const parts = [typeof w, String(w instanceof BigInt), String(Object.getPrototypeOf(w) === BigInt.prototype), String(w.valueOf() === 1n), w + 1n, w.toString(16),',
+      '    String(Object.getPrototypeOf(5n) === BigInt.prototype), Object.prototype.toString.call(3n), BigInt.length, String(BigInt.prototype.valueOf.call(7n) * 2n),',
+      '    caught(() => Object.setPrototypeOf(1n, {}) === 1n), caught(() => JSON.stringify(1n)), caught(() => JSON.stringify({ a: [2n] })), caught(() => Object.keys(1n).length),',
+      '    caught(() => Reflect.ownKeys(1n)), caught(() => Object.isFrozen(1n)), caught(() => BigInt.prototype.toString.call(1)),',
+      "    String(new Number(1) instanceof Number), String(Object('a') instanceof String), String(new Boolean(false) instanceof Boolean)];",
+      "  return jsxs('p', { children: parts.join(' ') });",
+      '}',
+    ].join('\n'),
+  }, async (dir) => { await sameAsReact(dir); });
+});
+
 test('a BigInt past the size limit is a RangeError, refused before the work: asUintN, BigInt() of long text, **', async () => {
   await inDir({
     'app.mjs': [

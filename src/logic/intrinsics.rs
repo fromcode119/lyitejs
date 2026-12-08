@@ -232,9 +232,9 @@ impl Desc {
     }
 }
 
-/// Whether `v` is an object in the language's sense: a symbol is a primitive.
+/// Whether `v` is an object in the language's sense: a symbol or a BigInt is a primitive.
 pub fn is_object(v: &V) -> bool {
-    matches!(v, V::Obj(o) if !matches!(o.0.borrow().kind, Kind::Symbol(_)))
+    matches!(v, V::Obj(o) if !matches!(o.0.borrow().kind, Kind::Symbol(_) | Kind::BigInt(_)))
 }
 
 /// An accessor's function, or `None` for `undefined`.
@@ -574,6 +574,7 @@ impl Interp<'_> {
             Kind::Date(_) => "Date.prototype",
             Kind::Symbol(_) => "Symbol.prototype",
             Kind::BigInt(_) => "BigInt.prototype",
+            Kind::Prim(v) if super::bigint::is_bigint(v) => "BigInt.prototype",
             Kind::Prim(V::Str(_)) => "String.prototype",
             Kind::Prim(V::Num(_)) => "Number.prototype",
             Kind::Prim(V::Bool(_)) => "Boolean.prototype",
@@ -1364,6 +1365,10 @@ impl Interp<'_> {
     /// `ToObject`: a primitive in its wrapper.
     pub(crate) fn to_object(&self, v: &V) -> R<O> {
         match v {
+            v @ V::Obj(_) if super::bigint::is_bigint(v) => Ok(O::new(
+                Kind::Prim(v.clone()),
+                self.native("BigInt.prototype").obj().cloned(),
+            )),
             V::Obj(o) => Ok(o.clone()),
             V::Undef | V::Null => self.type_error("Cannot convert undefined or null to object"),
             p => Ok(O::new(Kind::Prim(p.clone()), None)),

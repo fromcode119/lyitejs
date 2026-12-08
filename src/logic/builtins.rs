@@ -1747,6 +1747,14 @@ impl<'p> Interp<'p> {
                 if v.type_of() == "function" || matches!(o.0.borrow().kind, Kind::Symbol(_)) {
                     return Ok(None);
                 }
+                let big = match &o.0.borrow().kind {
+                    Kind::BigInt(_) => true,
+                    Kind::Prim(p) => super::bigint::is_bigint(p),
+                    _ => false,
+                };
+                if big {
+                    return self.type_error("Do not know how to serialize a BigInt");
+                }
                 // A string, number or boolean in an object is written as its value.
                 let prim = match &o.0.borrow().kind {
                     Kind::Prim(p @ (V::Str(_) | V::Num(_) | V::Bool(_))) => Some(p.clone()),

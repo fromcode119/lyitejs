@@ -1942,6 +1942,11 @@ impl<'p> Interp<'p> {
                         "Object" => true,
                         "URL" => d.props.contains_key("@@href"),
                         "Promise" => matches!(d.kind, Kind::Promise(_)),
+                        // A primitive in an object: `new Number(1)`, `Object('a')`, `Object(1n)`.
+                        "Number" => matches!(d.kind, Kind::Prim(V::Num(_))),
+                        "String" => matches!(d.kind, Kind::Prim(V::Str(_))),
+                        "Boolean" => matches!(d.kind, Kind::Prim(V::Bool(_))),
+                        "BigInt" => matches!(&d.kind, Kind::Prim(p) if super::bigint::is_bigint(p)),
                         "URLSearchParams" => d.props.contains_key("@@list"),
                         "Function" => matches!(
                             d.kind,
