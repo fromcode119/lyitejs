@@ -159,9 +159,16 @@ fn newest_stamp(options: &ServeOptions) -> SystemTime {
 /// frees for reuse (`alloc`), so a request parsed elsewhere and freed there added its tens of thousands of small
 /// blocks to the kept ones on every render, never to be asked for again: the process grew by megabytes a minute.
 struct Job {
-    entry: String,
-    body: Vec<u8>,
+    work: Work,
     answer: mpsc::Sender<Progress>,
+}
+
+/// What the program's thread is asked to do.
+enum Work {
+    /// Render an entry with a `POST /logic/<entry>` body.
+    Render { entry: String, body: Vec<u8> },
+    /// Keep a value by name for later renders (`PUT /shared/<name>`).
+    Keep { name: String, body: Vec<u8> },
 }
 
 /// What the program's thread tells a waiting request: that its render has begun, then how it ended, or that the
@@ -170,23 +177,48 @@ enum Progress {
     Started,
     Done(Result<String, String>),
     Rejected(String),
+    /// A value the render names is not kept (any more): the client stores it again and retries.
+    NotKept(String),
+    Kept,
 }
 
-/// The arguments and the clock of a `POST /logic/<entry>` body, or why it is not one.
-fn logic_input(body: &[u8]) -> Result<(Vec<serde_json::Value>, f64), String> {
-    let input: serde_json::Value =
+/// The arguments, the kept values to place and the clock of a `POST /logic/<entry>` body, or why it is not one.
+/// `"shared": [{"arg": 0, "key": "translations", "name": "<stored name>"}]` places a value kept with `PUT /shared/<name>`
+/// at `key` of argument `arg`.
+fn logic_input(body: &[u8]) -> Result<(Vec<serde_json::Value>, Vec<crate::logic::Place>, f64), String> {
+    let mut input: serde_json::Value =
         serde_json::from_slice(body).map_err(|error| format!("body is not JSON: {error}"))?;
-    let args = match input.get("args") {
+    let args = match input.get_mut("args").map(serde_json::Value::take) {
         None => Vec::new(),
-        Some(serde_json::Value::Array(args)) => args.clone(),
+        Some(serde_json::Value::Array(args)) => args,
         Some(_) => return Err("\"args\" must be an array".to_string()),
     };
+    let mut places = Vec::new();
+    match input.get("shared") {
+        None => {}
+        Some(serde_json::Value::Array(list)) => {
+            for item in list {
+                let arg = item.get("arg").and_then(|a| a.as_u64());
+                let key = item.get("key").and_then(|k| k.as_str());
+                let name = item.get("name").and_then(|n| n.as_str());
+                let (Some(arg), Some(key), Some(name)) = (arg, key, name) else {
+                    return Err("each of \"shared\" needs \"arg\", \"key\" and \"name\"".to_string());
+                };
+                places.push(crate::logic::Place {
+                    arg: arg as usize,
+                    key: key.to_string(),
+                    name: name.to_string(),
+                });
+            }
+        }
+        Some(_) => return Err("\"shared\" must be an array".to_string()),
+    }
     let now = input.get("now").and_then(|n| n.as_f64()).unwrap_or_else(|| {
         SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64() * 1e3)
     });
-    Ok((args, now))
+    Ok((args, places, now))
 }
 
 /// Requests waiting for the program's thread; one more is answered 503 at once.
@@ -225,9 +257,22 @@ impl Program {
                 for job in queue {
                     // A request that stopped waiting (it was answered 503) is not rendered.
                     if job.answer.send(Progress::Started).is_ok() {
-                        let answer = match logic_input(&job.body) {
-                            Ok((args, now)) => Progress::Done(world.render(&job.entry, &args, now)),
-                            Err(message) => Progress::Rejected(message),
+                        let answer = match job.work {
+                            Work::Render { entry, body } => match logic_input(&body) {
+                                Ok((args, places, now)) => match world.render_with(&entry, &args, &places, now) {
+                                    Ok(html) => Progress::Done(Ok(html)),
+                                    Err(crate::logic::Unrendered::NotKept(name)) => Progress::NotKept(name),
+                                    Err(crate::logic::Unrendered::Failed(message)) => Progress::Done(Err(message)),
+                                },
+                                Err(message) => Progress::Rejected(message),
+                            },
+                            Work::Keep { name, body } => match serde_json::from_slice(&body) {
+                                Ok(value) => {
+                                    world.keep(&name, &value);
+                                    Progress::Kept
+                                }
+                                Err(error) => Progress::Rejected(format!("body is not JSON: {error}")),
+                            },
                         };
                         let _ = job.answer.send(answer);
                         world.collect_if_grown();
@@ -257,29 +302,12 @@ fn route_logic(request: &Request, entry: &str, program: Option<&Program>, option
     if !program.entries.iter().any(|e| e == entry) {
         return Response::text(404, format!("{entry} is not an entry of the program"));
     }
-    let (answer, answered) = mpsc::channel();
-    let job = Job {
+    let work = Work::Render {
         entry: entry.to_string(),
         body: request.body.clone(),
-        answer,
     };
-    let stopped = || -> ! {
-        eprintln!("lyite: the program's thread has stopped; exiting");
-        std::process::exit(1)
-    };
-    match program.jobs.try_send(job) {
-        Ok(()) => {}
-        Err(mpsc::TrySendError::Full(_)) => return Response::text(503, "busy"),
-        Err(mpsc::TrySendError::Disconnected(_)) => stopped(),
-    }
-    match answered.recv_timeout(options.request_timeout) {
-        Ok(Progress::Started) => {}
-        Ok(Progress::Done(_) | Progress::Rejected(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => stopped(),
-        // Dropping `answered` tells the thread to skip this request when its turn comes.
-        Err(mpsc::RecvTimeoutError::Timeout) => return Response::text(503, "busy"),
-    }
     let started = Instant::now();
-    match answered.recv_timeout(options.request_timeout) {
+    match run_job(program, work, options, entry) {
         Ok(Progress::Done(Ok(body))) => Response {
             status: 200,
             kind: "text/plain; charset=utf-8",
@@ -291,15 +319,56 @@ fn route_logic(request: &Request, entry: &str, program: Option<&Program>, option
             eprintln!("lyite: {entry}: {message}");
             Response::text(500, "render failed")
         }
+        Ok(Progress::NotKept(name)) => Response::text(409, format!("shared value not stored: {name}")),
         Ok(Progress::Rejected(message)) => Response::text(400, message),
+        Ok(Progress::Started | Progress::Kept) => Response::text(500, "unexpected answer"),
+        Err(response) => response,
+    }
+}
+
+/// `PUT /shared/<name>` on a server that runs a program: the value is kept in the program's world, made into
+/// its values once, for renders that name it in `"shared"`.
+fn route_keep(request: &Request, name: &str, program: &Program, options: &ServeOptions) -> Response {
+    let work = Work::Keep {
+        name: name.to_string(),
+        body: request.body.clone(),
+    };
+    match run_job(program, work, options, "a shared value") {
+        Ok(Progress::Kept) => Response::text(204, ""),
+        Ok(Progress::Rejected(message)) => Response::text(400, message),
+        Ok(_) => Response::text(500, "unexpected answer"),
+        Err(response) => response,
+    }
+}
+
+/// Hands work to the program's thread and waits for how it ended. Work that waits longer than the request
+/// timeout for its turn, or finds `MAX_QUEUED` already waiting, is answered 503 and not done. Work that runs
+/// longer than the timeout holds the only thread, so the process then exits, for whoever started it to start it
+/// again; so does a program whose thread has stopped.
+fn run_job(program: &Program, work: Work, options: &ServeOptions, what: &str) -> Result<Progress, Response> {
+    let (answer, answered) = mpsc::channel();
+    let stopped = || -> ! {
+        eprintln!("lyite: the program's thread has stopped; exiting");
+        std::process::exit(1)
+    };
+    match program.jobs.try_send(Job { work, answer }) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(_)) => return Err(Response::text(503, "busy")),
+        Err(mpsc::TrySendError::Disconnected(_)) => stopped(),
+    }
+    match answered.recv_timeout(options.request_timeout) {
+        Ok(Progress::Started) => {}
+        Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => stopped(),
+        // Dropping `answered` tells the thread to skip this work when its turn comes.
+        Err(mpsc::RecvTimeoutError::Timeout) => return Err(Response::text(503, "busy")),
+    }
+    match answered.recv_timeout(options.request_timeout) {
+        Ok(Progress::Started) | Err(mpsc::RecvTimeoutError::Disconnected) => stopped(),
+        Ok(progress) => Ok(progress),
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            eprintln!(
-                "lyite: a render of {entry} did not finish in {:?}; exiting",
-                options.request_timeout
-            );
+            eprintln!("lyite: {what} did not finish in {:?}; exiting", options.request_timeout);
             std::process::exit(1);
         }
-        Ok(Progress::Started) | Err(mpsc::RecvTimeoutError::Disconnected) => stopped(),
     }
 }
 
@@ -688,6 +757,9 @@ fn route(
         }
         if name.is_empty() || name.len() > 200 || name.contains('/') {
             return Response::text(400, "a shared value needs a name of up to 200 characters, without '/'");
+        }
+        if let Some(program) = program {
+            return route_keep(&request, name, program, options);
         }
         let value: serde_json::Value = match serde_json::from_slice(&request.body) {
             Ok(value) => value,

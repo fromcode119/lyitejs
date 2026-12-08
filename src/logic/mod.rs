@@ -136,13 +136,77 @@ pub struct World<'p> {
     live: Cell<usize>,
 }
 
+/// A value kept in a world by name, placed at `key` of argument `arg` when a render names it.
+pub struct Place {
+    pub arg: usize,
+    pub key: String,
+    pub name: String,
+}
+
+/// Why a render with kept values gave no answer.
+pub enum Unrendered {
+    /// A value it names is not kept: the host stores it again and retries.
+    NotKept(String),
+    Failed(String),
+}
+
+/// Values a world keeps at once; keeping one more forgets the one kept first.
+const MAX_KEPT: usize = 16;
+
 impl World<'_> {
     pub fn render(&self, entry: &str, args: &[serde_json::Value], now: f64) -> Result<String, String> {
+        self.render_with(entry, args, &[], now).map_err(|e| match e {
+            Unrendered::NotKept(name) => format!("value not kept: {name}"),
+            Unrendered::Failed(message) => message,
+        })
+    }
+
+    /// Keeps `value` under `name`, made once into the world's own values, so later renders can be given it
+    /// without the host sending and this world reading it again. A large value that rarely changes (a site's
+    /// dictionary of translations, its configuration) is the use. Every render that names it gets the same
+    /// object, as a module-level value would be: a program that changes it sees the change next time.
+    pub fn keep(&self, name: &str, value: &serde_json::Value) {
         let _current = Heap::enter(&self.heap);
+        let v = V::from_json(value);
+        let mut kept = self.interp.kept.borrow_mut();
+        kept.retain(|(n, _)| n != name);
+        if kept.len() >= MAX_KEPT {
+            kept.remove(0);
+        }
+        kept.push((name.to_string(), v));
+    }
+
+    /// Renders with kept values placed into the arguments first (see [`World::keep`]).
+    pub fn render_with(
+        &self,
+        entry: &str,
+        args: &[serde_json::Value],
+        places: &[Place],
+        now: f64,
+    ) -> Result<String, Unrendered> {
+        let _current = Heap::enter(&self.heap);
+        let values: Vec<V> = args.iter().map(V::from_json).collect();
+        {
+            let kept = self.interp.kept.borrow();
+            for place in places {
+                let Some((_, v)) = kept.iter().find(|(n, _)| *n == place.name) else {
+                    return Err(Unrendered::NotKept(place.name.clone()));
+                };
+                match values.get(place.arg) {
+                    Some(V::Obj(o)) if !o.is_array() => o.set_own(&place.key, v.clone()),
+                    _ => {
+                        return Err(Unrendered::Failed(format!(
+                            "argument {} is not an object to place {} in",
+                            place.arg, place.name
+                        )))
+                    }
+                }
+            }
+        }
         self.interp.begin_render(now);
-        let r = call(&self.interp, entry, args);
+        let r = call_values(&self.interp, entry, values);
         self.interp.end_render();
-        r
+        r.map_err(Unrendered::Failed)
     }
 
     /// Frees what renders left behind once the heap has doubled since the last collection. A server calls it
@@ -167,6 +231,10 @@ impl World<'_> {
 }
 
 fn call(interp: &Interp, entry: &str, args: &[serde_json::Value]) -> Result<String, String> {
+    call_values(interp, entry, args.iter().map(V::from_json).collect())
+}
+
+fn call_values(interp: &Interp, entry: &str, args: Vec<V>) -> Result<String, String> {
     let id = interp
         .prog
         .entries
@@ -175,7 +243,6 @@ fn call(interp: &Interp, entry: &str, args: &[serde_json::Value]) -> Result<Stri
     let run = || -> Result<String, Ctl> {
         interp.boot(entry)?;
         let f = interp.global(id)?;
-        let args = args.iter().map(V::from_json).collect();
         let node = interp.call(&f, V::Undef, args)?;
         interp.run_jobs(None)?;
         let node = interp.await_value(node)?;
