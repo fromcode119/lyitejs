@@ -18,6 +18,7 @@ $ lyite page        <page dir> [data.json]                    # a compiled page'
 $ lyite page-parity <page dir> <data.json> <expected.html>
 $ lyite page-bench  <page dir> <runs>
 $ lyite logic  <program.json> <entry> <call.json> [expected.html]   # a translated app's HTML, or the comparison
+$ lyite image  <program.json>...                                   # write the index each process maps
 $ lyite builtins <candidates.json|->                               # which of the built-ins asked about it has
 ```
 
@@ -33,6 +34,7 @@ $ lyite builtins <candidates.json|->                               # which of th
 | `page-parity` | renders a compiled page with a data file and compares with the expected HTML |
 | `page-bench` | renders a compiled page the given number of times and reports the timing |
 | `logic` | renders an entry of a [translated app](translated-apps.md) with a call file, or compares it with the expected HTML |
+| `image` | writes `<file>.image` beside each program file named (a translated app's program, or a prelude: name each one): the index of where each declaration is. A process that loads the file maps it instead of making it, so processes loading the same prelude share one copy. It writes only into a directory that belongs to the user running it and that no other user can write into. A process uses an index only from such a directory, and only one made for the exact text of its file; otherwise it makes the index in memory |
 | `builtins` | reads `{ "String.prototype": ["normalize", …], "globalThis": ["BigInt", …] }` and prints, for each owner, the members the runtime provides (`null` when it could not make a value to ask) |
 
 ## The compiler

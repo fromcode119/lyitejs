@@ -43,6 +43,7 @@ export type Program = {
 };
 
 /** What a program built against a prelude takes from it: the prelude's `exposed`, `modules` and `exposedBoot`. */
+type Global = Program['globals'][string];
 export type Link = Required<Pick<Program, 'exposed' | 'exposedBoot'>> & Pick<Program, 'modules'>;
 type Fn = { params: Param[]; body: Stmt[]; arrow?: boolean; name?: string; args?: boolean; method?: boolean; src?: Src };
 /** Where a function's or class's text is: its module in `Program.sources`, and the UTF-8 byte range in it. */
@@ -100,12 +101,16 @@ const GLOBALS = new Set(['Proxy', 'Array', 'Function', 'Object', 'String', 'Numb
  * imports with that project's options, as the package's own build would.
  */
 /**
+ * `encode`, when given, turns each declaration into what the program holds of it as soon as it is translated (`build`
+ * keeps its JSON text, written out at the end), so that the translation does not hold every declaration's tree.
+ */
+/**
  * `expose` makes this program a prelude: each module specifier, resolved from the file named with it, is offered
  * to programs built against it. `link` builds against a prelude: an import of a specifier it exposes takes the
  * prelude's value and is not translated again; TypeScript never opens those modules, so a small app built against
  * a large prelude is translated in a fraction of the time and memory.
  */
-export function translate(options: { tsconfig: string; projects?: { dir: string; tsconfig: string }[]; root?: string; entries: { file: string; name: string; as?: string }[]; expose?: { specifier: string; from: string }[]; link?: Link }): Program {
+export function translate(options: { tsconfig: string; projects?: { dir: string; tsconfig: string }[]; root?: string; entries: { file: string; name: string; as?: string }[]; expose?: { specifier: string; from: string }[]; link?: Link; encode?: (g: Global) => unknown }): Program {
   const link = options.link;
   const linked = (spec: string | null): spec is string => spec !== null && link !== undefined && Object.hasOwn(link.exposed, spec);
   const parse = (file: string) => ts.getParsedCommandLineOfConfigFile(file, {}, { ...ts.sys, onUnRecoverableConfigFileDiagnostic: (d) => { throw new Error(ts.flattenDiagnosticMessageText(d.messageText, '\n')); } })!;
@@ -140,7 +145,41 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   const checker = program.getTypeChecker();
   // A library that ships only type declarations is translated from the JavaScript it actually runs: the file its
   // package.json exports for `import`, resolved for the specifier the app imported it by.
-  const libraryPrograms = new Map<string, ts.SourceFile>();
+  // A library's files are read as programs of their own (`libraryFiles`, `libraryFile`), and a program is let go as
+  // soon as no declaration of it waits in the queue (`drain`): an icon set's thousand files are not all held while
+  // the rest of the app is translated. A file needed again is read again, on its own; with no module resolution and
+  // no lib, a library file means the same read alone as read with others. What the end of the translation needs of
+  // every library file (`visitLib`, `reportEarlyErrors`) is kept when it is read.
+  type LibraryProgram = { p: ts.Program; files: string[]; pending: number };
+  // Every library file read, in the order first read, and what `visitLib` reads off it.
+  const libraryKnown = new Map<string, { module: boolean; imports: string[]; acts: boolean }>();
+  const libraryLive = new Map<string, { sf: ts.SourceFile; lib: LibraryProgram }>();
+  const libraryAdd = (p: ts.Program, files: string[]): void => {
+    const lib: LibraryProgram = { p, files, pending: 0 };
+    programs.push(p);
+    for (const f of files) {
+      const sf = p.getSourceFile(f)!;
+      libraryLive.set(f, { sf, lib });
+      if (!libraryKnown.has(f)) libraryKnown.set(f, {
+        module: ts.isExternalModule(sf),
+        imports: sf.statements.flatMap((st) => (ts.isImportDeclaration(st) || ts.isExportDeclaration(st)) && st.moduleSpecifier && ts.isStringLiteral(st.moduleSpecifier) ? [st.moduleSpecifier.text] : []),
+        // Most library files only declare: those need no checker and no translation at the end.
+        acts: sf.statements.some((st) => !(ts.isImportDeclaration(st) || ts.isExportDeclaration(st) || ts.isExportAssignment(st) || ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isVariableStatement(st) || ts.isEmptyStatement(st) || (ts.isExpressionStatement(st) && ts.isStringLiteral(st.expression)))),
+      });
+    }
+  };
+  const libraryRelease = (lib: LibraryProgram): void => {
+    for (const f of lib.files) {
+      const live = libraryLive.get(f);
+      if (live?.lib !== lib) continue;
+      if (translatedFiles.has(f)) releasedErrors.set(f, earlyErrors(live.sf, lib.p));
+      libraryLive.delete(f);
+      checkers.delete(f);
+    }
+    programs.splice(programs.indexOf(lib.p), 1);
+  };
+  // The file's tree: the app's, or a library file's, read again if it was let go.
+  const sourceOf = (file: string): ts.SourceFile | undefined => program.getSourceFile(file) ?? (libraryKnown.has(file) ? libraryFile(file) : undefined);
   // The file a library import resolves to, without reading it: always JavaScript a package ships, never its type
   // declarations, found as Node and bundlers find it. A relative path is tried as written, then with the extensions
   // and index files a bundler tries. A package is looked up in the `node_modules` directories above the importer
@@ -244,7 +283,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   // Library files read as one program. A file that is not a module (a script, whose declarations are global) is
   // left to a program of its own, so that no file sees another's names.
   const libraryFiles = (files: string[]): void => {
-    const todo = [...new Set(files)].filter((f) => !libraryPrograms.has(f) && /\.(m|c)?jsx?$/.test(f));
+    const todo = [...new Set(files)].filter((f) => !libraryKnown.has(f) && /\.(m|c)?jsx?$/.test(f));
     if (todo.length < 2) return;
     const options = { allowJs: true, noEmit: true, noResolve: true, noLib: true, types: [], target: ts.ScriptTarget.Latest };
     const host = ts.createCompilerHost(options);
@@ -252,16 +291,11 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     const modules = todo.filter((f) => { const sf = p.getSourceFile(f); return sf !== undefined && ts.isExternalModule(sf); });
     if (modules.length < 2) return;
     if (modules.length !== todo.length) p = ts.createProgram({ rootNames: modules, options, host, oldProgram: p });
-    programs.push(p);
-    for (const f of modules) libraryPrograms.set(f, p.getSourceFile(f)!);
+    libraryAdd(p, modules);
   };
   const libraryFile = (file: string): ts.SourceFile => {
-    if (!libraryPrograms.has(file)) {
-      const p = ts.createProgram({ rootNames: [file], options: { allowJs: true, noEmit: true, noResolve: true, noLib: true, types: [], target: ts.ScriptTarget.Latest } });
-      programs.push(p);
-      libraryPrograms.set(file, p.getSourceFile(file)!);
-    }
-    return libraryPrograms.get(file)!;
+    if (!libraryLive.has(file)) libraryAdd(ts.createProgram({ rootNames: [file], options: { allowJs: true, noEmit: true, noResolve: true, noLib: true, types: [], target: ts.ScriptTarget.Latest } }), [file]);
+    return libraryLive.get(file)!.sf;
   };
   // One export of a library file, followed through `export { x } from`, `import x; export { x }` and
   // `export * from` to the declaration that makes it.
@@ -372,7 +406,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     if (out.globals[id]) return { k: 'ref', id };
     out.globals[id] = {};
     chk(sf);
-    translatedFiles.add(sf);
+    translatedFiles.add(sf.fileName);
     const scope = new Set<string>(['exports', 'require', 'module', 'arguments']);
     const vars = nestedVars(sf.statements).filter((n) => !scope.has(n));
     for (const n of vars) scope.add(n);
@@ -384,6 +418,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
       { k: 'expr', v: { k: 'call', f: { k: 'get', o: { k: 'fn', fn: code }, p: { k: 'lit', v: 'call' } }, a: [exportsOf, exportsOf, requireFor(sf), module] } },
       { k: 'ret', v: exportsOf },
     ] } }, a: [{ k: 'obj', props: [{ k: 'prop', key: { k: 'lit', v: 'exports' }, v: { k: 'obj', props: [] } }] }] } };
+    encoded(id);
     return { k: 'ref', id };
   };
   // The `require` a module is given: each module it names with a literal (`require('./x')`, a bundle's
@@ -403,40 +438,60 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   };
 
   const isNodeBuiltin = (m: string) => m.startsWith('node:') || NODE_BUILTINS.has(m.split('/')[0]);
+  // A declaration once translated, as the caller keeps it.
+  const encoded = (id: string): void => { if (options.encode) out.globals[id] = options.encode(out.globals[id]) as Global; };
   const out: Program = { version: 1, entries: {}, globals: {}, modules: {}, inits: {}, effects: {}, boot: {}, problems: [] };
   // The modules functions were written in, by their place in `out.sources`, and for each one that is not ASCII the
-  // UTF-8 byte offset of each UTF-16 position (TypeScript counts the one, the runtime the other).
-  const sourceIndex = new Map<ts.SourceFile, { n: number; bytes?: Uint32Array }>();
+  // UTF-8 byte offset of every BYTE_MARK-th UTF-16 position, from which any other is counted (TypeScript counts the
+  // one, the runtime the other). A surrogate pair is four bytes, and both its halves are at the offset of the first.
+  const sourceIndex = new Map<string, { n: number; marks?: Uint32Array }>();
+  const BYTE_MARK = 64;
+  const byteLength = (text: string, from: number, to: number, b: number): number => {
+    // A position inside a pair counts from the pair's first half, which is at the same offset.
+    if (from > 0 && (text.charCodeAt(from) & 0xfc00) === 0xdc00 && (text.charCodeAt(from - 1) & 0xfc00) === 0xd800) from--;
+    for (let i = from; i < to; i++) {
+      const c = text.charCodeAt(i);
+      if (c >= 0xd800 && c < 0xdc00 && i + 1 < text.length && (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+        if (i + 1 === to) return b;
+        b += 4;
+        i++;
+      } else b += c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+    }
+    return b;
+  };
   const srcOf = (n: ts.Node): Src | undefined => {
     const sf = n.getSourceFile?.();
     if (!sf || n.pos < 0 || n.end > sf.text.length) return undefined;
-    let entry = sourceIndex.get(sf);
+    const text = sf.text;
+    let entry = sourceIndex.get(sf.fileName);
     if (!entry) {
-      const text = sf.text;
       // A lone surrogate cannot be written in the program's JSON; U+FFFD has the same length in both counts.
       entry = { n: (out.sources ??= []).push(text.replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, '\ufffd')) - 1 };
       if (/[^\x00-\x7f]/.test(text)) {
-        const bytes = new Uint32Array(text.length + 1);
-        let b = 0;
-        for (let i = 0; i < text.length; i++) {
-          bytes[i] = b;
-          const c = text.charCodeAt(i);
-          b += c < 0x80 ? 1 : c < 0x800 ? 2 : c >= 0xd800 && c < 0xdc00 && i + 1 < text.length && (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00 ? (bytes[++i] = b, 4) : 3;
-        }
-        bytes[text.length] = b;
-        entry.bytes = bytes;
+        const marks = new Uint32Array(Math.floor(text.length / BYTE_MARK) + 1);
+        for (let k = 1; k < marks.length; k++) marks[k] = byteLength(text, (k - 1) * BYTE_MARK, k * BYTE_MARK, marks[k - 1]);
+        entry.marks = marks;
       }
-      sourceIndex.set(sf, entry);
+      sourceIndex.set(sf.fileName, entry);
     }
     // The text starts after `export` and `default`, which belong to the statement, and after `static` and TypeScript's
     // modifiers, which belong to the class member: what JavaScript gives as the function's text.
     let start = n.getStart(sf);
     const strip = new Set([ts.SyntaxKind.ExportKeyword, ts.SyntaxKind.DefaultKeyword, ts.SyntaxKind.StaticKeyword, ts.SyntaxKind.PublicKeyword, ts.SyntaxKind.PrivateKeyword, ts.SyntaxKind.ProtectedKeyword, ts.SyntaxKind.ReadonlyKeyword, ts.SyntaxKind.OverrideKeyword, ts.SyntaxKind.DeclareKeyword, ts.SyntaxKind.AbstractKeyword, ts.SyntaxKind.Decorator]);
     for (const m of (n as { modifiers?: ts.NodeArray<ts.ModifierLike> }).modifiers ?? []) if (strip.has(m.kind)) start = ts.skipTrivia(sf.text, m.end);
-    const at = (i: number) => (entry.bytes ? entry.bytes[i] : i);
+    const marks = entry.marks;
+    const at = (i: number) => (marks ? byteLength(text, Math.floor(i / BYTE_MARK) * BYTE_MARK, i, marks[Math.floor(i / BYTE_MARK)]) : i);
     return [entry.n, at(start), at(n.end)];
   };
-  const queue: { id: string; decl: ts.Node }[] = [];
+  const queue: { id: string; decl: ts.Node; lib?: LibraryProgram }[] = [];
+  // Translating what is queued, a library program is let go once nothing of it is left to translate.
+  const drain = () => {
+    while (queue.length) {
+      const { id, decl, lib } = queue.shift()!;
+      top(id, decl);
+      if (lib && --lib.pending === 0 && programs.includes(lib.p)) libraryRelease(lib);
+    }
+  };
   const queued = new Set<string>();
   const root = path.resolve(options.root ?? path.dirname(path.resolve(options.tsconfig)));
   // What a module that reads files relative to itself can read: only the files it names. A string literal in
@@ -471,21 +526,25 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   // syntax error TypeScript's parser finds in a file the translation read, and of its checker's findings, only those
   // that are ECMAScript early errors (EARLY_ERRORS). A type error is not one: a valid program with one still runs.
   // A library's file is parsed on its own, without types, so only its syntax is checked.
-  const translatedFiles = new Set<ts.SourceFile>();
+  const translatedFiles = new Set<string>();
+  // Those of a library file that was let go, found before it was.
+  const releasedErrors = new Map<string, string[]>();
   const reportEarlyErrors = () => {
-    for (const sf of translatedFiles) {
-      const p = programs.find((x) => x.getSourceFile(sf.fileName) === sf);
-      if (!p || sf.isDeclarationFile) continue;
-      const own = p === program && !/[\\/]node_modules[\\/]/.test(sf.fileName);
-      const found = [...p.getSyntacticDiagnostics(sf).filter((d) => !checkerIsWrong(d, sf)), ...(own ? p.getSemanticDiagnostics(sf).filter((d) => isEarlyError(d, sf)) : [])];
-      for (const d of found) {
-        if (d.category !== ts.DiagnosticCategory.Error) continue;
-        const at = d.start ?? 0;
-        const line = sf.getLineAndCharacterOfPosition(at).line + 1;
-        const text = sf.text.slice(at, at + Math.max(d.length ?? 0, 1)).slice(0, 80).replace(/\s+/g, ' ');
-        out.problems.push(`${path.relative(root, sf.fileName)}:${line} invalid JavaScript, TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ').replace(/: /g, ' - ')}: ${text}`);
-      }
+    for (const f of translatedFiles) {
+      const sf = program.getSourceFile(f) ?? libraryLive.get(f)?.sf;
+      out.problems.push(...(sf ? earlyErrors(sf, sf === program.getSourceFile(f) ? program : libraryLive.get(f)!.lib.p) : releasedErrors.get(f) ?? earlyErrors(libraryFile(f), libraryLive.get(f)!.lib.p)));
     }
+  };
+  const earlyErrors = (sf: ts.SourceFile, p: ts.Program): string[] => {
+    if (sf.isDeclarationFile) return [];
+    const own = p === program && !/[\\/]node_modules[\\/]/.test(sf.fileName);
+    const found = [...p.getSyntacticDiagnostics(sf).filter((d) => !checkerIsWrong(d, sf)), ...(own ? p.getSemanticDiagnostics(sf).filter((d) => isEarlyError(d, sf)) : [])];
+    return found.filter((d) => d.category === ts.DiagnosticCategory.Error).map((d) => {
+      const at = d.start ?? 0;
+      const line = sf.getLineAndCharacterOfPosition(at).line + 1;
+      const text = sf.text.slice(at, at + Math.max(d.length ?? 0, 1)).slice(0, 80).replace(/\s+/g, ' ');
+      return `${path.relative(root, sf.fileName)}:${line} invalid JavaScript, TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ').replace(/: /g, ' - ')}: ${text}`;
+    });
   };
   const isEarlyError = (d: ts.Diagnostic, sf: ts.SourceFile): boolean =>
     EARLY_ERRORS.has(d.code)
@@ -624,10 +683,15 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   // A declaration's global id, queued for translation the first time it is referenced.
   const idOf = (decl: ts.Node): string => {
     const sf = decl.getSourceFile();
-    translatedFiles.add(sf);
+    translatedFiles.add(sf.fileName);
     const name = (decl as any).name?.getText?.() ?? 'default';
     const id = `${path.relative(root, sf.fileName)}#${name}@${decl.getStart(sf)}`;
-    if (!queued.has(id)) { queued.add(id); queue.push({ id, decl }); }
+    if (!queued.has(id)) {
+      queued.add(id);
+      const lib = libraryLive.get(sf.fileName)?.lib;
+      if (lib) lib.pending++;
+      queue.push({ id, decl, lib });
+    }
     return id;
   };
 
@@ -758,7 +822,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     }
     // Stylesheets and other assets: imported for their effect on the page, with nothing to read on the server.
     if (!/\.(m|c)?[jt]sx?$/.test(file)) return { k: 'ns', id };
-    const sf = programs.map((p) => p.getSourceFile(file)).find(Boolean);
+    const sf = sourceOf(file);
     if (!sf) {
       // A module of a library that only another file of the library imports (`import * as c from './constructs.js'`):
       // read as libraries are, from the JavaScript it ships.
@@ -769,7 +833,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
       }
       return problem(at, `module ${id} is not in the TypeScript program`);
     }
-    translatedFiles.add(sf);
+    translatedFiles.add(sf.fileName);
     const c = chk(sf);
     const sym = c.getSymbolAtLocation(sf);
     const exports: Record<string, Expr> = {};
@@ -791,13 +855,13 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     const id = path.relative(root, file);
     if (out.inits[id] || !/\.(m|c)?[jt]sx?$/.test(file)) return;
     out.inits[id] = [];
-    const sf = programs.map((p) => p.getSourceFile(file)).find(Boolean);
+    const sf = sourceOf(file);
     if (!sf) return;
     const list: Expr[] = [];
     // The modules it imports statically are evaluated first, once each, as JavaScript does: a chunk that decorates
     // its classes at its top level is evaluated even when only another dynamically imported chunk imports it.
     for (const dep of staticImportsOf(file)) {
-      if (!programs.some((p) => p.getSourceFile(dep))) continue;
+      if (!program.getSourceFile(dep) && !libraryKnown.has(dep)) continue;
       initOf(dep, at);
       list.push({ k: 'import', a: [], ns: nsOf(dep, at) });
     }
@@ -846,11 +910,11 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     const id = path.relative(root, file);
     if (out.effects[id]) return;
     out.effects[id] = [];
-    const sf = programs.map((p) => p.getSourceFile(file)).find(Boolean);
+    const sf = sourceOf(file);
     if (!sf) return;
     // Its checker binds the file, so every node in it knows its parents (a library file is parsed on its own).
     chk(sf);
-    translatedFiles.add(sf);
+    translatedFiles.add(sf.fileName);
     out.effects[id] = sf.statements.map(effect).filter((e): e is Expr => e !== null);
   };
   // The modules a file imports, as its compiled JavaScript does: TypeScript drops an import used only for types,
@@ -1118,6 +1182,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
       const object = (name: string, a: Expr[]): Expr => ({ k: 'call', f: { k: 'get', o: { k: 'global', n: 'Object' }, p: { k: 'lit', v: name } }, a });
       const strings = object('defineProperty', [{ k: 'arr', items: cooked }, { k: 'lit', v: 'raw' }, { k: 'obj', props: [{ k: 'prop', key: { k: 'lit', v: 'value' }, v: object('freeze', [{ k: 'arr', items: raw }]) }] }]);
       out.globals[id] = { init: object('freeze', [strings]) };
+      encoded(id);
     }
     return { k: 'ref', id };
   };
@@ -1309,7 +1374,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
   const isVar = (list: ts.VariableDeclarationList) => !(list.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const | ts.NodeFlags.Using | ts.NodeFlags.AwaitUsing));
   // The `var` declarations of a function that are not statements of its body itself: inside blocks, loops, a
   // `switch`, a `try`. Functions and classes inside have their own.
-  const movedVars = new Set<ts.VariableDeclarationList>();
+  const movedVars = new WeakSet<ts.VariableDeclarationList>();
   // A function's `name` where it is written: a function or arrow without one of its own takes the variable's.
   const named = (e: Expr, name: string | undefined): Expr =>
     name === undefined ? e
@@ -1530,6 +1595,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
         return { k: 'prop', key: { k: 'lit', v: (m.name as any).text }, v };
       }) } };
     } else { problem(decl, 'unsupported module declaration'); out.globals[id] = {}; }
+    encoded(id);
   };
 
   for (const e of options.entries) {
@@ -1561,7 +1627,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     }
     out.exposedBoot = boot;
   }
-  while (queue.length) { const { id, decl } = queue.shift()!; top(id, decl); }
+  drain();
   // A library's modules run their top-level statements when imported, like the app's own: a style library decides
   // there whether it runs in a browser (`if (!isBrowser) { withCache = ... }`). Every library file the program
   // reached, dependencies first; translating their statements may reach more. Files the program never reached are
@@ -1572,24 +1638,21 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     if (libSeen.has(file)) return;
     libSeen.add(file);
     // Only ES modules: a CommonJS file's top level runs when something requires it, which a translation does not do.
-    const sf = libraryPrograms.get(file);
-    if (!sf || !ts.isExternalModule(sf)) return;
+    const facts = libraryKnown.get(file);
+    if (!facts?.module) return;
     // A library file is JavaScript as it ships: its imports are read off it, not off a compiled copy.
-    for (const st of sf.statements) {
-      const spec = (ts.isImportDeclaration(st) || ts.isExportDeclaration(st)) && st.moduleSpecifier && ts.isStringLiteral(st.moduleSpecifier) ? st.moduleSpecifier.text : null;
-      if (!spec || isNodeBuiltin(spec) || REACT_MODULES.has(spec) || linked(spec)) continue;
+    for (const spec of facts.imports) {
+      if (isNodeBuiltin(spec) || REACT_MODULES.has(spec) || linked(spec)) continue;
       const target = libraryEntryFile(spec, file);
-      if (target && libraryPrograms.has(target)) visitLib(target);
+      if (target && libraryKnown.has(target)) visitLib(target);
     }
-    // Most library files only declare: those need no checker and no translation here.
-    const acts = sf.statements.some((st) => !(ts.isImportDeclaration(st) || ts.isExportDeclaration(st) || ts.isExportAssignment(st) || ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isVariableStatement(st) || ts.isEmptyStatement(st) || (ts.isExpressionStatement(st) && ts.isStringLiteral(st.expression))));
-    if (acts) effectsOf(file);
+    if (facts.acts) effectsOf(file);
     libOrder.push(path.relative(root, file));
   };
   for (let before = -1; before !== libSeen.size || queue.length;) {
     before = libSeen.size;
-    for (const file of [...libraryPrograms.keys()]) visitLib(file);
-    while (queue.length) { const { id, decl } = queue.shift()!; top(id, decl); }
+    for (const file of [...libraryKnown.keys()]) visitLib(file);
+    drain();
   }
   reportEarlyErrors();
   const libBoot = libOrder.filter((id) => out.effects[id]?.length);

@@ -14,11 +14,7 @@ use super::value::{Layout, Resolved};
 
 /// Lays out one declaration, when it is first used (`LazyGlobal::get`).
 pub fn global(p: &Program, g: &Global) {
-    let mut r = Resolver {
-        stack: Vec::new(),
-        index: p.global_index.clone(),
-        context: None,
-    };
+    let mut r = Resolver::new(Vec::new(), p.places.clone());
     if let Some(e) = &g.init {
         r.expr(e);
     }
@@ -30,40 +26,44 @@ pub fn global(p: &Program, g: &Global) {
     }
 }
 
-/// Lays out what a program runs besides its declarations: module namespaces, inits and effects.
-pub fn program(p: &Program) {
-    let mut r = Resolver {
-        stack: Vec::new(),
-        index: p.global_index.clone(),
-        context: None,
-    };
-    for exports in p.modules.values() {
-        for e in exports.values() {
-            r.expr(e);
-        }
-    }
-}
-
 /// Lays out the expressions of a module's `inits` or `effects`, when they are first used.
 pub fn exprs(p: &Program, list: &[E]) {
-    let mut r = Resolver {
-        stack: Vec::new(),
-        index: p.global_index.clone(),
-        context: None,
-    };
+    let mut r = Resolver::new(Vec::new(), p.places.clone());
     for e in list {
         r.expr(e);
     }
 }
 
 struct Resolver {
-    index: Rc<std::collections::HashMap<Rc<str>, usize>>,
+    index: Rc<super::image::Places>,
     /// The layouts of the scopes around the code being walked, outermost first; only those that declare names,
     /// because only those become scopes.
     stack: Vec<Rc<Layout>>,
     /// The scopes as they are now, for the functions found here (shared by those in the same scopes); `None` when
     /// they have changed since it was made.
     context: Option<Rc<Context>>,
+    /// The names of the function being laid out that live in registers of the register machine, each with the
+    /// number of layouts on the stack when it was declared and its register (see `vm`).
+    regs: Vec<(usize, Rc<str>, u32)>,
+    /// The function being laid out, when the register machine runs it.
+    vm: Option<Walk>,
+}
+
+/// Laying out a function the register machine runs.
+struct Walk {
+    /// The function's plan; it lives in the function, which outlives the walk.
+    plan: *const crate::logic::vm::Plan,
+    /// The next register for a name.
+    next: u32,
+    /// How deep the walk is inside parts left to the compiled closures, whose names stay in scopes.
+    inside: u32,
+}
+
+impl Walk {
+    fn plan(&self) -> &crate::logic::vm::Plan {
+        // SAFETY: the plan is boxed in the function being laid out, which outlives the walk (see `func_now`).
+        unsafe { &*self.plan }
+    }
 }
 
 /// Lays out a function when it is first used: its parameters and body, inside the scopes it was found in.
@@ -72,11 +72,7 @@ pub fn func(f: &Func, params: &[Param], body: &[S], context: Option<Rc<Context>>
         Some(c) => (c.stack.clone(), c.index.clone()),
         None => (Vec::new(), Rc::default()),
     };
-    let mut r = Resolver {
-        stack,
-        index,
-        context: None,
-    };
+    let mut r = Resolver::new(stack, index);
     r.func_now(f, params, body);
 }
 
@@ -128,8 +124,40 @@ fn body_names(body: &[S], out: &mut Vec<Rc<str>>) {
 }
 
 impl Resolver {
-    /// Lays out a scope and walks what runs in it.
-    fn scope(&mut self, lay: &Lay, names: Vec<Rc<str>>, walk: impl FnOnce(&mut Self)) {
+    fn new(stack: Vec<Rc<Layout>>, index: Rc<super::image::Places>) -> Resolver {
+        Resolver {
+            stack,
+            index,
+            context: None,
+            regs: Vec::new(),
+            vm: None,
+        }
+    }
+
+    /// Lays out a scope and walks what runs in it. In a function the register machine runs, the names nothing else
+    /// can see go to registers instead (`fixed` gives some of them theirs), and the scope keeps the rest.
+    fn scope_with(&mut self, lay: &Lay, names: Vec<Rc<str>>, fixed: &[(Rc<str>, u32)], walk: impl FnOnce(&mut Self)) {
+        let mut regs = Vec::new();
+        let names = match &mut self.vm {
+            Some(w) if w.inside == 0 => {
+                let plan = w.plan;
+                // SAFETY: as in `Walk::plan`.
+                let captured = unsafe { &(*plan).captured };
+                let mut kept = Vec::new();
+                for n in names {
+                    if captured.contains(&n) {
+                        kept.push(n);
+                    } else if let Some((_, r)) = fixed.iter().rev().find(|(f, _)| *f == n) {
+                        regs.push((n, *r));
+                    } else {
+                        regs.push((n, w.next));
+                        w.next += 1;
+                    }
+                }
+                kept
+            }
+            _ => names,
+        };
         let layout = Rc::new(Layout {
             names: names.into_boxed_slice(),
         });
@@ -139,10 +167,30 @@ impl Resolver {
             self.stack.push(layout);
             self.context = None;
         }
+        let depth = self.stack.len();
+        let count = regs.len();
+        self.regs.extend(regs.into_iter().map(|(n, r)| (depth, n, r)));
         walk(self);
+        self.regs.truncate(self.regs.len() - count);
         if pushed {
             self.stack.pop();
             self.context = None;
+        }
+    }
+
+    fn scope(&mut self, lay: &Lay, names: Vec<Rc<str>>, walk: impl FnOnce(&mut Self)) {
+        self.scope_with(lay, names, &[], walk)
+    }
+
+    /// Walks a node, counting whether it is a part the register machine leaves to the compiled closures.
+    fn part<T>(&mut self, node: &T, walk: impl FnOnce(&mut Self)) {
+        let left = self.vm.as_ref().is_some_and(|w| w.plan().falls_back(node));
+        if left {
+            self.vm.as_mut().unwrap().inside += 1;
+        }
+        walk(self);
+        if left {
+            self.vm.as_mut().unwrap().inside -= 1;
         }
     }
 
@@ -153,7 +201,23 @@ impl Resolver {
     }
 
     fn resolve(&self, n: &str, cell: &std::cell::OnceCell<Resolved>) {
+        // A register declared inside the layout at `i` hides the names of that layout and the ones outside it.
+        let mut k = self.regs.len();
+        let register = |k: &mut usize, above: usize| -> Option<u32> {
+            while *k > 0 && self.regs[*k - 1].0 > above {
+                *k -= 1;
+                if &*self.regs[*k].1 == n {
+                    return Some(self.regs[*k].2);
+                }
+            }
+            None
+        };
         for (hops, layout) in self.stack.iter().rev().enumerate() {
+            let i = self.stack.len() - 1 - hops;
+            if let Some(reg) = register(&mut k, i) {
+                let _ = cell.set(Resolved::register(reg));
+                return;
+            }
             if let Some(slot) = layout.slot_of(n) {
                 let _ = cell.set(Resolved {
                     hops: hops as u32,
@@ -162,6 +226,12 @@ impl Resolver {
                 });
                 return;
             }
+        }
+        if let Some(reg) = register(&mut k, 0).or_else(|| {
+            // Registers declared with no layout under them at all.
+            self.regs[..k].iter().rev().find(|(_, m, _)| &**m == n).map(|r| r.2)
+        }) {
+            let _ = cell.set(Resolved::register(reg));
         }
     }
 
@@ -188,7 +258,23 @@ impl Resolver {
             pat_names(&p.pat, &mut names);
         }
         body_names(body, &mut names);
-        self.scope(&f.layout, names, |r| {
+        // The register machine gets each argument in the register of its place; a plain parameter is that register.
+        let mut fixed = Vec::new();
+        if let Some(plan) = crate::logic::vm::plan(f, params, body) {
+            let _ = f.vm.set(Box::new(plan));
+            let plan: *const crate::logic::vm::Plan = &**f.vm.get().unwrap();
+            for (i, p) in params.iter().enumerate() {
+                if let Pat::Id { n, .. } = &p.pat {
+                    fixed.push((n.clone(), i as u32));
+                }
+            }
+            self.vm = Some(Walk {
+                plan,
+                next: params.len() as u32,
+                inside: 0,
+            });
+        }
+        self.scope_with(&f.layout, names, &fixed, |r| {
             for p in params {
                 r.pat(&p.pat);
                 if let Some(d) = &p.def {
@@ -197,6 +283,9 @@ impl Resolver {
             }
             r.stmts(body);
         });
+        if let Some(w) = self.vm.take() {
+            w.plan().named.set(w.next);
+        }
     }
 
     fn class(&mut self, c: &Cls) {
@@ -220,6 +309,7 @@ impl Resolver {
             }
         }
         if let Some(ctor) = &c.ctor {
+            ctor.no_vm.set(true);
             self.func(ctor);
         }
         for m in c.computed.iter() {
@@ -240,6 +330,10 @@ impl Resolver {
     }
 
     fn pat(&mut self, p: &Pat) {
+        self.part(p, |r| r.pat_in(p));
+    }
+
+    fn pat_in(&mut self, p: &Pat) {
         match p {
             Pat::Id { n, r } => self.resolve(n, r),
             Pat::Obj { props, rp, .. } => {
@@ -278,6 +372,10 @@ impl Resolver {
     }
 
     fn stmt(&mut self, s: &S) {
+        self.part(s, |r| r.stmt_in(s));
+    }
+
+    fn stmt_in(&mut self, s: &S) {
         match s {
             S::Let { pat, v } => {
                 self.expr(v);
@@ -377,6 +475,14 @@ impl Resolver {
     }
 
     fn expr(&mut self, e: &E) {
+        if self.vm.is_some() {
+            self.part(e, |r| r.expr_in(e));
+        } else {
+            self.expr_in(e);
+        }
+    }
+
+    fn expr_in(&mut self, e: &E) {
         match e {
             E::Lit { .. }
             | E::Undef
@@ -391,7 +497,7 @@ impl Resolver {
             | E::Ns { .. } => {}
             E::Var { n, r } => self.resolve(n, r),
             E::Ref { id, g } => {
-                if let Some(&i) = self.index.get(&**id) {
+                if let Some(i) = self.index.global(id) {
                     let _ = g.set(i);
                 }
             }

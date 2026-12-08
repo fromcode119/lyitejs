@@ -7,55 +7,42 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::lazy::{self, Context, Lazy};
+use super::image::{Image, Meta, Places, Table};
+use super::lazy::{Context, Lazy};
 use super::value::{Layout, Resolved, V};
 
 /// The layout of a scope, filled in by the loader (`resolve.rs`); empty means no scope is made there.
 pub type Lay = OnceCell<Rc<Layout>>;
 
-#[derive(Deserialize)]
 pub struct Program {
     pub version: u32,
     pub entries: HashMap<String, String>,
-    pub globals: HashMap<Rc<str>, LazyGlobal>,
-    /// Each global's place among the interpreter's module values, given when the program is loaded.
-    #[serde(skip)]
-    pub global_index: Rc<HashMap<Rc<str>, usize>>,
-    #[serde(default)]
-    pub problems: Vec<String>,
-    /// Module namespaces (`import * as m`, `import()`), by module: each export and the value it stands for.
-    #[serde(default)]
-    pub modules: HashMap<String, IndexMap<String, E>>,
+    /// Where each declaration, module namespace, `inits` and `effects` list is, in the program file and the
+    /// preludes it is built against (`image.rs`); a global's place among them is its place among the interpreter's
+    /// module values.
+    pub places: Rc<Places>,
+    /// Each declaration, read and laid out (`resolve.rs`) the first time it is used, by its place.
+    decls: Box<[Ready<Box<Parsed<Global>>>]>,
+    /// Module namespaces (`import * as m`, `import()`), by place: each export and the value it stands for.
+    modules: Box<[Ready<Parsed<Exports>>]>,
     /// What evaluating a module runs, in order, the first time `import()` loads it.
-    #[serde(default)]
-    pub inits: HashMap<String, LazyExprs>,
+    inits: Box<[Ready<Parsed<Vec<E>>>]>,
     /// A statically imported module's top-level statements, run once before an entry that imports it is called.
-    #[serde(default)]
-    pub effects: HashMap<String, LazyExprs>,
+    effects: Box<[Ready<Parsed<Vec<E>>>]>,
+    pub problems: Vec<String>,
     /// For each entry, the modules whose `effects` run before its first call, in evaluation order.
-    #[serde(default)]
     pub boot: HashMap<String, Vec<String>>,
     /// Where the build shipped the files the program's modules read beside themselves
     /// (`readFileSync(new URL("./x.json", import.meta.url))`), relative to the program file.
-    #[serde(default, rename = "filesDir")]
     pub files_dir: Option<String>,
     /// The directory of the program file, where data written beside it ([`Lit::file`]) is read from.
-    #[serde(skip)]
     pub dir: Option<std::path::PathBuf>,
-    /// The prelude this program was built against, by its path from the program file; loaded with it.
-    #[serde(default)]
-    pub link: Option<String>,
     /// The directories and shipped files of the preludes loaded with this program, nearest first: what this
     /// program's own directory does not hold is read from them.
-    #[serde(skip)]
     pub linked: Vec<(std::path::PathBuf, Option<String>)>,
-    /// The text of each module a function or class was written in ([`Src`]): inline, or a file beside the program.
-    #[serde(default)]
-    pub sources: Vec<SourceText>,
-    /// The sources of this program and of each prelude loaded with it, by [`Src::set`]: where their files are read
-    /// from, and each text once it has been read.
-    #[serde(skip)]
-    pub source_sets: HashMap<u16, SourceSet>,
+    /// The sources of this program and of each prelude loaded with it, by [`Src::set`] (its place in `places`):
+    /// where their files are read from, and each text once it has been read.
+    source_sets: Box<[SourceSet]>,
 }
 
 /// A module's text, as the program holds it.
@@ -66,11 +53,11 @@ pub enum SourceText {
     File { file: String },
 }
 
-/// The module texts of one program file.
-pub struct SourceSet {
-    pub dir: Option<std::path::PathBuf>,
-    pub texts: Vec<SourceText>,
-    pub read: RefCell<HashMap<u32, Rc<str>>>,
+/// The module texts of one program file: read from it the first time a text is asked for.
+struct SourceSet {
+    dir: Option<std::path::PathBuf>,
+    texts: OnceCell<Vec<SourceText>>,
+    read: RefCell<HashMap<u32, Rc<str>>>,
 }
 
 /// Where a function's or class's text is: the program file it came from (0 for the program, 1 for its prelude, and
@@ -115,13 +102,20 @@ fn src<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Src>, D::Error> 
 impl Program {
     /// The text of a function or class, as it was written; `None` when the program does not carry it.
     pub fn source_text(&self, src: Src) -> Option<Rc<str>> {
-        let set = self.source_sets.get(&src.set)?;
+        let set = self.source_sets.get(src.set as usize)?;
+        let texts = set.texts.get_or_init(|| {
+            let image = &self.places.images()[src.set as usize];
+            let sources = image.meta().ok().and_then(|m| m.sources);
+            sources
+                .and_then(|(at, len)| image.source().parse(at, len as usize).ok())
+                .unwrap_or_default()
+        });
         let text = {
             let cached = set.read.borrow().get(&src.file).cloned();
             match cached {
                 Some(t) => t,
                 None => {
-                    let t: Rc<str> = match set.texts.get(src.file as usize)? {
+                    let t: Rc<str> = match texts.get(src.file as usize)? {
                         SourceText::Text(t) => t.clone(),
                         SourceText::File { file } => {
                             let path = set.dir.as_ref()?.join(file);
@@ -135,22 +129,142 @@ impl Program {
         };
         text.get(src.start as usize..src.end as usize).map(Rc::from)
     }
+}
 
-    /// Makes the program's own sources set `set`, read from `dir`.
-    pub fn own_sources(&mut self, set: u16, dir: Option<std::path::PathBuf>) {
-        let texts = std::mem::take(&mut self.sources);
-        self.source_sets.insert(
-            set,
-            SourceSet {
-                dir,
-                texts,
-                read: RefCell::new(HashMap::new()),
-            },
-        );
-    }
+/// A part of the program, read the first time it is used.
+type Ready<T> = OnceCell<T>;
+/// What reading a part gave: the part, or why it could not be read.
+type Parsed<T> = Result<T, String>;
+/// A module namespace's exports, each with the value it stands for.
+pub type Exports = IndexMap<String, E>;
+
+/// A part of the program read the first time it is used.
+fn cells<T>(n: usize) -> Box<[OnceCell<T>]> {
+    (0..n).map(|_| OnceCell::new()).collect()
 }
 
 impl Program {
+    /// A program and the preludes it is built against, nearest first, with what was read of each besides its
+    /// tables. The program's own entries come first; a prelude's are added where the program has none.
+    pub fn new(
+        images: Vec<Image>,
+        metas: Vec<Meta>,
+        dirs: Vec<Option<(std::path::PathBuf, Option<String>)>>,
+    ) -> Program {
+        let places = Rc::new(Places::new(images));
+        let mut metas = metas.into_iter();
+        let own = metas.next().unwrap_or_default();
+        let mut program = Program {
+            version: own.version,
+            entries: own.entries,
+            decls: cells(places.count(Table::Globals)),
+            modules: cells(places.count(Table::Modules)),
+            inits: cells(places.count(Table::Inits)),
+            effects: cells(places.count(Table::Effects)),
+            places,
+            problems: own.problems,
+            boot: own.boot,
+            files_dir: own.files_dir,
+            dir: None,
+            source_sets: dirs
+                .iter()
+                .map(|d| SourceSet {
+                    dir: d.as_ref().map(|(dir, _)| dir.clone()),
+                    texts: OnceCell::new(),
+                    read: RefCell::new(HashMap::new()),
+                })
+                .collect(),
+            linked: dirs.into_iter().skip(1).flatten().collect(),
+        };
+        for prelude in metas {
+            for (name, id) in prelude.entries {
+                program.entries.entry(name.clone()).or_insert(id);
+                if let Some(boot) = prelude.boot.get(&name) {
+                    program.boot.entry(name).or_insert_with(|| boot.clone());
+                }
+            }
+            program.problems.extend(prelude.problems);
+        }
+        program
+    }
+
+    /// How many module values the program has places for.
+    pub fn global_count(&self) -> usize {
+        self.places.count(Table::Globals)
+    }
+
+    /// A global's place among the module values.
+    pub fn global_place(&self, id: &str) -> Option<usize> {
+        self.places.global(id)
+    }
+
+    /// The declaration of a global, read and laid out the first time it is asked for.
+    pub fn global(&self, id: &str) -> Option<Result<&Global, String>> {
+        let i = self.global_place(id)?;
+        Some(self.decl(i))
+    }
+
+    fn decl(&self, i: usize) -> Result<&Global, String> {
+        self.decls[i]
+            .get_or_init(|| {
+                Box::new((|| {
+                    let (set, image, j) = self.places.at(Table::Globals, i);
+                    let (at, len) = image.place(Table::Globals, j);
+                    let global: Global = in_set(set, || image.source().parse(at, len))
+                        .map_err(|e| format!("a declaration of the program: {e}"))?;
+                    super::resolve::global(self, &global);
+                    Ok(global)
+                })())
+            })
+            .as_ref()
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    /// A module's namespace: each export and the value it stands for, read and laid out the first time it is used.
+    pub fn module(&self, id: &str) -> Option<Result<&IndexMap<String, E>, String>> {
+        let i = self.places.find(Table::Modules, id)?;
+        let ready = self.modules[i].get_or_init(|| {
+            let (set, image, j) = self.places.at(Table::Modules, i);
+            let (at, len) = image.place(Table::Modules, j);
+            let exports: IndexMap<String, E> =
+                in_set(set, || image.source().parse(at, len)).map_err(|e| format!("a module of the program: {e}"))?;
+            for e in exports.values() {
+                super::resolve::exprs(self, std::slice::from_ref(e));
+            }
+            Ok(exports)
+        });
+        Some(ready.as_ref().map_err(Clone::clone))
+    }
+
+    /// What evaluating module `id` runs, the first time `import()` loads it.
+    pub fn inits(&self, id: &str) -> Option<Result<&[E], String>> {
+        self.exprs(Table::Inits, &self.inits, id)
+    }
+
+    /// The top-level statements of module `id`, run once before an entry that imports it is called.
+    pub fn effects(&self, id: &str) -> Option<Result<&[E], String>> {
+        self.exprs(Table::Effects, &self.effects, id)
+    }
+
+    fn exprs<'a>(
+        &'a self,
+        table: Table,
+        cells: &'a [Ready<Parsed<Vec<E>>>],
+        id: &str,
+    ) -> Option<Result<&'a [E], String>> {
+        let i = self.places.find(table, id)?;
+        let ready = cells[i].get_or_init(|| {
+            let (set, image, j) = self.places.at(table, i);
+            let (at, len) = image.place(table, j);
+            let list: Vec<E> =
+                in_set(set, || image.source().parse(at, len)).map_err(|e| format!("a module of the program: {e}"))?;
+            super::resolve::exprs(self, &list);
+            Ok(list)
+        });
+        Some(ready.as_deref().map_err(Clone::clone))
+    }
+
     /// Reads a file a module shipped beside itself, by its path from the program's root. Nothing outside the
     /// shipped files can be named: no absolute path, no `..`.
     pub fn read_file(&self, path: &str) -> Result<String, String> {
@@ -215,156 +329,6 @@ impl Program {
     }
 }
 
-/// A declaration of the program, made ready the first time it is used.
-///
-/// A page uses a fraction of what a program declares (a prelude carries a whole framework, admin screens
-/// included), and a declaration made ready is several times the size of its text. A program loaded from its file
-/// therefore keeps only where each declaration is in that file, and reads it from there when it is first used.
-/// One loaded from text keeps the declaration's text until then.
-pub struct LazyGlobal {
-    source: GlobalSource,
-    ready: OnceCell<Box<Result<Global, String>>>,
-}
-
-/// Where a declaration's text is, and the program file it is part of, for [`Src::set`].
-enum GlobalSource {
-    Text(Box<serde_json::value::RawValue>, u16),
-    File {
-        file: Rc<std::fs::File>,
-        at: u64,
-        len: usize,
-        set: u16,
-    },
-}
-
-/// The program file being read, so each declaration can remember where in it it is. Set by [`Program::load`]
-/// while its text is parsed.
-struct Loading {
-    base: usize,
-    file: Rc<std::fs::File>,
-}
-
-thread_local! {
-    static LOADING: std::cell::RefCell<Option<Loading>> = const { std::cell::RefCell::new(None) };
-}
-
-impl GlobalSource {
-    /// Where the text `raw` is: its place in the program file being read, or the text itself.
-    fn of(raw: &serde_json::value::RawValue) -> GlobalSource {
-        let set = source_set();
-        LOADING.with(|l| match &*l.borrow() {
-            Some(loading) => GlobalSource::File {
-                file: loading.file.clone(),
-                at: (raw.get().as_ptr() as usize - loading.base) as u64,
-                len: raw.get().len(),
-                set,
-            },
-            None => GlobalSource::Text(raw.to_owned(), set),
-        })
-    }
-
-    fn parse<T: serde::de::DeserializeOwned>(&self) -> Result<T, String> {
-        match self {
-            GlobalSource::Text(raw, set) => in_set(*set, || serde_json::from_str(raw.get()).map_err(|e| e.to_string())),
-            GlobalSource::File { file, at, len, set } => in_set(*set, || {
-                let text = lazy::read_at(file, *at, *len)?;
-                lazy::parse_at(file, *at, &text)
-            }),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for LazyGlobal {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let raw = <&'de serde_json::value::RawValue>::deserialize(d)?;
-        Ok(LazyGlobal {
-            source: GlobalSource::of(raw),
-            ready: OnceCell::new(),
-        })
-    }
-}
-
-/// A list of expressions a module runs (`inits`, `effects`), read and laid out the first time it is asked for: a
-/// page runs the top level of the modules it imports, not of every module the program holds.
-pub struct LazyExprs {
-    source: GlobalSource,
-    ready: OnceCell<Result<Vec<E>, String>>,
-}
-
-impl<'de> Deserialize<'de> for LazyExprs {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let raw = <&'de serde_json::value::RawValue>::deserialize(d)?;
-        Ok(LazyExprs {
-            source: GlobalSource::of(raw),
-            ready: OnceCell::new(),
-        })
-    }
-}
-
-impl LazyExprs {
-    pub fn get(&self, prog: &Program) -> Result<&[E], String> {
-        self.ready
-            .get_or_init(|| {
-                let list: Vec<E> = self
-                    .source
-                    .parse()
-                    .map_err(|e| format!("a module of the program: {e}"))?;
-                super::resolve::exprs(prog, &list);
-                Ok(list)
-            })
-            .as_deref()
-            .map_err(Clone::clone)
-    }
-}
-
-impl LazyGlobal {
-    /// The declaration, read and laid out (`resolve.rs`) the first time it is asked for.
-    pub fn get(&self, prog: &Program) -> Result<&Global, String> {
-        self.ready
-            .get_or_init(|| {
-                Box::new((|| {
-                    let global: Global = self
-                        .source
-                        .parse()
-                        .map_err(|e| format!("a declaration of the program: {e}"))?;
-                    super::resolve::global(prog, &global);
-                    Ok(global)
-                })())
-            })
-            .as_ref()
-            .as_ref()
-            .map_err(Clone::clone)
-    }
-}
-
-impl Program {
-    /// Reads a program file. Its declarations stay in the file until they are used ([`LazyGlobal`]); the file
-    /// stays open for that.
-    pub fn load(path: &std::path::Path) -> Result<Program, String> {
-        Program::load_set(path, 0)
-    }
-
-    /// Reads a program file as sources set `set` ([`Src::set`]): the program 0, its prelude 1, and so on.
-    pub fn load_set(path: &std::path::Path, set: u16) -> Result<Program, String> {
-        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        // Mapped, not read into the heap: the text is needed only while it is parsed (see `mapped.rs`).
-        let mapped = super::mapped::Mapped::of(&file).map_err(|e| format!("{}: {e}", path.display()))?;
-        let text = std::str::from_utf8(mapped.bytes())
-            .map_err(|e| format!("{}: stream did not contain valid UTF-8: {e}", path.display()))?;
-        LOADING.with(|l| {
-            *l.borrow_mut() = Some(Loading {
-                base: text.as_ptr() as usize,
-                file: Rc::new(file),
-            })
-        });
-        let program = in_set(set, || {
-            serde_json::from_str(text).map_err(|e| format!("{}: {e}", path.display()))
-        });
-        LOADING.with(|l| *l.borrow_mut() = None);
-        program
-    }
-}
-
 #[derive(Deserialize)]
 pub struct Global {
     pub init: Option<E>,
@@ -409,6 +373,12 @@ pub struct Func {
     laid_out: std::cell::Cell<bool>,
     #[serde(skip)]
     context: std::cell::Cell<Option<Rc<Context>>>,
+    /// How the register machine runs it, when it does (see `vm`): worked out when the function is laid out.
+    #[serde(skip)]
+    pub(crate) vm: OnceCell<Box<super::vm::Plan>>,
+    /// A class's constructor, which runs only as the tree walk and the compiled closures run it.
+    #[serde(skip)]
+    pub(crate) no_vm: std::cell::Cell<bool>,
 }
 
 impl Func {
@@ -437,6 +407,17 @@ impl Func {
             super::resolve::func(self, params, body, self.context.take());
         }
         (params, body)
+    }
+
+    /// The program text of the parameters and of the body, for each part read from the program file (whether or not
+    /// it has been parsed since); `None` for a part that was read with its declaration.
+    pub(crate) fn texts(&self) -> [Option<Vec<u8>>; 2] {
+        [self.params.text(), self.body.text()]
+    }
+
+    /// The body, parsed, without laying the function out.
+    pub(crate) fn body_unlaid(&self) -> &[S] {
+        self.body.get()
     }
 
     /// Records the scopes around the function; it is laid out when it is first used.
@@ -644,7 +625,7 @@ pub enum S {
     #[serde(rename = "for-of")]
     ForOf {
         pat: Pat,
-        of: E,
+        of: Box<E>,
         body: Box<[S]>,
         #[serde(skip)]
         l: Lay,
@@ -655,7 +636,7 @@ pub enum S {
     #[serde(rename = "for-in")]
     ForIn {
         pat: Pat,
-        of: E,
+        of: Box<E>,
         body: Box<[S]>,
         #[serde(skip)]
         l: Lay,
@@ -663,8 +644,8 @@ pub enum S {
     #[serde(rename = "for")]
     For {
         init: Box<[S]>,
-        c: E,
-        step: E,
+        c: Box<E>,
+        step: Box<E>,
         body: Box<[S]>,
         #[serde(skip)]
         lo: Lay,
@@ -694,7 +675,7 @@ pub enum S {
     #[serde(rename = "try")]
     Try {
         body: Box<[S]>,
-        param: Option<Pat>,
+        param: Option<Box<Pat>>,
         handler: Option<Box<[S]>>,
         fin: Option<Box<[S]>>,
         #[serde(skip)]
@@ -1011,5 +992,17 @@ impl<'de> Deserialize<'de> for Op {
             code,
             bin,
         })
+    }
+}
+
+#[cfg(test)]
+mod size {
+    /// What every node of a parsed program costs: a function's statements are one array of `S`, so the largest
+    /// statement sets the size of all of them; the rare large ones keep their parts in boxes.
+    #[test]
+    fn nodes_stay_small() {
+        use super::*;
+        assert!(std::mem::size_of::<E>() <= 48);
+        assert!(std::mem::size_of::<S>() <= 104);
     }
 }
