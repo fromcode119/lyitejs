@@ -1569,6 +1569,18 @@ impl Interp<'_> {
                 let at = self.to_byte_index(&a(0), "offset")?;
                 let value = if set { Some(self.elem(ty, &a(1))?) } else { None };
                 let little = if set { a(2) } else { a(1) }.truthy();
+                // The conversions above may run script that resizes or detaches the buffer: the view's place and
+                // size are read again after them, as the spec reads them (GetViewValue / SetViewValue).
+                let now = this.obj().and_then(|o| match &o.0.borrow().kind {
+                    Kind::Bytes(b) => match &**b {
+                        Bytes::Data(v) => Some((v.offset, v.len(), v.out_of_bounds())),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                let Some((offset, length, outside)) = now else {
+                    return self.type_error("The DataView is outside the bounds of its buffer");
+                };
                 if outside {
                     return self.type_error("The DataView is outside the bounds of its buffer");
                 }
@@ -1584,12 +1596,18 @@ impl Interp<'_> {
                         if !little {
                             tmp[..n].reverse();
                         }
-                        store.borrow_mut()[start..start + n].copy_from_slice(&tmp[..n]);
+                        match store.borrow_mut().get_mut(start..start + n) {
+                            Some(place) => place.copy_from_slice(&tmp[..n]),
+                            None => return self.type_error("The DataView is outside the bounds of its buffer"),
+                        }
                         V::Undef
                     }
                     None => {
                         let mut tmp = [0u8; 8];
-                        tmp[..n].copy_from_slice(&store.borrow()[start..start + n]);
+                        match store.borrow().get(start..start + n) {
+                            Some(place) => tmp[..n].copy_from_slice(place),
+                            None => return self.type_error("The DataView is outside the bounds of its buffer"),
+                        }
                         if !little {
                             tmp[..n].reverse();
                         }

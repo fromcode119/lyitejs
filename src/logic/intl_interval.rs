@@ -320,10 +320,7 @@ fn field_unit_ignored(pattern: &str, field: usize) -> bool {
         }
         i += 1;
     }
-    if count > 0 && field_level <= level_of(prev) {
-        return false;
-    }
-    true
+    !(count > 0 && field_level <= level_of(prev))
 }
 
 /// `splitPatternInto2Part`.

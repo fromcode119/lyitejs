@@ -245,6 +245,10 @@ test('a typed array past the end of its buffer, copyWithin out of range and a la
   T(() => { const ab = new ArrayBuffer(8, { maxByteLength: 8 }); const u = new Uint8Array(ab); return u.copyWithin(0, { valueOf() { ab.resize(3); return 5; } }).join(); });
   T(() => { const ab = new ArrayBuffer(8, { maxByteLength: 8 }); const u = new Uint8Array(ab, 0, 8); return u.copyWithin(0, { valueOf() { ab.resize(3); return 5; } }).join(); });
   T(() => { const ab = new ArrayBuffer(8); const u = new Uint8Array(ab); return u.copyWithin(0, { valueOf() { ab.transfer(); return 1; } }).join(); });
+  T(() => { const ab = new ArrayBuffer(16, { maxByteLength: 16 }); const d = new DataView(ab); try { d.setFloat64(8, { valueOf() { ab.resize(4); return 1; } }); return 'wrote'; } catch (e) { return e.constructor.name; } });
+  T(() => { const ab = new ArrayBuffer(16, { maxByteLength: 16 }); const d = new DataView(ab, 0); try { d.setUint32(4, { valueOf() { ab.resize(6); return 7; } }); return 'wrote'; } catch (e) { return e.constructor.name; } });
+  T(() => { const ab = new ArrayBuffer(16); const d = new DataView(ab); try { d.setInt16(2, { valueOf() { ab.transfer(); return 1; } }); return 'wrote'; } catch (e) { return e.constructor.name; } });
+  T(() => { const ab = new ArrayBuffer(16, { maxByteLength: 16 }); const d = new DataView(ab); try { return d.getFloat64({ valueOf() { ab.resize(4); return 8; } }); } catch (e) { return e.constructor.name; } });
   T(() => new Uint8Array({ length: 2 ** 20 }).length);
   T(() => { const a = new Uint8Array([1, 2, 3]); const it = a.values(); const r = [it.next().value]; a[1] = 9; r.push(it.next().value, it.next().value, it.next().done); return r.join(); });
   T(() => { const ab = new ArrayBuffer(4, { maxByteLength: 4 }); const a = new Uint8Array(ab); a.set([1,2,3,4]); const r = []; for (const x of a) { r.push(x); if (x === 1) ab.resize(2); } return r.join(); });
