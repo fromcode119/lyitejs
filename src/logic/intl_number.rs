@@ -30,7 +30,7 @@ impl Plural {
         Plural::Other,
     ];
 
-    fn named(name: &str) -> Option<Plural> {
+    pub(super) fn named(name: &str) -> Option<Plural> {
         Plural::ALL.into_iter().find(|p| p.name() == name)
     }
 
@@ -956,6 +956,7 @@ pub enum Style {
     Decimal,
     Percent,
     Currency,
+    Unit,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1018,6 +1019,9 @@ pub struct Format {
     pub grouping: Grouping,
     pub notation: Notation,
     pub sign: SignDisplay,
+    /// The unit of `style: "unit"` (`kilometer-per-hour`) and how it is written.
+    pub unit: Option<String>,
+    pub unit_width: super::intl_unit::Width,
 }
 
 pub struct Part {
@@ -1107,8 +1111,18 @@ impl Format {
             Display::Narrow => c.narrow.as_str(),
             Display::Code => c.code.as_str(),
         });
+        // ICU writes a percent unit (and a percent per anything) short or narrow with the percent pattern, its sign
+        // as the unit, unless the notation is compact.
+        let percent_unit = self.style == Style::Unit
+            && self.notation == Notation::Standard
+            && self.unit_width != super::intl_unit::Width::Long
+            && self
+                .unit
+                .as_deref()
+                .is_some_and(|u| u == "percent" || u.starts_with("percent-per-"));
         let kind = match (self.style, symbol_text) {
-            (Style::Decimal, _) => 0,
+            (Style::Unit, _) if percent_unit => 1,
+            (Style::Decimal | Style::Unit, _) => 0,
             (Style::Percent, _) => 1,
             (Style::Currency, _) if name_display => 0,
             (_, text) => {
@@ -1133,6 +1147,8 @@ impl Format {
         let (primary, secondary) = loc.grouping[kind];
         // The number: its parts, whether it is negative and zero after rounding, and its plural operands.
         let mut number: Vec<Part> = Vec::new();
+        // The digits as given, which ICU picks a unit's plural form by in compact notation.
+        let mut given: Option<(String, String)> = None;
         let (negative, zero, int, frac, exponent, magnitude) = match x {
             Num::NaN => {
                 number.push(Part {
@@ -1152,6 +1168,9 @@ impl Format {
                 let mut d = d.clone();
                 if self.style == Style::Percent && !d.is_zero() {
                     d.point += 2;
+                }
+                if self.style == Style::Unit && self.notation != Notation::Standard {
+                    given = Some(d.text(1, 0));
                 }
                 let (min_frac, shift, magnitude) = if self.notation == Notation::Standard || d.is_zero() {
                     (self.round(&mut d), 0, 0)
@@ -1379,10 +1398,10 @@ impl Format {
                         text: sign_text.into(),
                     });
                 }
-                '%' if self.style == Style::Percent => {
+                '%' if self.style == Style::Percent || percent_unit => {
                     flush(&mut parts, &mut literal);
                     parts.push(Part {
-                        kind: "percentSign",
+                        kind: if percent_unit { "unit" } else { "percentSign" },
                         text: loc.sym[4].into(),
                     });
                 }
@@ -1417,6 +1436,42 @@ impl Format {
             i += 1;
         }
         flush(&mut parts, &mut literal);
+        // A unit's pattern goes around everything else: `{0} km/h`, `摂氏 {0} 度`.
+        if self.style == Style::Unit && !percent_unit {
+            let unit = self.unit.as_deref().ok_or("a unit format without a unit")?;
+            let forms = super::intl_unit::patterns(&loc.tag.replace('-', "_"), unit, self.unit_width)
+                .map_err(|_| "a unit ICU's unit data does not name here")?;
+            let p = match &given {
+                Some((int, frac)) => plural(loc.tag, &Operands { int, frac, exponent: 0 }),
+                None => category(),
+            };
+            let pattern = forms
+                .iter()
+                .find(|f| f.0 == p)
+                .or_else(|| forms.iter().find(|f| f.0 == Plural::Other))
+                .map(|f| f.1.as_str())
+                .ok_or("a unit pattern")?;
+            // A pattern with no number (`متران`, two meters) is written instead of the number.
+            let all = match pattern.split_once("{0}") {
+                Some((before, after)) => {
+                    let mut all = unit_affix(before);
+                    all.append(&mut parts);
+                    all.extend(unit_affix(after));
+                    all
+                }
+                None => {
+                    parts.clear();
+                    unit_affix(pattern)
+                }
+            };
+            // Literal text next to literal text is one part.
+            for part in all {
+                match parts.last_mut() {
+                    Some(last) if last.kind == "literal" && part.kind == "literal" => last.text.push_str(&part.text),
+                    _ => parts.push(part),
+                }
+            }
+        }
         // ICU writes a currency name after a symbol it spaces with the number's last character moved to the end:
         // `-ADP 1.234.567, Andorra Pezetası5`. Its parts are no longer the number's, so only the text is kept.
         let misplaced = if name_display && spaced_before {
@@ -1426,6 +1481,35 @@ impl Format {
         };
         Ok(Formatted { parts, misplaced })
     }
+}
+
+/// The text of a unit pattern before or after its number: the unit's own words, with the white space around them
+/// as literal text.
+fn unit_affix(text: &str) -> Vec<Part> {
+    // ICU's ignorables: white space and the bidi controls.
+    let ignorable = |c: char| {
+        c.is_whitespace()
+            || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    let core = text.trim_matches(ignorable);
+    let start = text.len() - text.trim_start_matches(ignorable).len();
+    let mut out = Vec::new();
+    let mut push = |kind: &'static str, t: &str| {
+        if !t.is_empty() {
+            out.push(Part {
+                kind,
+                text: t.to_string(),
+            });
+        }
+    };
+    if core.is_empty() {
+        push("literal", text);
+        return out;
+    }
+    push("literal", &text[..start]);
+    push("unit", core);
+    push("literal", &text[start + core.len()..]);
+    out
 }
 
 /// What a format wrote: its parts, and the part whose last character ICU writes at the very end instead.
@@ -1486,6 +1570,8 @@ mod tests {
             grouping: Grouping::Auto,
             notation: Notation::Standard,
             sign: SignDisplay::Auto,
+            unit: None,
+            unit_width: crate::logic::intl_unit::Width::Short,
         }
     }
 

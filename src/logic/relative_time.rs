@@ -137,6 +137,8 @@ fn decimal() -> Format {
         grouping: Grouping::Auto,
         notation: Notation::Standard,
         sign: SignDisplay::Auto,
+        unit: None,
+        unit_width: super::intl_unit::Width::Short,
     }
 }
 

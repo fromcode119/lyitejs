@@ -59,9 +59,7 @@ fn id_of_tag(tag: &str) -> String {
 fn available() -> Result<&'static BTreeSet<String>, String> {
     static SET: OnceLock<Result<BTreeSet<String>, String>> = OnceLock::new();
     SET.get_or_init(|| {
-        let index = super::icu_data::get("coll/res_index.res")?
-            .and_then(super::icu_res::Bundle::open)
-            .ok_or("the ICU data has no collation index")?;
+        let index = super::icu_data::bundle("coll", "res_index")?.ok_or("the ICU data has no collation index")?;
         let mut set = BTreeSet::new();
         for id in index
             .root()

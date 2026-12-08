@@ -78,11 +78,17 @@ fn number(n: &Value) -> (Value, bool) {
 
 #[test]
 fn intl_number_format_writes_what_node_writes() {
-    let text = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/intl-number-format.jsonl"
-    ))
-    .unwrap();
+    compare("intl-number-format.jsonl");
+}
+
+#[test]
+fn intl_number_format_writes_units_as_node_does() {
+    compare("intl-number-format-unit.jsonl");
+}
+
+/// Makes every call a fixture records again and compares what it gives with what Node gave.
+fn compare(fixture: &str) {
+    let text = std::fs::read_to_string(format!("{}/tests/fixtures/{fixture}", env!("CARGO_MANIFEST_DIR"))).unwrap();
     let format = program(call(get(number_format(), "format"), vec![value()]));
     let parts = program(stringify(call(get(number_format(), "formatToParts"), vec![value()])));
     let resolved = program(stringify(call(get(number_format(), "resolvedOptions"), vec![])));
@@ -150,6 +156,9 @@ fn intl_number_format_writes_what_node_writes() {
                 format!("toLocaleString {l} {o} {v}"),
             );
         }
+    }
+    if let (Ok(path), false) = (std::env::var("LYITE_DIFF_OUT"), wrong.is_empty()) {
+        std::fs::write(path, wrong.join("\n")).unwrap();
     }
     assert!(
         wrong.is_empty(),

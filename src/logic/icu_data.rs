@@ -7,10 +7,11 @@
 //! small container: `LYICU078`, a count, then `(name offset, name length, data offset, data length)` for each file,
 //! little-endian. Its FNV-1a hash must be [`HASH`]; any other file is not used.
 
+use super::icu_fallback_data::{DEFAULT_SCRIPT, PARENT_LOCALES};
 use std::sync::OnceLock;
 
 /// The FNV-1a 64-bit hash of the one data file this build reads.
-pub const HASH: u64 = 0xc3ae510eda1a771c;
+pub const HASH: u64 = 0x6f4b1c1a04a53098;
 const MAGIC: &[u8; 8] = b"LYICU078";
 
 /// The data file, or why it could not be used.
@@ -104,4 +105,217 @@ fn map(path: &std::path::Path) -> std::io::Result<&'static [u8]> {
 #[cfg(not(unix))]
 fn map(path: &std::path::Path) -> std::io::Result<&'static [u8]> {
     Ok(Box::leak(std::fs::read(path)?.into_boxed_slice()))
+}
+
+/// A resource bundle of a tree (`unit`, `en`), opened with the tree's pool bundle when it uses one; `None` when
+/// the data has no such bundle.
+pub fn bundle(tree: &str, name: &str) -> Result<Option<super::icu_res::Bundle>, String> {
+    let Some(bytes) = get(&format!("{tree}/{name}.res"))? else {
+        return Ok(None);
+    };
+    let pool = if super::icu_res::Bundle::uses_pool(bytes) {
+        get(&format!("{tree}/pool.res"))?
+    } else {
+        None
+    };
+    Ok(super::icu_res::Bundle::open(bytes, pool))
+}
+
+/// The parent of a bundle in a tree: its `%%Parent`, otherwise the name without its last subtag, `root` after a
+/// language; `None` above the root.
+fn parent(tree: &str, name: &str, requested: &str) -> Result<Option<String>, String> {
+    if name == "root" {
+        return Ok(None);
+    }
+    if let Some(b) = bundle(tree, name)? {
+        let root = b.root();
+        if root.get("%%ParentIsRoot").is_some() {
+            return Ok(Some("root".to_string()));
+        }
+        if let Some(p) = root.get("%%Parent").and_then(|p| p.string()) {
+            return Ok(Some(p));
+        }
+    }
+    Ok(Some(parent_id(name, requested).unwrap_or_else(|| "root".to_string())))
+}
+
+/// A language's (or language-region's) default script, `Latn` when the tables name none.
+fn default_script(language: &str, region: &str) -> &'static str {
+    let find = |key: &str| {
+        DEFAULT_SCRIPT
+            .binary_search_by(|(k, _)| (*k).cmp(key))
+            .ok()
+            .map(|i| DEFAULT_SCRIPT[i].1)
+    };
+    (if region.is_empty() {
+        None
+    } else {
+        find(&format!("{language}_{region}"))
+    })
+    .or_else(|| find(language))
+    .unwrap_or("Latn")
+}
+
+/// The language, script and region of a locale ID, or `None` when it has more (a variant).
+fn subtags(name: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = name.split('_');
+    let language = parts.next()?;
+    let mut script = "";
+    let mut region = "";
+    let mut next = parts.next();
+    if let Some(s) = next.filter(|s| s.len() == 4 && s.bytes().all(|b| b.is_ascii_alphabetic())) {
+        script = s;
+        next = parts.next();
+    }
+    if let Some(r) = next.filter(|r| {
+        (r.len() == 2 && r.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (r.len() == 3 && r.bytes().all(|b| b.is_ascii_digit()))
+    }) {
+        region = r;
+        next = parts.next();
+    }
+    next.is_none().then_some((language, script, region))
+}
+
+/// ICU's `getParentLocaleID` for a bundle opened with fallback through root: the parent CLDR names, or one found
+/// from the default scripts (CLDR-15265); `None` when the next is root.
+fn parent_id(name: &str, requested: &str) -> Option<String> {
+    let chop = || name.rfind('_').map(|i| name[..i].to_string());
+    let Some((language, script, region)) = subtags(name).filter(|_| !name.ends_with('_')) else {
+        return chop();
+    };
+    if let Ok(i) = PARENT_LOCALES.binary_search_by(|(k, _)| (*k).cmp(name)) {
+        return Some(PARENT_LOCALES[i].1.to_string());
+    }
+    match (script.is_empty(), region.is_empty()) {
+        (false, false) if default_script(language, region) == script => Some(format!("{language}_{region}")),
+        (false, false) => Some(format!("{language}_{script}")),
+        (true, false) => {
+            let asked = subtags(requested).map_or("", |(_, s, _)| s);
+            let script = if asked.is_empty() {
+                default_script(language, region)
+            } else {
+                asked
+            };
+            Some(format!("{language}_{script}"))
+        }
+        (false, true) => (default_script(language, "") == script).then(|| language.to_string()),
+        (true, true) => None,
+    }
+}
+
+/// The bundles a locale reads through, as ICU falls back: the bundle it opens to (itself or its nearest ancestor
+/// that exists, `%%ALIAS` followed), then each parent up to `root`.
+pub fn chain(tree: &str, locale: &str) -> Result<Vec<(String, super::icu_res::Bundle)>, String> {
+    let mut out: Vec<(String, super::icu_res::Bundle)> = Vec::new();
+    let mut name = locale.to_string();
+    for _ in 0..24 {
+        match bundle(tree, &name)? {
+            Some(b) => match b.root().get("%%ALIAS").and_then(|a| a.string()) {
+                Some(target) if out.is_empty() => {
+                    name = target;
+                    continue;
+                }
+                _ => out.push((name.clone(), b)),
+            },
+            None if name == "root" => break,
+            None => {}
+        }
+        match parent(tree, &name, locale)? {
+            Some(p) => name = p,
+            None => break,
+        }
+    }
+    Ok(out)
+}
+
+/// The value at a path (`unitsShort/length/meter`) for a locale, looked up through its chain; an alias
+/// (`/LOCALE/unitsShort`) on the way is followed from the same locale.
+pub fn lookup(tree: &str, locale: &str, path: &str) -> Result<Option<super::icu_res::Res>, String> {
+    lookup_depth(tree, locale, path, 0)
+}
+
+fn lookup_depth(tree: &str, locale: &str, path: &str, depth: usize) -> Result<Option<super::icu_res::Res>, String> {
+    if depth > 8 {
+        return Ok(None);
+    }
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    for (_, b) in chain(tree, locale)? {
+        let mut r = b.root();
+        let mut found = true;
+        for (i, seg) in segments.iter().enumerate() {
+            match r.get(seg) {
+                Some(next) => match next.alias() {
+                    Some(target) => {
+                        let Some(rest) = target.strip_prefix("/LOCALE/") else {
+                            found = false;
+                            break;
+                        };
+                        let mut redirected = rest.to_string();
+                        for s in &segments[i + 1..] {
+                            redirected.push('/');
+                            redirected.push_str(s);
+                        }
+                        return lookup_depth(tree, locale, &redirected, depth + 1);
+                    }
+                    None => r = next,
+                },
+                None => {
+                    found = false;
+                    break;
+                }
+            }
+        }
+        if found {
+            return Ok(Some(r));
+        }
+    }
+    Ok(None)
+}
+
+/// Every table at a path through a locale's chain, child first, as `ures_getAllItemsWithFallback` visits them;
+/// aliases on the way followed from the same locale.
+pub fn tables(tree: &str, locale: &str, path: &str) -> Result<Vec<super::icu_res::Res>, String> {
+    let mut out = Vec::new();
+    tables_depth(tree, locale, path, 0, &mut out)?;
+    Ok(out)
+}
+
+fn tables_depth(
+    tree: &str,
+    locale: &str,
+    path: &str,
+    depth: usize,
+    out: &mut Vec<super::icu_res::Res>,
+) -> Result<(), String> {
+    if depth > 8 {
+        return Ok(());
+    }
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    for (_, b) in chain(tree, locale)? {
+        let mut r = Some(b.root());
+        for (i, seg) in segments.iter().enumerate() {
+            let Some(next) = r.and_then(|x| x.get(seg)) else {
+                r = None;
+                break;
+            };
+            if let Some(target) = next.alias() {
+                if let Some(rest) = target.strip_prefix("/LOCALE/") {
+                    let mut redirected = rest.to_string();
+                    for s in &segments[i + 1..] {
+                        redirected.push('/');
+                        redirected.push_str(s);
+                    }
+                    tables_depth(tree, locale, &redirected, depth + 1, out)?;
+                }
+                r = None;
+                break;
+            }
+            r = Some(next);
+        }
+        if let Some(t) = r.filter(|t| t.is_table()) {
+            out.push(t);
+        }
+    }
+    Ok(())
 }

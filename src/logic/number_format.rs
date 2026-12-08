@@ -7,6 +7,7 @@ use super::intl::{invalid_tag_message, parse_tag, Parsed};
 use super::intl_number::{
     self as engine, Display, Format, Grouping, Notation, Num, RoundingMode, RoundingType, SignDisplay, Style,
 };
+use super::intl_unit::Width;
 use super::value::{Kind, O, V};
 use std::rc::Rc;
 
@@ -20,7 +21,7 @@ impl Resolved {
     fn encode(&self) -> String {
         let f = &self.format;
         format!(
-            "{} {:?} {} {:?} {} {} {} {} {} {} {:?} {} {:?} {:?} {:?} {} {}",
+            "{} {:?} {} {:?} {} {} {} {} {} {} {:?} {} {:?} {:?} {:?} {} {} {} {:?}",
             self.locale,
             f.style,
             f.currency.as_deref().unwrap_or("-"),
@@ -37,7 +38,9 @@ impl Resolved {
             f.notation,
             f.sign,
             f.mode.name(),
-            f.increment
+            f.increment,
+            f.unit.as_deref().unwrap_or("-"),
+            f.unit_width
         )
     }
 
@@ -51,6 +54,7 @@ impl Resolved {
                 style: match *p.get(1)? {
                     "Percent" => Style::Percent,
                     "Currency" => Style::Currency,
+                    "Unit" => Style::Unit,
                     _ => Style::Decimal,
                 },
                 currency: p.get(2).filter(|c| **c != "-").map(|c| c.to_string()),
@@ -93,8 +97,20 @@ impl Resolved {
                 },
                 mode: RoundingMode::named(p.get(15)?)?,
                 increment: p.get(16)?.parse().ok()?,
+                unit: match *p.get(17)? {
+                    "-" => None,
+                    u if super::intl_unit::is_well_formed(u) => Some(u.to_string()),
+                    _ => return None,
+                },
+                unit_width: match *p.get(18)? {
+                    "Short" => Width::Short,
+                    "Narrow" => Width::Narrow,
+                    "Long" => Width::Long,
+                    _ => return None,
+                },
             },
         })
+        .filter(|r| (r.format.style == Style::Unit) == r.format.unit.is_some())
         .filter(|r| digits_in_range(&r.format))
     }
 }
@@ -234,7 +250,7 @@ impl Interp<'_> {
             None | Some("decimal") => Style::Decimal,
             Some("percent") => Style::Percent,
             Some("currency") => Style::Currency,
-            _ => return self.unsupported("Intl.NumberFormat with style unit"),
+            _ => Style::Unit,
         };
         let currency = match currency {
             None if style == Style::Currency => {
@@ -246,10 +262,22 @@ impl Interp<'_> {
         };
         let display = self.nf_option(&options, "currencyDisplay", &["code", "symbol", "narrowSymbol", "name"])?;
         let sign_kind = self.nf_option(&options, "currencySign", &["standard", "accounting"])?;
-        if self.nf_option(&options, "unit", none)?.is_some() {
-            return self.unsupported("Intl.NumberFormat with a unit");
+        let unit = self.nf_option(&options, "unit", none)?;
+        match &unit {
+            None if style == Style::Unit => return self.type_error("Invalid unit argument for Intl.NumberFormat() ''"),
+            Some(u) if !super::intl_unit::is_well_formed(u) => {
+                return self.nf_range_error(&format!("Invalid unit argument for Intl.NumberFormat() '{u}'"))
+            }
+            _ => {}
         }
-        self.nf_option(&options, "unitDisplay", &["short", "narrow", "long"])?;
+        let unit_width = match self
+            .nf_option(&options, "unitDisplay", &["short", "narrow", "long"])?
+            .as_deref()
+        {
+            Some("narrow") => Width::Narrow,
+            Some("long") => Width::Long,
+            _ => Width::Short,
+        };
         let (default_min_frac, default_max_frac) = match (style, &currency) {
             (Style::Currency, Some(c)) => {
                 let d = engine::currency_digits(c);
@@ -315,7 +343,7 @@ impl Interp<'_> {
             (true, Some("long")) => Notation::Long,
             (true, _) => Notation::Short,
         };
-        if notation != Notation::Standard && style != Style::Decimal {
+        if notation != Notation::Standard && !matches!(style, Style::Decimal | Style::Unit) {
             return self.unsupported("compact notation of a percent or a currency");
         }
         Ok(Resolved {
@@ -342,6 +370,8 @@ impl Interp<'_> {
                 grouping,
                 notation,
                 sign,
+                unit: unit.filter(|_| style == Style::Unit).map(|u| u.to_string()),
+                unit_width,
             },
         })
     }
@@ -569,8 +599,20 @@ impl Interp<'_> {
                 Style::Decimal => "decimal",
                 Style::Percent => "percent",
                 Style::Currency => "currency",
+                Style::Unit => "unit",
             }),
         );
+        if let (Style::Unit, Some(u)) = (f.style, &f.unit) {
+            o.set_own("unit", V::str(u));
+            o.set_own(
+                "unitDisplay",
+                V::str(match f.unit_width {
+                    Width::Short => "short",
+                    Width::Narrow => "narrow",
+                    Width::Long => "long",
+                }),
+            );
+        }
         if let Some(c) = &f.currency {
             if f.style == Style::Currency {
                 o.set_own("currency", V::str(c));

@@ -1030,7 +1030,7 @@ pub fn root() -> Result<&'static Tailoring, String> {
 }
 
 fn bundle(name: &str) -> Result<Option<Bundle>, String> {
-    Ok(super::icu_data::get(&format!("coll/{name}.res"))?.and_then(Bundle::open))
+    super::icu_data::bundle("coll", name)
 }
 
 /// A tailoring by the bundle it is in and its type.
