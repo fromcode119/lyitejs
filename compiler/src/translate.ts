@@ -36,15 +36,21 @@ export type Program = {
   exposedBoot?: string[];
   /** The prelude this program was built against, by its path from this program's file. The server loads both. */
   link?: string;
+  /** The text of each module a function or class was written in, for `Function.prototype.toString`: a function's
+   * `src` is its place here and the UTF-8 byte range of its text. The build moves each text to a file of its own
+   * (`{ file }`), read only when a function is turned into text. */
+  sources?: (string | { file: string })[];
 };
 
 /** What a program built against a prelude takes from it: the prelude's `exposed`, `modules` and `exposedBoot`. */
 export type Link = Required<Pick<Program, 'exposed' | 'exposedBoot'>> & Pick<Program, 'modules'>;
-type Fn = { params: Param[]; body: Stmt[]; arrow?: boolean; name?: string; args?: boolean; method?: boolean };
+type Fn = { params: Param[]; body: Stmt[]; arrow?: boolean; name?: string; args?: boolean; method?: boolean; src?: Src };
+/** Where a function's or class's text is: its module in `Program.sources`, and the UTF-8 byte range in it. */
+type Src = [number, number, number];
 type Param = { pat: Pattern; def?: Expr; rest?: boolean };
 type PatternProp = { key?: string; ck?: Expr; pat: Pattern; def?: Expr };
 type Pattern = { k: 'id'; n: string } | { k: 'target'; t: Expr } | { k: 'obj'; props: PatternProp[]; rest?: string; rp?: Pattern } | { k: 'arr'; items: ({ pat: Pattern; def?: Expr } | null)[]; rest?: string; rp?: Pattern };
-type Cls = { ext?: Expr; ctor?: Fn; name?: string; fields: { n: string; v?: Expr }[]; methods: Record<string, Fn>; getters: Record<string, Fn>; statics: Record<string, Fn>; staticGetters: Record<string, Fn>; staticFields: { n: string; v?: Expr; block?: Stmt[] }[]; setters?: Record<string, Fn>; staticSetters?: Record<string, Fn>; assign?: boolean; memberDecorators?: { n: string; static: boolean; desc: boolean; ds: Expr[] }[]; decorators?: Expr[] };
+type Cls = { src?: Src; computed?: { key: Expr; kind: 'm' | 'g' | 's'; static: boolean; f: Fn }[]; ext?: Expr; ctor?: Fn; name?: string; fields: { n: string; v?: Expr }[]; methods: Record<string, Fn>; getters: Record<string, Fn>; statics: Record<string, Fn>; staticGetters: Record<string, Fn>; staticFields: { n: string; v?: Expr; block?: Stmt[] }[]; setters?: Record<string, Fn>; staticSetters?: Record<string, Fn>; assign?: boolean; memberDecorators?: { n: string; static: boolean; desc: boolean; ds: Expr[] }[]; decorators?: Expr[] };
 
 // A JSON module's value: its text, which the server parses only if a render reads it.
 const data = (text: string): Expr => { const v = JSON.parse(text); return v !== null && typeof v === 'object' ? { k: 'lit', j: JSON.stringify(v) } : { k: 'lit', v }; };
@@ -374,6 +380,38 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
 
   const isNodeBuiltin = (m: string) => m.startsWith('node:') || NODE_BUILTINS.has(m.split('/')[0]);
   const out: Program = { version: 1, entries: {}, globals: {}, modules: {}, inits: {}, effects: {}, boot: {}, problems: [] };
+  // The modules functions were written in, by their place in `out.sources`, and for each one that is not ASCII the
+  // UTF-8 byte offset of each UTF-16 position (TypeScript counts the one, the runtime the other).
+  const sourceIndex = new Map<ts.SourceFile, { n: number; bytes?: Uint32Array }>();
+  const srcOf = (n: ts.Node): Src | undefined => {
+    const sf = n.getSourceFile?.();
+    if (!sf || n.pos < 0 || n.end > sf.text.length) return undefined;
+    let entry = sourceIndex.get(sf);
+    if (!entry) {
+      const text = sf.text;
+      // A lone surrogate cannot be written in the program's JSON; U+FFFD has the same length in both counts.
+      entry = { n: (out.sources ??= []).push(text.replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, '\ufffd')) - 1 };
+      if (/[^\x00-\x7f]/.test(text)) {
+        const bytes = new Uint32Array(text.length + 1);
+        let b = 0;
+        for (let i = 0; i < text.length; i++) {
+          bytes[i] = b;
+          const c = text.charCodeAt(i);
+          b += c < 0x80 ? 1 : c < 0x800 ? 2 : c >= 0xd800 && c < 0xdc00 && i + 1 < text.length && (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00 ? (bytes[++i] = b, 4) : 3;
+        }
+        bytes[text.length] = b;
+        entry.bytes = bytes;
+      }
+      sourceIndex.set(sf, entry);
+    }
+    // The text starts after `export` and `default`, which belong to the statement, and after `static` and TypeScript's
+    // modifiers, which belong to the class member: what JavaScript gives as the function's text.
+    let start = n.getStart(sf);
+    const strip = new Set([ts.SyntaxKind.ExportKeyword, ts.SyntaxKind.DefaultKeyword, ts.SyntaxKind.StaticKeyword, ts.SyntaxKind.PublicKeyword, ts.SyntaxKind.PrivateKeyword, ts.SyntaxKind.ProtectedKeyword, ts.SyntaxKind.ReadonlyKeyword, ts.SyntaxKind.OverrideKeyword, ts.SyntaxKind.DeclareKeyword, ts.SyntaxKind.AbstractKeyword, ts.SyntaxKind.Decorator]);
+    for (const m of (n as { modifiers?: ts.NodeArray<ts.ModifierLike> }).modifiers ?? []) if (strip.has(m.kind)) start = ts.skipTrivia(sf.text, m.end);
+    const at = (i: number) => (entry.bytes ? entry.bytes[i] : i);
+    return [entry.n, at(start), at(n.end)];
+  };
   const queue: { id: string; decl: ts.Node }[] = [];
   const queued = new Set<string>();
   const root = path.resolve(options.root ?? path.dirname(path.resolve(options.tsconfig)));
@@ -1186,6 +1224,11 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     return { k: 'id', n: '_' };
   };
   const fn = (n: ts.FunctionLikeDeclaration, outer: Set<string>[], arrow: boolean): Fn => {
+    const f = fnOf(n, outer, arrow);
+    const src = srcOf(n);
+    return src ? { ...f, src } : f;
+  };
+  const fnOf = (n: ts.FunctionLikeDeclaration, outer: Set<string>[], arrow: boolean): Fn => {
     const scope = new Set<string>(['arguments']);
     const L = [...outer, scope];
     // Every parameter is the function's own from the start: a default may read one written before or after it, which
@@ -1194,7 +1237,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     const params: Param[] = n.parameters.filter((p) => !(ts.isIdentifier(p.name) && p.name.text === 'this')).map((p) => ({ pat: pattern(p.name, L, scope), def: p.initializer ? expr(p.initializer, L) : undefined, rest: !!p.dotDotDotToken }));
     const isAsync = !!n.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
     if (isAsync || n.asteriskToken) {
-      const f = fn({ ...n, modifiers: undefined, asteriskToken: undefined } as any, outer, arrow);
+      const f = fnOf({ ...n, modifiers: undefined, asteriskToken: undefined } as any, outer, arrow);
       return { ...f, ...(isAsync ? { async: true } : {}), ...(n.asteriskToken ? { gen: true } : {}) } as Fn;
     }
     if (!n.body) return { params, body: [] };
@@ -1374,9 +1417,26 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     for (const m of n.members) {
       const isStatic = !!ts.getCombinedModifierFlags(m as ts.Declaration) && (ts.getCombinedModifierFlags(m as ts.Declaration) & ts.ModifierFlags.Static) !== 0;
       // A well-known symbol (`*[Symbol.iterator]()`) is the key the runtime reads it under.
-      const symbol = m.name && ts.isComputedPropertyName(m.name) && ts.isPropertyAccessExpression(m.name.expression) && ts.isIdentifier(m.name.expression.expression) && m.name.expression.expression.text === 'Symbol' ? `@@Symbol.${m.name.expression.name.text}` : undefined;
-      const name = symbol ?? (m.name ? (ts.isIdentifier(m.name) || ts.isPrivateIdentifier(m.name) || ts.isStringLiteral(m.name) ? (m.name as any).text : m.name.getText()) : '');
       const ds = ts.canHaveDecorators(m) ? ts.getDecorators(m) ?? [] : [];
+      const symbol = m.name && ts.isComputedPropertyName(m.name) && ts.isPropertyAccessExpression(m.name.expression) && ts.isIdentifier(m.name.expression.expression) && m.name.expression.expression.text === 'Symbol' ? `@@Symbol.${m.name.expression.name.text}` : undefined;
+      // A computed name that is a literal (`['g']()`, `[0]`) is that key; any other is evaluated when the class is
+      // made (`computed`).
+      const literalKey = (k: ts.Expression): string | undefined => {
+        const e = ts.isParenthesizedExpression(k) ? k.expression : k;
+        if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return e.text;
+        if (ts.isNumericLiteral(e)) return String(Number(e.text));
+        return undefined;
+      };
+      const computedKey = m.name && ts.isComputedPropertyName(m.name) && !symbol && literalKey(m.name.expression) === undefined ? m.name.expression : undefined;
+      const name = symbol ?? (m.name ? (ts.isIdentifier(m.name) || ts.isPrivateIdentifier(m.name) || ts.isStringLiteral(m.name) ? (m.name as any).text : ts.isNumericLiteral(m.name) ? String(Number(m.name.text)) : ts.isComputedPropertyName(m.name) ? literalKey(m.name.expression) ?? m.name.getText() : m.name.getText()) : '');
+      if (computedKey && (ts.isMethodDeclaration(m) || ts.isGetAccessorDeclaration(m) || ts.isSetAccessorDeclaration(m))) {
+        if (!m.body) continue;
+        if (ds.length) problem(m, 'decorator on a computed member name');
+        const kind = ts.isMethodDeclaration(m) ? 'm' : ts.isGetAccessorDeclaration(m) ? 'g' : 's';
+        (c.computed ??= []).push({ key: expr(computedKey, L), kind, static: isStatic, f: { ...fn(m, L, false), method: true } });
+        continue;
+      }
+      if (computedKey && ts.isPropertyDeclaration(m) && !m.modifiers?.some((x) => x.kind === ts.SyntaxKind.DeclareKeyword)) problem(m, 'class field with a computed name');
       if (ds.length) {
         if (!o.experimentalDecorators) problem(m, 'standard (non-experimental) decorator');
         else if (m.name && ts.isComputedPropertyName(m.name)) problem(m, 'decorator on a computed member name');
@@ -1411,6 +1471,8 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     }
     // As `__decorate` is emitted: instance members, then static members, each in source order.
     if (decorated.instance.length || decorated.static.length) c.memberDecorators = [...decorated.instance, ...decorated.static];
+    const src = srcOf(n);
+    if (src) c.src = src;
     return c;
   };
 

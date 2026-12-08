@@ -250,3 +250,77 @@ test('a typed array past the end of its buffer, copyWithin out of range and a la
   T(() => { const ab = new ArrayBuffer(4, { maxByteLength: 4 }); const a = new Uint8Array(ab); a.set([1,2,3,4]); const r = []; for (const x of a) { r.push(x); if (x === 1) ab.resize(2); } return r.join(); });
 `));
 });
+
+test('Function.prototype.toString gives the text a function or class was written as, and [native code] for a built-in', async () => {
+  await sameAsNode(checks(`
+  T(() => plain.toString());
+  T(() => arrow.toString());
+  T(() => agen.toString());
+  T(() => Point.toString());
+  T(() => Point.of.toString());
+  T(() => Object.getOwnPropertyDescriptor(Point.prototype, 'len').get.toString());
+  T(() => anon.toString());
+  T(() => obj.m.toString() + Object.getOwnPropertyDescriptor(obj, 'g').get.toString() + obj.computed.toString());
+  T(() => named.toString());
+  T(() => '' + arrow);
+  T(() => \`\${(function () {})}\`);
+  T(() => Math.max.toString());
+  T(() => plain.bind(null).toString());
+  T(() => Function.prototype.toString.call({}));
+  T(() => /\\[native code\\]/.test(Function.prototype.toString.call(Array.prototype.map)));
+  T(() => Object.getOwnPropertyDescriptor(Map.prototype, 'size').get.toString());
+`, `
+function plain(a, b = 2) { return a + b; /* é */ }
+const arrow = (x) => x * 2;
+async function* agen() { yield 1; }
+class Point { constructor(x) { this.x = x; } get len() { return 1; } static of() { return new Point(0); } }
+const anon = class {};
+const obj = { m() { return 'é€'; }, get g() { return 1; }, ['comp' + 'uted']() {} };
+export default function named() {}
+`));
+});
+
+test('class members with computed names: their keys are evaluated when the class is made', async () => {
+  await sameAsNode(`let x = 'h';
+class G { ["g"]() { return 1; } [x]() { return 2; } get ['k' + 1]() { return 3; } static [x + 's']() { return 4; } set [x + "z"](v) { this.z = v; } }
+export function page() {
+  const out = [];
+  const T = (f) => { try { out.push(String(f())); } catch (e) { out.push('threw ' + e.constructor.name + e.message); } };
+  T(() => new G().g() + new G().h() + new G().k1 + G.hs());
+  T(() => Object.getOwnPropertyNames(G.prototype).join());
+  T(() => Function.prototype.toString.call(new Proxy(() => {}, {})));
+  T(() => new Proxy(() => {}, { apply() {} }).apply.toString());
+  T(() => G.prototype.g.toString()); T(() => { const g = new G(); g.hz = 5; return g.z + Object.keys(G.prototype).length + G.prototype.h.toString(); }); T(() => class { static /* c */ m() {} }.m.toString());
+  return out.join('\\n');
+}
+`);
+});
+
+test('Array.fromAsync over async and sync iterables and array-likes, mapped, as Node gives it', async () => {
+  await sameAsNode(`export async function page() {
+  const out = [];
+  const T = async (f) => { try { out.push(JSON.stringify(await f())); } catch (e) { out.push('threw ' + e.constructor.name); } };
+  async function* gen() { yield 1; yield Promise.resolve(2); yield 3; }
+  await T(() => Array.fromAsync(gen()));
+  await T(() => Array.fromAsync([Promise.resolve(4), 5, Promise.resolve(6)]));
+  await T(() => Array.fromAsync({ length: 2, 0: 'a', 1: Promise.resolve('b') }));
+  await T(() => Array.fromAsync([1, 2], async (x, i) => x * 10 + i));
+  await T(() => Array.fromAsync([1], 5));
+  await T(() => Array.fromAsync(null));
+  await T(() => Array.fromAsync([Promise.reject(new RangeError('x'))]));
+  await T(() => { class A { constructor() { this.made = true; } } return Array.fromAsync.call(A, [7]).then((a) => [a instanceof A, a.length, a[0]]); });
+  await T(() => Array.fromAsync(new Set([8, 9]), function (x) { return x + this.d; }, { d: 1 }));
+  await T(() => Array.fromAsync.length + Array.fromAsync.name);
+  await T(() => { let closed = 0; const it = { [Symbol.iterator]() { return { next: () => ({ value: 1, done: false }), return() { closed++; return {}; } }; } }; return Array.fromAsync(it, () => { throw new TypeError('m'); }).catch((e) => e.constructor.name + closed); });
+  return out.join('|');
+}
+`);
+});
+
+test('isWellFormed and toWellFormed on well-formed text', async () => {
+  await sameAsNode(checks(`
+  T(() => 'abc'.isWellFormed() + '😀é'.isWellFormed());
+  T(() => '😀é'.toWellFormed() + ''.toWellFormed());
+  T(() => String.prototype.isWellFormed.length + String.prototype.toWellFormed.length);
+`));
+});

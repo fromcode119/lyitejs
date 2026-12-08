@@ -98,7 +98,7 @@ pub fn native_length(name: &str) -> Option<u8> {
         | "Object.getOwnPropertyNames"
         | "Object.getOwnPropertyDescriptors"
         | "Object.getOwnPropertySymbols" => 1,
-        "Array.isArray" | "Array.from" => 1,
+        "Array.isArray" | "Array.from" | "Array.fromAsync" => 1,
         "Array.of" => 0,
         "String.fromCharCode" | "String.fromCodePoint" => 1,
         "Number.isFinite" | "Number.isNaN" | "Number.isInteger" | "Number.isSafeInteger" => 1,
@@ -154,6 +154,8 @@ pub fn native_length(name: &str) -> Option<u8> {
         n if n.starts_with("d.") => 0,
         "s.replace" | "s.replaceAll" | "s.slice" | "s.split" | "s.substring" | "s.substr" => 2,
         "s.normalize"
+        | "s.isWellFormed"
+        | "s.toWellFormed"
         | "s.toLowerCase"
         | "s.toUpperCase"
         | "s.toLocaleLowerCase"
@@ -297,7 +299,11 @@ impl Interp<'_> {
                 ],
             ),
             "Function" => self.ctor(o, "Function.prototype", &[]),
-            "Array" => self.ctor(o, "Array.prototype", &["Array.isArray", "Array.from", "Array.of"]),
+            "Array" => self.ctor(
+                o,
+                "Array.prototype",
+                &["Array.isArray", "Array.from", "Array.fromAsync", "Array.of"],
+            ),
             "String" => self.ctor(o, "String.prototype", &["String.fromCharCode", "String.fromCodePoint"]),
             "Boolean" => self.ctor(o, "Boolean.prototype", &[]),
             "Number" => {

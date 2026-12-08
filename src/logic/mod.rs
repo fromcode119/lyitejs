@@ -62,7 +62,7 @@ impl Logic {
     }
 
     fn read(path: &std::path::Path, depth: usize) -> Result<ir::Program, String> {
-        let mut program = ir::Program::load(path)?;
+        let mut program = ir::Program::load_set(path, depth as u16)?;
         let dir = path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
         if let Some(link) = program.link.take() {
             if depth >= 8 {
@@ -92,7 +92,9 @@ impl Logic {
             program.problems.extend(prelude.problems);
             program.linked.extend(prelude.dir.map(|d| (d, prelude.files_dir)));
             program.linked.extend(prelude.linked);
+            program.source_sets.extend(prelude.source_sets);
         }
+        program.own_sources(depth as u16, Some(dir.clone()));
         program.dir = Some(dir);
         Ok(program)
     }
@@ -100,7 +102,9 @@ impl Logic {
     /// Loads a program from its text. Data files are not found this way: use [`Logic::from_file`] for a program
     /// that has them.
     pub fn from_json(text: &str) -> Result<Logic, String> {
-        Logic::from_program(serde_json::from_str(text).map_err(|e| format!("translated program: {e}"))?)
+        let mut program: ir::Program = serde_json::from_str(text).map_err(|e| format!("translated program: {e}"))?;
+        program.own_sources(0, None);
+        Logic::from_program(program)
     }
 
     fn from_program(mut program: ir::Program) -> Result<Logic, String> {

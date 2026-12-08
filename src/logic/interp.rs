@@ -461,6 +461,34 @@ impl<'p> Interp<'p> {
                     .insert(super::props::intern(n), Slot::Accessor(get, Some(set)));
             }
         }
+        // Members with a computed name, their keys evaluated in source order.
+        for m in c.computed.iter() {
+            let key = self.eval(&m.key, cx)?;
+            let key = self.key(&key)?;
+            let home = if m.is_static { &class_obj } else { &prototype };
+            let clo = Closure {
+                func: m.f.clone(),
+                env: cx.scope.clone(),
+                this: None,
+                home: Some(home.clone()),
+            };
+            let slot = match &*m.kind {
+                "m" => Slot::Data(self.func_object(clo)),
+                kind => {
+                    let f = V::Obj(O::new(Kind::Func(Rc::new(clo)), None));
+                    let (get, set) = match home.own(&key) {
+                        Some(Slot::Accessor(g, s)) => (g, s),
+                        _ => (None, None),
+                    };
+                    if kind == "g" {
+                        Slot::Accessor(Some(f), set)
+                    } else {
+                        Slot::Accessor(get, Some(f))
+                    }
+                }
+            };
+            home.0.borrow_mut().props.insert(super::props::intern(&key), slot);
+        }
         // Class members are not enumerable: `for…in` over an instance does not list its methods.
         for o in [&prototype, &class_obj] {
             let keys = o.all_keys();
@@ -2243,7 +2271,8 @@ impl<'p> Interp<'p> {
                         Kind::Date(t) => Ok(super::builtins::date_to_string(*t)),
                         Kind::Error => Ok(String::new()),
                         Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..) => {
-                            Ok("function () { [native code] }".into())
+                            drop(d);
+                            return Ok(self.function_text(v).unwrap_or_default().into());
                         }
                         Kind::Prim(p) => {
                             let p = p.clone();

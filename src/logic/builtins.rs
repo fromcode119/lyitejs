@@ -41,6 +41,8 @@ const STRING_LIST: &[&str] = &[
     "s.search",
     "s.localeCompare",
     "s.normalize",
+    "s.isWellFormed",
+    "s.toWellFormed",
     "s.toString",
     "s.valueOf",
 ];
@@ -951,6 +953,7 @@ impl<'p> Interp<'p> {
         let full: Option<&'static str> = match (n, key) {
             ("Array", "isArray") => Some("Array.isArray"),
             ("Array", "from") => Some("Array.from"),
+            ("Array", "fromAsync") => Some("Array.fromAsync"),
             ("Array", "of") => Some("Array.of"),
             ("Array", "prototype") => Some("Array.prototype"),
             ("Function", "prototype") => Some("Function.prototype"),
@@ -1334,7 +1337,10 @@ impl<'p> Interp<'p> {
                 let t = if rest.is_empty() { V::Undef } else { rest.remove(0) };
                 V::Obj(O::new(Kind::Bound(self.unbound(&this), t, rest), None))
             }
-            "f.toString" => V::str("function () { [native code] }"),
+            "f.toString" => match self.function_text(&this) {
+                Some(text) => V::Str(text.into()),
+                None => return self.type_error("Function.prototype.toString requires that 'this' be a Function"),
+            },
             // `Function("return this")()`, the way older libraries find the global object; nothing else is compiled.
             "Function" => {
                 let body = match args.last() {
@@ -1351,6 +1357,10 @@ impl<'p> Interp<'p> {
             "Array" => self.construct_native("Array", args, None)?,
             "Array.isArray" => V::Bool(a(0).obj().map(|o| o.is_array()).unwrap_or(false)),
             "Array.of" => self.array(args),
+            "Array.fromAsync" => {
+                let r = self.array_from_async(&this, a(0), a(1), a(2));
+                return self.async_result(r);
+            }
             "Array.from" => {
                 let src = a(0);
                 let mut items = match &src {
@@ -1359,9 +1369,14 @@ impl<'p> Interp<'p> {
                             && !self.has(&src, "@@Symbol.iterator") =>
                     {
                         let len = self.to_num(&self.get_str(&src, "length")?)?;
-                        let len = if len.is_nan() { 0 } else { len as usize };
-                        let mut v = Vec::with_capacity(len);
-                        for i in 0..len {
+                        let len = if len.is_nan() || len <= 0.0 { 0.0 } else { len.trunc() };
+                        if len > u32::MAX as f64 {
+                            return Err(Ctl::Throw(self.error("RangeError", "Invalid array length")));
+                        }
+                        // The list is charged to the render before it is made, however long the length says it is.
+                        self.charge((len as usize).saturating_mul(std::mem::size_of::<V>()))?;
+                        let mut v = Vec::with_capacity(len as usize);
+                        for i in 0..len as usize {
                             v.push(self.get_str(&src, &i.to_string())?);
                         }
                         v
@@ -2126,6 +2141,9 @@ impl<'p> Interp<'p> {
                 )
             }
             "s.normalize" => V::Str(s),
+            // A string here is UTF-8, so it holds no lone surrogate: every one is well formed.
+            "s.isWellFormed" => V::Bool(true),
+            "s.toWellFormed" => V::Str(s),
             "s.split" => {
                 let limit = match a(1) {
                     V::Undef => usize::MAX,
@@ -3207,4 +3225,160 @@ fn json_quote(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+impl Interp<'_> {
+    /// `Function.prototype.toString`: a function's or class's text as it was written, or the `[native code]` form
+    /// for a built-in, a bound function and one the program does not carry the text of; `None` for no function.
+    pub(crate) fn function_text(&self, v: &V) -> Option<String> {
+        let o = v.obj()?;
+        let name = || match self.own_property(o, "name") {
+            Ok(Some((super::value::Slot::Data(V::Str(n)), _))) => n.to_string(),
+            _ => String::new(),
+        };
+        let native = |name: String| format!("function {name}() {{ [native code] }}");
+        let d = o.0.borrow();
+        Some(match &d.kind {
+            Kind::Func(c) => match c.func.src.and_then(|s| self.prog.source_text(s)) {
+                Some(text) => text.to_string(),
+                None => {
+                    drop(d);
+                    native(name())
+                }
+            },
+            Kind::Class(c) => match c.cls.src.and_then(|s| self.prog.source_text(s)) {
+                Some(text) => text.to_string(),
+                None => {
+                    drop(d);
+                    format!("class {} {{ }}", name())
+                }
+            },
+            Kind::Native(..) => {
+                drop(d);
+                native(name())
+            }
+            Kind::Bound(..) => native(String::new()),
+            _ if v.type_of() == "function" => native(String::new()),
+            _ => return None,
+        })
+    }
+}
+
+impl Interp<'_> {
+    /// `Array.fromAsync(items, mapFn, thisArg)`, its steps run to the end here: each value an async iterator, a
+    /// sync iterator or an array-like gives is awaited, then mapped and the result awaited, into a new array (or
+    /// an instance of `this` when it is a constructor).
+    fn array_from_async(&self, this: &V, items: V, map: V, this_arg: V) -> R<V> {
+        if !matches!(map, V::Undef) && map.type_of() != "function" {
+            return self.type_error(format!("{} is not a function", self.describe(&map)));
+        }
+        let make = |len: Option<usize>| -> R<V> {
+            if self.is_constructor(this) {
+                self.construct(this, len.map(|n| vec![V::Num(n as f64)]).unwrap_or_default())
+            } else {
+                Ok(self.array(Vec::new()))
+            }
+        };
+        let put = |out: &V, k: usize, v: V| -> R<()> {
+            let ok = match out.obj() {
+                Some(o) => self.define_own(
+                    o,
+                    &k.to_string(),
+                    &super::intrinsics::Desc {
+                        value: Some(v),
+                        writable: Some(true),
+                        enumerable: Some(true),
+                        configurable: Some(true),
+                        ..Default::default()
+                    },
+                )?,
+                None => false,
+            };
+            if !ok {
+                return self.type_error(format!("Cannot add property {k}, object is not extensible"));
+            }
+            Ok(())
+        };
+        let mapped = |v: V, k: usize| -> R<V> {
+            if matches!(map, V::Undef) {
+                Ok(v)
+            } else {
+                let r = self.call(&map, this_arg.clone(), vec![v, V::Num(k as f64)])?;
+                self.await_value(r)
+            }
+        };
+        if items.is_nullish() {
+            return self.type_error(format!("{} is not iterable", self.describe(&items)));
+        }
+        let async_iter = self.get_str(&items, "@@Symbol.asyncIterator")?;
+        let sync_iter = if async_iter.is_nullish() {
+            self.get_str(&items, "@@Symbol.iterator")?
+        } else {
+            V::Undef
+        };
+        if !async_iter.is_nullish() || !sync_iter.is_nullish() {
+            let is_async = !async_iter.is_nullish();
+            let method = if is_async { async_iter } else { sync_iter };
+            if method.type_of() != "function" {
+                return self.type_error(format!("{} is not a function", self.describe(&method)));
+            }
+            let out = make(None)?;
+            let it = self.call(&method, items.clone(), vec![])?;
+            if !super::intrinsics::is_object(&it) {
+                return self.type_error("Result of the Symbol.asyncIterator method is not an object");
+            }
+            let next = self.get_str(&it, "next")?;
+            let mut k = 0usize;
+            loop {
+                let mut r = self.call(&next, it.clone(), vec![])?;
+                if is_async {
+                    r = self.await_value(r)?;
+                }
+                if !super::intrinsics::is_object(&r) {
+                    return self.type_error(format!("Iterator result {} is not an object", self.describe(&r)));
+                }
+                if self.get_str(&r, "done")?.truthy() {
+                    self.set(&out, "length", V::Num(k as f64))?;
+                    return Ok(out);
+                }
+                let mut v = self.get_str(&r, "value")?;
+                // A step that throws closes the iterator, as a for-await loop does.
+                let step = (|| -> R<()> {
+                    if !is_async {
+                        v = self.await_value(v.clone())?;
+                    }
+                    let v = mapped(v.clone(), k)?;
+                    put(&out, k, v)
+                })();
+                if let Err(e) = step {
+                    if let Ok(ret) = self.get_str(&it, "return") {
+                        if ret.type_of() == "function" {
+                            if let Ok(r) = self.call(&ret, it.clone(), vec![]) {
+                                if is_async {
+                                    let _ = self.await_value(r);
+                                }
+                            }
+                        }
+                    }
+                    return Err(e);
+                }
+                k += 1;
+            }
+        }
+        // An array-like object.
+        let len = self.to_num(&self.get_str(&items, "length")?)?;
+        let len = if len.is_nan() || len <= 0.0 {
+            0
+        } else {
+            len.min(9007199254740991.0) as usize
+        };
+        let out = make(Some(len))?;
+        for k in 0..len {
+            let v = self.await_value(self.get_str(&items, &k.to_string())?)?;
+            let v = mapped(v, k)?;
+            put(&out, k, v)?;
+        }
+        self.set(&out, "length", V::Num(len as f64))?;
+        Ok(out)
+    }
 }
