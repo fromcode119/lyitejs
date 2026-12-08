@@ -8,7 +8,7 @@
 use std::cell::OnceCell;
 use std::rc::Rc;
 
-use super::interp::{num_binary, to_i32, to_u32, type_name, written, Callee, Ctl, Cx, Interp, R};
+use super::interp::{num_binary, to_i32, to_u32, type_name, Callee, Ctl, Cx, Interp, R};
 use super::ir::{Func, Lay, Lit, Op, OpCode, Pat, TplPart, E, S};
 use super::props::Props;
 use super::regexp::Re;
@@ -1132,10 +1132,7 @@ pub fn expr(e: &E) -> Ex {
                             }
                         };
                         if !matches!(func, V::Obj(_)) {
-                            return it.type_error(format!(
-                                "{}.{key} is not a function",
-                                written(o).unwrap_or_else(|| it.describe(&b))
-                            ));
+                            return it.not_a_method(o, &b, &key, &func);
                         }
                         call(it, cx, &func, b, &list)
                     })
@@ -1146,8 +1143,7 @@ pub fn expr(e: &E) -> Ex {
                     Box::new(move |it, cx| {
                         let fv = func(it, cx)?;
                         if !matches!(fv, V::Obj(_)) {
-                            let what = written(f).unwrap_or_else(|| it.describe(&fv));
-                            return it.type_error(format!("{what} is not a function"));
+                            return it.not_callable(f, &fv, "function");
                         }
                         call(it, cx, &fv, V::Undef, &list)
                     })
@@ -1309,8 +1305,7 @@ fn other(e: &'static E) -> Ex {
                 let fv = func.get(it, cx)?;
                 // Named as JavaScript names it (`Foo is not a constructor`), so the failing line can be found.
                 if !matches!(fv, V::Obj(_)) {
-                    let what = written(f).unwrap_or_else(|| it.describe(&fv));
-                    return it.type_error(format!("{what} is not a constructor"));
+                    return it.not_callable(f, &fv, "constructor");
                 }
                 let args = list.run(it, cx)?;
                 it.construct(&fv, args)
@@ -1641,10 +1636,7 @@ fn chain(e: &E) -> Ch {
                         return Ok(None);
                     }
                     if !matches!(func, V::Obj(_)) {
-                        return it.type_error(format!(
-                            "{}.{key} is not a function",
-                            written(o).unwrap_or_else(|| it.describe(&b))
-                        ));
+                        return it.not_a_method(o, &b, &key, &func);
                     }
                     let args = list.run(it, cx)?;
                     Ok(Some(it.call(&func, this, args)?))
@@ -1657,8 +1649,7 @@ fn chain(e: &E) -> Ch {
                     return Ok(None);
                 }
                 if !matches!(fv, V::Obj(_)) {
-                    let what = written(f).unwrap_or_else(|| it.describe(&fv));
-                    return it.type_error(format!("{what} is not a function"));
+                    return it.not_callable(f, &fv, "function");
                 }
                 let args = list.run(it, cx)?;
                 Ok(Some(it.call(&fv, V::Undef, args)?))

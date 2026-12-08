@@ -5,7 +5,7 @@ description: The lyite command: render, parity, bench, serve, the compiled page 
 
 # Command line
 
-One command line tool, `lyite`, with eight commands: four for templates, three for compiled pages and one for translated apps.
+One command line tool, `lyite`, with nine commands: four for templates, three for compiled pages, one for translated apps, and one that says which JavaScript built-ins the runtime has.
 
 ## Commands
 
@@ -18,6 +18,7 @@ $ lyite page        <page dir> [data.json]                    # a compiled page'
 $ lyite page-parity <page dir> <data.json> <expected.html>
 $ lyite page-bench  <page dir> <runs>
 $ lyite logic  <program.json> <entry> <call.json> [expected.html]   # a translated app's HTML, or the comparison
+$ lyite builtins <candidates.json|->                               # which of the built-ins asked about it has
 ```
 
 ## What each one does
@@ -32,6 +33,7 @@ $ lyite logic  <program.json> <entry> <call.json> [expected.html]   # a translat
 | `page-parity` | renders a compiled page with a data file and compares with the expected HTML |
 | `page-bench` | renders a compiled page the given number of times and reports the timing |
 | `logic` | renders an entry of a [translated app](translated-apps.md) with a call file, or compares it with the expected HTML |
+| `builtins` | reads `{ "String.prototype": ["normalize", …], "globalThis": ["BigInt", …] }` and prints, for each owner, the members the runtime provides (`null` when it could not make a value to ask) |
 
 ## The compiler
 
@@ -41,4 +43,5 @@ Compiling pages and translating apps happens before the server runs, in the comp
 $ node compiler/src/cli.ts build   <build.json> [--allow-problems]
 $ node compiler/src/cli.ts compile <host module> <data.json> <out dir> [--check <lyite binary>]
 $ node compiler/src/cli.ts publish <host module> --pages <dir> --lyite <binary> --token-file <path> [--server http://host:port] [--port n]
+$ node compiler/src/cli.ts builtins <lyite binary> [--check]   # rewrites compiler/src/builtins.json, or checks it
 ```

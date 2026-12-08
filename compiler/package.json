@@ -9,7 +9,8 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "test": "node --test test/*.test.ts"
+    "test": "node --test test/*.test.ts",
+    "builtins": "node src/cli.ts builtins ../target/release/lyite"
   },
   "peerDependencies": {
     "react": "^19.0.0",

@@ -13,6 +13,7 @@ mod json_in;
 mod promise;
 mod props;
 mod regexp;
+pub mod registry;
 mod render;
 mod resolve;
 mod url;

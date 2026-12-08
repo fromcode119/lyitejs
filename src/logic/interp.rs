@@ -1273,8 +1273,7 @@ impl<'p> Interp<'p> {
                 let fv = self.eval(f, cx)?;
                 // Named as JavaScript names it (`Foo is not a constructor`), so the failing line can be found.
                 if !matches!(fv, V::Obj(_)) {
-                    let what = written(f).unwrap_or_else(|| self.describe(&fv));
-                    return self.type_error(format!("{what} is not a constructor"));
+                    return self.not_callable(f, &fv, "constructor");
                 }
                 let args = self.args(a, cx)?;
                 self.construct(&fv, args)
@@ -1683,10 +1682,7 @@ impl<'p> Interp<'p> {
                         return Ok(None);
                     }
                     if !matches!(func, V::Obj(_)) {
-                        return self.type_error(format!(
-                            "{}.{key} is not a function",
-                            written(o).unwrap_or_else(|| self.describe(&base))
-                        ));
+                        return self.not_a_method(o, &base, &key, &func);
                     }
                     let args = self.args(a, cx)?;
                     return Ok(Some(self.call(&func, this, args)?));
@@ -1703,8 +1699,7 @@ impl<'p> Interp<'p> {
                     return Ok(None);
                 }
                 if !matches!(func, V::Obj(_)) {
-                    let what = written(f).unwrap_or_else(|| self.describe(&func));
-                    return self.type_error(format!("{what} is not a function"));
+                    return self.not_callable(f, &func, "function");
                 }
                 let args = self.args(a, cx)?;
                 Ok(Some(self.call(&func, V::Undef, args)?))

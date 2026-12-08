@@ -2,6 +2,18 @@
 
 What changed in each version of lyite.js, newest first.
 
+## Unreleased
+
+- A JavaScript built-in the runtime does not implement is named when the app is translated, with its file and
+  line (`src/price.tsx:5 Intl.NumberFormat is not implemented in lyite`), and fails the build like any code that
+  cannot be translated. Globals, their static members, constructors in a namespace and the methods of their
+  instances are checked, by what TypeScript resolves a member to, so a method of the same name on a class of the
+  app is not named. What the runtime has is in `compiler/src/builtins.json`, written from the runtime's own answer
+  (`lyite builtins`, `node compiler/src/cli.ts builtins`) and checked by its tests.
+- A call that reaches a member a built-in value does not have stops the render naming it
+  (`String.prototype.isWellFormed is not implemented in lyite`) instead of a `TypeError` the app could catch and
+  render a fallback for.
+
 ## 0.2.0 · 7 December 2026
 
 - Translated apps: React components in TypeScript, the helpers and classes they call and the libraries they

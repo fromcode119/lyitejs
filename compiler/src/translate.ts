@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
+import { isStandardLib, ownerOf, registry } from './builtins.ts';
 
 export type Expr = Record<string, unknown> & { k: string };
 export type Stmt = Record<string, unknown> & { k: string };
@@ -222,6 +223,67 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     return { k: 'untranslated', what: text };
   };
 
+  // ---- built-ins the runtime does not have ----------------------------------------------------------------------
+  // A use of a JavaScript built-in that lyite does not implement is a problem named here, at translation, not a
+  // render that fails, or worse goes on with `undefined`, when it reaches it. `builtins.json` says what the runtime
+  // has. A member is known by what the checker resolves it to (`str.normalize()` on a string, not a method of the
+  // same name on a class of the app); a library translated from its JavaScript has no types, so only what it reads
+  // from a global by name (`Intl.NumberFormat`) is known there.
+  const builtins = registry();
+  // Whether the code only asks if the built-in is there (`typeof Intl.Segmenter`, `if (Object.hasOwn)`), or assigns
+  // it (a polyfill), instead of using it.
+  const probing = (n: ts.Node): boolean => {
+    let at = n;
+    while (ts.isParenthesizedExpression(at.parent) || ts.isNonNullExpression(at.parent) || ts.isAsExpression(at.parent)) at = at.parent;
+    const p = at.parent;
+    if (ts.isTypeOfExpression(p) || ts.isDeleteExpression(p)) return true;
+    if (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) return true;
+    if (ts.isBinaryExpression(p)) {
+      const op = p.operatorToken.kind;
+      if ([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken, ts.SyntaxKind.InKeyword].includes(op)) return true;
+      if (p.left === at && [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.EqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken].includes(op)) return true;
+    }
+    return (ts.isConditionalExpression(p) && p.condition === at) || ((ts.isIfStatement(p) || ts.isWhileStatement(p) || ts.isDoStatement(p)) && p.expression === at);
+  };
+  // `String.raw` is translated where it tags a template.
+  const TRANSLATED = new Set(['String.raw']);
+  // The node a problem is reported at: the whole call or `new`, when the built-in is what it calls.
+  const used = (n: ts.Expression): ts.Node => ((ts.isCallExpression(n.parent) || ts.isNewExpression(n.parent)) && n.parent.expression === n ? n.parent : n);
+  // `Intl.NumberFormat` for code that reads a global by name and then its members, in code with or without types.
+  const globalPath = (n: ts.Expression): string | null => {
+    if (ts.isIdentifier(n)) {
+      const d = chk(n).getSymbolAtLocation(n)?.declarations?.[0];
+      return (!d || isStandardLib(d.getSourceFile())) && Object.hasOwn(builtins.globals, n.text) ? n.text : null;
+    }
+    if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.name)) { const base = globalPath(n.expression); return base && `${base}.${n.name.text}`; }
+    return null;
+  };
+  // Whether the runtime lacks a global or a member of one, named by its path (`BigInt`, `Intl.NumberFormat`).
+  const missingPath = (p: string): boolean => {
+    const dot = p.lastIndexOf('.');
+    return dot < 0 ? builtins.globals[p] === false : builtins.members[p.slice(0, dot)]?.[p.slice(dot + 1)] === false;
+  };
+  // The built-in member `n` reads that the runtime does not have (`String.prototype.normalize`), if it is one.
+  const missingMember = (n: ts.PropertyAccessExpression | ts.ElementAccessExpression): string | null => {
+    const name = ts.isPropertyAccessExpression(n) ? (ts.isIdentifier(n.name) ? n.name.text : null) : ts.isStringLiteralLike(n.argumentExpression) ? n.argumentExpression.text : null;
+    if (name === null || probing(n)) return null;
+    const c = chk(n);
+    const sym = ts.isPropertyAccessExpression(n) ? c.getSymbolAtLocation(n.name) : c.getPropertyOfType(c.getApparentType(c.getTypeAtLocation(n.expression)), name);
+    let owner: string | null = null;
+    if (sym) {
+      // A member of the standard library itself: a class of the app, the DOM or a type a library declares is not one.
+      for (const d of sym.declarations ?? []) {
+        const o = isStandardLib(d.getSourceFile()) ? ownerOf(d) : null;
+        if (o && builtins.members[o]?.[name] === false) { owner = o; break; }
+      }
+    } else owner = globalPath(n.expression);
+    const full = owner && `${owner}.${name}`;
+    if (!full || builtins.members[owner!]?.[name] !== false || TRANSLATED.has(full)) return null;
+    // A method of an instance of a built-in that is itself missing (`new Intl.NumberFormat().format`): the
+    // constructor is what is named.
+    return owner!.endsWith('.prototype') && missingPath(owner!.slice(0, -'.prototype'.length)) ? null : full;
+  };
+
   // A declaration's global id, queued for translation the first time it is referenced.
   const idOf = (decl: ts.Node): string => {
     const sf = decl.getSourceFile();
@@ -246,6 +308,9 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     const name = node.text;
     if (locals.some((s) => s.has(name))) return { k: 'var', n: name };
     let sym = symbol ?? chk(node).getSymbolAtLocation(node);
+    const symbolIsStandard = (x: ts.Symbol) => !!x.declarations?.length && x.declarations.every((d) => isStandardLib(d.getSourceFile()));
+    // A global of the standard library the runtime does not have (`BigInt`, `Uint8Array`).
+    if (builtins.globals[name] === false && !locals.some((s) => s.has(name)) && (!sym || symbolIsStandard(sym)) && !probing(node)) return problem(used(node), `${name} is not implemented in lyite`);
     if (!sym) {
       if (GLOBALS.has(name)) return { k: 'global', n: name };
       if (HOST.has(name)) return { k: 'host', n: name };
@@ -527,6 +592,10 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     if (ts.isIdentifier(n)) return n.text === 'undefined' ? { k: 'undef' } : resolveIdent(n, L);
     if (ts.isRegularExpressionLiteral(n)) { const m = /^\/(.*)\/([a-z]*)$/s.exec(n.text)!; return { k: 'regex', src: m[1], flags: m[2] }; }
     if (ts.isTemplateExpression(n)) return { k: 'tpl', parts: [n.head.text, ...n.templateSpans.flatMap((s) => [expr(s.expression, L), s.literal.text])] };
+    if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) {
+      const missing = missingMember(n);
+      if (missing) return problem(used(n), `${missing} is not implemented in lyite`);
+    }
     if (ts.isPropertyAccessExpression(n)) {
       if (ts.isPrivateIdentifier(n.name)) return { k: 'get', o: expr(n.expression, L), p: { k: 'lit', v: n.name.text }, opt: false };
       return { k: 'get', o: expr(n.expression, L), p: { k: 'lit', v: n.name.text }, opt: !!n.questionDotToken, chain: isOptionalChain(n) };

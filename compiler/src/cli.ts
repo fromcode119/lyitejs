@@ -1,6 +1,7 @@
 // lyite-compile build <build.json> [--allow-problems]
 // lyite-compile compile <host module> <data.json> <out dir> [--check <lyite binary>]
 // lyite-compile publish <host module> --pages <dir> --lyite <binary> --token-file <path> [--server http://host:port] [--port n]
+// lyite-compile builtins <lyite binary> [--check]
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -10,11 +11,13 @@ import { Compiler } from './compile.ts';
 import { Referee } from './referee.ts';
 import { Publisher } from './publish.ts';
 import { build, readBuildFile } from './build.ts';
+import { format, generate, REGISTRY_FILE } from './builtins.ts';
 
 const USAGE = `usage:
   lyite-compile build <build.json> [--allow-problems]
   lyite-compile compile <host module> <data.json> <out dir> [--check <lyite binary>]
-  lyite-compile publish <host module> --pages <dir> --lyite <binary> --token-file <path> [--server http://host:port] [--port n]`;
+  lyite-compile publish <host module> --pages <dir> --lyite <binary> --token-file <path> [--server http://host:port] [--port n]
+  lyite-compile builtins <lyite binary> [--check]`;
 
 function flag(args: string[], name: string): string | undefined {
   const i = args.indexOf(name);
@@ -32,6 +35,21 @@ function buildCommand(args: string[]): number {
   console.log(`${program.problems.length} part(s) could not be translated:`);
   for (const p of program.problems) console.log('  ' + p);
   return args.includes('--allow-problems') ? 0 : 1;
+}
+
+/** Writes builtins.json: the standard library's built-ins, and which of them the runtime provides. With `--check`,
+ * only says whether the file is what the runtime answers now. */
+function builtinsCommand(args: string[]): number {
+  const [lyite] = args;
+  if (!lyite || lyite.startsWith('--')) { console.error(USAGE); return 2; }
+  const text = format(generate(lyite));
+  if (args.includes('--check')) {
+    if (fs.readFileSync(REGISTRY_FILE, 'utf8') === text) return 0;
+    console.log('builtins.json is not what the runtime provides: run lyite-compile builtins <lyite binary>');
+    return 1;
+  }
+  fs.writeFileSync(REGISTRY_FILE, text);
+  return 0;
 }
 
 async function compile(args: string[]): Promise<number> {
@@ -83,5 +101,5 @@ async function publish(args: string[]): Promise<number> {
 }
 
 const [command, ...rest] = process.argv.slice(2);
-const run = command === 'build' ? Promise.resolve().then(() => buildCommand(rest)) : command === 'compile' ? compile(rest) : command === 'publish' ? publish(rest) : Promise.resolve((console.error(USAGE), 2));
+const run = command === 'build' ? Promise.resolve().then(() => buildCommand(rest)) : command === 'builtins' ? Promise.resolve().then(() => builtinsCommand(rest)) : command === 'compile' ? compile(rest) : command === 'publish' ? publish(rest) : Promise.resolve((console.error(USAGE), 2));
 run.then((code) => process.exit(code), (e) => { console.error(e?.stack ?? e); process.exit(1); });
