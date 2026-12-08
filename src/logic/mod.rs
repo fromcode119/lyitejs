@@ -152,8 +152,15 @@ impl Logic {
     /// Calls an exported function with JSON arguments and writes what it returns as React would, in a world of
     /// its own that ends with the call.
     pub fn render(&self, entry: &str, args: &[serde_json::Value], host: &Host) -> Result<String, String> {
+        // A heap of its own, collected before it goes: what the render made in cycles is freed with it, so a
+        // process that renders one call after another does not keep every one.
+        let heap = Rc::new(Heap::default());
+        let _current = Heap::enter(&heap);
         let interp = Interp::new(&self.program, V::from_json(&host.env), host.now);
-        call(&interp, entry, args)
+        let answer = call(&interp, entry, args);
+        interp.release_world();
+        interp.collect(&heap);
+        answer
     }
 
     /// A world that stays: modules are evaluated once and keep their state from one render to the next, as in a
