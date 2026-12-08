@@ -63,6 +63,28 @@ What cannot be checked at translation:
 
 As a safety net, a call the translation could not see that reaches a member a built-in value does not have (a string, a number, an array, a map, a date, a promise, or a global such as `Intl`) stops the render with the member's name, `String.prototype.isWellFormed is not implemented in lyite (called as text.isWellFormed)`, and no `catch` in the app takes it, so a fallback never renders a page that differs from what JavaScript renders.
 
+## Intl
+
+A translated app formats dates, plurals, relative times, lists and numbers as Node 22 with ICU 78.3 and CLDR 48 does, in every locale and time zone it knows: the same text, parts and resolved options.
+
+| Built-in | What it covers |
+|---|---|
+| `Intl.DateTimeFormat`, `Date.prototype.toLocaleString`, `toLocaleDateString`, `toLocaleTimeString` | every option, `format`, `formatToParts`, `formatRange`, `formatRangeToParts`, `resolvedOptions`, `supportedLocalesOf`, every IANA time zone |
+| `Intl.PluralRules` | cardinal and ordinal, `select`, `selectRange`, `resolvedOptions` |
+| `Intl.RelativeTimeFormat` | every unit, style and `numeric` mode |
+| `Intl.ListFormat` | conjunction, disjunction and unit lists in every style |
+| `Intl.NumberFormat`, `Number.prototype.toLocaleString` | numbers, percents, currencies and compact numbers, every rounding mode and increment |
+| `Intl.getCanonicalLocales`, `Intl.Locale`, `Intl.DisplayNames` | canonical tags, `maximize()`, language names in English |
+
+What is not there stops the render and names itself, so a page is never written differently from Node:
+
+- A calendar other than Gregorian and the locale's own (`-u-ca-japanese`, `calendar: 'buddhist'` in `en`).
+- A numbering system in `Intl.RelativeTimeFormat` other than the locale's own.
+- `Intl.Collator`, `Intl.Segmenter`, `Intl.DurationFormat` and `Intl.supportedValuesOf`.
+- `String.prototype.localeCompare` of text other than printable ASCII, in a locale other than English, or with options.
+- In `Intl.NumberFormat`: units, scientific and engineering notation, and `formatRange`.
+- In `Intl.DisplayNames`: any locale but English, and types other than `language`.
+
 ## Built files
 
 The input can be the app's source or what its bundler built (`react/jsx-runtime` calls, class expressions, a module reading a file beside itself through `import.meta.url`): a server that holds only built files translates those. Files such a module reads are shipped in `program.data/files/`, and only they can be read.

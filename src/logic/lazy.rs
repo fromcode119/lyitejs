@@ -177,7 +177,8 @@ fn matching_end(text: &[u8], start: usize) -> Option<usize> {
 /// Part of a function (its parameters or its body): where it is in the program file until it is first needed, then
 /// what it holds.
 pub struct Lazy<T> {
-    place: Option<(Rc<std::fs::File>, u64, usize)>,
+    /// The program file, where in it, how long, and which program file it is ([`super::ir::Src::set`]).
+    place: Option<(Rc<std::fs::File>, u64, u32, u16)>,
     parsed: OnceCell<T>,
 }
 
@@ -185,11 +186,12 @@ impl<T: serde::de::DeserializeOwned + Default> Lazy<T> {
     /// What the part holds, read from the file the first time.
     pub fn get(&self) -> &T {
         self.parsed.get_or_init(|| match &self.place {
-            Some((file, at, len)) => read_at(file, *at, *len)
-                .and_then(|text| parse_at(file, *at, &text))
-                // The program file was read whole when the program was loaded: a part that no longer reads is a
-                // file changed under the process.
-                .unwrap_or_else(|e| panic!("a function of the program: {e}")),
+            Some((file, at, len, set)) => super::ir::in_set(*set, || {
+                read_at(file, *at, *len as usize).and_then(|text| parse_at(file, *at, &text))
+            })
+            // The program file was read whole when the program was loaded: a part that no longer reads is a
+            // file changed under the process.
+            .unwrap_or_else(|e| panic!("a function of the program: {e}")),
             None => T::default(),
         })
     }
@@ -209,7 +211,7 @@ impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Lazy<T> {
                     .with(|f| f.borrow().clone())
                     .ok_or_else(|| serde::de::Error::custom("a function's place without a program file"))?;
                 Lazy {
-                    place: Some((file, at, len)),
+                    place: Some((file, at, len as u32, super::ir::source_set())),
                     parsed: OnceCell::new(),
                 }
             }

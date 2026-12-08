@@ -1,299 +1,14 @@
-//! Dates written for a locale: `toLocaleDateString`, `toLocaleTimeString` and `toLocaleString` on a `Date`, for
-//! the locales and the option sets the translated apps use, byte for byte as Node's ICU writes them. Anything else
-//! is reported as not translatable, so the page is left to another renderer rather than written differently.
+//! Language tags: `Intl.getCanonicalLocales`, `Intl.DisplayNames` (languages, in English), `Intl.Locale`, and the
+//! dispatch of the methods of `Intl` instances.
 
 use super::interp::{Interp, R};
 use super::value::V;
-
-#[derive(Clone, Copy, PartialEq)]
-enum Locale {
-    Bg,
-    EnUs,
-    EnGb,
-}
-
-/// Which method asked: each fills in different fields when the options name none.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Wants {
-    Date,
-    Time,
-    Both,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Month {
-    Numeric,
-    Short,
-    Long,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Time {
-    /// `hour`, `minute` and `second` numeric: what a method fills in.
-    Full,
-    /// `hour` and `minute` two digits.
-    HourMinute,
-    /// `timeStyle: "short"`.
-    Short,
-}
-
-#[derive(Default)]
-struct Fields {
-    weekday: bool,
-    day: bool,
-    month: Option<Month>,
-    year: bool,
-    hour: bool,
-    minute: bool,
-    second: bool,
-    date_style: Option<Month>,
-    time_style: bool,
-}
-
-const BG_MONTHS: [&str; 12] = [
-    "януари",
-    "февруари",
-    "март",
-    "април",
-    "май",
-    "юни",
-    "юли",
-    "август",
-    "септември",
-    "октомври",
-    "ноември",
-    "декември",
-];
-const BG_DAYS: [&str; 7] = [
-    "неделя",
-    "понеделник",
-    "вторник",
-    "сряда",
-    "четвъртък",
-    "петък",
-    "събота",
-];
-const EN_MONTHS: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
-const EN_US_SHORT: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-const EN_GB_SHORT: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sept", "Oct", "Nov", "Dec",
-];
-const EN_DAYS: [&str; 7] = [
-    "Sunday",
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
-];
-
-/// The parts of a time, in UTC: the only time zone a render has.
-pub struct Parts {
-    pub year: i64,
-    pub month: usize,
-    pub day: i64,
-    pub hour: i64,
-    pub minute: i64,
-    pub second: i64,
-    pub weekday: usize,
-}
-
-impl Interp<'_> {
-    pub fn locale_date(&self, parts: Option<Parts>, wants: Wants, locale: &V, options: &V) -> R<V> {
-        let locale = match locale {
-            V::Undef => Locale::EnUs,
-            l => match &*self.to_str(l)? {
-                "en" | "en-US" => Locale::EnUs,
-                "en-GB" => Locale::EnGb,
-                "bg" | "bg-BG" => Locale::Bg,
-                other => return self.unsupported(format!("dates written for the locale {other}")),
-            },
-        };
-        let mut f = self.date_fields(options)?;
-        let Some(p) = parts else {
-            return Ok(V::str("Invalid Date"));
-        };
-        let styled = f.date_style.is_some() || f.time_style;
-        let has_date = f.weekday || f.day || f.month.is_some() || f.year;
-        let has_time = f.hour || f.minute || f.second;
-        if styled && (has_date || has_time) {
-            return self.unsupported("date options that mix a style with fields");
-        }
-        if wants == Wants::Date && f.time_style {
-            return self.type_error("Invalid option : timeStyle");
-        }
-        if wants == Wants::Time && f.date_style.is_some() {
-            return self.type_error("Invalid option : dateStyle");
-        }
-        if !styled {
-            let fill_date = match wants {
-                Wants::Date => !has_date,
-                Wants::Both => !has_date && !has_time,
-                Wants::Time => false,
-            };
-            let fill_time = match wants {
-                Wants::Time => !has_time,
-                Wants::Both => !has_date && !has_time,
-                Wants::Date => false,
-            };
-            if fill_date {
-                (f.day, f.month, f.year) = (true, Some(Month::Numeric), true);
-            }
-            if fill_time {
-                (f.hour, f.minute, f.second) = (true, true, true);
-            }
-        }
-        let time = match (f.hour, f.minute, f.second, f.time_style) {
-            (false, false, false, false) => None,
-            (_, _, _, true) => Some(Time::Short),
-            (true, true, true, false) if !has_time => Some(Time::Full),
-            (true, true, false, false) => Some(Time::HourMinute),
-            _ => return self.unsupported("these time fields in a date written for a locale"),
-        };
-        let date = if let Some(style) = f.date_style {
-            Some(self.date_text(locale, false, true, Some(style), true, &p)?)
-        } else if f.weekday || f.day || f.month.is_some() || f.year {
-            Some(self.date_text(locale, f.weekday, f.day, f.month, f.year, &p)?)
-        } else {
-            None
-        };
-        let long = f.date_style == Some(Month::Long) || (f.date_style.is_none() && f.month == Some(Month::Long));
-        let time = time.map(|t| time_text(locale, t, &p));
-        Ok(V::str(&match (date, time) {
-            (Some(d), Some(t)) if long => format!("{d} {} {t}", if locale == Locale::Bg { "в" } else { "at" }),
-            (Some(d), Some(t)) => format!("{d}, {t}"),
-            (Some(d), None) => d,
-            (None, Some(t)) => t,
-            (None, None) => String::new(),
-        }))
-    }
-
-    fn date_fields(&self, options: &V) -> R<Fields> {
-        let mut f = Fields::default();
-        let V::Obj(o) = options else {
-            if options.is_nullish() {
-                return Ok(f);
-            }
-            return self.unsupported("date options that are not an object");
-        };
-        for key in self.own_keys(o)? {
-            let value = self.get_str(options, &key)?;
-            if matches!(value, V::Undef) {
-                continue;
-            }
-            let value = self.to_str(&value)?;
-            match (&*key, &*value) {
-                ("timeZone", "UTC" | "Etc/UTC") => {}
-                ("weekday", "long") => f.weekday = true,
-                ("day", "numeric") => f.day = true,
-                ("month", "numeric") => f.month = Some(Month::Numeric),
-                ("month", "short") => f.month = Some(Month::Short),
-                ("month", "long") => f.month = Some(Month::Long),
-                ("year", "numeric") => f.year = true,
-                ("hour", "2-digit") => f.hour = true,
-                ("minute", "2-digit") => f.minute = true,
-                ("dateStyle", "medium") => f.date_style = Some(Month::Short),
-                ("dateStyle", "long") => f.date_style = Some(Month::Long),
-                ("timeStyle", "short") => f.time_style = true,
-                _ => return self.unsupported(format!("the date option {key}: {value}")),
-            }
-        }
-        Ok(f)
-    }
-
-    fn date_text(
-        &self,
-        locale: Locale,
-        weekday: bool,
-        day: bool,
-        month: Option<Month>,
-        year: bool,
-        p: &Parts,
-    ) -> R<String> {
-        use Month::*;
-        let (d, y, m) = (p.day, p.year, p.month);
-        let text = match (locale, weekday, day, month, year) {
-            (Locale::Bg, false, true, Some(Numeric | Short), true) => format!("{d}.{:02}.{y} г.", m + 1),
-            (Locale::Bg, false, true, Some(Long), true) => format!("{d} {} {y} г.", BG_MONTHS[m]),
-            (Locale::Bg, true, true, Some(Long), false) => format!("{}, {d} {}", BG_DAYS[p.weekday], BG_MONTHS[m]),
-            (Locale::Bg, false, false, Some(Long), false) => BG_MONTHS[m].to_string(),
-            (Locale::Bg, false, true, Some(Long), false) => format!("{d} {}", BG_MONTHS[m]),
-            (Locale::Bg, false, true, Some(Short), false) => format!("{d}.{:02}", m + 1),
-            (Locale::Bg, false, false, Some(Long), true) => format!("{} {y} г.", BG_MONTHS[m]),
-            (Locale::Bg, true, true, Some(Long), true) => {
-                format!("{}, {d} {} {y} г.", BG_DAYS[p.weekday], BG_MONTHS[m])
-            }
-            (Locale::EnUs, false, true, Some(Numeric), true) => format!("{}/{d}/{y}", m + 1),
-            (Locale::EnUs, false, true, Some(Long), true) => format!("{} {d}, {y}", EN_MONTHS[m]),
-            (Locale::EnUs, false, true, Some(Short), true) => format!("{} {d}, {y}", EN_US_SHORT[m]),
-            (Locale::EnUs, true, true, Some(Long), false) => format!("{}, {} {d}", EN_DAYS[p.weekday], EN_MONTHS[m]),
-            (Locale::EnUs, false, true, Some(Long), false) => format!("{} {d}", EN_MONTHS[m]),
-            (Locale::EnUs, false, true, Some(Short), false) => format!("{} {d}", EN_US_SHORT[m]),
-            (Locale::EnUs, true, true, Some(Long), true) => {
-                format!("{}, {} {d}, {y}", EN_DAYS[p.weekday], EN_MONTHS[m])
-            }
-            (Locale::EnGb, false, true, Some(Numeric), true) => format!("{d:02}/{:02}/{y}", m + 1),
-            (Locale::EnGb, false, true, Some(Long), true) => format!("{d} {} {y}", EN_MONTHS[m]),
-            (Locale::EnGb, false, true, Some(Short), true) => format!("{d} {} {y}", EN_GB_SHORT[m]),
-            (Locale::EnGb, true, true, Some(Long), false) => format!("{} {d} {}", EN_DAYS[p.weekday], EN_MONTHS[m]),
-            (Locale::EnGb, false, true, Some(Long), false) => format!("{d} {}", EN_MONTHS[m]),
-            (Locale::EnGb, false, true, Some(Short), false) => format!("{d} {}", EN_GB_SHORT[m]),
-            (Locale::EnGb, true, true, Some(Long), true) => format!("{}, {d} {} {y}", EN_DAYS[p.weekday], EN_MONTHS[m]),
-            (Locale::EnUs | Locale::EnGb, false, false, Some(Long), false) => EN_MONTHS[m].to_string(),
-            (Locale::EnUs | Locale::EnGb, false, false, Some(Long), true) => format!("{} {y}", EN_MONTHS[m]),
-            _ => return self.unsupported("these date fields in a date written for a locale"),
-        };
-        Ok(text)
-    }
-}
-
-fn time_text(locale: Locale, time: Time, p: &Parts) -> String {
-    let (h, m, s) = (p.hour, p.minute, p.second);
-    match locale {
-        Locale::Bg => match time {
-            Time::Full => format!("{h:02}:{m:02}:{s:02} ч."),
-            Time::HourMinute => format!("{h:02}:{m:02}"),
-            Time::Short => format!("{h}:{m:02}"),
-        },
-        Locale::EnGb => match time {
-            Time::Full => format!("{h:02}:{m:02}:{s:02}"),
-            Time::HourMinute | Time::Short => format!("{h:02}:{m:02}"),
-        },
-        Locale::EnUs => {
-            let twelve = if h % 12 == 0 { 12 } else { h % 12 };
-            let half = if h < 12 { "AM" } else { "PM" };
-            match time {
-                Time::Full => format!("{twelve}:{m:02}:{s:02} {half}"),
-                Time::HourMinute => format!("{twelve:02}:{m:02} {half}"),
-                Time::Short => format!("{twelve}:{m:02} {half}"),
-            }
-        }
-    }
-}
-
-// ---- language tags: `Intl.getCanonicalLocales`, `Intl.DisplayNames` (languages, in English), `Intl.Locale` ----------
 
 use super::interp::Ctl;
 use super::intl_data::{
     ALIASES, ALIASES_IN_TAG, LIKELY, NAMES, REGION_ALIASES, REGION_SCRIPT, SCRIPT_REGION, UND_REGION, UND_SCRIPT,
 };
-use super::value::{Kind, O};
+use super::value::{IntlState, Kind, O};
 use std::rc::Rc;
 
 /// A language tag split into its parts, each in its canonical case.
@@ -559,9 +274,7 @@ impl Interp<'_> {
                 return self.unsupported("new Intl.Locale() with options");
             }
             let tag = self.tag_of_as(&a(0), true)?;
-            let o = O::new(Kind::Plain, self.native("Intl.Locale.prototype").obj().cloned());
-            o.set_own("@@tag", V::str(&tag.to_string()));
-            return Ok(V::Obj(o));
+            return Ok(self.intl_object("Intl.Locale", "Intl.Locale.prototype", tag.to_string()));
         }
         let first = match &a(0) {
             V::Undef => None,
@@ -602,9 +315,69 @@ impl Interp<'_> {
         let proto = self.cached_proto("Intl.DisplayNames.prototype", |p| {
             p.set_own("of", self.native("intl.displayNames.of"));
         });
-        let o = O::new(Kind::Plain, Some(proto));
-        o.set_own("@@fallback", V::str(fallback));
-        Ok(V::Obj(o))
+        Ok(V::Obj(O::new(
+            Kind::Intl(IntlState::new("Intl.DisplayNames", fallback)),
+            Some(proto),
+        )))
+    }
+
+    /// A new object of an `Intl` service: its prototype and its resolved state, kept where no script reaches it.
+    pub(super) fn intl_object(&self, service: &'static str, proto: &'static str, state: impl Into<Rc<str>>) -> V {
+        let proto = self.native(proto).obj().cloned();
+        V::Obj(O::new(Kind::Intl(IntlState::new(service, state)), proto))
+    }
+
+    /// The state of `this` when a constructor of `service` made it, or the TypeError V8 throws for another receiver.
+    pub(super) fn intl_state(&self, this: &V, service: &'static str, method: &str) -> R<Rc<IntlState>> {
+        match this.obj().and_then(|o| o.intl(service)) {
+            Some(s) => Ok(s),
+            None => self.type_error(format!(
+                "Method {service}.prototype.{method} called on incompatible receiver {}",
+                self.describe(this)
+            )),
+        }
+    }
+
+    /// The bound `format` function of an `Intl` object: made the first time it is read, the same one after.
+    pub(super) fn intl_bound_format(&self, this: &V, state: &IntlState, native: &'static str) -> V {
+        state
+            .format
+            .borrow_mut()
+            .get_or_insert_with(|| V::Obj(O::new(Kind::Native(native, Some(this.clone())), None)))
+            .clone()
+    }
+
+    /// `String.prototype.localeCompare`, as ICU's root collation orders text, which English does not tailor: for
+    /// printable ASCII in English or the default locale, without options. Anything else is refused by name rather
+    /// than ordered differently.
+    pub fn locale_compare(&self, a: &str, b: &str, locales: &V, options: &V) -> R<V> {
+        if !matches!(options, V::Undef) {
+            return self.unsupported("String.prototype.localeCompare with options");
+        }
+        let first = match locales {
+            V::Undef => None,
+            V::Str(s) => Some(s.clone()),
+            other => self.iterate(other)?.first().map(|v| self.to_str(v)).transpose()?,
+        };
+        if let Some(locale) = first {
+            let english = matches!(parse_tag(&locale), Parsed::Tag(ref t) if t.language == "en")
+                && !locale.to_ascii_lowercase().contains("-u-");
+            if !english {
+                return self.unsupported(format!("String.prototype.localeCompare in {locale}"));
+            }
+        }
+        // The same text is equal under every collation.
+        if a == b {
+            return Ok(V::Num(0.0));
+        }
+        match root_compare(a, b) {
+            Some(o) => Ok(V::Num(match o {
+                std::cmp::Ordering::Less => -1.0,
+                std::cmp::Ordering::Equal => 0.0,
+                std::cmp::Ordering::Greater => 1.0,
+            })),
+            None => self.unsupported("String.prototype.localeCompare of text that is not printable ASCII"),
+        }
     }
 
     /// The methods and getters of `Intl.DisplayNames` and `Intl.Locale` instances.
@@ -612,11 +385,22 @@ impl Interp<'_> {
         if name.starts_with("intl.nf.") {
             return self.number_format_method(name, this, args);
         }
+        if name.starts_with("intl.dtf.") {
+            return self.date_format_method(name, this, args);
+        }
+        if name.starts_with("intl.pr.") {
+            return self.plural_rules_method(name, this, args);
+        }
+        if name.starts_with("intl.rtf.") {
+            return self.relative_time_method(name, this, args);
+        }
+        if name.starts_with("intl.lf.") {
+            return self.list_format_method(name, this, args);
+        }
         if name == "intl.displayNames.of" {
-            let fallback = self.get_str(this, "@@fallback")?;
-            if fallback.is_nullish() {
+            let Some(state) = this.obj().and_then(|o| o.intl("Intl.DisplayNames")) else {
                 return self.type_error("Method Intl.DisplayNames.prototype.of called on incompatible receiver");
-            }
+            };
             let code = self.to_str(&args.first().cloned().unwrap_or(V::Undef))?;
             let tag = self.tag_of(&V::Str(code.clone()))?;
             if code.contains('-') {
@@ -624,15 +408,14 @@ impl Interp<'_> {
             }
             return Ok(match language_name(&code.to_ascii_lowercase()) {
                 Some(n) => V::str(n),
-                None if &*self.to_str(&fallback)? == "code" => V::str(&tag.to_string()),
+                None if &*state.state == "code" => V::str(&tag.to_string()),
                 None => V::Undef,
             });
         }
-        let text = self.get_str(this, "@@tag")?;
-        if text.is_nullish() {
+        let Some(state) = this.obj().and_then(|o| o.intl("Intl.Locale")) else {
             return self.type_error(format!("{name} called on incompatible receiver"));
-        }
-        let Parsed::Tag(tag) = parse_tag_as(&self.to_str(&text)?, true) else {
+        };
+        let Parsed::Tag(tag) = parse_tag_as(&state.state, true) else {
             return self.type_error("incompatible receiver");
         };
         let opt = |v: &Option<String>| v.as_deref().map_or(V::Undef, V::str);
@@ -649,4 +432,31 @@ impl Interp<'_> {
             _ => return self.unsupported(format!("{name}()")),
         })
     }
+}
+
+/// Printable ASCII in the order of the CLDR root collation (ICU 78.3), one group per primary weight: a letter and
+/// its capital differ only at the third level, where the small letter comes first.
+const ROOT_ASCII: [&str; 69] = [
+    " ", "_", "-", ",", ";", ":", "!", "?", ".", "'", "\"", "(", ")", "[", "]", "{", "}", "@", "*", "/", "\\", "&",
+    "#", "%", "`", "^", "+", "<", "=", ">", "|", "~", "$", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "aA",
+    "bB", "cC", "dD", "eE", "fF", "gG", "hH", "iI", "jJ", "kK", "lL", "mM", "nN", "oO", "pP", "qQ", "rR", "sS", "tT",
+    "uU", "vV", "wW", "xX", "yY", "zZ",
+];
+
+/// Two printable ASCII strings compared as the root collation compares them at its default strength: by primary
+/// weights over the whole string, then by case. `None` for any other character.
+fn root_compare(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    fn weights(s: &str) -> Option<(Vec<u8>, Vec<bool>)> {
+        let mut primary = Vec::with_capacity(s.len());
+        let mut upper = Vec::with_capacity(s.len());
+        for c in s.chars() {
+            let p = ROOT_ASCII.iter().position(|g| g.contains(c))?;
+            primary.push(p as u8);
+            upper.push(c.is_ascii_uppercase());
+        }
+        Some((primary, upper))
+    }
+    let (pa, ua) = weights(a)?;
+    let (pb, ub) = weights(b)?;
+    Some(pa.cmp(&pb).then(ua.cmp(&ub)))
 }

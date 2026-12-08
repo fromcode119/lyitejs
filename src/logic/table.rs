@@ -34,6 +34,10 @@ pub enum Key {
     Num(u64),
     Str(Rc<str>),
     Big(Rc<BigInt>),
+    /// A string with a lone surrogate, by its code units.
+    Wtf(Rc<[u16]>),
+    /// A symbol, by its identity key: a symbol read back from a property key is another object for the same symbol.
+    Sym(Rc<str>),
     /// Any other object, by address: the table holds the object, so the address is not reused while it is a key.
     Obj(usize),
 }
@@ -47,6 +51,14 @@ impl Hash for Key {
             Key::Num(n) => h.write_u64(*n),
             Key::Str(s) => s.hash(h),
             Key::Big(b) => b.hash(h),
+            Key::Wtf(u) => {
+                h.write_u8(5);
+                u.hash(h)
+            }
+            Key::Sym(s) => {
+                h.write_u8(4);
+                s.hash(h)
+            }
             Key::Obj(p) => h.write_usize(*p),
         }
     }
@@ -75,8 +87,11 @@ impl Key {
             V::Obj(o) => {
                 // A BigInt is never borrowed to change it; an object that is borrowed so is not a BigInt.
                 if let Ok(d) = o.0.try_borrow() {
-                    if let Kind::BigInt(b) = &d.kind {
-                        return Key::Big(b.clone());
+                    match &d.kind {
+                        Kind::BigInt(b) => return Key::Big(b.clone()),
+                        Kind::Wtf(u) => return Key::Wtf(u.clone()),
+                        Kind::Symbol(s) => return Key::Sym(s.clone()),
+                        _ => {}
                     }
                 }
                 Key::Obj(Rc::as_ptr(&o.0) as *const u8 as usize)
@@ -92,7 +107,13 @@ impl Key {
             (Key::Bool(a), V::Bool(b)) => a == b,
             (Key::Num(a), V::Num(b)) => *a == num_bits(*b),
             (Key::Str(a), V::Str(b)) => Rc::ptr_eq(a, b) || **a == **b,
+            (Key::Wtf(a), V::Obj(o)) => {
+                matches!(o.0.try_borrow().as_deref(), Ok(d) if matches!(&d.kind, Kind::Wtf(b) if b == a))
+            }
             (Key::Obj(p), V::Obj(o)) => *p == Rc::as_ptr(&o.0) as *const u8 as usize,
+            (Key::Sym(a), V::Obj(o)) => {
+                matches!(o.0.try_borrow().as_deref(), Ok(d) if matches!(&d.kind, Kind::Symbol(b) if **b == **a))
+            }
             (Key::Big(a), V::Obj(o)) => {
                 matches!(o.0.try_borrow().as_deref(), Ok(d) if matches!(&d.kind, Kind::BigInt(b) if b == a))
             }

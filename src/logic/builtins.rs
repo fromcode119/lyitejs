@@ -42,6 +42,8 @@ const STRING_LIST: &[&str] = &[
     "s.search",
     "s.localeCompare",
     "s.normalize",
+    "s.isWellFormed",
+    "s.toWellFormed",
     "s.toString",
     "s.valueOf",
 ];
@@ -313,6 +315,7 @@ pub(crate) enum Group {
     Date,
     Re,
     React,
+    Typed,
     Rest,
 }
 
@@ -337,6 +340,7 @@ impl Group {
             "map" | "set" => Group::Coll,
             "re" if !name.starts_with("re.get.") => Group::Re,
             "React" | "ReactDOM" | "hook" => Group::React,
+            _ if super::typed::is_typed_native(name) => Group::Typed,
             _ => Group::Rest,
         }
     }
@@ -357,6 +361,7 @@ pub fn kind_method(kind: &Kind, key: &str) -> Option<&'static str> {
         Kind::Regex(..) => find(&REGEX, key),
         Kind::Date(_) => find(&DATE, key),
         Kind::BigInt(_) => return super::bigint::method(key),
+        Kind::Wtf(_) => find(&STRING, key).or_else(|| (key == "@@Symbol.iterator").then_some("list.string")),
         _ => None,
     };
     own.or_else(|| find(&OBJECT, key))
@@ -508,7 +513,23 @@ fn units(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 fn from_units(u: &[u16]) -> V {
-    V::Str(Rc::from(String::from_utf16_lossy(u)))
+    V::from_units(u)
+}
+
+/// A string with lone surrogates as JSON text: each lone surrogate as `\uXXXX`.
+fn json_quote_units(u: &[u16]) -> String {
+    let mut out = String::from("\"");
+    for r in char::decode_utf16(u.iter().copied()) {
+        match r {
+            Ok(c) => {
+                let q = json_quote(c.encode_utf8(&mut [0; 4]));
+                out.push_str(&q[1..q.len() - 1]);
+            }
+            Err(e) => out.push_str(&format!("\\u{:04x}", e.unpaired_surrogate())),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// `@emotion/hash`: MurmurHash2 over each UTF-16 unit's low byte, written in base 36. Its JavaScript multiplies in
@@ -551,6 +572,114 @@ pub fn emotion_hash(s: &str) -> String {
     }
     out.reverse();
     String::from_utf8(out).unwrap_or_default()
+}
+
+/// `RegExp.escape`: the text as a pattern that matches exactly it, in any context a pattern can be placed.
+pub fn regexp_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for (i, c) in s.chars().enumerate() {
+        let n = c as u32;
+        if i == 0 && c.is_ascii_alphanumeric() {
+            out.push_str(&format!("\\x{n:02x}"));
+            continue;
+        }
+        match c {
+            '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{b}' => out.push_str("\\v"),
+            '\u{c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            _ if ",-=<>#&!%:;@~'`\"".contains(c) || (js_space(c) && n != 0x85) => {
+                if n <= 0xff {
+                    out.push_str(&format!("\\x{n:02x}"));
+                } else {
+                    let mut buf = [0u16; 2];
+                    for u in c.encode_utf16(&mut buf) {
+                        out.push_str(&format!("\\u{u:04x}"));
+                    }
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// `Number.prototype.toString(radix)` for a radix other than 10: the integer digits, then as many fractional
+/// digits as tell the number apart from its neighbours, rounded half to even (the digits V8 and SpiderMonkey give).
+pub fn to_radix(x: f64, radix: u32) -> String {
+    if x.is_nan() {
+        return "NaN".into();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "Infinity".into() } else { "-Infinity".into() };
+    }
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let r = radix as f64;
+    let negative = x < 0.0;
+    let value = x.abs();
+    let mut integer = value.floor();
+    let mut fraction = value - integer;
+    // Fractional digits are only worked out to the precision of the input: half the gap to the next double.
+    let next = f64::from_bits(value.to_bits() + 1);
+    let mut delta = (0.5 * (next - value)).max(f64::from_bits(1));
+    let mut frac: Vec<u8> = Vec::new();
+    if fraction >= delta {
+        loop {
+            fraction *= r;
+            delta *= r;
+            let digit = fraction as u32;
+            frac.push(DIGITS[digit as usize]);
+            fraction -= digit as f64;
+            if (fraction > 0.5 || (fraction == 0.5 && digit & 1 == 1)) && fraction + delta > 1.0 {
+                // Round up, carrying through the digits already written.
+                loop {
+                    let Some(c) = frac.pop() else {
+                        integer += 1.0;
+                        break;
+                    };
+                    let d = if c > b'9' { c - b'a' + 10 } else { c - b'0' } as u32;
+                    if d + 1 < radix {
+                        frac.push(DIGITS[d as usize + 1]);
+                        break;
+                    }
+                }
+                break;
+            }
+            if fraction < delta {
+                break;
+            }
+        }
+    }
+    // The integer digits; those below the precision of a double are zeros.
+    let mut int: Vec<u8> = Vec::new();
+    let exponent = |v: f64| ((v.to_bits() >> 52) & 0x7ff) as i64 - 0x3ff - 52;
+    while exponent(integer / r) > 0 {
+        integer /= r;
+        int.push(b'0');
+    }
+    loop {
+        let rem = integer % r;
+        int.push(DIGITS[rem as usize]);
+        integer = (integer - rem) / r;
+        if integer <= 0.0 {
+            break;
+        }
+    }
+    if negative {
+        int.push(b'-');
+    }
+    int.reverse();
+    let mut out = String::from_utf8(int).unwrap_or_default();
+    if !frac.is_empty() {
+        out.push('.');
+        out.push_str(std::str::from_utf8(&frac).unwrap_or_default());
+    }
+    out
 }
 
 /// JavaScript's `Number.prototype.toFixed`: the exact decimal expansion rounded half up.
@@ -656,7 +785,16 @@ impl<'p> Interp<'p> {
             "isNaN" => self.native("isNaN"),
             "isFinite" => self.native("isFinite"),
             "@emotion/hash" => self.native("@emotion/hash"),
-            _ => V::Undef,
+            "ArrayBuffer" | "DataView" | "WeakRef" | "escape" | "unescape" => self.native(
+                ["ArrayBuffer", "DataView", "WeakRef", "escape", "unescape"]
+                    .into_iter()
+                    .find(|x| *x == n)
+                    .unwrap_or("escape"),
+            ),
+            n => match super::typed::TYPED.iter().find(|x| **x == n) {
+                Some(t) => self.native(t),
+                None => V::Undef,
+            },
         }
     }
 
@@ -707,6 +845,10 @@ impl<'p> Interp<'p> {
             // For `instanceof Response`, which nothing made here is; a program cannot make one.
             "Response" => self.native("Response"),
             "node:fs#readFileSync" | "fs#readFileSync" => self.native("fs.readFileSync"),
+            "atob" => self.native("atob"),
+            "btoa" => self.native("btoa"),
+            "TextEncoder" => self.native("TextEncoder"),
+            "TextDecoder" => self.native("TextDecoder"),
             "process" => {
                 let p = O::new(Kind::Plain, None);
                 p.set_own("env", self.env.clone());
@@ -810,6 +952,9 @@ impl<'p> Interp<'p> {
                 return Ok(Some(V::Num(len as f64)));
             }
         }
+        if key == "name" && n.ends_with("-fn") {
+            return Ok(Some(V::str(super::intrinsics::short_name(n))));
+        }
         // A built-in function's name: `TypeError.name`, `[].push.name`.
         if key == "name" && !n.contains("prototype") {
             if let Some(name) = n
@@ -867,6 +1012,7 @@ impl<'p> Interp<'p> {
         let full: Option<&'static str> = match (n, key) {
             ("Array", "isArray") => Some("Array.isArray"),
             ("Array", "from") => Some("Array.from"),
+            ("Array", "fromAsync") => Some("Array.fromAsync"),
             ("Array", "of") => Some("Array.of"),
             ("Array", "prototype") => Some("Array.prototype"),
             ("Function", "prototype") => Some("Function.prototype"),
@@ -899,6 +1045,14 @@ impl<'p> Interp<'p> {
             ("Intl", "Locale") => Some("Intl.Locale"),
             ("Intl", "NumberFormat") => Some("Intl.NumberFormat"),
             ("Intl.NumberFormat", "supportedLocalesOf") => Some("Intl.NumberFormat.supportedLocalesOf"),
+            ("Intl", "DateTimeFormat") => Some("Intl.DateTimeFormat"),
+            ("Intl.DateTimeFormat", "supportedLocalesOf") => Some("Intl.DateTimeFormat.supportedLocalesOf"),
+            ("Intl", "PluralRules") => Some("Intl.PluralRules"),
+            ("Intl.PluralRules", "supportedLocalesOf") => Some("Intl.PluralRules.supportedLocalesOf"),
+            ("Intl", "RelativeTimeFormat") => Some("Intl.RelativeTimeFormat"),
+            ("Intl.RelativeTimeFormat", "supportedLocalesOf") => Some("Intl.RelativeTimeFormat.supportedLocalesOf"),
+            ("Intl", "ListFormat") => Some("Intl.ListFormat"),
+            ("Intl.ListFormat", "supportedLocalesOf") => Some("Intl.ListFormat.supportedLocalesOf"),
             ("console", _) => Some("console.log"),
             ("Promise", "resolve") => Some("Promise.resolve"),
             ("Promise", "reject") => Some("Promise.reject"),
@@ -947,6 +1101,17 @@ impl<'p> Interp<'p> {
                 Ok(())
             }
             "Object" | "Iterator" => Ok(()),
+            // A class that extends a typed array, a buffer or a view: its instance becomes one.
+            "ArrayBuffer" | "DataView" | "TextEncoder" | "TextDecoder" | "WeakRef" | "Int8Array" | "Uint8Array"
+            | "Uint8ClampedArray" | "Int16Array" | "Uint16Array" | "Int32Array" | "Uint32Array" | "Float32Array"
+            | "Float64Array" | "BigInt64Array" | "BigUint64Array" => {
+                let made = self.construct_binary(n, args, None)?;
+                if let (V::Obj(inst), V::Obj(made)) = (inst, &made) {
+                    let kind = std::mem::replace(&mut made.0.borrow_mut().kind, Kind::Plain);
+                    inst.0.borrow_mut().kind = kind;
+                }
+                Ok(())
+            }
             _ => self.init_react_instance(n, inst, args),
         }
     }
@@ -954,9 +1119,18 @@ impl<'p> Interp<'p> {
     pub fn construct_native(&self, n: &'static str, args: Vec<V>, _new_target: Option<V>) -> R<V> {
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
         Ok(match n {
+            "ArrayBuffer" | "DataView" | "%TypedArray%" | "TextEncoder" | "TextDecoder" | "WeakRef" | "Int8Array"
+            | "Uint8Array" | "Uint8ClampedArray" | "Int16Array" | "Uint16Array" | "Int32Array" | "Uint32Array"
+            | "Float32Array" | "Float64Array" | "BigInt64Array" | "BigUint64Array" => {
+                return self.construct_binary(n, &args, None)
+            }
             "Intl.DisplayNames" | "Intl.Locale" => return self.construct_intl(n, &args),
             "Iterator" => return self.type_error("Abstract class Iterator not directly constructable"),
             "Intl.NumberFormat" => return self.construct_number_format(&args),
+            "Intl.DateTimeFormat" => return self.construct_date_format(&args),
+            "Intl.PluralRules" => return self.construct_plural_rules(&args),
+            "Intl.RelativeTimeFormat" => return self.construct_relative_time_format(&args),
+            "Intl.ListFormat" => return self.construct_list_format(&args),
             "Object" => match a(0) {
                 V::Undef | V::Null => V::Obj(O::new(Kind::Plain, None)),
                 v => V::Obj(self.to_object(&v)?),
@@ -986,7 +1160,7 @@ impl<'p> Interp<'p> {
                 let proto = (n == "WeakMap")
                     .then(|| self.native("WeakMap.prototype").obj().cloned())
                     .flatten();
-                let o = O::new(Kind::Map(m), proto);
+                let o = O::new(Kind::Map(Box::new(m)), proto);
                 if n == "WeakMap" {
                     super::value::Heap::weak_container(&o);
                 }
@@ -1002,7 +1176,7 @@ impl<'p> Interp<'p> {
                 let proto = (n == "WeakSet")
                     .then(|| self.native("WeakSet.prototype").obj().cloned())
                     .flatten();
-                let o = O::new(Kind::Set(s), proto);
+                let o = O::new(Kind::Set(Box::new(s)), proto);
                 if n == "WeakSet" {
                     super::value::Heap::weak_container(&o);
                 }
@@ -1097,6 +1271,16 @@ impl<'p> Interp<'p> {
             "Function" => return self.unsupported("new Function()"),
             _ => match self.construct_react_native(n, &args)? {
                 Some(v) => v,
+                // A method or a function inside the runtime (`[].map`, `Math.max`, a promise's resolve function) is
+                // no constructor: a constructor's own name starts with a capital (`Map`, `Intl.Locale`).
+                None if !n
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(n)
+                    .starts_with(|c: char| c.is_ascii_uppercase()) =>
+                {
+                    return self.type_error(format!("{} is not a constructor", n.rsplit('.').next().unwrap_or(n)))
+                }
                 None => return self.unsupported(format!("new {n}()")),
             },
         })
@@ -1117,6 +1301,7 @@ impl<'p> Interp<'p> {
             Group::Date => self.date_method(name, &this, args),
             Group::Re => self.regexp_method(name, &this, args),
             Group::React => self.react_native(name, &this, args),
+            Group::Typed => self.typed_native(name, &this, args),
             Group::Rest => self.call_native_by_name(name, this, args),
         }
     }
@@ -1242,9 +1427,12 @@ impl<'p> Interp<'p> {
                     Some((t, rest)) => (t.clone(), rest.to_vec()),
                     None => (V::Undef, Vec::new()),
                 };
-                V::Obj(O::new(Kind::Bound(self.unbound(&this), t, rest), None))
+                V::Obj(O::new(Kind::Bound(Box::new((self.unbound(&this), t, rest))), None))
             }
-            "f.toString" => V::str("function () { [native code] }"),
+            "f.toString" => match self.function_text(&this) {
+                Some(text) => V::Str(text.into()),
+                None => return self.type_error("Function.prototype.toString requires that 'this' be a Function"),
+            },
             // `Function("return this")()`, the way older libraries find the global object; nothing else is compiled.
             "Function" => {
                 let body = match args.last() {
@@ -1255,12 +1443,19 @@ impl<'p> Interp<'p> {
                     return self.unsupported("the Function constructor compiling code");
                 }
                 let global = V::Obj(self.global_this.clone());
-                V::Obj(O::new(Kind::Bound(self.native("f.globalThis"), global, vec![]), None))
+                V::Obj(O::new(
+                    Kind::Bound(Box::new((self.native("f.globalThis"), global, vec![]))),
+                    None,
+                ))
             }
             "f.globalThis" => this,
             "Array" => self.construct_native("Array", args.to_vec(), None)?,
             "Array.isArray" => V::Bool(a(0).obj().map(|o| o.is_array()).unwrap_or(false)),
             "Array.of" => self.array(args.to_vec()),
+            "Array.fromAsync" => {
+                let r = self.array_from_async(&this, a(0), a(1), a(2));
+                return self.async_result(r);
+            }
             "Array.from" => {
                 let src = a(0);
                 let mut items = match &src {
@@ -1269,9 +1464,14 @@ impl<'p> Interp<'p> {
                             && !self.has(&src, "@@Symbol.iterator") =>
                     {
                         let len = self.to_num(&self.get_str(&src, "length")?)?;
-                        let len = if len.is_nan() { 0 } else { len as usize };
-                        let mut v = Vec::with_capacity(len);
-                        for i in 0..len {
+                        let len = if len.is_nan() || len <= 0.0 { 0.0 } else { len.trunc() };
+                        if len > u32::MAX as f64 {
+                            return Err(Ctl::Throw(self.error("RangeError", "Invalid array length")));
+                        }
+                        // The list is charged to the render before it is made, however long the length says it is.
+                        self.charge((len as usize).saturating_mul(std::mem::size_of::<V>()))?;
+                        let mut v = Vec::with_capacity(len as usize);
+                        for i in 0..len as usize {
                             v.push(self.get_str(&src, &i.to_string())?);
                         }
                         v
@@ -1374,11 +1574,23 @@ impl<'p> Interp<'p> {
                 let u: Vec<u16> = args.iter().map(|v| v.num() as u32 as u16).collect();
                 from_units(&u)
             }
-            "String.fromCodePoint" => V::Str(Rc::from(
-                args.iter()
-                    .filter_map(|v| char::from_u32(v.num() as u32))
-                    .collect::<String>(),
-            )),
+            "String.fromCodePoint" => {
+                let mut u: Vec<u16> = Vec::with_capacity(args.len());
+                for v in args {
+                    let n = self.to_num(v)?;
+                    if !(0.0..=1114111.0).contains(&n) || n.fract() != 0.0 {
+                        return Err(Ctl::Throw(
+                            self.error("RangeError", &format!("Invalid code point {}", num_to_str(n))),
+                        ));
+                    }
+                    let c = n as u32;
+                    match char::from_u32(c) {
+                        Some(ch) => u.extend(ch.encode_utf16(&mut [0; 2]).iter()),
+                        None => u.push(c as u16),
+                    }
+                }
+                V::from_units(&u)
+            }
             "Number" => V::Num(if args.is_empty() { 0.0 } else { self.number_of(&a(0))? }),
             "Number.isFinite" => V::Bool(matches!(a(0), V::Num(n) if n.is_finite())),
             "Number.isNaN" => V::Bool(matches!(a(0), V::Num(n) if n.is_nan())),
@@ -1528,9 +1740,16 @@ impl<'p> Interp<'p> {
             // Unlike the newer constructors, `Intl.NumberFormat()` without `new` makes one too.
             "Intl.NumberFormat" => return self.construct_number_format(args),
             "Intl.NumberFormat.supportedLocalesOf" => return self.nf_supported_locales(&a(0), &a(1)),
-            "Intl.DisplayNames" | "Intl.Locale" => {
-                return self.type_error(format!("Constructor {name} requires 'new'"))
-            }
+            "Intl.DateTimeFormat" => return self.construct_date_format(args),
+            "Intl.DateTimeFormat.supportedLocalesOf" => return self.dtf_supported_locales(&a(0), &a(1)),
+            "Intl.PluralRules.supportedLocalesOf" => return self.pr_supported_locales(&a(0), &a(1)),
+            "Intl.RelativeTimeFormat.supportedLocalesOf" => return self.rtf_supported_locales(&a(0), &a(1)),
+            "Intl.ListFormat.supportedLocalesOf" => return self.lf_supported_locales(&a(0), &a(1)),
+            "Intl.DisplayNames"
+            | "Intl.Locale"
+            | "Intl.PluralRules"
+            | "Intl.RelativeTimeFormat"
+            | "Intl.ListFormat" => return self.type_error(format!("Constructor {name} requires 'new'")),
             "JSON.stringify" => {
                 // A number or string in an object counts as its value.
                 let space = match a(2) {
@@ -1595,6 +1814,10 @@ impl<'p> Interp<'p> {
             }
             "URL.canParse" => return self.url_can_parse(args),
             "Symbol.for" => self.registered_symbol(&self.to_str(&a(0))?),
+            "RegExp.escape" => match a(0) {
+                V::Str(s) => V::Str(Rc::from(regexp_escape(&s))),
+                v => return self.type_error(format!("RegExp.escape requires a string, got {}", self.describe(&v))),
+            },
             "RegExp" => self.regexp_construct(&a(0), &a(1), true)?,
             n if super::intrinsics::ERROR_TYPES.contains(&n) => self.construct_native(name, args.to_vec(), None)?,
             "Proxy.revocable" => {
@@ -1617,6 +1840,9 @@ impl<'p> Interp<'p> {
             "console.log" => V::Undef,
             "ns.export" => return self.namespace_export(&this),
             "encodeURIComponent" | "encodeURI" => {
+                if super::value::wtf_of(&a(0)).is_some() {
+                    return Err(Ctl::Throw(self.error("URIError", "URI malformed")));
+                }
                 let s = self.to_str(&a(0))?;
                 let keep: &[u8] = if name == "encodeURI" {
                     b"-_.!~*'();/?:@&=+$,#"
@@ -1634,32 +1860,67 @@ impl<'p> Interp<'p> {
                 V::Str(Rc::from(out))
             }
             "decodeURIComponent" | "decodeURI" => {
-                let s = self.to_str(&a(0))?;
-                let bytes = s.as_bytes();
-                let mut out = Vec::with_capacity(bytes.len());
-                let mut i = 0;
-                while i < bytes.len() {
-                    if bytes[i] == b'%' {
-                        match hex_byte(bytes, i + 1) {
-                            Some(b) => {
-                                out.push(b);
-                                i += 3;
-                                continue;
+                let decode = |s: &str| -> R<String> {
+                    let bytes = s.as_bytes();
+                    let mut out = Vec::with_capacity(bytes.len());
+                    let mut i = 0;
+                    while i < bytes.len() {
+                        if bytes[i] == b'%' {
+                            match hex_byte(bytes, i + 1) {
+                                Some(b) => {
+                                    out.push(b);
+                                    i += 3;
+                                    continue;
+                                }
+                                None => return Err(Ctl::Throw(self.error("URIError", "URI malformed"))),
                             }
-                            None => return Err(Ctl::Throw(self.error("URIError", "URI malformed"))),
                         }
+                        out.push(bytes[i]);
+                        i += 1;
                     }
-                    out.push(bytes[i]);
-                    i += 1;
-                }
-                match String::from_utf8(out) {
-                    Ok(t) => V::Str(Rc::from(t)),
-                    Err(_) => return Err(Ctl::Throw(self.error("URIError", "URI malformed"))),
+                    String::from_utf8(out).map_err(|_| Ctl::Throw(self.error("URIError", "URI malformed")))
+                };
+                match super::value::wtf_of(&a(0)) {
+                    // A lone surrogate is no escape and stays as it is; the text around it is decoded.
+                    Some(u) => {
+                        let mut out: Vec<u16> = Vec::with_capacity(u.len());
+                        let mut run: Vec<u16> = Vec::new();
+                        let flush = |run: &mut Vec<u16>, out: &mut Vec<u16>| -> R<()> {
+                            if let Ok(t) = String::from_utf16(run) {
+                                out.extend(decode(&t)?.encode_utf16());
+                            }
+                            run.clear();
+                            Ok(())
+                        };
+                        let mut i = 0;
+                        while i < u.len() {
+                            let c = u[i];
+                            let pair = (0xd800..0xdc00).contains(&c)
+                                && u.get(i + 1).is_some_and(|l| (0xdc00..0xe000).contains(l));
+                            if pair {
+                                run.extend_from_slice(&u[i..i + 2]);
+                                i += 2;
+                            } else if (0xd800..0xe000).contains(&c) {
+                                flush(&mut run, &mut out)?;
+                                out.push(c);
+                                i += 1;
+                            } else {
+                                run.push(c);
+                                i += 1;
+                            }
+                        }
+                        flush(&mut run, &mut out)?;
+                        V::from_units(&out)
+                    }
+                    None => V::Str(Rc::from(decode(&self.to_str(&a(0))?)?)),
                 }
             }
             "Object.prototype" | "Array.prototype" | "Math" | "JSON" | "Reflect" | "Intl" | "console" => {
                 return self.type_error(format!("{name} is not a function"))
             }
+            // The typed arrays, buffers, views and text coding: asked last, so no other built-in pays for them. A
+            // call site that calls one again reaches it through its family (`Group::Typed`).
+            n if super::typed::is_typed_native(n) => return self.typed_native(name, &this, args),
             _ => return self.unsupported(format!("{name}()")),
         })
     }
@@ -1679,6 +1940,10 @@ impl<'p> Interp<'p> {
             V::Num(n) => Some(if n.is_finite() { num_to_str(*n) } else { "null".into() }),
             V::Str(s) => Some(quote(s)),
             V::Obj(o) => {
+                // A lone surrogate is written as its escape, as JSON.stringify writes it.
+                if let Kind::Wtf(u) = &o.0.borrow().kind {
+                    return Ok(Some(json_quote_units(u)));
+                }
                 let to_json = self.get_str(v, "toJSON")?;
                 if to_json.type_of() == "function" {
                     let r = self.call(&to_json, v.clone(), vec![])?;
@@ -1730,9 +1995,15 @@ impl<'p> Interp<'p> {
                 } else {
                     (format!("\n{inner}"), format!("\n{cur}"), format!(",\n{inner}"))
                 };
+                let accessors = o.0.borrow().item_accessors();
                 let items = match &o.0.borrow().kind {
+                    Kind::Array(_) if accessors => None,
                     Kind::Array(items) => Some(items.clone()),
                     _ => None,
+                };
+                let items = match items {
+                    None if accessors => Some(self.read_items(o)?),
+                    items => items,
                 };
                 if let Some(items) = items {
                     if items.is_empty() {
@@ -1777,7 +2048,98 @@ impl<'p> Interp<'p> {
         self.to_str(this)
     }
 
+    /// The methods of a string with a lone surrogate that read its code units; `None` for the others, which see it
+    /// with each lone surrogate as U+FFFD.
+    #[cold]
+    #[inline(never)]
+    fn wtf_method(&self, name: &str, this: &V, u: &[u16], args: &[V]) -> R<Option<V>> {
+        let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
+        let int = |v: &V, d: f64| -> R<f64> {
+            if matches!(v, V::Undef) {
+                return Ok(d);
+            }
+            let n = self.to_num(v)?;
+            Ok(if n.is_nan() { 0.0 } else { n.trunc() })
+        };
+        let len = u.len();
+        let clamp = |n: f64| -> usize {
+            if n < 0.0 {
+                ((len as f64) + n).max(0.0) as usize
+            } else {
+                n.min(len as f64) as usize
+            }
+        };
+        Ok(Some(match name {
+            "s.toString" | "s.valueOf" => this.clone(),
+            "s.isWellFormed" => V::Bool(false),
+            "s.toWellFormed" => V::Str(super::value::lossy(u)),
+            "s.charCodeAt" => {
+                let i = int(&a(0), 0.0)?;
+                if i < 0.0 || i >= len as f64 {
+                    V::Num(f64::NAN)
+                } else {
+                    V::Num(u[i as usize] as f64)
+                }
+            }
+            "s.codePointAt" => {
+                let i = int(&a(0), 0.0)?;
+                if i < 0.0 || i >= len as f64 {
+                    V::Undef
+                } else {
+                    let i = i as usize;
+                    let (h, l) = (u[i] as u32, u.get(i + 1).copied().unwrap_or(0) as u32);
+                    if (0xd800..0xdc00).contains(&h) && (0xdc00..0xe000).contains(&l) {
+                        V::Num((((h - 0xd800) << 10) + (l - 0xdc00) + 0x10000) as f64)
+                    } else {
+                        V::Num(h as f64)
+                    }
+                }
+            }
+            "s.charAt" | "s.at" => {
+                let i = int(&a(0), 0.0)?;
+                let i = if name == "s.at" && i < 0.0 { i + len as f64 } else { i };
+                if i < 0.0 || i >= len as f64 {
+                    if name == "s.at" {
+                        V::Undef
+                    } else {
+                        V::str("")
+                    }
+                } else {
+                    V::from_units(&u[i as usize..i as usize + 1])
+                }
+            }
+            "s.slice" => {
+                let start = clamp(int(&a(0), 0.0)?);
+                let end = clamp(int(&a(1), len as f64)?);
+                V::from_units(&u[start..end.max(start)])
+            }
+            "s.substring" => {
+                let x = int(&a(0), 0.0)?.clamp(0.0, len as f64) as usize;
+                let y = int(&a(1), len as f64)?.clamp(0.0, len as f64) as usize;
+                V::from_units(&u[x.min(y)..x.max(y)])
+            }
+            "s.concat" => {
+                let mut out = u.to_vec();
+                for v in args {
+                    match super::value::wtf_of(v) {
+                        Some(w) => out.extend_from_slice(&w),
+                        None => out.extend(self.to_str(v)?.encode_utf16()),
+                    }
+                }
+                V::from_units(&out)
+            }
+            _ => return Ok(None),
+        }))
+    }
+
     fn string_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
+        if let V::Obj(_) = this {
+            if let Some(u) = super::value::wtf_of(this) {
+                if let Some(v) = self.wtf_method(name, this, &u, args)? {
+                    return Ok(v);
+                }
+            }
+        }
         if matches!(
             name,
             "s.match" | "s.matchAll" | "s.replace" | "s.replaceAll" | "s.search" | "s.split"
@@ -2023,15 +2385,44 @@ impl<'p> Interp<'p> {
             }
             "s.localeCompare" => {
                 let other = self.to_str(&a(0))?;
-                V::Num(
-                    match s.to_lowercase().cmp(&other.to_lowercase()).then(utf16_cmp(&s, &other)) {
-                        std::cmp::Ordering::Less => -1.0,
-                        std::cmp::Ordering::Equal => 0.0,
-                        std::cmp::Ordering::Greater => 1.0,
-                    },
-                )
+                return self.locale_compare(&s, &other, &a(1), &a(2));
             }
-            "s.normalize" => V::Str(s),
+            "s.normalize" => {
+                let form = match a(0) {
+                    V::Undef => "NFC".into(),
+                    f => self.to_str(&f)?,
+                };
+                let Some(form) = super::normalize::Form::of(&form) else {
+                    return Err(Ctl::Throw(self.error(
+                        "RangeError",
+                        "The normalization form should be one of NFC, NFD, NFKC, NFKD.",
+                    )));
+                };
+                // Held to the longest string a render may make, so an expanding string stops before it is built.
+                let limit = MAX_STRING.min(super::interp::MAX_RENDER_STRING + 1);
+                match super::normalize::normalize(&s, form, limit) {
+                    Ok(Some(n)) => {
+                        if n.encode_utf16().count() > MAX_STRING {
+                            return Err(Ctl::Throw(self.error("RangeError", "Invalid string length")));
+                        }
+                        self.string_size(n.len())?;
+                        self.charge(n.len())?;
+                        V::Str(Rc::from(n))
+                    }
+                    Ok(None) => V::Str(s),
+                    Err(units) if units > MAX_STRING => {
+                        return Err(Ctl::Throw(self.error("RangeError", "Invalid string length")))
+                    }
+                    // Longer than a render's string may be: at least as many bytes as code units.
+                    Err(units) => {
+                        self.string_size(units)?;
+                        return Err(Ctl::Throw(self.error("RangeError", "Invalid string length")));
+                    }
+                }
+            }
+            // A string here is UTF-8, so it holds no lone surrogate: every one is well formed.
+            "s.isWellFormed" => V::Bool(true),
+            "s.toWellFormed" => V::Str(s),
             "s.split" => {
                 let limit = match a(1) {
                     V::Undef => usize::MAX,
@@ -2298,23 +2689,16 @@ impl<'p> Interp<'p> {
             "n.toString" => match a(0) {
                 V::Undef => V::Str(Rc::from(num_to_str(x))),
                 r => {
-                    let radix = self.to_num(&r)? as u32;
-                    if radix == 10 {
+                    let radix = self.to_num(&r)?.trunc();
+                    if !(2.0..=36.0).contains(&radix) {
+                        return Err(Ctl::Throw(
+                            self.error("RangeError", "toString() radix argument must be between 2 and 36"),
+                        ));
+                    }
+                    if radix == 10.0 {
                         V::Str(Rc::from(num_to_str(x)))
-                    } else if x.fract() == 0.0 && x.is_finite() && (2..=36).contains(&radix) {
-                        let mut n = x.abs() as u64;
-                        let mut digits = Vec::new();
-                        loop {
-                            digits.push(std::char::from_digit((n % radix as u64) as u32, radix).unwrap());
-                            n /= radix as u64;
-                            if n == 0 {
-                                break;
-                            }
-                        }
-                        let s: String = digits.iter().rev().collect();
-                        V::Str(Rc::from(if x < 0.0 { format!("-{s}") } else { s }))
                     } else {
-                        return self.unsupported("Number.prototype.toString with a fractional value and radix");
+                        V::Str(Rc::from(to_radix(x, radix as u32)))
                     }
                 }
             },
@@ -2344,8 +2728,14 @@ impl<'p> Interp<'p> {
     fn array_items(&self, this: &V) -> R<(O, Vec<V>)> {
         match this {
             V::Obj(o) => {
-                if let Kind::Array(items) = &o.0.borrow().kind {
+                if let Some(items) = o.0.borrow().plain_items() {
                     return Ok((o.clone(), items.clone()));
+                }
+                if o.is_array() {
+                    return Ok((o.clone(), self.read_items(o)?));
+                }
+                if let Some(items) = Interp::typed_values(o) {
+                    return Ok((o.clone(), items));
                 }
                 // Array methods borrowed for an array-like (`arguments`, a NodeList).
                 let len = self.to_num(&self.get_str(this, "length")?)?;
@@ -2366,6 +2756,10 @@ impl<'p> Interp<'p> {
 
     fn with_items<T>(&self, o: &O, f: impl FnOnce(&mut Vec<V>) -> T) -> R<T> {
         let mut d = o.0.borrow_mut();
+        if d.attrs.is_some() && d.item_accessors() {
+            drop(d);
+            return self.unsupported("changing in place an array with a getter or a setter among its items");
+        }
         match &mut d.kind {
             Kind::Array(items) => Ok(f(items)),
             _ => self.unsupported("mutating an array-like object"),
@@ -2794,11 +3188,15 @@ impl<'p> Interp<'p> {
             }
             "map.delete" | "set.delete" => {
                 let key = key();
-                V::Bool(match &mut o.0.borrow_mut().kind {
+                let removed = match &mut o.0.borrow_mut().kind {
                     Kind::Map(m) => m.remove(&key),
                     Kind::Set(s) => s.remove(&key),
                     _ => false,
-                })
+                };
+                if removed {
+                    self.collection_moved(&o);
+                }
+                V::Bool(removed)
             }
             "map.size" | "set.size" => match &o.0.borrow().kind {
                 Kind::Map(m) if name == "map.size" => V::Num(m.len() as f64),
@@ -2820,39 +3218,28 @@ impl<'p> Interp<'p> {
                     Kind::Set(s) => s.clear(),
                     _ => {}
                 }
+                self.collection_moved(&o);
                 V::Undef
             }
             "map.keys" | "map.values" | "map.entries" | "set.keys" | "set.values" | "set.entries" => {
-                let pairs: Vec<(V, V)> = match &o.0.borrow().kind {
-                    Kind::Map(m) => m.to_vec(),
-                    Kind::Set(s) => s.iter().map(|v| (v.clone(), v.clone())).collect(),
-                    _ => vec![],
+                use super::collection::Part;
+                let part = match name.split('.').nth(1).unwrap() {
+                    "keys" => Part::Keys,
+                    "values" => Part::Values,
+                    _ => Part::Entries,
                 };
-                let out: Vec<V> = pairs
-                    .into_iter()
-                    .map(|(k, v)| match name.split('.').nth(1).unwrap() {
-                        "keys" => k,
-                        "values" => v,
-                        _ => self.array(vec![k, v]),
-                    })
-                    .collect();
                 let kind = if name.starts_with("map.") {
                     super::generator::ListKind::Map
                 } else {
                     super::generator::ListKind::Set
                 };
-                self.list_iter(kind, super::generator::Iter::List(out.into_iter()))
+                self.list_iter(kind, super::generator::Iter::Coll(self.cursor(&o, part)))
             }
             "map.forEach" | "set.forEach" => {
-                let pairs: Vec<(V, V)> = match &o.0.borrow().kind {
-                    Kind::Map(m) => m.to_vec(),
-                    Kind::Set(s) => s.iter().map(|v| (v.clone(), v.clone())).collect(),
-                    _ => vec![],
-                };
-                for (k, v) in pairs {
-                    self.call(&a(0), a(1), vec![v, k, this.clone()])?;
+                if !a(0).obj().is_some_and(O::is_callable) {
+                    return self.type_error(format!("{} is not a function", self.describe(&a(0))));
                 }
-                let _ = is_map;
+                self.collection_for_each(&o, &a(0), &a(1))?;
                 V::Undef
             }
             _ => return self.unsupported(name),
@@ -2903,25 +3290,8 @@ impl<'p> Interp<'p> {
             }
             "d.toString" => V::Str(Rc::from(date_to_string(t))),
             "d.toLocaleDateString" | "d.toLocaleTimeString" | "d.toLocaleString" => {
-                let wants = match name {
-                    "d.toLocaleDateString" => super::intl::Wants::Date,
-                    "d.toLocaleTimeString" => super::intl::Wants::Time,
-                    _ => super::intl::Wants::Both,
-                };
-                let parts = (!t.is_nan()).then(|| {
-                    let c = civil(t);
-                    super::intl::Parts {
-                        year: c.0,
-                        month: c.1 as usize,
-                        day: c.2,
-                        hour: c.3,
-                        minute: c.4,
-                        second: c.5,
-                        weekday: weekday(t),
-                    }
-                });
                 let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
-                return self.locale_date(parts, wants, &a(0), &a(1));
+                return self.date_to_locale(t, name, &a(0), &a(1));
             }
             "d.setTime" => set(n(0)?),
             // The time zone is UTC, so each setter and its UTC form are one: the field it names and the optional
@@ -3121,4 +3491,160 @@ fn json_quote(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+impl Interp<'_> {
+    /// `Function.prototype.toString`: a function's or class's text as it was written, or the `[native code]` form
+    /// for a built-in, a bound function and one the program does not carry the text of; `None` for no function.
+    pub(crate) fn function_text(&self, v: &V) -> Option<String> {
+        let o = v.obj()?;
+        let name = || match self.own_property(o, "name") {
+            Ok(Some((super::value::Slot::Data(V::Str(n)), _))) => n.to_string(),
+            _ => String::new(),
+        };
+        let native = |name: String| format!("function {name}() {{ [native code] }}");
+        let d = o.0.borrow();
+        Some(match &d.kind {
+            Kind::Func(c) => match c.func.src.and_then(|s| self.prog.source_text(s)) {
+                Some(text) => text.to_string(),
+                None => {
+                    drop(d);
+                    native(name())
+                }
+            },
+            Kind::Class(c) => match c.cls.src.and_then(|s| self.prog.source_text(s)) {
+                Some(text) => text.to_string(),
+                None => {
+                    drop(d);
+                    format!("class {} {{ }}", name())
+                }
+            },
+            Kind::Native(..) => {
+                drop(d);
+                native(name())
+            }
+            Kind::Bound(..) => native(String::new()),
+            _ if v.type_of() == "function" => native(String::new()),
+            _ => return None,
+        })
+    }
+}
+
+impl Interp<'_> {
+    /// `Array.fromAsync(items, mapFn, thisArg)`, its steps run to the end here: each value an async iterator, a
+    /// sync iterator or an array-like gives is awaited, then mapped and the result awaited, into a new array (or
+    /// an instance of `this` when it is a constructor).
+    fn array_from_async(&self, this: &V, items: V, map: V, this_arg: V) -> R<V> {
+        if !matches!(map, V::Undef) && map.type_of() != "function" {
+            return self.type_error(format!("{} is not a function", self.describe(&map)));
+        }
+        let make = |len: Option<usize>| -> R<V> {
+            if self.is_constructor(this) {
+                self.construct(this, len.map(|n| vec![V::Num(n as f64)]).unwrap_or_default())
+            } else {
+                Ok(self.array(Vec::new()))
+            }
+        };
+        let put = |out: &V, k: usize, v: V| -> R<()> {
+            let ok = match out.obj() {
+                Some(o) => self.define_own(
+                    o,
+                    &k.to_string(),
+                    &super::intrinsics::Desc {
+                        value: Some(v),
+                        writable: Some(true),
+                        enumerable: Some(true),
+                        configurable: Some(true),
+                        ..Default::default()
+                    },
+                )?,
+                None => false,
+            };
+            if !ok {
+                return self.type_error(format!("Cannot add property {k}, object is not extensible"));
+            }
+            Ok(())
+        };
+        let mapped = |v: V, k: usize| -> R<V> {
+            if matches!(map, V::Undef) {
+                Ok(v)
+            } else {
+                let r = self.call(&map, this_arg.clone(), vec![v, V::Num(k as f64)])?;
+                self.await_value(r)
+            }
+        };
+        if items.is_nullish() {
+            return self.type_error(format!("{} is not iterable", self.describe(&items)));
+        }
+        let async_iter = self.get_str(&items, "@@Symbol.asyncIterator")?;
+        let sync_iter = if async_iter.is_nullish() {
+            self.get_str(&items, "@@Symbol.iterator")?
+        } else {
+            V::Undef
+        };
+        if !async_iter.is_nullish() || !sync_iter.is_nullish() {
+            let is_async = !async_iter.is_nullish();
+            let method = if is_async { async_iter } else { sync_iter };
+            if method.type_of() != "function" {
+                return self.type_error(format!("{} is not a function", self.describe(&method)));
+            }
+            let out = make(None)?;
+            let it = self.call(&method, items.clone(), vec![])?;
+            if !super::intrinsics::is_object(&it) {
+                return self.type_error("Result of the Symbol.asyncIterator method is not an object");
+            }
+            let next = self.get_str(&it, "next")?;
+            let mut k = 0usize;
+            loop {
+                let mut r = self.call(&next, it.clone(), vec![])?;
+                if is_async {
+                    r = self.await_value(r)?;
+                }
+                if !super::intrinsics::is_object(&r) {
+                    return self.type_error(format!("Iterator result {} is not an object", self.describe(&r)));
+                }
+                if self.get_str(&r, "done")?.truthy() {
+                    self.set(&out, "length", V::Num(k as f64))?;
+                    return Ok(out);
+                }
+                let mut v = self.get_str(&r, "value")?;
+                // A step that throws closes the iterator, as a for-await loop does.
+                let step = (|| -> R<()> {
+                    if !is_async {
+                        v = self.await_value(v.clone())?;
+                    }
+                    let v = mapped(v.clone(), k)?;
+                    put(&out, k, v)
+                })();
+                if let Err(e) = step {
+                    if let Ok(ret) = self.get_str(&it, "return") {
+                        if ret.type_of() == "function" {
+                            if let Ok(r) = self.call(&ret, it.clone(), vec![]) {
+                                if is_async {
+                                    let _ = self.await_value(r);
+                                }
+                            }
+                        }
+                    }
+                    return Err(e);
+                }
+                k += 1;
+            }
+        }
+        // An array-like object.
+        let len = self.to_num(&self.get_str(&items, "length")?)?;
+        let len = if len.is_nan() || len <= 0.0 {
+            0
+        } else {
+            len.min(9007199254740991.0) as usize
+        };
+        let out = make(Some(len))?;
+        for k in 0..len {
+            let v = self.await_value(self.get_str(&items, &k.to_string())?)?;
+            let v = mapped(v, k)?;
+            put(&out, k, v)?;
+        }
+        self.set(&out, "length", V::Num(len as f64))?;
+        Ok(out)
+    }
 }

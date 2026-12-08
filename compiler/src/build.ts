@@ -101,6 +101,17 @@ export function build(b: BuildFile): Built {
     }
     (written as Program & { filesDir: string }).filesDir = path.basename(files.dir) + '/files';
   }
+  // The module texts `Function.prototype.toString` reads, each in a file of its own under `<program>.data/src/`:
+  // read only when a function is turned into text.
+  if (written.sources?.length) {
+    const srcDir = path.join(files.dir, 'src');
+    fs.mkdirSync(srcDir, { recursive: true });
+    written.sources = written.sources.map((text, n) => {
+      if (typeof text !== 'string') return text;
+      fs.writeFileSync(path.join(srcDir, `${n}.js`), text);
+      return { file: `${path.basename(files.dir)}/src/${n}.js` };
+    });
+  }
   fs.writeFileSync(b.out, JSON.stringify(written, files.replacer));
   return { program, out: b.out, ms: performance.now() - t0 };
 }
