@@ -139,6 +139,11 @@ test('the text of a script and a style is written unescaped, with only a closing
     '    jsx("style", { children: 5 }),',
     '    jsx("script", { children: "if (a < b && c > d) x(\'</script><Script>\');" }),',
     '    jsx("script", { children: ["not", "text"] }),',
+    // React matches tag names as written: in another case they are ordinary elements, their text escaped.
+    '    jsx("STYLE", { children: "a > b </style><img src=x>" }),',
+    '    jsx("Script", { children: "a < b </script><img src=x>" }),',
+    '    jsx("SVG", { children: jsx("title", { children: "t" }) }),',
+    '    jsx("IMG", { src: "/a.png" }),',
     '  ] });',
     '}',
   ]));
@@ -149,7 +154,9 @@ test('the text of a script and a style is written unescaped, with only a closing
 test('inside svg and math, the text of a script or a style is escaped, so it cannot add an element', async () => {
   const text = 'a > b </style><img src=x onerror=alert(1)> </script><img src=y onerror=alert(2)>';
   const escaped = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#x27;');
-  const parts = ['svg', 'math'].flatMap((root) => ['style', 'script'].map((tag) => [root, tag]));
+  // A browser lowercases a tag name, so `<SVG>` and `<Math>` start foreign content too, though React treats them as
+  // any element.
+  const parts = ['svg', 'math', 'SVG', 'Math', 'MATH'].flatMap((root) => ['style', 'script'].map((tag) => [root, tag]));
   const { renderToString } = await import('react-dom/server');
   const { createElement: h } = await import('react');
   const expected = parts.map(([root, tag]) => {
