@@ -150,9 +150,14 @@ fn find<T: Copy>(table: &[(&str, T)], key: &str) -> Option<T> {
 
 /// The plural rules ICU applies for a locale: its own set or the one of the locale it falls back to.
 fn rules_of(tag: &str) -> Rules {
+    rules_in(data::PLURAL_LOCALES, tag)
+}
+
+/// The cardinal or ordinal rules of a locale.
+fn rules_in(table: &[(&'static str, &'static str)], tag: &str) -> Rules {
     let mut key = tag;
     let set = loop {
-        if let Some(set) = find(data::PLURAL_LOCALES, key) {
+        if let Some(set) = find(table, key) {
             break Some(set);
         }
         match key.rfind('-') {
@@ -189,6 +194,64 @@ fn categories(tag: &str) -> Vec<Plural> {
     Plural::ALL.into_iter().filter(|p| all.contains(p)).collect()
 }
 
+/// The rules `Intl.PluralRules` selects with: cardinal or ordinal.
+fn rules_for(tag: &str, ordinal: bool) -> Rules {
+    if ordinal {
+        rules_in(super::intl_plural_data::ORDINAL_LOCALES, tag)
+    } else {
+        rules_of(tag)
+    }
+}
+
+/// The locale `Intl.PluralRules` resolves a request to: the longest of its locales the request starts with.
+pub fn plural_locale(tag: &str) -> Option<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let set = SET.get_or_init(|| super::intl_plural_data::AVAILABLE.split(' ').collect());
+    let mut key = tag;
+    loop {
+        if let Some(found) = set.get(key) {
+            return Some(found);
+        }
+        key = &key[..key.rfind('-')?];
+    }
+}
+
+/// The category of a number for `Intl.PluralRules`.
+pub fn plural_of(tag: &str, ordinal: bool, operands: &Operands) -> Plural {
+    rules_for(tag, ordinal)
+        .iter()
+        .find(|(_, rule)| operands.matches(rule))
+        .map_or(Plural::Other, |(p, _)| *p)
+}
+
+/// The categories as ICU lists them: in the order of its rules' keywords, `other` last.
+pub fn plural_categories(tag: &str, ordinal: bool) -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = rules_for(tag, ordinal).iter().map(|(p, _)| p.name()).collect();
+    names.sort_unstable();
+    names.push("other");
+    names
+}
+
+/// The category of a range, from the categories of its ends (CLDR plural ranges; `other` when none is given).
+pub fn plural_range(tag: &str, start: Plural, end: Plural) -> Plural {
+    use super::intl_plural_data as pd;
+    let language = tag.split('-').next().unwrap_or(tag);
+    let Some(set) = find(pd::RANGE_LOCALES, language) else {
+        return Plural::Other;
+    };
+    let triples = find(pd::RANGE_SETS, set).unwrap_or("");
+    triples
+        .split(';')
+        .find_map(|t| {
+            let mut it = t.split(' ');
+            let (a, b, r) = (it.next()?, it.next()?, it.next()?);
+            (a == start.name() && b == end.name())
+                .then(|| Plural::named(r))
+                .flatten()
+        })
+        .unwrap_or(Plural::Other)
+}
+
 pub fn plural(tag: &str, operands: &Operands) -> Plural {
     rules_of(tag)
         .iter()
@@ -212,6 +275,21 @@ pub fn resolve(tag: &str) -> Option<&'static str> {
         }
         key = &key[..key.rfind('-')?];
     }
+}
+
+/// The locale whose data a locale inherits, for other services' data keyed the same way.
+pub fn parent_tag(tag: &'static str) -> Option<&'static str> {
+    parent(tag)
+}
+
+/// The digits of a numbering system, zero to nine; `None` for `latn` and for names that are not one.
+pub fn digits_of(name: &str) -> Option<Vec<char>> {
+    find(data::DIGITS, name).map(|d| d.chars().collect())
+}
+
+/// Whether a name is a numbering system Node writes with: `latn` or one of the decimal systems.
+pub fn is_numbering_system(name: &str) -> bool {
+    name == "latn" || find(data::DIGITS, name).is_some()
 }
 
 /// The locale whose data a locale inherits: `ll-Ssss-RR` → `ll-Ssss` when that is a locale, otherwise `ll`.
@@ -324,6 +402,20 @@ pub struct Locale {
     names: Vec<(Plural, Pair)>,
     /// Short and long compact forms.
     compact: [Vec<Compact>; 2],
+}
+
+impl Locale {
+    pub fn decimal_symbol(&self) -> &'static str {
+        self.sym[0]
+    }
+
+    /// What a negative integer is written with before its digits: the decimal pattern's negative prefix with the
+    /// minus sign in it (`\u{200e}−` in Persian).
+    pub fn minus_prefix(&self) -> String {
+        let negative = self.patterns[0][1];
+        let prefix = &negative[..negative.find('#').unwrap_or(0)];
+        prefix.replace('-', self.sym[2])
+    }
 }
 
 pub fn locale(tag: &'static str) -> Rc<Locale> {
@@ -531,36 +623,37 @@ impl Dec {
         self.point - 1
     }
 
-    /// Round half away from zero so that no digit below `10^mag` remains.
-    fn round_to(&mut self, mag: i32) {
+    /// Round with `mode` so that no digit below `10^mag` remains.
+    fn round_to(&mut self, mag: i32, mode: RoundingMode) {
         let keep = self.point - mag;
-        if keep >= self.digits.len() as i32 {
+        if self.is_zero() || keep >= self.digits.len() as i32 {
             return;
         }
-        if keep < 0 {
-            self.digits.clear();
-            self.point = 0;
-            return;
-        }
-        let keep = keep as usize;
-        let up = self.digits[keep] >= 5;
+        // What is dropped, against half a unit of the last digit kept.
+        let (keep, half) = if keep < 0 {
+            (0, std::cmp::Ordering::Less)
+        } else {
+            let k = keep as usize;
+            let first = self.digits[k];
+            let rest = self.digits[k + 1..].iter().any(|d| *d != 0);
+            (k, (first, rest).cmp(&(5, false)))
+        };
+        let odd = keep > 0 && self.digits[keep - 1] % 2 == 1;
+        let up = mode.rounds_up(self.negative, half, odd);
         self.digits.truncate(keep);
-        if up {
-            let mut i = keep;
-            loop {
-                if i == 0 {
-                    self.digits.insert(0, 1);
-                    self.point += 1;
-                    break;
-                }
-                i -= 1;
-                if self.digits[i] == 9 {
-                    self.digits[i] = 0;
-                } else {
-                    self.digits[i] += 1;
-                    break;
-                }
+        if keep == 0 {
+            // Every digit is dropped: the result is zero or one unit of `10^mag`.
+            self.digits.clear();
+            if up {
+                self.digits.push(1);
+                self.point = mag + 1;
+            } else {
+                self.point = 0;
             }
+            return;
+        }
+        if up {
+            self.increment_last();
         }
         let d = std::mem::take(&mut self.digits);
         let negative = self.negative;
@@ -568,6 +661,85 @@ impl Dec {
             negative,
             digits: d,
             point: self.point,
+        }
+        .trim();
+    }
+
+    /// Adds one unit of the last digit.
+    fn increment_last(&mut self) {
+        let mut i = self.digits.len();
+        loop {
+            if i == 0 {
+                self.digits.insert(0, 1);
+                self.point += 1;
+                break;
+            }
+            i -= 1;
+            if self.digits[i] == 9 {
+                self.digits[i] = 0;
+            } else {
+                self.digits[i] += 1;
+                break;
+            }
+        }
+    }
+
+    /// Round to a multiple of `increment × 10^mag` with `mode` (ICU's `Precision::incrementExact`).
+    fn round_to_increment(&mut self, increment: u32, mag: i32, mode: RoundingMode) {
+        if increment <= 1 {
+            return self.round_to(mag, mode);
+        }
+        if self.is_zero() {
+            return;
+        }
+        // The integer part in units of `10^mag`, and whether anything is left below it.
+        let units_len = (self.point - mag).max(0) as usize;
+        let digit = |i: usize| self.digits.get(i).copied().unwrap_or(0);
+        let units: Vec<u8> = (0..units_len).map(digit).collect();
+        let below: Vec<u8> = self.digits.get(units_len..).map(|d| d.to_vec()).unwrap_or_default();
+        let rem = units
+            .iter()
+            .fold(0u64, |acc, d| (acc * 10 + u64::from(*d)) % u64::from(increment));
+        let fraction = below.iter().any(|d| *d != 0);
+        if rem == 0 && !fraction {
+            return;
+        }
+        // (rem + fraction) against increment / 2.
+        let twice = 2 * rem as i64;
+        let gap = i64::from(increment) - twice;
+        let half_frac = (
+            below.first().copied().unwrap_or(0),
+            below.iter().skip(1).any(|d| *d != 0),
+        )
+            .cmp(&(5, false));
+        let half = match gap {
+            g if g <= 0 => std::cmp::Ordering::Greater,
+            1 if !fraction => std::cmp::Ordering::Less,
+            1 => half_frac,
+            _ => std::cmp::Ordering::Less,
+        };
+        let half = if gap == 0 && !fraction {
+            std::cmp::Ordering::Equal
+        } else {
+            half
+        };
+        // The multiple below: units − rem; even when that multiple's count of increments is even.
+        let mut lower = units.clone();
+        sub_small(&mut lower, rem);
+        let count_odd = {
+            let q = div_small(&lower, u64::from(increment));
+            q.last().is_some_and(|d| d % 2 == 1)
+        };
+        let up = mode.rounds_up(self.negative, half, count_odd);
+        if up {
+            add_small(&mut lower, u64::from(increment));
+        }
+        let point = lower.len() as i32 + mag;
+        let negative = self.negative;
+        *self = Dec {
+            negative,
+            digits: lower,
+            point,
         }
         .trim();
     }
@@ -589,6 +761,118 @@ impl Dec {
         let frac_len = ((self.digits.len() as i32 - self.point).max(0) as usize).max(min_frac);
         let frac: String = (0..frac_len as i32).map(|k| digit(self.point + k)).collect();
         (int, frac)
+    }
+}
+
+/// Subtracts a small number from decimal digits (most significant first) that are at least that large.
+fn sub_small(digits: &mut [u8], mut n: u64) {
+    let mut borrow = 0i64;
+    for d in digits.iter_mut().rev() {
+        let take = (n % 10) as i64 + borrow;
+        n /= 10;
+        let mut v = i64::from(*d) - take;
+        borrow = 0;
+        if v < 0 {
+            v += 10;
+            borrow = 1;
+        }
+        *d = v as u8;
+    }
+}
+
+/// Adds a small number to decimal digits, growing them on a carry.
+fn add_small(digits: &mut Vec<u8>, mut n: u64) {
+    let mut i = digits.len();
+    while n > 0 {
+        let v = n % 10 + if i > 0 { u64::from(digits[i - 1]) } else { 0 };
+        n /= 10;
+        if i == 0 {
+            digits.insert(0, (v % 10) as u8);
+        } else {
+            digits[i - 1] = (v % 10) as u8;
+            i -= 1;
+        }
+        n += v / 10;
+    }
+}
+
+/// Decimal digits divided by a small number, the remainder dropped.
+fn div_small(digits: &[u8], n: u64) -> Vec<u8> {
+    let mut rem = 0u64;
+    digits
+        .iter()
+        .map(|d| {
+            let v = rem * 10 + u64::from(*d);
+            rem = v % n;
+            (v / n) as u8
+        })
+        .collect()
+}
+
+/// `roundingMode`, as ICU rounds with it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum RoundingMode {
+    Ceil,
+    Floor,
+    Expand,
+    Trunc,
+    HalfCeil,
+    HalfFloor,
+    HalfExpand,
+    HalfTrunc,
+    HalfEven,
+}
+
+impl RoundingMode {
+    pub const NAMES: [&'static str; 9] = [
+        "ceil",
+        "floor",
+        "expand",
+        "trunc",
+        "halfCeil",
+        "halfFloor",
+        "halfExpand",
+        "halfTrunc",
+        "halfEven",
+    ];
+    const ALL: [RoundingMode; 9] = [
+        RoundingMode::Ceil,
+        RoundingMode::Floor,
+        RoundingMode::Expand,
+        RoundingMode::Trunc,
+        RoundingMode::HalfCeil,
+        RoundingMode::HalfFloor,
+        RoundingMode::HalfExpand,
+        RoundingMode::HalfTrunc,
+        RoundingMode::HalfEven,
+    ];
+
+    pub fn named(name: &str) -> Option<RoundingMode> {
+        Self::NAMES.iter().position(|n| *n == name).map(|i| Self::ALL[i])
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::NAMES[Self::ALL.iter().position(|m| *m == self).unwrap_or(6)]
+    }
+
+    /// Whether a magnitude moves away from zero, given the sign, what is dropped against half a unit (never
+    /// `Less` with nothing dropped: the caller does not round then) and whether the kept last unit is odd.
+    fn rounds_up(self, negative: bool, half: std::cmp::Ordering, odd: bool) -> bool {
+        use std::cmp::Ordering::*;
+        let toward_positive = !negative;
+        match self {
+            RoundingMode::Ceil => toward_positive,
+            RoundingMode::Floor => !toward_positive,
+            RoundingMode::Expand => true,
+            RoundingMode::Trunc => false,
+            _ if half == Greater => true,
+            _ if half == Less => false,
+            RoundingMode::HalfCeil => toward_positive,
+            RoundingMode::HalfFloor => !toward_positive,
+            RoundingMode::HalfExpand => true,
+            RoundingMode::HalfTrunc => false,
+            RoundingMode::HalfEven => odd,
+        }
     }
 }
 
@@ -727,6 +1011,9 @@ pub struct Format {
     pub min_sig: usize,
     pub max_sig: usize,
     pub rounding: RoundingType,
+    pub mode: RoundingMode,
+    /// `roundingIncrement`: 1, or a multiple of `10^-max_frac` to round to.
+    pub increment: u32,
     pub strip_if_integer: bool,
     pub grouping: Grouping,
     pub notation: Notation,
@@ -752,12 +1039,16 @@ impl Format {
         };
         let mag = |d: &Dec| if d.is_zero() { 0 } else { d.magnitude() };
         let shown = match self.rounding {
+            RoundingType::Fraction if self.increment > 1 => {
+                d.round_to_increment(self.increment, frac_round, self.mode);
+                frac_show
+            }
             RoundingType::Fraction => {
-                d.round_to(frac_round);
+                d.round_to(frac_round, self.mode);
                 frac_show
             }
             RoundingType::Significant => {
-                d.round_to(mag(d) - self.max_sig as i32 + 1);
+                d.round_to(mag(d) - self.max_sig as i32 + 1, self.mode);
                 mag(d) - self.min_sig as i32 + 1
             }
             RoundingType::MorePrecision | RoundingType::LessPrecision => {
@@ -770,7 +1061,7 @@ impl Format {
                 };
                 if !d.is_zero() {
                     let upper = d.magnitude();
-                    d.round_to(round);
+                    d.round_to(round, self.mode);
                     if !d.is_zero() && d.magnitude() != upper && frac_round == sig_round {
                         sig_round += 1;
                     }
@@ -790,6 +1081,17 @@ impl Format {
             min_frac = 0;
         }
         min_frac
+    }
+
+    /// The integer and fraction digits a finite number is written with, as plural rules read them; `None` for NaN
+    /// and the infinities.
+    pub fn digits(&self, x: &Num) -> Option<(String, String)> {
+        let Num::Finite(d) = x else {
+            return None;
+        };
+        let mut d = d.clone();
+        let min_frac = self.round(&mut d);
+        Some(d.text(self.min_int, min_frac))
     }
 
     pub fn format(&self, loc: &Locale, x: &Num) -> Result<Formatted, Unsupported> {
@@ -1178,6 +1480,8 @@ mod tests {
             min_sig: 1,
             max_sig: 21,
             rounding: RoundingType::Fraction,
+            mode: RoundingMode::HalfExpand,
+            increment: 1,
             strip_if_integer: false,
             grouping: Grouping::Auto,
             notation: Notation::Standard,

@@ -859,6 +859,8 @@ impl<'p> Interp<'p> {
             ("Intl", "Locale") => Some("Intl.Locale"),
             ("Intl", "NumberFormat") => Some("Intl.NumberFormat"),
             ("Intl.NumberFormat", "supportedLocalesOf") => Some("Intl.NumberFormat.supportedLocalesOf"),
+            ("Intl", "DateTimeFormat") => Some("Intl.DateTimeFormat"),
+            ("Intl.DateTimeFormat", "supportedLocalesOf") => Some("Intl.DateTimeFormat.supportedLocalesOf"),
             ("console", _) => Some("console.log"),
             ("Promise", "resolve") => Some("Promise.resolve"),
             ("Promise", "reject") => Some("Promise.reject"),
@@ -917,6 +919,7 @@ impl<'p> Interp<'p> {
             "Intl.DisplayNames" | "Intl.Locale" => return self.construct_intl(n, &args),
             "Iterator" => return self.type_error("Abstract class Iterator not directly constructable"),
             "Intl.NumberFormat" => return self.construct_number_format(&args),
+            "Intl.DateTimeFormat" => return self.construct_date_format(&args),
             "Object" => match a(0) {
                 V::Undef | V::Null => V::Obj(O::new(Kind::Plain, None)),
                 v => V::Obj(self.to_object(&v)?),
@@ -1470,9 +1473,10 @@ impl<'p> Interp<'p> {
             // Unlike the newer constructors, `Intl.NumberFormat()` without `new` makes one too.
             "Intl.NumberFormat" => return self.construct_number_format(&args),
             "Intl.NumberFormat.supportedLocalesOf" => return self.nf_supported_locales(&a(0), &a(1)),
-            "Intl.DisplayNames" | "Intl.Locale" => {
-                return self.type_error(format!("Constructor {name} requires 'new'"))
-            }
+            "Intl.DateTimeFormat" => return self.construct_date_format(&args),
+            "Intl.DateTimeFormat.supportedLocalesOf" => return self.dtf_supported_locales(&a(0), &a(1)),
+            "Intl.DisplayNames"
+            | "Intl.Locale" => return self.type_error(format!("Constructor {name} requires 'new'")),
             "JSON.stringify" => {
                 // A number or string in an object counts as its value.
                 let space = match a(2) {
@@ -2850,25 +2854,8 @@ impl<'p> Interp<'p> {
             }
             "d.toString" => V::Str(Rc::from(date_to_string(t))),
             "d.toLocaleDateString" | "d.toLocaleTimeString" | "d.toLocaleString" => {
-                let wants = match name {
-                    "d.toLocaleDateString" => super::intl::Wants::Date,
-                    "d.toLocaleTimeString" => super::intl::Wants::Time,
-                    _ => super::intl::Wants::Both,
-                };
-                let parts = (!t.is_nan()).then(|| {
-                    let c = civil(t);
-                    super::intl::Parts {
-                        year: c.0,
-                        month: c.1 as usize,
-                        day: c.2,
-                        hour: c.3,
-                        minute: c.4,
-                        second: c.5,
-                        weekday: weekday(t),
-                    }
-                });
                 let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
-                return self.locale_date(parts, wants, &a(0), &a(1));
+                return self.date_to_locale(t, name, &a(0), &a(1));
             }
             "d.setTime" => set(n(0)?),
             // The time zone is UTC, so each setter and its UTC form are one: the field it names and the optional

@@ -43,6 +43,7 @@ pub fn is_builtin_object(name: &str) -> bool {
             | "Reflect"
             | "Intl"
             | "Intl.NumberFormat.prototype"
+            | "Intl.DateTimeFormat.prototype"
             | "Intl.Locale.prototype"
             | "console"
     )
@@ -125,6 +126,10 @@ pub fn native_length(name: &str) -> Option<u8> {
         "Intl.getCanonicalLocales" | "Intl.NumberFormat.supportedLocalesOf" | "intl.nf.formatToParts" => 1,
         "Intl.NumberFormat" | "intl.nf.resolvedOptions" | "intl.nf.format.get" => 0,
         "intl.nf.formatRange" => 2,
+        "Intl.DateTimeFormat.supportedLocalesOf" | "intl.dtf.formatToParts" => 1,
+        "Intl.DateTimeFormat" | "intl.dtf.resolvedOptions" | "intl.dtf.format.get" => 0,
+        "intl.dtf.format" => 1,
+        "intl.dtf.formatRange" | "intl.dtf.formatRangeToParts" => 2,
         "console.log" => 0,
         "o.hasOwnProperty" | "o.isPrototypeOf" | "o.propertyIsEnumerable" => 1,
         "o.toString" | "o.toLocaleString" | "o.valueOf" => 0,
@@ -499,6 +504,32 @@ impl Interp<'_> {
                 put(o, "DisplayNames", self.native("Intl.DisplayNames"), METHOD);
                 put(o, "Locale", self.native("Intl.Locale"), METHOD);
                 put(o, "NumberFormat", self.native("Intl.NumberFormat"), METHOD);
+                put(o, "DateTimeFormat", self.native("Intl.DateTimeFormat"), METHOD);
+            }
+            "Intl.DateTimeFormat" => self.ctor(
+                o,
+                "Intl.DateTimeFormat.prototype",
+                &["Intl.DateTimeFormat.supportedLocalesOf"],
+            ),
+            "Intl.DateTimeFormat.prototype" => {
+                o.0.borrow_mut().proto = self.native("Object.prototype").obj().cloned();
+                put(o, "constructor", self.native("Intl.DateTimeFormat"), METHOD);
+                self.getter(o, "format", "intl.dtf.format.get");
+                put(o, "formatToParts", self.native("intl.dtf.formatToParts"), METHOD);
+                put(o, "resolvedOptions", self.native("intl.dtf.resolvedOptions"), METHOD);
+                put(o, "formatRange", self.native("intl.dtf.formatRange"), METHOD);
+                put(
+                    o,
+                    "formatRangeToParts",
+                    self.native("intl.dtf.formatRangeToParts"),
+                    METHOD,
+                );
+                put(
+                    o,
+                    "@@Symbol.toStringTag",
+                    V::str("Intl.DateTimeFormat"),
+                    NO_ENUM | NO_WRITE,
+                );
             }
             "Intl.NumberFormat" => self.ctor(
                 o,
@@ -1815,6 +1846,7 @@ impl Interp<'_> {
                             | "Intl.DisplayNames"
                             | "Intl.Locale"
                             | "Intl.NumberFormat"
+                            | "Intl.DateTimeFormat"
                     )
             }
             Kind::Bound(t, ..) => self.is_constructor(t),
