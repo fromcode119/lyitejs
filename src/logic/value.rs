@@ -203,6 +203,8 @@ pub enum Kind {
     Builtin(&'static str),
     /// A primitive in an object (`new String("a")`, `Object(1)`).
     Prim(V),
+    /// An `ArrayBuffer`, a typed array or a `DataView` (see `typed.rs`).
+    Bytes(Box<super::typed::Bytes>),
 }
 
 /// The names a scope declares, worked out once when the program is loaded (see `resolve.rs`): each has a slot.
@@ -606,6 +608,11 @@ impl O {
         let mut rest = Vec::new();
         if let Kind::Array(items) = &d.kind {
             for i in 0..items.len() {
+                ints.push((i as u64, Rc::from(i.to_string())));
+            }
+        }
+        if let Some(n) = super::interp::Interp::typed_len(self) {
+            for i in 0..n {
                 ints.push((i as u64, Rc::from(i.to_string())));
             }
         }

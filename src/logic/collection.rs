@@ -51,9 +51,12 @@ pub struct Cursor {
     pub part: Part,
 }
 
+/// A collection and one cursor walking it, both held weakly.
+type Watch = (Weak<RefCell<Data>>, Weak<Cell<usize>>);
+
 /// The cursors open on collections, so a removal that moves entries can move them too.
 #[derive(Default)]
-pub struct Cursors(RefCell<Vec<(Weak<RefCell<Data>>, Weak<Cell<usize>>)>>);
+pub struct Cursors(RefCell<Vec<Watch>>);
 
 impl Interp<'_> {
     /// A cursor at the start of `o`, registered so changes to `o` keep it on its entry.

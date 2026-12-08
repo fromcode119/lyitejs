@@ -1739,6 +1739,12 @@ impl<'p> Interp<'p> {
             match &d.kind {
                 Kind::Proxy(..) => return true,
                 Kind::Array(items) if key.parse::<usize>().is_ok_and(|i| i < items.len()) => return true,
+                Kind::Bytes(_) => {
+                    let n = Interp::typed_len(&c);
+                    if let (Some(n), Ok(i)) = (n, key.parse::<usize>()) {
+                        return i < n;
+                    }
+                }
                 _ => {}
             }
             if d.props.contains_key(key) {
@@ -2025,7 +2031,8 @@ impl<'p> Interp<'p> {
                 let d = o.0.borrow();
                 // An error answers through its prototype chain, as a class that extends one does.
                 let error_type = *n != "Error" && super::intrinsics::ERROR_TYPES.contains(n);
-                if error_type || (*n == "Error" && !matches!(d.kind, Kind::Error)) {
+                // So does a typed array, a buffer or a view, whose prototype is always set.
+                if error_type || (*n == "Error" && !matches!(d.kind, Kind::Error)) || super::typed::is_typed_native(n) {
                     drop(d);
                 } else {
                     return Ok(match *n {
@@ -2225,6 +2232,9 @@ impl<'p> Interp<'p> {
                     let d = o.0.borrow();
                     match &d.kind {
                         Kind::Array(items) => Err(items.clone()),
+                        Kind::Bytes(_) if Interp::typed_len(o).is_some() => {
+                            Err(Interp::typed_values(o).unwrap_or_default())
+                        }
                         Kind::Regex(_, src, flags, _) => Ok(format!(
                             "/{}/{}",
                             super::regexp::escape_source(src),
@@ -2300,11 +2310,19 @@ impl<'p> Interp<'p> {
     // ---- properties ------------------------------------------------------------------------------------------
     pub fn get(&self, target: &V, key: &V) -> R<V> {
         if let (V::Obj(o), V::Num(n)) = (target, key) {
-            if let Kind::Array(items) = &o.0.borrow().kind {
-                let i = *n as usize;
-                if i as f64 == *n {
-                    return Ok(items.get(i).cloned().unwrap_or(V::Undef));
+            match &o.0.borrow().kind {
+                Kind::Array(items) => {
+                    let i = *n as usize;
+                    if i as f64 == *n {
+                        return Ok(items.get(i).cloned().unwrap_or(V::Undef));
+                    }
                 }
+                Kind::Bytes(_) => {
+                    if let Some(v) = self.typed_get_num(o, *n) {
+                        return Ok(v);
+                    }
+                }
+                _ => {}
             }
         }
         let k = self.key(key)?;
@@ -2361,6 +2379,13 @@ impl<'p> Interp<'p> {
                                 return self.get_from(&t, key, receiver);
                             }
                             return self.call(&trap, h, vec![t, self.key_value(key), receiver.clone()]);
+                        }
+                        Kind::Bytes(_) => {
+                            drop(d);
+                            if let Some(v) = self.typed_get(o, key) {
+                                return Ok(v);
+                            }
+                            return self.get_from_chain(o, key, receiver);
                         }
                         Kind::Map(m) if key == "size" => return Ok(V::Num(m.len() as f64)),
                         Kind::Set(s) if key == "size" => return Ok(V::Num(s.len() as f64)),
@@ -2608,6 +2633,9 @@ impl<'p> Interp<'p> {
 
     pub fn has(&self, target: &V, key: &str) -> bool {
         let V::Obj(o) = target else { return false };
+        if let Some(found) = self.typed_has(o, key) {
+            return found;
+        }
         match &o.0.borrow().kind {
             Kind::Array(items) => {
                 if key == "length" {
@@ -2666,6 +2694,9 @@ impl<'p> Interp<'p> {
                 self.describe(target)
             ));
         };
+        if matches!(o.0.borrow().kind, Kind::Bytes(_)) && self.typed_set(o, key, &value)?.is_some() {
+            return Ok(());
+        }
         {
             let mut d = o.0.borrow_mut();
             if d.frozen {

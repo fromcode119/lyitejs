@@ -96,6 +96,11 @@ impl Interp<'_> {
                 self.construct(c, vec![s("en"), V::Obj(options)])
             }
             "Intl.Locale" => self.construct(c, vec![s("en")]),
+            "DataView" => {
+                let buffer = self.construct(&self.native("ArrayBuffer"), vec![V::Num(8.0)]).ok()?;
+                self.construct(c, vec![buffer])
+            }
+            "WeakRef" => self.construct(c, vec![V::Obj(O::new(Kind::Plain, None))]),
             _ => self.construct(c, Vec::new()),
         };
         made.ok().filter(|v| !matches!(v, V::Undef))

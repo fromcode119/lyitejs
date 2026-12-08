@@ -60,6 +60,16 @@ impl BigInt {
         BigInt::make(v < 0, BigInt::from_u64(v.unsigned_abs()).mag)
     }
 
+    /// The value modulo 2^64, as the 64 bits of its two's complement (`BigInt64Array` stores this).
+    pub fn wrapping_u64(&self) -> u64 {
+        let lo = self.mag.first().copied().unwrap_or(0) as u64 | (self.mag.get(1).copied().unwrap_or(0) as u64) << 32;
+        if self.neg {
+            lo.wrapping_neg()
+        } else {
+            lo
+        }
+    }
+
     pub fn is_zero(&self) -> bool {
         self.mag.is_empty()
     }
@@ -843,7 +853,7 @@ impl Interp<'_> {
 
     /// ToBigInt: a BigInt, a boolean, or a string of an integer; anything else is a `TypeError` (or a
     /// `SyntaxError` for a string that is not an integer).
-    fn to_bigint(&self, v: &V) -> R<Rc<BigInt>> {
+    pub(crate) fn to_bigint(&self, v: &V) -> R<Rc<BigInt>> {
         let p = self.to_primitive(v)?;
         if let Some(b) = of(&p) {
             return Ok(b);

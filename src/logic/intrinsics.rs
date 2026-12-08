@@ -45,7 +45,7 @@ pub fn is_builtin_object(name: &str) -> bool {
             | "Intl.NumberFormat.prototype"
             | "Intl.Locale.prototype"
             | "console"
-    )
+    ) || super::typed::is_typed_object(name)
 }
 
 /// The error types, each a constructor with a prototype of its own above `Error.prototype`.
@@ -168,7 +168,7 @@ pub fn native_length(name: &str) -> Option<u8> {
         "a.entries" | "a.flat" | "a.keys" | "a.pop" | "a.reverse" | "a.shift" | "a.toReversed" | "a.toString"
         | "a.values" => 0,
         n if n.starts_with("a.") => 1,
-        _ => return None,
+        n => return super::typed::native_length(n),
     })
 }
 
@@ -262,6 +262,9 @@ impl Interp<'_> {
         if let Some(len) = native_length(name) {
             put(o, "length", V::Num(len as f64), META);
             put(o, "name", V::str(short_name(name)), META);
+        }
+        if self.realize_typed(name, o) {
+            return;
         }
         let b = super::builtins::lists();
         match name {
@@ -610,6 +613,11 @@ impl Interp<'_> {
             Kind::Prim(V::Num(_)) => "Number.prototype",
             Kind::Prim(V::Bool(_)) => "Boolean.prototype",
             Kind::Builtin(_) | Kind::Proxy(..) => return None,
+            Kind::Bytes(b) => match &**b {
+                super::typed::Bytes::Buffer(_) => "ArrayBuffer.prototype",
+                super::typed::Bytes::Array(v) => v.ty.proto(),
+                super::typed::Bytes::Data(_) => "DataView.prototype",
+            },
             _ => "Object.prototype",
         })
     }
@@ -829,6 +837,9 @@ impl Interp<'_> {
                 };
                 return Ok(Some((Slot::Data(v), META)));
             }
+        }
+        if let Some(found) = self.typed_has(o, key) {
+            return Ok(found.then(|| (Slot::Data(self.typed_get(o, key).unwrap_or(V::Undef)), 0)));
         }
         let d = o.0.borrow();
         if let Some(slot) = d.props.get(key) {
@@ -1072,6 +1083,9 @@ impl Interp<'_> {
             }
             let d = self.desc_value(desc);
             return Ok(self.call(&trap, h, vec![t, self.key_value(key), d])?.truthy());
+        }
+        if let Some(done) = self.typed_define(o, key, desc)? {
+            return Ok(done);
         }
         self.touch(&o.0.borrow().kind);
         let array_len = match &o.0.borrow().kind {
@@ -1318,6 +1332,9 @@ impl Interp<'_> {
                 };
             }
             return Ok(self.call(&trap, h, vec![t, self.key_value(key)])?.truthy());
+        }
+        if let Some(found) = self.typed_has(o, key) {
+            return Ok(!found);
         }
         let mut d = o.0.borrow_mut();
         self.touch(&d.kind);
@@ -1833,7 +1850,14 @@ impl Interp<'_> {
                             | "Intl.DisplayNames"
                             | "Intl.Locale"
                             | "Intl.NumberFormat"
+                            | "ArrayBuffer"
+                            | "DataView"
+                            | "%TypedArray%"
+                            | "TextEncoder"
+                            | "TextDecoder"
+                            | "WeakRef"
                     )
+                    || super::typed::TYPED.contains(n)
             }
             Kind::Bound(t, ..) => self.is_constructor(t),
             Kind::Proxy(t, _) => self.is_constructor(t),

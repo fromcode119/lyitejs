@@ -85,6 +85,12 @@ impl Interp<'_> {
                     Kind::Promise(state) => state.trace(&mut values),
                     Kind::Regex(_, _, _, super::value::LastIndex::Value(last)) => values.push((**last).clone()),
                     Kind::Generator(g) => g.trace(&mut values, &mut scopes),
+                    Kind::Bytes(b) => match &**b {
+                        super::typed::Bytes::Array(v) | super::typed::Bytes::Data(v) => {
+                            push_object(&mut values, &v.buffer, epoch)
+                        }
+                        super::typed::Bytes::Buffer(_) => {}
+                    },
                     _ => {}
                 }
                 continue;

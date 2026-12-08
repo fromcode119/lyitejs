@@ -41,7 +41,7 @@ test('a built-in the runtime does not have is named with its file and line; one 
       "  const name = props.name.trim().normalize('NFC').padStart(3);",
       '  const tags = props.tags.toSorted().join(Math.f16round(1) > 0 ? \', \' : \'\');',
       '  const own = Object.groupBy(props.tags, (t) => t);',
-      '  const big = new WeakRef(props).deref() === props;',
+      '  const big = new FinalizationRegistry(() => {}) !== null;',
       "  const segments = typeof Intl.Segmenter === 'function' ? 'yes' : 'no';",
       "  const kept = [...props.tags]['copyWithin'](0, 1);",
       '  return <p>{shown}{String(ok)}{name}{tags}{String(own)}{String(big)}{segments}{money(1)}{kept}</p>;',
@@ -56,7 +56,7 @@ test('a built-in the runtime does not have is named with its file and line; one 
     const problems = program.problems.join('\n');
     assert.deepEqual(program.problems.map((p) => p.replace(/ is not implemented in lyite: .*$/, '')).sort(), [
       'node_modules/fmt/index.mjs:2 Intl.RelativeTimeFormat',
-      'price.tsx:10 WeakRef',
+      'price.tsx:10 FinalizationRegistry',
       'price.tsx:12 Array.prototype.copyWithin',
       'price.tsx:5 Intl.RelativeTimeFormat',
       'price.tsx:6 String.prototype.anchor',

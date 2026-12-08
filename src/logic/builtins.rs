@@ -574,22 +574,20 @@ pub fn to_radix(x: f64, radix: u32) -> String {
             let digit = fraction as u32;
             frac.push(DIGITS[digit as usize]);
             fraction -= digit as f64;
-            if fraction > 0.5 || (fraction == 0.5 && digit & 1 == 1) {
-                if fraction + delta > 1.0 {
-                    // Round up, carrying through the digits already written.
-                    loop {
-                        let Some(c) = frac.pop() else {
-                            integer += 1.0;
-                            break;
-                        };
-                        let d = if c > b'9' { c - b'a' + 10 } else { c - b'0' } as u32;
-                        if d + 1 < radix {
-                            frac.push(DIGITS[d as usize + 1]);
-                            break;
-                        }
+            if (fraction > 0.5 || (fraction == 0.5 && digit & 1 == 1)) && fraction + delta > 1.0 {
+                // Round up, carrying through the digits already written.
+                loop {
+                    let Some(c) = frac.pop() else {
+                        integer += 1.0;
+                        break;
+                    };
+                    let d = if c > b'9' { c - b'a' + 10 } else { c - b'0' } as u32;
+                    if d + 1 < radix {
+                        frac.push(DIGITS[d as usize + 1]);
+                        break;
                     }
-                    break;
                 }
+                break;
             }
             if fraction < delta {
                 break;
@@ -726,7 +724,16 @@ impl<'p> Interp<'p> {
             "isNaN" => self.native("isNaN"),
             "isFinite" => self.native("isFinite"),
             "@emotion/hash" => self.native("@emotion/hash"),
-            _ => V::Undef,
+            "ArrayBuffer" | "DataView" | "WeakRef" | "escape" | "unescape" => self.native(
+                ["ArrayBuffer", "DataView", "WeakRef", "escape", "unescape"]
+                    .into_iter()
+                    .find(|x| *x == n)
+                    .unwrap_or("escape"),
+            ),
+            n => match super::typed::TYPED.iter().find(|x| **x == n) {
+                Some(t) => self.native(t),
+                None => V::Undef,
+            },
         }
     }
 
@@ -777,6 +784,10 @@ impl<'p> Interp<'p> {
             // For `instanceof Response`, which nothing made here is; a program cannot make one.
             "Response" => self.native("Response"),
             "node:fs#readFileSync" | "fs#readFileSync" => self.native("fs.readFileSync"),
+            "atob" => self.native("atob"),
+            "btoa" => self.native("btoa"),
+            "TextEncoder" => self.native("TextEncoder"),
+            "TextDecoder" => self.native("TextDecoder"),
             "process" => {
                 let p = O::new(Kind::Plain, None);
                 p.set_own("env", self.env.clone());
@@ -1020,12 +1031,25 @@ impl<'p> Interp<'p> {
                 Ok(())
             }
             "Object" | "Iterator" => Ok(()),
+            // A class that extends a typed array, a buffer or a view: its instance becomes one.
+            n if super::typed::is_typed_native(n) && !n.contains('.') => {
+                let made = self.construct_binary(n, args, None)?;
+                if let (V::Obj(inst), V::Obj(made)) = (inst, &made) {
+                    let kind = std::mem::replace(&mut made.0.borrow_mut().kind, Kind::Plain);
+                    inst.0.borrow_mut().kind = kind;
+                }
+                Ok(())
+            }
             _ => self.init_react_instance(n, inst, args),
         }
     }
 
     pub fn construct_native(&self, n: &'static str, args: Vec<V>, _new_target: Option<V>) -> R<V> {
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
+        if super::typed::is_typed_native(n) && !n.contains('.') && !matches!(n, "atob" | "btoa" | "escape" | "unescape")
+        {
+            return self.construct_binary(n, &args, None);
+        }
         Ok(match n {
             "Intl.DisplayNames" | "Intl.Locale" => return self.construct_intl(n, &args),
             "Iterator" => return self.type_error("Abstract class Iterator not directly constructable"),
@@ -1221,6 +1245,7 @@ impl<'p> Interp<'p> {
             "gen" | "agen" | "helper" | "list" | "wrap" | "iter" | "Iterator" => {
                 return self.generator_native(name, &this, &args)
             }
+            _ if super::typed::is_typed_native(name) => return self.typed_native(name, &this, &args),
             _ => {}
         }
         Ok(match name {
@@ -2408,6 +2433,9 @@ impl<'p> Interp<'p> {
             V::Obj(o) => {
                 if let Kind::Array(items) = &o.0.borrow().kind {
                     return Ok((o.clone(), items.clone()));
+                }
+                if let Some(items) = Interp::typed_values(o) {
+                    return Ok((o.clone(), items));
                 }
                 // Array methods borrowed for an array-like (`arguments`, a NodeList).
                 let len = self.to_num(&self.get_str(this, "length")?)?;
