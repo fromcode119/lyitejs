@@ -4,7 +4,6 @@
 
 use super::regexp::{Caps, Re};
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::interp::{to_i32, utf16_cmp, Ctl, Interp, R};
@@ -169,19 +168,45 @@ static DATE: Methods = Methods::new(DATE_LIST);
 /// first entry for a method is the one found, as a search of the list in order finds it.
 struct Methods {
     list: &'static [&'static str],
+    /// Bit `n` is set when a method name is `n` bytes long (bit 63: 63 or longer), so most keys that name no
+    /// method, an object's own property read through it, are told apart without hashing them.
+    lengths: u64,
     index: std::sync::OnceLock<foldhash::HashMap<&'static str, &'static str>>,
 }
 
 impl Methods {
     const fn new(list: &'static [&'static str]) -> Methods {
+        let mut lengths = 0u64;
+        let mut i = 0;
+        while i < list.len() {
+            let name = list[i].as_bytes();
+            let mut dot = 0;
+            while dot < name.len() && name[dot] != b'.' {
+                dot += 1;
+            }
+            lengths |= 1 << length_bit(name.len().saturating_sub(dot + 1));
+            i += 1;
+        }
         Methods {
             list,
+            lengths,
             index: std::sync::OnceLock::new(),
         }
     }
 }
 
+const fn length_bit(len: usize) -> usize {
+    if len < 63 {
+        len
+    } else {
+        63
+    }
+}
+
 fn find(methods: &'static Methods, key: &str) -> Option<&'static str> {
+    if methods.lengths & (1 << length_bit(key.len())) == 0 {
+        return None;
+    }
     let index = methods.index.get_or_init(|| {
         let mut index = foldhash::HashMap::default();
         for n in methods.list.iter().copied() {
@@ -493,7 +518,7 @@ pub fn hex_byte(bytes: &[u8], at: usize) -> Option<u8> {
 }
 
 thread_local! {
-    static REGEX_CACHE: RefCell<HashMap<String, Rc<Re>>> = RefCell::new(HashMap::new());
+    static REGEX_CACHE: RefCell<foldhash::HashMap<String, Rc<Re>>> = RefCell::new(foldhash::HashMap::default());
 }
 
 fn utf16_index(s: &str, byte: usize) -> usize {
@@ -1784,26 +1809,71 @@ impl<'p> Interp<'p> {
         };
         Ok(match name {
             "s.toString" | "s.valueOf" => V::Str(s),
-            "s.trim" => V::str(s.trim_matches(js_space)),
-            "s.trimStart" => V::str(s.trim_start_matches(js_space)),
-            "s.trimEnd" => V::str(s.trim_end_matches(js_space)),
-            "s.toLowerCase" | "s.toLocaleLowerCase" => V::Str(Rc::from(s.to_lowercase())),
+            "s.trim" => same_or(&s, s.trim_matches(js_space)),
+            "s.trimStart" => same_or(&s, s.trim_start_matches(js_space)),
+            "s.trimEnd" => same_or(&s, s.trim_end_matches(js_space)),
+            "s.toLowerCase" | "s.toLocaleLowerCase" => {
+                if s.is_ascii() {
+                    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+                        V::Str(Rc::from(s.to_ascii_lowercase()))
+                    } else {
+                        V::Str(s)
+                    }
+                } else {
+                    V::Str(Rc::from(s.to_lowercase()))
+                }
+            }
             "s.toUpperCase" | "s.toLocaleUpperCase" => V::Str(Rc::from(s.to_uppercase())),
+            // Both strings are whole characters, so one starts (or ends) with the other in UTF-16 units exactly
+            // when it does in UTF-8 bytes; only a position inside the text needs counting in units.
             "s.startsWith" => {
                 let p = self.to_str(&a(0))?;
-                let all = u();
-                let at = clamp(int(&a(1), 0.0)?.max(0.0), all.len());
-                V::Bool(all[at..].starts_with(&units(&p)))
+                match a(1) {
+                    V::Undef => V::Bool(s.starts_with(&*p)),
+                    at => {
+                        let all = u();
+                        let at = clamp(int(&at, 0.0)?.max(0.0), all.len());
+                        V::Bool(all[at..].starts_with(&units(&p)))
+                    }
+                }
             }
             "s.endsWith" => {
                 let p = self.to_str(&a(0))?;
-                let all = u();
-                let end = clamp(int(&a(1), all.len() as f64)?.max(0.0), all.len());
-                V::Bool(all[..end].ends_with(&units(&p)))
+                match a(1) {
+                    V::Undef => V::Bool(s.ends_with(&*p)),
+                    end => {
+                        let all = u();
+                        let end = clamp(int(&end, all.len() as f64)?.max(0.0), all.len());
+                        V::Bool(all[..end].ends_with(&units(&p)))
+                    }
+                }
             }
             "s.includes" => {
                 let p = self.to_str(&a(0))?;
                 V::Bool(s.contains(&*p))
+            }
+            // In ASCII text a byte is a unit, so the search runs on the text itself. A long text searched from a
+            // position, as a loop over it does, keeps its units instead of being checked whole on every call.
+            "s.indexOf" | "s.lastIndexOf"
+                if (short(&s) || args.get(1).is_none_or(|v| matches!(v, V::Undef))) && s.is_ascii() =>
+            {
+                let p = self.to_str(&a(0))?;
+                let found = if name == "s.indexOf" {
+                    let from = clamp(int(&a(1), 0.0)?.max(0.0), s.len());
+                    s[from..].find(&*p).map(|i| i + from)
+                } else {
+                    let n = match a(1) {
+                        V::Undef => f64::NAN,
+                        v => self.to_num(&v)?,
+                    };
+                    let from = if n.is_nan() {
+                        s.len()
+                    } else {
+                        clamp(n.trunc().max(0.0), s.len())
+                    };
+                    s[..from.saturating_add(p.len()).min(s.len())].rfind(&*p)
+                };
+                V::Num(found.map(|i| i as f64).unwrap_or(-1.0))
             }
             "s.indexOf" | "s.lastIndexOf" => {
                 let p = units(&self.to_str(&a(0))?);
@@ -1829,6 +1899,11 @@ impl<'p> Interp<'p> {
                 };
                 V::Num(found.map(|i| i as f64).unwrap_or(-1.0))
             }
+            "s.slice" if short(&s) && s.is_ascii() => {
+                let start = clamp(int(&a(0), 0.0)?, s.len());
+                let end = clamp(int(&a(1), s.len() as f64)?, s.len());
+                ascii_part(&s, start, end)
+            }
             "s.slice" => {
                 let all = u();
                 let start = clamp(int(&a(0), 0.0)?, all.len());
@@ -1838,6 +1913,11 @@ impl<'p> Interp<'p> {
                 } else {
                     from_units(&all[start..end])
                 }
+            }
+            "s.substring" if short(&s) && s.is_ascii() => {
+                let st = int(&a(0), 0.0)?.max(0.0).min(s.len() as f64) as usize;
+                let en = int(&a(1), s.len() as f64)?.max(0.0).min(s.len() as f64) as usize;
+                ascii_part(&s, st.min(en), st.max(en))
             }
             "s.substring" => {
                 let all = u();
@@ -1851,6 +1931,20 @@ impl<'p> Interp<'p> {
                 let start = clamp(int(&a(0), 0.0)?, all.len());
                 let len = int(&a(1), all.len() as f64)?.max(0.0) as usize;
                 from_units(&all[start..start.saturating_add(len).min(all.len())])
+            }
+            "s.charAt" | "s.at" | "s.charCodeAt" if short(&s) && s.is_ascii() => {
+                let mut i = int(&a(0), 0.0)?;
+                if name == "s.at" && i < 0.0 {
+                    i += s.len() as f64;
+                }
+                let at = Some(i as usize).filter(|&at| i >= 0.0 && at < s.len());
+                match (name, at) {
+                    ("s.charCodeAt", Some(at)) => V::Num(f64::from(s.as_bytes()[at])),
+                    ("s.charCodeAt", None) => V::Num(f64::NAN),
+                    (_, Some(at)) => V::str(&s[at..at + 1]),
+                    ("s.at", None) => V::Undef,
+                    (_, None) => V::str(""),
+                }
             }
             "s.charAt" | "s.at" => {
                 let all = u();
@@ -2007,6 +2101,26 @@ impl<'p> Interp<'p> {
                         } else {
                             Some(self.to_str(&rep)?)
                         };
+                        // A template without `$` uses no groups, so only where each match is is searched for.
+                        if let Some(t) = template.as_ref().filter(|t| !t.contains('$')) {
+                            let found = if global {
+                                re.find_iter(&s)
+                            } else {
+                                re.find(&s).into_iter().collect()
+                            };
+                            if found.is_empty() {
+                                return Ok(V::Str(s));
+                            }
+                            let mut out = String::with_capacity(s.len());
+                            let mut last = 0;
+                            for m in found {
+                                out.push_str(&s[last..m.start()]);
+                                out.push_str(t);
+                                last = m.end();
+                            }
+                            out.push_str(&s[last..]);
+                            return Ok(V::Str(Rc::from(out)));
+                        }
                         let matches = if global {
                             re.captures_iter(&s)
                         } else {
@@ -2026,7 +2140,6 @@ impl<'p> Interp<'p> {
                             units += utf16_index(&s[last..], m.start() - last);
                             match &template {
                                 None => out.push_str(&self.called_replacement(&rep, c, &s, units)?),
-                                Some(t) if !t.contains('$') => out.push_str(t),
                                 Some(t) => expand_template(&mut out, t, c, &s),
                             }
                             units += utf16_index(&s[m.start()..], m.end() - m.start());
@@ -2037,6 +2150,9 @@ impl<'p> Interp<'p> {
                     }
                 }
                 let needle = self.to_str(&pat)?;
+                if !needle.is_empty() && !s.contains(&*needle) {
+                    return Ok(V::Str(s));
+                }
                 let mut out = String::new();
                 let mut rest: &str = &s;
                 let mut offset = 0;
@@ -2787,6 +2903,10 @@ impl<'p> Interp<'p> {
         if name == "re.toString" {
             return Ok(V::Str(self.to_str(this)?));
         }
+        if name == "re.test" && !sticky_or_global {
+            // Neither the match nor `lastIndex` is wanted: only whether there is one.
+            return Ok(V::Bool(re.is_match(&s)));
+        }
         let start = if sticky_or_global { byte_index(&s, last) } else { 0 };
         if start > s.len() {
             set_last(&o, 0);
@@ -2963,6 +3083,30 @@ impl DateKind for super::value::Data {
             Kind::Date(t) => *t,
             _ => f64::NAN,
         }
+    }
+}
+
+/// A string short enough to be read whole on every call: a longer one is indexed through its kept UTF-16 units,
+/// so a loop over it stays linear.
+fn short(s: &str) -> bool {
+    s.len() < 64
+}
+
+/// `part` of `s` as a new string, or `s` itself when it is all of it.
+fn same_or(s: &Rc<str>, part: &str) -> V {
+    if part.len() == s.len() {
+        V::Str(s.clone())
+    } else {
+        V::str(part)
+    }
+}
+
+/// Units `start..end` of an ASCII string, which are its bytes.
+fn ascii_part(s: &Rc<str>, start: usize, end: usize) -> V {
+    if start >= end {
+        V::str("")
+    } else {
+        same_or(s, &s[start..end])
     }
 }
 

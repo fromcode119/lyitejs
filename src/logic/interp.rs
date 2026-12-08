@@ -2015,6 +2015,10 @@ impl<'p> Interp<'p> {
                     return Ok(V::Num(self.utf16_len(s) as f64));
                 }
                 if let Ok(i) = key.parse::<usize>() {
+                    // A short ASCII string is its own units, one per byte.
+                    if s.len() < 64 && s.is_ascii() {
+                        return Ok(if i < s.len() { V::str(&s[i..=i]) } else { V::Undef });
+                    }
                     return Ok(self
                         .units_of(s)
                         .get(i)
