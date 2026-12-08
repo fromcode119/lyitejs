@@ -71,6 +71,9 @@ pub const NO_WRITE: u8 = 2;
 pub const NO_CONFIG: u8 = 4;
 /// A property an object of its kind has without storing it (a function's `length` or `name`), deleted.
 pub const GONE: u8 = 8;
+/// An array item that is a getter or a setter: the accessor is kept among the array's properties under the
+/// item's key, and the item itself holds `undefined`. Every path that reads items in place checks for it.
+pub const ITEM_ACCESSOR: u8 = 16;
 
 impl Data {
     /// The attributes of own key `key` as stored, without what `frozen` adds.
@@ -109,6 +112,37 @@ impl Data {
             },
             None if bits != 0 => self.attrs = Some(Box::new(vec![(super::props::intern(key), bits)])),
             None => {}
+        }
+    }
+
+    /// Whether some item of this array is a getter or a setter ([`ITEM_ACCESSOR`]).
+    #[inline]
+    pub fn item_accessors(&self) -> bool {
+        self.attrs
+            .as_ref()
+            .is_some_and(|a| a.iter().any(|(_, b)| b & ITEM_ACCESSOR != 0))
+    }
+
+    /// The items of an array to read in place: `None` for any other object, or an array with an accessor item.
+    #[inline]
+    pub fn plain_items(&self) -> Option<&Vec<V>> {
+        match &self.kind {
+            Kind::Array(items) if self.attrs.is_none() || !self.item_accessors() => Some(items),
+            _ => None,
+        }
+    }
+
+    /// Takes away the accessor items at place `from` and after, which an array made shorter no longer has.
+    pub fn drop_item_accessors_from(&mut self, from: usize) {
+        let Some(a) = &self.attrs else { return };
+        let gone: Vec<Rc<str>> = a
+            .iter()
+            .filter(|(k, b)| b & ITEM_ACCESSOR != 0 && k.parse::<usize>().is_ok_and(|i| i >= from))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in gone {
+            self.props.shift_remove(&k);
+            self.set_attr(&k, 0);
         }
     }
 
@@ -617,6 +651,10 @@ impl O {
         for k in d.props.keys() {
             if !k.as_bytes().first().is_some_and(u8::is_ascii_digit) {
                 rest.push(k.clone());
+                continue;
+            }
+            // An accessor item is among the items already.
+            if matches!(d.kind, Kind::Array(_)) && k.parse::<usize>().is_ok_and(|i| i < items) {
                 continue;
             }
             match k.parse::<u64>() {

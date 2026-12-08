@@ -834,14 +834,11 @@ pub(crate) fn pattern(p: &Pat, declare: bool) -> Bind {
                 // A short array, as `[key, value]` of `Object.entries`, is read in place.
                 if rest.is_none() {
                     let direct = match &v {
-                        V::Obj(o) => match &o.0.borrow().kind {
-                            Kind::Array(list) => Some(
-                                (0..items.len())
-                                    .map(|i| list.get(i).cloned().unwrap_or(V::Undef))
-                                    .collect::<Vec<V>>(),
-                            ),
-                            _ => None,
-                        },
+                        V::Obj(o) => o.0.borrow().plain_items().map(|list| {
+                            (0..items.len())
+                                .map(|i| list.get(i).cloned().unwrap_or(V::Undef))
+                                .collect::<Vec<V>>()
+                        }),
                         _ => None,
                     };
                     if let Some(values) = direct {

@@ -250,6 +250,7 @@ impl Interp<'_> {
         }
         let shape = match &o.0.borrow().kind {
             Kind::Plain | Kind::Element | Kind::Context => Shape::Object,
+            Kind::Array(_) if o.0.borrow().item_accessors() => Shape::Array(self.read_items(o)?),
             Kind::Array(items) => Shape::Array(items.clone()),
             Kind::Map(pairs) => Shape::Map(pairs.to_vec()),
             Kind::Set(items) => Shape::Set(items.to_vec()),

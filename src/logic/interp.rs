@@ -935,14 +935,11 @@ impl<'p> Interp<'p> {
                 // A short array, as `[key, value]` of `Object.entries`, is read in place.
                 if rest.is_none() && rp.is_none() {
                     let direct = match &v {
-                        V::Obj(o) => match &o.0.borrow().kind {
-                            Kind::Array(list) => Some(
-                                (0..items.len())
-                                    .map(|i| list.get(i).cloned().unwrap_or(V::Undef))
-                                    .collect::<Vec<V>>(),
-                            ),
-                            _ => None,
-                        },
+                        V::Obj(o) => o.0.borrow().plain_items().map(|list| {
+                            (0..items.len())
+                                .map(|i| list.get(i).cloned().unwrap_or(V::Undef))
+                                .collect::<Vec<V>>()
+                        }),
                         _ => None,
                     };
                     if let Some(values) = direct {
@@ -2057,22 +2054,9 @@ impl<'p> Interp<'p> {
                 // An error answers through its prototype chain, as a class that extends one does.
                 let error_type = *n != "Error" && super::intrinsics::ERROR_TYPES.contains(n);
                 // So does a typed array, a buffer or a view, whose prototype is always set.
-                let common = matches!(
-                    *n,
-                    "Array"
-                        | "Object"
-                        | "Map"
-                        | "Set"
-                        | "Date"
-                        | "RegExp"
-                        | "Function"
-                        | "Promise"
-                        | "Error"
-                        | "String"
-                );
                 if error_type
                     || (*n == "Error" && !matches!(d.kind, Kind::Error))
-                    || (!common && super::typed::is_typed_native(n))
+                    || (matches!(d.kind, Kind::Bytes(_) | Kind::Plain) && super::typed::is_typed_native(n))
                 {
                     drop(d);
                 } else {
@@ -2272,6 +2256,10 @@ impl<'p> Interp<'p> {
                 let kind_text = {
                     let d = o.0.borrow();
                     match &d.kind {
+                        Kind::Array(_) if d.item_accessors() => {
+                            drop(d);
+                            Err(self.read_items(o)?)
+                        }
                         Kind::Array(items) => Err(items.clone()),
                         Kind::Bytes(_) if Interp::typed_len(o).is_some() => {
                             Err(Interp::typed_values(o).unwrap_or_default())
@@ -2352,8 +2340,10 @@ impl<'p> Interp<'p> {
     // ---- properties ------------------------------------------------------------------------------------------
     pub fn get(&self, target: &V, key: &V) -> R<V> {
         if let (V::Obj(o), V::Num(n)) = (target, key) {
-            match &o.0.borrow().kind {
-                Kind::Array(items) => {
+            let d = o.0.borrow();
+            match &d.kind {
+                // An array with an accessor item reads its items by key, below.
+                Kind::Array(items) if d.attrs.is_none() || !d.item_accessors() => {
                     let i = *n as usize;
                     if i as f64 == *n {
                         return Ok(items.get(i).cloned().unwrap_or(V::Undef));
@@ -2410,6 +2400,17 @@ impl<'p> Interp<'p> {
                                 return Ok(V::Num(items.len() as f64));
                             }
                             if let Ok(i) = key.parse::<usize>() {
+                                if d.attrs.is_some() && d.stored_attr(key) & super::value::ITEM_ACCESSOR != 0 {
+                                    let getter = match d.props.get(key) {
+                                        Some(Slot::Accessor(g, _)) => g.clone(),
+                                        _ => None,
+                                    };
+                                    drop(d);
+                                    return match getter {
+                                        Some(g) => self.call(&g, receiver.clone(), vec![]),
+                                        None => Ok(V::Undef),
+                                    };
+                                }
                                 return Ok(items.get(i).cloned().unwrap_or(V::Undef));
                             }
                         }
@@ -2769,6 +2770,9 @@ impl<'p> Interp<'p> {
                     };
                     self.charge((n as usize).saturating_sub(items.len()) * 16)?;
                     items.resize(n as usize, V::Undef);
+                    if d.attrs.is_some() {
+                        d.drop_item_accessors_from(n as usize);
+                    }
                     return Ok(());
                 }
                 if let Ok(i) = key.parse::<usize>() {
@@ -2785,6 +2789,20 @@ impl<'p> Interp<'p> {
                         };
                         self.charge((i + 1 - items.len()) * 16)?;
                         items.resize(i + 1, V::Undef);
+                    }
+                    if d.attrs.is_some() && d.stored_attr(key) & super::value::ITEM_ACCESSOR != 0 {
+                        let setter = match d.props.get(key) {
+                            Some(Slot::Accessor(_, s)) => s.clone(),
+                            _ => None,
+                        };
+                        drop(d);
+                        return match setter {
+                            Some(s) => self.call(&s, target.clone(), vec![value]).map(|_| ()),
+                            None => self.type_error(format!(
+                                "Cannot set property {key} of {} which has only a getter",
+                                self.describe(target)
+                            )),
+                        };
                     }
                     if d.attrs.is_some() && d.stored_attr(key) & super::value::NO_WRITE != 0 {
                         drop(d);
@@ -2906,6 +2924,31 @@ impl<'p> Interp<'p> {
         ))
     }
 
+    /// The items of an array read one by one, its accessor items through their getters.
+    pub(crate) fn read_items(&self, o: &O) -> R<Vec<V>> {
+        let len = match &o.0.borrow().kind {
+            Kind::Array(items) => items.len(),
+            _ => 0,
+        };
+        let a = V::Obj(o.clone());
+        (0..len).map(|i| self.get(&a, &V::Num(i as f64))).collect()
+    }
+
+    /// The item at `at` of an array, through its getter when it is an accessor item; `None` past its end.
+    #[inline]
+    pub(crate) fn array_item(&self, o: &O, at: usize) -> R<Option<V>> {
+        let d = o.0.borrow();
+        let Kind::Array(items) = &d.kind else { return Ok(None) };
+        if at >= items.len() {
+            return Ok(None);
+        }
+        if d.attrs.is_some() && d.item_accessors() {
+            drop(d);
+            return self.get(&V::Obj(o.clone()), &V::Num(at as f64)).map(Some);
+        }
+        Ok(Some(items[at].clone()))
+    }
+
     /// Everything a `for...of`, a spread or `Array.from` walks.
     pub fn iterate(&self, v: &V) -> R<Vec<V>> {
         match v {
@@ -2913,6 +2956,10 @@ impl<'p> Interp<'p> {
             V::Obj(o) => {
                 let d = o.0.borrow();
                 match &d.kind {
+                    Kind::Array(_) if d.item_accessors() => {
+                        drop(d);
+                        self.read_items(o)
+                    }
                     Kind::Array(items) => Ok(items.clone()),
                     Kind::Set(items) => Ok(items.to_vec()),
                     Kind::Map(m) => Ok(m

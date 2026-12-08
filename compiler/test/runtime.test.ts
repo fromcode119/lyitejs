@@ -338,3 +338,32 @@ test('Map and Set iteration stays on its entry while the table squeezes its hole
 }
 `);
 });
+
+test('getters and setters on array items: read, written, listed, described, spread, joined and removed', async () => {
+  await sameAsNode(`export function page() {
+  const out = [];
+  const T = (f) => { try { out.push(JSON.stringify(f())); } catch (e) { out.push('threw ' + e.constructor.name); } };
+  const mk = () => { const a = [1, 2, 3]; let n = 0; Object.defineProperty(a, 1, { get() { n++; return 'g' + n; }, set(v) { out.push('set ' + v); }, enumerable: true, configurable: true }); return a; };
+  T(() => { const a = mk(); return [a[1], a[1], a.length, 1 in a]; });
+  T(() => { const a = mk(); a[1] = 9; return a[1]; });
+  T(() => { const a = mk(); return [...a]; });
+  T(() => { const a = mk(); return a.map((x) => x); });
+  T(() => { const a = mk(); return a.join('-') + String(a); });
+  T(() => { const a = mk(); return JSON.stringify(a); });
+  T(() => { const a = mk(); const [x, y] = a; return [x, y]; });
+  T(() => { const a = mk(); const r = []; for (const x of a) r.push(x); return r; });
+  T(() => { const a = mk(); return Object.keys(a).concat(Object.getOwnPropertyNames(a)); });
+  T(() => { const a = mk(); const d = Object.getOwnPropertyDescriptor(a, 1); return [typeof d.get, typeof d.set, d.enumerable, d.configurable, 'value' in d]; });
+  T(() => { const a = mk(); Object.defineProperty(a, 1, { value: 5, writable: true }); return [a[1], Object.getOwnPropertyDescriptor(a, 1).configurable, [...a]]; });
+  T(() => { const a = [1]; Object.defineProperty(a, 3, { get: () => 'far' }); return [a.length, a[3], a[2], Object.getOwnPropertyDescriptor(a, 3).enumerable]; });
+  T(() => { const a = mk(); delete a[1]; return [a[1], a.length]; });
+  T(() => { const a = mk(); a.length = 1; return [a.length, a[1], Object.keys(a)]; });
+  T(() => { const a = [1]; Object.defineProperty(a, 0, { get: () => 7 }); a[0] = 3; return a[0]; });
+  T(() => { 'use strict'; const a = [1]; Object.defineProperty(a, 0, { get: () => 7 }); a[0] = 3; return a[0]; });
+  T(() => { const a = mk(); return a.indexOf('g1') + ',' + a.includes(3) + ',' + Array.from(a); });
+  T(() => { const a = mk(); for (const k in a) out.push('k' + k); return a.slice(1); });
+  T(() => { const a = mk(); return Math.max.apply(null, [1, ...[]]) + structuredClone(a).join(); });
+  return out.join('|');
+}
+`);
+});

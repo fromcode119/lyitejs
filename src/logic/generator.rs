@@ -1393,9 +1393,17 @@ impl<'p> Interp<'p> {
                 let _held = self.held.hold(v);
                 let mut at = 0;
                 loop {
-                    let item = match &o.0.borrow().kind {
-                        Kind::Array(items) => items.get(at).cloned(),
-                        _ => None,
+                    // In place, unless an item is a getter or a setter.
+                    let fast = {
+                        let d = o.0.borrow();
+                        match &d.kind {
+                            Kind::Array(items) if d.attrs.is_none() => Some(items.get(at).cloned()),
+                            _ => None,
+                        }
+                    };
+                    let item = match fast {
+                        Some(item) => item,
+                        None => self.array_item(o, at)?,
                     };
                     let Some(item) = item else {
                         return Ok(());
@@ -1624,10 +1632,19 @@ impl<'p> Interp<'p> {
     pub fn iter_step(&self, i: &mut Iter) -> R<Option<V>> {
         match i {
             Iter::Array(o, at) => {
-                let v = match &o.0.borrow().kind {
-                    Kind::Array(items) => items.get(*at).cloned(),
-                    Kind::Bytes(_) => Interp::typed_at(o, *at),
-                    _ => None,
+                let fast = {
+                    let d = o.0.borrow();
+                    match &d.kind {
+                        Kind::Array(items) if d.attrs.is_none() => Some(items.get(*at).cloned()),
+                        _ => None,
+                    }
+                };
+                let v = match fast {
+                    Some(v) => v,
+                    None => match self.array_item(o, *at)? {
+                        Some(v) => Some(v),
+                        None => Interp::typed_at(o, *at),
+                    },
                 };
                 *at += 1;
                 Ok(v)

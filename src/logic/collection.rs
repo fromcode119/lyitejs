@@ -101,13 +101,52 @@ impl Interp<'_> {
     }
 
     /// The next entry from `c`, as the iterator gives it, or `None` past the end.
+    #[inline]
     pub(crate) fn cursor_step(&self, c: &Cursor) -> Option<V> {
-        let (k, v) = self.cursor_entry(c)?;
-        Some(match c.part {
-            Part::Keys => k,
-            Part::Values => v,
-            Part::Entries => self.array(vec![k, v]),
-        })
+        if c.part == Part::Entries {
+            let (k, v) = self.cursor_entry(c)?;
+            return Some(self.array(vec![k, v]));
+        }
+        let d = c.of.0.borrow();
+        let p = &c.place;
+        let (slots_len, found) = match &d.kind {
+            Kind::Set(s) => {
+                let mut at = s.rebase(p.epoch.get(), p.at.get());
+                p.epoch.set(s.epoch());
+                let slots = s.slots();
+                while at < slots.len() && slots[at].is_none() {
+                    at += 1;
+                }
+                (at, slots.get(at).and_then(|e| e.clone()))
+            }
+            Kind::Map(m) => {
+                let mut at = m.rebase(p.epoch.get(), p.at.get());
+                p.epoch.set(m.epoch());
+                let slots = m.slots();
+                while at < slots.len() && slots[at].is_none() {
+                    at += 1;
+                }
+                let part = c.part;
+                (
+                    at,
+                    slots.get(at).and_then(|e| {
+                        e.as_ref()
+                            .map(|(k, v)| if part == Part::Keys { k.clone() } else { v.clone() })
+                    }),
+                )
+            }
+            _ => return None,
+        };
+        match found {
+            Some(v) => {
+                p.at.set(slots_len + 1);
+                Some(v)
+            }
+            None => {
+                p.at.set(slots_len);
+                None
+            }
+        }
     }
 
     /// The next live entry from `c`, its key and value; the cursor moves past it.

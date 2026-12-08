@@ -315,6 +315,7 @@ pub(crate) enum Group {
     Date,
     Re,
     React,
+    Typed,
     Rest,
 }
 
@@ -339,6 +340,7 @@ impl Group {
             "map" | "set" => Group::Coll,
             "re" if !name.starts_with("re.get.") => Group::Re,
             "React" | "ReactDOM" | "hook" => Group::React,
+            _ if super::typed::is_typed_native(name) => Group::Typed,
             _ => Group::Rest,
         }
     }
@@ -1270,6 +1272,7 @@ impl<'p> Interp<'p> {
             Group::Date => self.date_method(name, &this, args),
             Group::Re => self.regexp_method(name, &this, args),
             Group::React => self.react_native(name, &this, args),
+            Group::Typed => self.typed_native(name, &this, args),
             Group::Rest => self.call_native_by_name(name, this, args),
         }
     }
@@ -1305,11 +1308,6 @@ impl<'p> Interp<'p> {
             "gen" | "agen" | "helper" | "list" | "wrap" | "iter" | "Iterator" => {
                 return self.generator_native(name, &this, args)
             }
-            // The typed arrays, buffers, views and text coding (`typed`), by name so no other call asks.
-            "ta" | "ab" | "dv" | "te" | "td" | "wr" | "ArrayBuffer" | "DataView" | "%TypedArray%" | "TextEncoder"
-            | "TextDecoder" | "atob" | "btoa" | "WeakRef" | "escape" | "unescape" | "Int8Array" | "Uint8Array"
-            | "Uint8ClampedArray" | "Int16Array" | "Uint16Array" | "Int32Array" | "Uint32Array" | "Float32Array"
-            | "Float64Array" | "BigInt64Array" | "BigUint64Array" => return self.typed_native(name, &this, &args),
             _ => {}
         }
         Ok(match name {
@@ -1834,6 +1832,9 @@ impl<'p> Interp<'p> {
             "Object.prototype" | "Array.prototype" | "Math" | "JSON" | "Reflect" | "Intl" | "console" => {
                 return self.type_error(format!("{name} is not a function"))
             }
+            // The typed arrays, buffers, views and text coding: asked last, so no other built-in pays for them. A
+            // call site that calls one again reaches it through its family (`Group::Typed`).
+            n if super::typed::is_typed_native(n) => return self.typed_native(name, &this, args),
             _ => return self.unsupported(format!("{name}()")),
         })
     }
@@ -1904,9 +1905,15 @@ impl<'p> Interp<'p> {
                 } else {
                     (format!("\n{inner}"), format!("\n{cur}"), format!(",\n{inner}"))
                 };
+                let accessors = o.0.borrow().item_accessors();
                 let items = match &o.0.borrow().kind {
+                    Kind::Array(_) if accessors => None,
                     Kind::Array(items) => Some(items.clone()),
                     _ => None,
+                };
+                let items = match items {
+                    None if accessors => Some(self.read_items(o)?),
+                    items => items,
                 };
                 if let Some(items) = items {
                     if items.is_empty() {
@@ -2514,8 +2521,11 @@ impl<'p> Interp<'p> {
     fn array_items(&self, this: &V) -> R<(O, Vec<V>)> {
         match this {
             V::Obj(o) => {
-                if let Kind::Array(items) = &o.0.borrow().kind {
+                if let Some(items) = o.0.borrow().plain_items() {
                     return Ok((o.clone(), items.clone()));
+                }
+                if o.is_array() {
+                    return Ok((o.clone(), self.read_items(o)?));
                 }
                 if let Some(items) = Interp::typed_values(o) {
                     return Ok((o.clone(), items));
@@ -2539,6 +2549,10 @@ impl<'p> Interp<'p> {
 
     fn with_items<T>(&self, o: &O, f: impl FnOnce(&mut Vec<V>) -> T) -> R<T> {
         let mut d = o.0.borrow_mut();
+        if d.attrs.is_some() && d.item_accessors() {
+            drop(d);
+            return self.unsupported("changing in place an array with a getter or a setter among its items");
+        }
         match &mut d.kind {
             Kind::Array(items) => Ok(f(items)),
             _ => self.unsupported("mutating an array-like object"),

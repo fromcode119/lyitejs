@@ -853,7 +853,7 @@ impl Interp<'_> {
             d = o.0.borrow();
         }
         if let Some(slot) = d.props.get(key) {
-            let mut bits = d.attr(key) & !GONE;
+            let mut bits = d.attr(key) & !(GONE | super::value::ITEM_ACCESSOR);
             if matches!(slot, Slot::Accessor(..)) {
                 bits &= !NO_WRITE;
             }
@@ -1109,8 +1109,33 @@ impl Interp<'_> {
                 return self.define_array_length(o, desc, len);
             }
             if let Some(i) = index(key) {
-                if desc.is_accessor() {
-                    return self.unsupported("a getter or setter on an array item (Object.defineProperty)");
+                if desc.is_accessor() && i >= len {
+                    // A new item that is a getter or a setter: `undefined` among the items, the accessor beside them.
+                    let mut d = o.0.borrow_mut();
+                    if d.closed || d.frozen || d.stored_attr("length") & NO_WRITE != 0 {
+                        return Ok(false);
+                    }
+                    if i > len + (1 << 20) {
+                        drop(d);
+                        return self.unsupported("writing far past the end of an array (a sparse array)");
+                    }
+                    self.charge((i + 1 - len) * 16)?;
+                    let mut bits = super::value::ITEM_ACCESSOR;
+                    if desc.enumerable != Some(true) {
+                        bits |= NO_ENUM;
+                    }
+                    if desc.configurable != Some(true) {
+                        bits |= NO_CONFIG;
+                    }
+                    if let Kind::Array(items) = &mut d.kind {
+                        items.resize(i + 1, V::Undef);
+                    }
+                    d.props.insert(
+                        super::props::intern(key),
+                        Slot::Accessor(func(&desc.get), func(&desc.set)),
+                    );
+                    d.set_attr(key, bits);
+                    return Ok(true);
                 }
                 if i >= len {
                     let mut d = o.0.borrow_mut();
@@ -1258,7 +1283,19 @@ impl Interp<'_> {
         if let (Kind::Array(items), Some(i), Slot::Data(v)) = (&mut d.kind, index(key), &slot) {
             if let Some(item) = items.get_mut(i) {
                 *item = v.clone();
+                // An accessor item that becomes a data one leaves the properties for the items.
+                if d.attrs.is_some() && d.stored_attr(key) & super::value::ITEM_ACCESSOR != 0 {
+                    d.props.shift_remove(key);
+                }
                 d.set_attr(key, bits);
+                return Ok(true);
+            }
+        }
+        if let (Kind::Array(items), Some(i), Slot::Accessor(..)) = (&mut d.kind, index(key), &slot) {
+            if let Some(item) = items.get_mut(i) {
+                *item = V::Undef;
+                d.props.insert(super::props::intern(key), slot);
+                d.set_attr(key, bits | super::value::ITEM_ACCESSOR);
                 return Ok(true);
             }
         }
@@ -1360,6 +1397,12 @@ impl Interp<'_> {
                 return Ok(false);
             }
             d.props.shift_remove(key);
+            // An accessor item: the array is dense, so the last item goes, any other is left `undefined`.
+            if let (Kind::Array(items), Some(i)) = (&mut d.kind, index(key)) {
+                if i + 1 == items.len() {
+                    items.pop();
+                }
+            }
             // A built-in's member, once deleted, stays deleted.
             let keep = if matches!(d.kind, Kind::Native(..) | Kind::Builtin(_)) {
                 GONE
@@ -1392,6 +1435,9 @@ impl Interp<'_> {
                         }
                         if d.attrs.is_some() && d.stored_attr(key) & NO_CONFIG != 0 {
                             return Ok(false);
+                        }
+                        if d.attrs.is_some() && d.stored_attr(key) & super::value::ITEM_ACCESSOR != 0 {
+                            d.props.shift_remove(key);
                         }
                         d.set_attr(key, 0);
                         let Kind::Array(items) = &mut d.kind else {
@@ -1825,7 +1871,7 @@ impl Interp<'_> {
     /// The elements of an array-like object, by its `length`.
     fn array_like(&self, v: &V) -> R<Vec<V>> {
         if let V::Obj(o) = v {
-            if let Kind::Array(items) = &o.0.borrow().kind {
+            if let Some(items) = o.0.borrow().plain_items() {
                 return Ok(items.clone());
             }
         }
