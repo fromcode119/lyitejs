@@ -2618,6 +2618,7 @@ impl<'p> Interp<'p> {
             bare: false,
             mark: Cell::new(0),
             attrs: None,
+            slot: Cell::new(super::value::NO_SLOT),
         }
     }
 }

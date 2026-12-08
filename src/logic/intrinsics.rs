@@ -41,6 +41,7 @@ pub fn is_builtin_object(name: &str) -> bool {
             | "JSON"
             | "Reflect"
             | "Intl"
+            | "Intl.NumberFormat.prototype"
             | "console"
     )
 }
@@ -115,7 +116,9 @@ pub fn native_length(name: &str) -> Option<u8> {
         | "Promise.resolve" => 1,
         "promise.then" => 2,
         "promise.catch" | "promise.finally" => 1,
-        "Intl.getCanonicalLocales" => 1,
+        "Intl.getCanonicalLocales" | "Intl.NumberFormat.supportedLocalesOf" | "intl.nf.formatToParts" => 1,
+        "Intl.NumberFormat" | "intl.nf.resolvedOptions" | "intl.nf.format.get" => 0,
+        "intl.nf.formatRange" => 2,
         "console.log" => 0,
         "o.hasOwnProperty" | "o.isPrototypeOf" | "o.propertyIsEnumerable" => 1,
         "o.toString" | "o.toLocaleString" | "o.valueOf" => 0,
@@ -465,6 +468,27 @@ impl Interp<'_> {
                 );
                 put(o, "DisplayNames", self.native("Intl.DisplayNames"), METHOD);
                 put(o, "Locale", self.native("Intl.Locale"), METHOD);
+                put(o, "NumberFormat", self.native("Intl.NumberFormat"), METHOD);
+            }
+            "Intl.NumberFormat" => self.ctor(
+                o,
+                "Intl.NumberFormat.prototype",
+                &["Intl.NumberFormat.supportedLocalesOf"],
+            ),
+            "Intl.NumberFormat.prototype" => {
+                o.0.borrow_mut().proto = self.native("Object.prototype").obj().cloned();
+                put(o, "constructor", self.native("Intl.NumberFormat"), METHOD);
+                self.getter(o, "format", "intl.nf.format.get");
+                put(o, "formatToParts", self.native("intl.nf.formatToParts"), METHOD);
+                put(o, "resolvedOptions", self.native("intl.nf.resolvedOptions"), METHOD);
+                put(o, "formatRange", self.native("intl.nf.formatRange"), METHOD);
+                put(o, "formatRangeToParts", self.native("intl.nf.formatRange"), METHOD);
+                put(
+                    o,
+                    "@@Symbol.toStringTag",
+                    V::str("Intl.NumberFormat"),
+                    NO_ENUM | NO_WRITE,
+                );
             }
             "console" => {
                 o.0.borrow_mut().proto = self.native("Object.prototype").obj().cloned();
@@ -1736,6 +1760,7 @@ impl Interp<'_> {
                             | "URLSearchParams"
                             | "Intl.DisplayNames"
                             | "Intl.Locale"
+                            | "Intl.NumberFormat"
                     )
             }
             Kind::Bound(t, ..) => self.is_constructor(t),

@@ -664,17 +664,6 @@ pub fn to_fixed(x: f64, digits: usize) -> String {
     }
 }
 
-fn group(int: &str, sep: &str) -> String {
-    let mut out = String::new();
-    for (i, c) in int.chars().enumerate() {
-        if i > 0 && (int.len() - i).is_multiple_of(3) {
-            out.push_str(sep);
-        }
-        out.push(c);
-    }
-    out
-}
-
 impl<'p> Interp<'p> {
     /// A built-in method without the value it was read from, so the `this` it is called with is the one used.
     fn unbound(&self, f: &V) -> V {
@@ -965,6 +954,8 @@ impl<'p> Interp<'p> {
             ("Intl", "getCanonicalLocales") => Some("Intl.getCanonicalLocales"),
             ("Intl", "DisplayNames") => Some("Intl.DisplayNames"),
             ("Intl", "Locale") => Some("Intl.Locale"),
+            ("Intl", "NumberFormat") => Some("Intl.NumberFormat"),
+            ("Intl.NumberFormat", "supportedLocalesOf") => Some("Intl.NumberFormat.supportedLocalesOf"),
             ("console", _) => Some("console.log"),
             ("Promise", "resolve") => Some("Promise.resolve"),
             ("Promise", "reject") => Some("Promise.reject"),
@@ -1021,6 +1012,7 @@ impl<'p> Interp<'p> {
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
         Ok(match n {
             "Intl.DisplayNames" | "Intl.Locale" => return self.construct_intl(n, &args),
+            "Intl.NumberFormat" => return self.construct_number_format(&args),
             "Object" => match a(0) {
                 V::Undef | V::Null => V::Obj(O::new(Kind::Plain, None)),
                 v => V::Obj(self.to_object(&v)?),
@@ -1577,6 +1569,9 @@ impl<'p> Interp<'p> {
                 })
             }
             "Intl.getCanonicalLocales" => return self.canonical_locales(&a(0)),
+            // Unlike the newer constructors, `Intl.NumberFormat()` without `new` makes one too.
+            "Intl.NumberFormat" => return self.construct_number_format(&args),
+            "Intl.NumberFormat.supportedLocalesOf" => return self.nf_supported_locales(&a(0), &a(1)),
             "Intl.DisplayNames" | "Intl.Locale" => {
                 return self.type_error(format!("Constructor {name} requires 'new'"))
             }
@@ -2371,79 +2366,7 @@ impl<'p> Interp<'p> {
                     V::Str(Rc::from(to_fixed(x, (p as i32 - 1 - e).max(0) as usize)))
                 }
             },
-            "n.toLocaleString" => {
-                let locale = match a(0) {
-                    V::Undef => "en-US".to_string(),
-                    l => self.to_str(&l)?.to_string(),
-                };
-                // Separators, and the fewest integer digits that are grouped: Bulgarian leaves 1234 whole.
-                let (group_sep, dec_sep, min_grouped) = match locale.split('-').next().unwrap_or("") {
-                    "en" => (",", ".", 4),
-                    "bg" => ("\u{a0}", ",", 5),
-                    _ => return self.unsupported(format!("number formatting for locale {locale}")),
-                };
-                let (mut min_frac, mut max_frac) = (0usize, 3usize);
-                let options = a(1);
-                if let V::Obj(o) = &options {
-                    for key in self.own_keys(o)? {
-                        let digits = |v: f64| (0.0..=100.0).contains(&v) && v.fract() == 0.0;
-                        let value = self.get_str(&options, &key)?;
-                        if matches!(value, V::Undef) {
-                            continue;
-                        }
-                        let v = self.to_num(&value)?;
-                        match &*key {
-                            "minimumFractionDigits" if digits(v) => min_frac = v as usize,
-                            "maximumFractionDigits" if digits(v) => max_frac = v as usize,
-                            _ => {
-                                return self
-                                    .unsupported(format!("Number.prototype.toLocaleString with the option {key}"));
-                            }
-                        }
-                    }
-                    let has = |k: &str| self.get_str(&options, k).map(|v| !matches!(v, V::Undef));
-                    if has("minimumFractionDigits")? && !has("maximumFractionDigits")? {
-                        max_frac = max_frac.max(min_frac);
-                    } else if !has("minimumFractionDigits")? {
-                        min_frac = min_frac.min(max_frac);
-                    }
-                    if min_frac > max_frac {
-                        return Err(Ctl::Throw(
-                            self.error("RangeError", "maximumFractionDigits value is out of range."),
-                        ));
-                    }
-                } else if !options.is_nullish() {
-                    return self.unsupported("Number.prototype.toLocaleString with options that are not an object");
-                }
-                if x.is_nan() {
-                    return Ok(V::str("NaN"));
-                }
-                if x.is_infinite() {
-                    return Ok(V::str(if x < 0.0 { "-∞" } else { "∞" }));
-                }
-                if x.abs() >= 1e21 {
-                    return self.unsupported("Number.prototype.toLocaleString of a number of 21 digits or more");
-                }
-                let fixed = to_fixed(x, max_frac);
-                let (int, frac) = fixed.split_once('.').unwrap_or((&fixed, ""));
-                let mut frac = frac.trim_end_matches('0').to_string();
-                while frac.len() < min_frac {
-                    frac.push('0');
-                }
-                let neg = x.is_sign_negative();
-                let digits = int.trim_start_matches('-');
-                let grouped = if digits.len() >= min_grouped {
-                    group(digits, group_sep)
-                } else {
-                    digits.to_string()
-                };
-                let mut s = format!("{}{}", if neg { "-" } else { "" }, grouped);
-                if !frac.is_empty() {
-                    s.push_str(dec_sep);
-                    s.push_str(&frac);
-                }
-                V::Str(Rc::from(s))
-            }
+            "n.toLocaleString" => return self.locale_number(x, &a(0), &a(1)),
             _ => return self.unsupported(format!("Number.prototype.{}", &name[2..])),
         })
     }
