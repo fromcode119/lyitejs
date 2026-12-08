@@ -7,6 +7,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use super::lazy::{self, Context, Lazy};
 use super::value::{Layout, Resolved, V};
 
 /// The layout of a scope, filled in by the loader (`resolve.rs`); empty means no scope is made there.
@@ -16,10 +17,10 @@ pub type Lay = OnceCell<Rc<Layout>>;
 pub struct Program {
     pub version: u32,
     pub entries: HashMap<String, String>,
-    pub globals: HashMap<String, LazyGlobal>,
+    pub globals: HashMap<Rc<str>, LazyGlobal>,
     /// Each global's place among the interpreter's module values, given when the program is loaded.
     #[serde(skip)]
-    pub global_index: HashMap<String, usize>,
+    pub global_index: Rc<HashMap<Rc<str>, usize>>,
     #[serde(default)]
     pub problems: Vec<String>,
     /// Module namespaces (`import * as m`, `import()`), by module: each export and the value it stands for.
@@ -27,10 +28,10 @@ pub struct Program {
     pub modules: HashMap<String, IndexMap<String, E>>,
     /// What evaluating a module runs, in order, the first time `import()` loads it.
     #[serde(default)]
-    pub inits: HashMap<String, Vec<E>>,
+    pub inits: HashMap<String, LazyExprs>,
     /// A statically imported module's top-level statements, run once before an entry that imports it is called.
     #[serde(default)]
-    pub effects: HashMap<String, Vec<E>>,
+    pub effects: HashMap<String, LazyExprs>,
     /// For each entry, the modules whose `effects` run before its first call, in evaluation order.
     #[serde(default)]
     pub boot: HashMap<String, Vec<String>>,
@@ -123,7 +124,7 @@ impl Program {
 /// One loaded from text keeps the declaration's text until then.
 pub struct LazyGlobal {
     source: GlobalSource,
-    ready: OnceCell<Result<Global, String>>,
+    ready: OnceCell<Box<Result<Global, String>>>,
 }
 
 enum GlobalSource {
@@ -146,21 +147,70 @@ thread_local! {
     static LOADING: std::cell::RefCell<Option<Loading>> = const { std::cell::RefCell::new(None) };
 }
 
-impl<'de> Deserialize<'de> for LazyGlobal {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let raw = <&'de serde_json::value::RawValue>::deserialize(d)?;
-        let source = LOADING.with(|l| match &*l.borrow() {
+impl GlobalSource {
+    /// Where the text `raw` is: its place in the program file being read, or the text itself.
+    fn of(raw: &serde_json::value::RawValue) -> GlobalSource {
+        LOADING.with(|l| match &*l.borrow() {
             Some(loading) => GlobalSource::File {
                 file: loading.file.clone(),
                 at: (raw.get().as_ptr() as usize - loading.base) as u64,
                 len: raw.get().len(),
             },
             None => GlobalSource::Text(raw.to_owned()),
-        });
+        })
+    }
+
+    fn parse<T: serde::de::DeserializeOwned>(&self) -> Result<T, String> {
+        match self {
+            GlobalSource::Text(raw) => serde_json::from_str(raw.get()).map_err(|e| e.to_string()),
+            GlobalSource::File { file, at, len } => {
+                let text = lazy::read_at(file, *at, *len)?;
+                lazy::parse_at(file, *at, &text)
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LazyGlobal {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = <&'de serde_json::value::RawValue>::deserialize(d)?;
         Ok(LazyGlobal {
-            source,
+            source: GlobalSource::of(raw),
             ready: OnceCell::new(),
         })
+    }
+}
+
+/// A list of expressions a module runs (`inits`, `effects`), read and laid out the first time it is asked for: a
+/// page runs the top level of the modules it imports, not of every module the program holds.
+pub struct LazyExprs {
+    source: GlobalSource,
+    ready: OnceCell<Result<Vec<E>, String>>,
+}
+
+impl<'de> Deserialize<'de> for LazyExprs {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = <&'de serde_json::value::RawValue>::deserialize(d)?;
+        Ok(LazyExprs {
+            source: GlobalSource::of(raw),
+            ready: OnceCell::new(),
+        })
+    }
+}
+
+impl LazyExprs {
+    pub fn get(&self, prog: &Program) -> Result<&[E], String> {
+        self.ready
+            .get_or_init(|| {
+                let list: Vec<E> = self
+                    .source
+                    .parse()
+                    .map_err(|e| format!("a module of the program: {e}"))?;
+                super::resolve::exprs(prog, &list);
+                Ok(list)
+            })
+            .as_deref()
+            .map_err(Clone::clone)
     }
 }
 
@@ -169,22 +219,16 @@ impl LazyGlobal {
     pub fn get(&self, prog: &Program) -> Result<&Global, String> {
         self.ready
             .get_or_init(|| {
-                let global: Global = match &self.source {
-                    GlobalSource::Text(raw) => serde_json::from_str(raw.get()),
-                    GlobalSource::File { file, at, len } => {
-                        use std::io::{Read, Seek, SeekFrom};
-                        let mut text = vec![0u8; *len];
-                        let mut f: &std::fs::File = file;
-                        f.seek(SeekFrom::Start(*at))
-                            .and_then(|_| f.read_exact(&mut text))
-                            .map_err(|e| format!("reading a declaration from the program file: {e}"))?;
-                        serde_json::from_slice(&text)
-                    }
-                }
-                .map_err(|e| format!("a declaration of the program: {e}"))?;
-                super::resolve::global(prog, &global);
-                Ok(global)
+                Box::new((|| {
+                    let global: Global = self
+                        .source
+                        .parse()
+                        .map_err(|e| format!("a declaration of the program: {e}"))?;
+                    super::resolve::global(prog, &global);
+                    Ok(global)
+                })())
             })
+            .as_ref()
             .as_ref()
             .map_err(Clone::clone)
     }
@@ -225,9 +269,9 @@ pub struct Func {
     /// The body made ready to run, the first time the function is called. Declared first so it is dropped
     /// before the nodes its closures point into.
     #[serde(skip)]
-    pub compiled: OnceCell<super::compile::Body>,
-    pub params: Box<[Param]>,
-    pub body: Box<[S]>,
+    pub compiled: OnceCell<Box<super::compile::Body>>,
+    params: Lazy<Box<[Param]>>,
+    body: Lazy<Box<[S]>>,
     #[serde(default)]
     pub arrow: bool,
     #[serde(default, rename = "async")]
@@ -244,7 +288,45 @@ pub struct Func {
     #[serde(default)]
     pub method: bool,
     #[serde(skip)]
-    pub layout: Lay,
+    pub(super) layout: Lay,
+    #[serde(skip)]
+    laid_out: std::cell::Cell<bool>,
+    #[serde(skip)]
+    context: std::cell::Cell<Option<Rc<Context>>>,
+}
+
+impl Func {
+    /// The parameters, read the first time they are asked for. Their places are worked out when the function is
+    /// laid out ([`Func::layout`]), which a call does before it binds them.
+    pub fn params(&self) -> &[Param] {
+        self.params.get()
+    }
+
+    /// The statements of the body, read the first time they are asked for.
+    pub fn body(&self) -> &[S] {
+        self.force().1
+    }
+
+    /// The layout of the scope a call makes, `None` for a function not laid out.
+    pub fn layout(&self) -> &Lay {
+        self.force();
+        &self.layout
+    }
+
+    /// Reads the parameters and the body and lays out the function's scope, once: the first call, or the first time
+    /// anything needs to know what the function declares.
+    fn force(&self) -> (&[Param], &[S]) {
+        let (params, body) = (self.params.get(), self.body.get());
+        if !self.laid_out.replace(true) {
+            super::resolve::func(self, params, body, self.context.take());
+        }
+        (params, body)
+    }
+
+    /// Records the scopes around the function; it is laid out when it is first used.
+    pub fn set_context(&self, ctx: Option<Rc<Context>>) {
+        self.context.set(ctx);
+    }
 }
 
 #[derive(Deserialize)]
@@ -318,6 +400,7 @@ pub struct MemberDecorators {
 pub enum Pat {
     #[serde(rename = "id")]
     Id {
+        #[serde(deserialize_with = "name")]
         n: Rc<str>,
         #[serde(skip)]
         r: OnceCell<Resolved>,
@@ -341,6 +424,27 @@ pub enum Pat {
     /// In a destructuring assignment, any assignable place: `[a[i], a[j]] = [a[j], a[i]]`.
     #[serde(rename = "target")]
     Target { t: Box<E> },
+}
+
+thread_local! {
+    /// The names a program is written with (variables, globals, the ids of its declarations): each text once.
+    static NAMES: std::cell::RefCell<std::collections::HashSet<Rc<str>>> = std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// A name of the program, shared with every other place that writes the same text.
+fn name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Rc<str>, D::Error> {
+    let s = <std::borrow::Cow<'de, str>>::deserialize(d)?;
+    Ok(NAMES.with(|names| {
+        let mut names = names.borrow_mut();
+        match names.get(&*s) {
+            Some(found) => found.clone(),
+            None => {
+                let made: Rc<str> = Rc::from(&*s);
+                names.insert(made.clone());
+                made
+            }
+        }
+    }))
 }
 
 fn interned<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Rc<str>, D::Error> {
@@ -491,6 +595,7 @@ pub enum E {
     Untranslated { what: Box<str> },
     #[serde(rename = "var")]
     Var {
+        #[serde(deserialize_with = "name")]
         n: Rc<str>,
         #[serde(skip)]
         r: OnceCell<Resolved>,
@@ -500,14 +605,24 @@ pub enum E {
     #[serde(rename = "super")]
     Super,
     #[serde(rename = "global")]
-    Global { n: Box<str> },
+    Global {
+        #[serde(deserialize_with = "name")]
+        n: Rc<str>,
+    },
     #[serde(rename = "host")]
-    Host { n: Box<str> },
+    Host {
+        #[serde(deserialize_with = "name")]
+        n: Rc<str>,
+    },
     #[serde(rename = "react")]
-    React { n: Box<str> },
+    React {
+        #[serde(deserialize_with = "name")]
+        n: Rc<str>,
+    },
     #[serde(rename = "ref")]
     Ref {
-        id: Box<str>,
+        #[serde(deserialize_with = "name")]
+        id: Rc<str>,
         /// The global's place, from `Program::global_index`.
         #[serde(skip)]
         g: OnceCell<usize>,
@@ -611,7 +726,10 @@ pub enum E {
     #[serde(rename = "import")]
     Import { a: Box<[E]>, ns: Option<Box<E>> },
     #[serde(rename = "ns")]
-    Ns { id: Box<str> },
+    Ns {
+        #[serde(deserialize_with = "name")]
+        id: Rc<str>,
+    },
     #[serde(rename = "pattern")]
     Pattern { pat: Pat },
 }

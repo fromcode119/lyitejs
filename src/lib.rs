@@ -11,6 +11,7 @@
 //! ```
 
 pub mod alloc;
+pub mod frozen;
 pub mod logic;
 pub mod program;
 pub mod react;
@@ -236,27 +237,52 @@ impl Renderer {
         shared: Vec<(String, Arc<serde_json::Value>)>,
         track: &[String],
     ) -> Result<Report, Error> {
+        let shared = shared
+            .into_iter()
+            .map(|(key, value)| (key, Arc::new(frozen::Frozen::from_value(&value))))
+            .collect();
+        let report = self.render_report_frozen(template, data, shared, track);
+        // The values made for this render are gone: so are the strings only they shared.
+        frozen::forget_unused();
+        report
+    }
+
+    /// As [`Renderer::render_report_with`], with the shared values kept as [`frozen::Frozen`]: templates read
+    /// them where they are, so a render makes no copy of them.
+    pub fn render_report_frozen(
+        &self,
+        template: &str,
+        data: serde_json::Value,
+        shared: Vec<(String, Arc<frozen::Frozen>)>,
+        track: &[String],
+    ) -> Result<Report, Error> {
         let serde_json::Value::Object(map) = data else {
             return Err(Error::new(ErrorKind::InvalidOperation, "render data must be an object"));
         };
         let mut logs: BTreeMap<String, Arc<Mutex<BTreeSet<String>>>> = BTreeMap::new();
-        let mut entry = |key: String, value: Arc<serde_json::Value>| -> (String, Value) {
-            if track.contains(&key) {
+        let mut log_for = |key: &str| -> Option<Arc<Mutex<BTreeSet<String>>>> {
+            track.iter().any(|t| t == key).then(|| {
                 let log = Arc::new(Mutex::new(BTreeSet::new()));
-                logs.insert(key.clone(), log.clone());
-                (key, Value::from_object(report::Tracked::new(value, log)))
-            } else {
-                let value = Value::from_serialize(&*value);
-                (key, value)
-            }
+                logs.insert(key.to_string(), log.clone());
+                log
+            })
         };
         let shared_keys: BTreeSet<String> = shared.iter().map(|(key, _)| key.clone()).collect();
-        let mut context: Vec<(String, Value)> = map
-            .into_iter()
-            .filter(|(key, _)| !shared_keys.contains(key))
-            .map(|(key, value)| entry(key, Arc::new(value)))
-            .collect();
-        context.extend(shared.into_iter().map(|(key, value)| entry(key, value)));
+        let mut context: Vec<(String, Value)> = Vec::new();
+        for (key, value) in map {
+            if shared_keys.contains(&key) {
+                continue;
+            }
+            let value = match log_for(&key) {
+                Some(log) => Value::from_object(report::Tracked::new(Arc::new(value), log)),
+                None => Value::from_serialize(&value),
+            };
+            context.push((key, value));
+        }
+        for (key, value) in shared {
+            let value = value.value(log_for(&key));
+            context.push((key, value));
+        }
         let context = Value::from_iter(context);
         let compiled = self.env.get_template(template)?;
         text::begin_render();

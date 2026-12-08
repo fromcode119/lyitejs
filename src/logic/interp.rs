@@ -622,7 +622,7 @@ impl<'p> Interp<'p> {
                     let list = V::Obj(O::new(Kind::Array(args.clone()), None));
                     cx.scope.declare(&Rc::from("arguments"), list);
                 }
-                self.bind_params(&ctor.params, args, &cx)?;
+                self.bind_params(ctor.params(), args, &cx)?;
                 let body = super::compile::Body::of_func(ctor);
                 let replaced = || match cx.scope.lookup(DERIVED_THIS) {
                     Some(V::Obj(o)) if !matches!(inst, V::Obj(i) if i.ptr_eq(&o)) => Some(V::Obj(o)),
@@ -706,7 +706,7 @@ impl<'p> Interp<'p> {
             Kind::Native(n, bound) => {
                 let (n, this) = (*n, bound.clone().unwrap_or(this));
                 drop(d);
-                self.call_native(n, this, args)
+                self.call_native(n, this, &args)
             }
             Kind::Bound(target, bthis, bargs) => {
                 let (target, bthis, mut all) = (target.clone(), bthis.clone(), bargs.clone());
@@ -756,7 +756,7 @@ impl<'p> Interp<'p> {
             let list = V::Obj(O::new(Kind::Array(args.clone()), None));
             cx.scope.declare(&Rc::from("arguments"), list);
         }
-        self.bind_params(&clo.func.params, args, &cx)?;
+        self.bind_params(clo.func.params(), args, &cx)?;
         if clo.func.is_async {
             // Inside a generator's body, the `await`s of an `async` function it calls are the function's own.
             let inside = !self.running.borrow().is_empty();
@@ -798,7 +798,7 @@ impl<'p> Interp<'p> {
 
     /// The scope a call of `func` runs in: a new one when it declares names, its closure's own when it declares none.
     pub(crate) fn fn_scope(&self, func: &Func, env: &Rc<Scope>) -> Rc<Scope> {
-        match func.layout.get() {
+        match func.layout().get() {
             Some(l) if l.names.is_empty() => env.clone(),
             Some(l) => Scope::with_layout(env, l),
             None => Scope::child(env),
@@ -1867,7 +1867,7 @@ impl<'p> Interp<'p> {
                             // A built-in method is called as it is, without a function object made for it.
                             Callee::Native(n) => {
                                 let args = self.args(a, cx)?;
-                                return Ok(Some(self.call_native(n, this, args)?));
+                                return Ok(Some(self.call_native(n, this, &args)?));
                             }
                         }
                     };
@@ -1941,10 +1941,7 @@ impl<'p> Interp<'p> {
                 if matches!(lp, V::Str(_)) || matches!(rp, V::Str(_)) {
                     let (a, b) = (self.to_str(&lp)?, self.to_str(&rp)?);
                     self.string_size(a.len() + b.len())?;
-                    let mut s = String::with_capacity(a.len() + b.len());
-                    s.push_str(&a);
-                    s.push_str(&b);
-                    V::Str(Rc::from(s))
+                    V::Str(super::value::concat(&a, &b))
                 } else {
                     V::Num(lp.num() + rp.num())
                 }
@@ -2382,7 +2379,7 @@ impl<'p> Interp<'p> {
                             }
                             if key == "length" && !d.props.contains_key("length") && !gone {
                                 let n = c.cls.ctor.as_ref().map_or(0, |f| {
-                                    f.params.iter().take_while(|p| p.def.is_none() && !p.rest).count()
+                                    f.params().iter().take_while(|p| p.def.is_none() && !p.rest).count()
                                 });
                                 return Ok(V::Num(n as f64));
                             }
@@ -2391,7 +2388,12 @@ impl<'p> Interp<'p> {
                         Kind::Func(c) if (key == "length" || key == "name") && !d.props.contains_key(key) => {
                             if d.attrs.is_none() {
                                 return Ok(if key == "length" {
-                                    let n = c.func.params.iter().take_while(|p| p.def.is_none() && !p.rest).count();
+                                    let n = c
+                                        .func
+                                        .params()
+                                        .iter()
+                                        .take_while(|p| p.def.is_none() && !p.rest)
+                                        .count();
                                     V::Num(n as f64)
                                 } else {
                                     V::Str(c.func.name.clone().unwrap_or_else(|| Rc::from("")))
@@ -2590,7 +2592,7 @@ impl<'p> Interp<'p> {
             return Ok(Some(self.call_native(
                 "Object.getOwnPropertyDescriptor",
                 V::Undef,
-                vec![t, V::str(key)],
+                &[t, V::str(key)],
             )?));
         }
         Ok(Some(self.call(&trap, h, vec![t, V::str(key)])?))
@@ -2825,7 +2827,7 @@ impl<'p> Interp<'p> {
                 let d = o.0.borrow();
                 match &d.kind {
                     Kind::Array(items) => Ok(items.clone()),
-                    Kind::Set(items) => Ok(items.clone()),
+                    Kind::Set(items) => Ok(items.to_vec()),
                     Kind::Map(m) => Ok(m
                         .iter()
                         .map(|(k, v)| V::Obj(O::new(Kind::Array(vec![k.clone(), v.clone()]), None)))
@@ -2932,7 +2934,11 @@ impl<'p> Interp<'p> {
     /// A string's `length`: its UTF-16 units, which an ASCII string has one per byte.
     pub(crate) fn utf16_len(&self, s: &Rc<str>) -> usize {
         if s.len() < 64 {
-            return s.encode_utf16().count();
+            // One unit for each character's first byte, and a second for a character of four bytes.
+            return s
+                .bytes()
+                .map(|b| (b & 0xC0 != 0x80) as usize + (b >= 0xF0) as usize)
+                .sum();
         }
         self.units_of(s).len()
     }
@@ -2995,7 +3001,10 @@ impl<'p> Interp<'p> {
             if !self.evaluated.borrow_mut().insert(id.to_string()) {
                 continue;
             }
-            for e in self.prog.effects.get(id).into_iter().flatten() {
+            let Some(list) = self.prog.effects.get(id) else {
+                continue;
+            };
+            for e in list.get(self.prog).map_err(|m| Ctl::Throw(self.error("Error", &m)))? {
                 self.eval(e, &cx)?;
             }
         }
@@ -3009,6 +3018,7 @@ impl<'p> Interp<'p> {
         let Some(list) = self.prog.inits.get(id) else {
             return Ok(());
         };
+        let list = list.get(self.prog).map_err(|m| Ctl::Throw(self.error("Error", &m)))?;
         let cx = Cx {
             scope: self.root.clone(),
             this: V::Undef,

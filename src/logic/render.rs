@@ -99,6 +99,9 @@ pub struct ReactState {
     hooks: RefCell<Option<Hooks>>,
     /// The number the next component render's hooks get, so a dispatch knows whether its component is rendering.
     next_hooks: Cell<u64>,
+    /// The promises a render suspended on (a `React.lazy` whose module is still loading, a `use` of a pending
+    /// promise): when one has settled by the time the render's jobs have run, the render is taken again.
+    suspended: RefCell<Vec<O>>,
 }
 
 /// One render of a function component: its hooks in call order, as React keeps them while the component renders
@@ -222,6 +225,15 @@ impl ReactState {
         self.in_picture.set(0);
         self.in_noscript.set(0);
         self.hooks.borrow_mut().take();
+        self.suspended.borrow_mut().clear();
+    }
+
+    /// Whether a promise the render suspended on has settled since: rendering again would show what it stands for.
+    pub fn suspension_settled(&self) -> bool {
+        self.suspended
+            .borrow()
+            .iter()
+            .any(|p| matches!(&p.0.borrow().kind, Kind::Promise(s) if s.settled().is_some()))
     }
 
     pub fn trace(&self, out: &mut Vec<V>) {
@@ -809,7 +821,10 @@ impl<'p> Interp<'p> {
                     match state {
                         Some(Ok(v)) => v,
                         Some(Err(e)) => return Err(Ctl::Throw(e)),
-                        None => return self.suspend(),
+                        None => {
+                            self.react.suspended.borrow_mut().push(o.clone());
+                            return self.suspend();
+                        }
                     }
                 }
                 _ => return self.unsupported("use() of something other than a context"),
@@ -1456,7 +1471,12 @@ impl<'p> Interp<'p> {
                 self.set(&payload, "_result", e.clone())?;
                 Err(Ctl::Throw(e))
             }
-            None => self.suspend(),
+            None => {
+                if let V::Obj(p) = &thenable {
+                    self.react.suspended.borrow_mut().push(p.clone());
+                }
+                self.suspend()
+            }
         }
     }
 

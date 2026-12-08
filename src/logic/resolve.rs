@@ -8,14 +8,16 @@
 
 use std::rc::Rc;
 
-use super::ir::{Cls, Func, Global, Lay, Pat, Program, TplPart, E, S};
+use super::ir::{Cls, Func, Global, Lay, Param, Pat, Program, TplPart, E, S};
+use super::lazy::Context;
 use super::value::{Layout, Resolved};
 
 /// Lays out one declaration, when it is first used (`LazyGlobal::get`).
 pub fn global(p: &Program, g: &Global) {
     let mut r = Resolver {
         stack: Vec::new(),
-        prog: p,
+        index: p.global_index.clone(),
+        context: None,
     };
     if let Some(e) = &g.init {
         r.expr(e);
@@ -32,25 +34,50 @@ pub fn global(p: &Program, g: &Global) {
 pub fn program(p: &Program) {
     let mut r = Resolver {
         stack: Vec::new(),
-        prog: p,
+        index: p.global_index.clone(),
+        context: None,
     };
     for exports in p.modules.values() {
         for e in exports.values() {
             r.expr(e);
         }
     }
-    for list in p.inits.values().chain(p.effects.values()) {
-        for e in list {
-            r.expr(e);
-        }
+}
+
+/// Lays out the expressions of a module's `inits` or `effects`, when they are first used.
+pub fn exprs(p: &Program, list: &[E]) {
+    let mut r = Resolver {
+        stack: Vec::new(),
+        index: p.global_index.clone(),
+        context: None,
+    };
+    for e in list {
+        r.expr(e);
     }
 }
 
-struct Resolver<'p> {
-    prog: &'p Program,
+struct Resolver {
+    index: Rc<std::collections::HashMap<Rc<str>, usize>>,
     /// The layouts of the scopes around the code being walked, outermost first; only those that declare names,
     /// because only those become scopes.
     stack: Vec<Rc<Layout>>,
+    /// The scopes as they are now, for the functions found here (shared by those in the same scopes); `None` when
+    /// they have changed since it was made.
+    context: Option<Rc<Context>>,
+}
+
+/// Lays out a function when it is first used: its parameters and body, inside the scopes it was found in.
+pub fn func(f: &Func, params: &[Param], body: &[S], context: Option<Rc<Context>>) {
+    let (stack, index) = match context {
+        Some(c) => (c.stack.clone(), c.index.clone()),
+        None => (Vec::new(), Rc::default()),
+    };
+    let mut r = Resolver {
+        stack,
+        index,
+        context: None,
+    };
+    r.func_now(f, params, body);
 }
 
 fn add(out: &mut Vec<Rc<str>>, n: &Rc<str>) {
@@ -100,7 +127,7 @@ fn body_names(body: &[S], out: &mut Vec<Rc<str>>) {
     }
 }
 
-impl Resolver<'_> {
+impl Resolver {
     /// Lays out a scope and walks what runs in it.
     fn scope(&mut self, lay: &Lay, names: Vec<Rc<str>>, walk: impl FnOnce(&mut Self)) {
         let layout = Rc::new(Layout {
@@ -110,10 +137,12 @@ impl Resolver<'_> {
         let pushed = !layout.names.is_empty();
         if pushed {
             self.stack.push(layout);
+            self.context = None;
         }
         walk(self);
         if pushed {
             self.stack.pop();
+            self.context = None;
         }
     }
 
@@ -136,23 +165,37 @@ impl Resolver<'_> {
         }
     }
 
+    /// A function found while walking: it is laid out when it is first used, in the scopes it is in now.
     fn func(&mut self, f: &Func) {
+        let context = self
+            .context
+            .get_or_insert_with(|| {
+                Rc::new(Context {
+                    stack: self.stack.clone(),
+                    index: self.index.clone(),
+                })
+            })
+            .clone();
+        f.set_context(Some(context));
+    }
+
+    fn func_now(&mut self, f: &Func, params: &[Param], body: &[S]) {
         let mut names = Vec::new();
         if f.args {
             names.push(Rc::from("arguments"));
         }
-        for p in &f.params {
+        for p in params {
             pat_names(&p.pat, &mut names);
         }
-        body_names(&f.body, &mut names);
+        body_names(body, &mut names);
         self.scope(&f.layout, names, |r| {
-            for p in &f.params {
+            for p in params {
                 r.pat(&p.pat);
                 if let Some(d) = &p.def {
                     r.expr(d);
                 }
             }
-            r.stmts(&f.body);
+            r.stmts(body);
         });
     }
 
@@ -344,7 +387,7 @@ impl Resolver<'_> {
             | E::Ns { .. } => {}
             E::Var { n, r } => self.resolve(n, r),
             E::Ref { id, g } => {
-                if let Some(&i) = self.prog.global_index.get(&**id) {
+                if let Some(&i) = self.index.get(&**id) {
                     let _ = g.set(i);
                 }
             }

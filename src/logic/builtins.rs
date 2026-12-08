@@ -7,7 +7,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::interp::{to_i32, utf16_cmp, Ctl, Interp, R};
-use super::value::{num_to_str, same_value_zero, strict_eq, Kind, Slot, O, V};
+use super::table::{Key, Table};
+use super::value::{num_to_str, strict_eq, Kind, Slot, O, V};
 
 const STRING_LIST: &[&str] = &[
     "s.split",
@@ -299,6 +300,45 @@ pub fn method_for(v: &V, key: &str) -> Option<&'static str> {
         },
         V::Obj(o) => kind_method(&o.0.borrow().kind, key),
         _ => None,
+    }
+}
+
+/// The family of a built-in, from the start of its name: each has a dispatch of its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Group {
+    Str,
+    Num,
+    Arr,
+    Coll,
+    Date,
+    Re,
+    React,
+    Rest,
+}
+
+impl Group {
+    pub(crate) fn of(name: &str) -> Group {
+        let b = name.as_bytes();
+        // The commonest families are a letter and a dot.
+        if b.len() > 2 && b[1] == b'.' {
+            return match b[0] {
+                b's' => Group::Str,
+                b'n' => Group::Num,
+                b'a' => Group::Arr,
+                b'd' => Group::Date,
+                _ => Group::Rest,
+            };
+        }
+        let prefix = match b.iter().position(|&c| c == b'.') {
+            Some(dot) => &name[..dot],
+            None => name,
+        };
+        match prefix {
+            "map" | "set" => Group::Coll,
+            "re" if !name.starts_with("re.get.") => Group::Re,
+            "React" | "ReactDOM" | "hook" => Group::React,
+            _ => Group::Rest,
+        }
     }
 }
 
@@ -947,16 +987,12 @@ impl<'p> Interp<'p> {
                 _ => self.array(args),
             },
             "Map" | "WeakMap" => {
-                let mut m: Vec<(V, V)> = Vec::new();
+                let mut m: Table<(V, V)> = Table::new();
                 if !a(0).is_nullish() {
                     for e in self.iterate(&a(0))? {
                         let k = self.get_str(&e, "0")?;
                         let v = self.get_str(&e, "1")?;
-                        if let Some(slot) = m.iter_mut().find(|(x, _)| same_value_zero(x, &k)) {
-                            slot.1 = v;
-                        } else {
-                            m.push((k, v));
-                        }
+                        m.set((k, v));
                     }
                 }
                 let proto = (n == "WeakMap")
@@ -969,12 +1005,10 @@ impl<'p> Interp<'p> {
                 V::Obj(o)
             }
             "Set" | "WeakSet" => {
-                let mut s: Vec<V> = Vec::new();
+                let mut s: Table<V> = Table::new();
                 if !a(0).is_nullish() {
                     for v in self.iterate(&a(0))? {
-                        if !Interp::includes(&s, &v) {
-                            s.push(v);
-                        }
+                        s.set(v);
                     }
                 }
                 let proto = (n == "WeakSet")
@@ -1080,35 +1114,55 @@ impl<'p> Interp<'p> {
         })
     }
 
-    pub fn call_native(&self, name: &'static str, this: V, args: Vec<V>) -> R<V> {
+    pub fn call_native(&self, name: &'static str, this: V, args: &[V]) -> R<V> {
+        self.call_native_by_name(name, this, args)
+    }
+
+    /// [`Interp::call_native`] with the family of the built-in already worked out, as a place in the code that
+    /// calls the same built-in again and again keeps it: the family's own dispatch is reached at once.
+    pub(crate) fn call_native_in(&self, group: Group, name: &'static str, this: V, args: &[V]) -> R<V> {
+        match group {
+            Group::Str => self.string_method(name, &this, args),
+            Group::Num => self.number_method(name, &this, args),
+            Group::Arr => self.array_method(name, &this, args),
+            Group::Coll => self.collection_method(name, &this, args),
+            Group::Date => self.date_method(name, &this, args),
+            Group::Re => self.regexp_method(name, &this, args),
+            Group::React => self.react_native(name, &this, args),
+            Group::Rest => self.call_native_by_name(name, this, args),
+        }
+    }
+
+    /// A built-in found by its name: the family from the start of it, then the built-in.
+    fn call_native_by_name(&self, name: &'static str, this: V, args: &[V]) -> R<V> {
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
         let prefix = match name.as_bytes().iter().position(|&b| b == b'.') {
             Some(dot) => &name[..dot],
             None => name,
         };
         match prefix {
-            "s" => return self.string_method(name, &this, &args),
-            "n" => return self.number_method(name, &this, &args),
-            "a" => return self.array_method(name, &this, &args),
-            "map" | "set" => return self.collection_method(name, &this, &args),
-            "d" => return self.date_method(name, &this, &args),
-            "re" if !name.starts_with("re.get.") => return self.regexp_method(name, &this, &args),
-            "React" | "ReactDOM" | "hook" => return self.react_native(name, &this, &args),
+            "s" => return self.string_method(name, &this, args),
+            "n" => return self.number_method(name, &this, args),
+            "a" => return self.array_method(name, &this, args),
+            "map" | "set" => return self.collection_method(name, &this, args),
+            "d" => return self.date_method(name, &this, args),
+            "re" if !name.starts_with("re.get.") => return self.regexp_method(name, &this, args),
+            "React" | "ReactDOM" | "hook" => return self.react_native(name, &this, args),
             "structuredClone" | "Request" | "Headers" | "Response" | "headers" | "signal" => {
-                return self.host_native(name, &this, &args)
+                return self.host_native(name, &this, args)
             }
-            "url" | "usp" => return self.url_method(name, &this, &args),
-            "fs" => return self.fs_native(name, &args),
-            "intl" => return self.intl_method(name, &this, &args),
-            "promise" | "Promise" | "queueMicrotask" => return self.promise_native(name, &this, &args),
-            "bigint" | "BigInt" => return self.bigint_native(name, &this, &args),
+            "url" | "usp" => return self.url_method(name, &this, args),
+            "fs" => return self.fs_native(name, args),
+            "intl" => return self.intl_method(name, &this, args),
+            "promise" | "Promise" | "queueMicrotask" => return self.promise_native(name, &this, args),
+            "bigint" | "BigInt" => return self.bigint_native(name, &this, args),
             "Object" | "Reflect" | "o" | "species" | "re" => {
-                if let Some(v) = self.object_native(name, &this, &args)? {
+                if let Some(v) = self.object_native(name, &this, args)? {
                     return Ok(v);
                 }
             }
             "gen" | "agen" | "helper" | "list" | "wrap" | "iter" | "Iterator" => {
-                return self.generator_native(name, &this, &args)
+                return self.generator_native(name, &this, args)
             }
             _ => {}
         }
@@ -1181,8 +1235,10 @@ impl<'p> Interp<'p> {
             }
             "o.toLocaleString" => V::Str(self.to_str(&this)?),
             "f.call" => {
-                let mut rest = args.clone();
-                let t = if rest.is_empty() { V::Undef } else { rest.remove(0) };
+                let (t, rest) = match args.split_first() {
+                    Some((t, rest)) => (t.clone(), rest.to_vec()),
+                    None => (V::Undef, Vec::new()),
+                };
                 return self.call(&self.unbound(&this), t, rest);
             }
             "f.apply" => {
@@ -1194,8 +1250,10 @@ impl<'p> Interp<'p> {
                 return self.call(&self.unbound(&this), a(0), list);
             }
             "f.bind" => {
-                let mut rest = args.clone();
-                let t = if rest.is_empty() { V::Undef } else { rest.remove(0) };
+                let (t, rest) = match args.split_first() {
+                    Some((t, rest)) => (t.clone(), rest.to_vec()),
+                    None => (V::Undef, Vec::new()),
+                };
                 V::Obj(O::new(Kind::Bound(self.unbound(&this), t, rest), None))
             }
             "f.toString" => V::str("function () { [native code] }"),
@@ -1212,9 +1270,9 @@ impl<'p> Interp<'p> {
                 V::Obj(O::new(Kind::Bound(self.native("f.globalThis"), global, vec![]), None))
             }
             "f.globalThis" => this,
-            "Array" => self.construct_native("Array", args, None)?,
+            "Array" => self.construct_native("Array", args.to_vec(), None)?,
             "Array.isArray" => V::Bool(a(0).obj().map(|o| o.is_array()).unwrap_or(false)),
-            "Array.of" => self.array(args),
+            "Array.of" => self.array(args.to_vec()),
             "Array.from" => {
                 let src = a(0);
                 let mut items = match &src {
@@ -1405,7 +1463,7 @@ impl<'p> Interp<'p> {
                 } else {
                     f64::INFINITY
                 };
-                for v in &args {
+                for v in args {
                     let n = self.to_num(v)?;
                     if n.is_nan() {
                         return Ok(V::Num(f64::NAN));
@@ -1469,7 +1527,7 @@ impl<'p> Interp<'p> {
                     "Math.log1p" => x.ln_1p(),
                     "Math.hypot" => {
                         let mut s = 0.0;
-                        for v in &args {
+                        for v in args {
                             let n = self.to_num(v)?;
                             s += n * n;
                         }
@@ -1480,9 +1538,9 @@ impl<'p> Interp<'p> {
             }
             "Intl.getCanonicalLocales" => return self.canonical_locales(&a(0)),
             // Unlike the newer constructors, `Intl.NumberFormat()` without `new` makes one too.
-            "Intl.NumberFormat" => return self.construct_number_format(&args),
+            "Intl.NumberFormat" => return self.construct_number_format(args),
             "Intl.NumberFormat.supportedLocalesOf" => return self.nf_supported_locales(&a(0), &a(1)),
-            "Intl.DateTimeFormat" => return self.construct_date_format(&args),
+            "Intl.DateTimeFormat" => return self.construct_date_format(args),
             "Intl.DateTimeFormat.supportedLocalesOf" => return self.dtf_supported_locales(&a(0), &a(1)),
             "Intl.PluralRules.supportedLocalesOf" => return self.pr_supported_locales(&a(0), &a(1)),
             "Intl.RelativeTimeFormat.supportedLocalesOf" => return self.rtf_supported_locales(&a(0), &a(1)),
@@ -1554,12 +1612,12 @@ impl<'p> Interp<'p> {
                 };
                 V::Obj(O::new(Kind::Symbol(Rc::from(format!("{desc}#{}", *c))), None))
             }
-            "URL.canParse" => return self.url_can_parse(&args),
+            "URL.canParse" => return self.url_can_parse(args),
             "Symbol.for" => self.registered_symbol(&self.to_str(&a(0))?),
             "RegExp" => self.regexp_construct(&a(0), &a(1), true)?,
-            n if super::intrinsics::ERROR_TYPES.contains(&n) => self.construct_native(name, args, None)?,
+            n if super::intrinsics::ERROR_TYPES.contains(&n) => self.construct_native(name, args.to_vec(), None)?,
             "Proxy.revocable" => {
-                let proxy = self.construct_native("Proxy", args, None)?;
+                let proxy = self.construct_native("Proxy", args.to_vec(), None)?;
                 let revoke = V::Obj(O::new(Kind::Native("Proxy.revoke", Some(proxy.clone())), None));
                 let out = O::new(Kind::Plain, None);
                 out.set_own("proxy", proxy);
@@ -2721,51 +2779,46 @@ impl<'p> Interp<'p> {
                 self.describe(this)
             ));
         }
+        // Worked out before the collection is borrowed: the key may be the collection itself.
+        let key = || Key::of(&a(0));
         Ok(match name {
-            "map.get" => match &o.0.borrow().kind {
-                Kind::Map(m) => m
-                    .iter()
-                    .find(|(k, _)| same_value_zero(k, &a(0)))
-                    .map(|(_, v)| v.clone())
-                    .unwrap_or(V::Undef),
-                _ => V::Undef,
-            },
+            "map.get" => {
+                let key = key();
+                match &o.0.borrow().kind {
+                    Kind::Map(m) => m.get(&key).map(|(_, v)| v.clone()).unwrap_or(V::Undef),
+                    _ => V::Undef,
+                }
+            }
             "map.set" => {
+                let key = key();
                 if let Kind::Map(m) = &mut o.0.borrow_mut().kind {
-                    if let Some(slot) = m.iter_mut().find(|(k, _)| same_value_zero(k, &a(0))) {
-                        slot.1 = a(1);
-                    } else {
-                        m.push((a(0), a(1)));
-                    }
+                    m.set_keyed(key, (a(0), a(1)));
                 }
                 this.clone()
             }
             "set.add" => {
+                let key = key();
                 if let Kind::Set(s) = &mut o.0.borrow_mut().kind {
-                    if !Interp::includes(s, &a(0)) {
-                        s.push(a(0));
-                    }
+                    s.set_keyed(key, a(0));
                 }
                 this.clone()
             }
-            "map.has" | "set.has" => V::Bool(match &o.0.borrow().kind {
-                Kind::Map(m) => m.iter().any(|(k, _)| same_value_zero(k, &a(0))),
-                Kind::Set(s) => Interp::includes(s, &a(0)),
-                _ => false,
-            }),
-            "map.delete" | "set.delete" => V::Bool(match &mut o.0.borrow_mut().kind {
-                Kind::Map(m) => {
-                    let before = m.len();
-                    m.retain(|(k, _)| !same_value_zero(k, &a(0)));
-                    before != m.len()
-                }
-                Kind::Set(s) => {
-                    let before = s.len();
-                    s.retain(|k| !same_value_zero(k, &a(0)));
-                    before != s.len()
-                }
-                _ => false,
-            }),
+            "map.has" | "set.has" => {
+                let key = key();
+                V::Bool(match &o.0.borrow().kind {
+                    Kind::Map(m) => m.has(&key),
+                    Kind::Set(s) => s.has(&key),
+                    _ => false,
+                })
+            }
+            "map.delete" | "set.delete" => {
+                let key = key();
+                V::Bool(match &mut o.0.borrow_mut().kind {
+                    Kind::Map(m) => m.remove(&key),
+                    Kind::Set(s) => s.remove(&key),
+                    _ => false,
+                })
+            }
             "map.size" | "set.size" => match &o.0.borrow().kind {
                 Kind::Map(m) if name == "map.size" => V::Num(m.len() as f64),
                 Kind::Set(items) if name == "set.size" => V::Num(items.len() as f64),
@@ -2790,7 +2843,7 @@ impl<'p> Interp<'p> {
             }
             "map.keys" | "map.values" | "map.entries" | "set.keys" | "set.values" | "set.entries" => {
                 let pairs: Vec<(V, V)> = match &o.0.borrow().kind {
-                    Kind::Map(m) => m.clone(),
+                    Kind::Map(m) => m.to_vec(),
                     Kind::Set(s) => s.iter().map(|v| (v.clone(), v.clone())).collect(),
                     _ => vec![],
                 };
@@ -2811,7 +2864,7 @@ impl<'p> Interp<'p> {
             }
             "map.forEach" | "set.forEach" => {
                 let pairs: Vec<(V, V)> = match &o.0.borrow().kind {
-                    Kind::Map(m) => m.clone(),
+                    Kind::Map(m) => m.to_vec(),
                     Kind::Set(s) => s.iter().map(|v| (v.clone(), v.clone())).collect(),
                     _ => vec![],
                 };
