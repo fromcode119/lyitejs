@@ -46,6 +46,7 @@ pub fn is_builtin_object(name: &str) -> bool {
             | "Intl.DateTimeFormat.prototype"
             | "Intl.PluralRules.prototype"
             | "Intl.RelativeTimeFormat.prototype"
+            | "Intl.ListFormat.prototype"
             | "Intl.Locale.prototype"
             | "console"
     )
@@ -138,6 +139,8 @@ pub fn native_length(name: &str) -> Option<u8> {
         "Intl.RelativeTimeFormat" | "intl.rtf.resolvedOptions" => 0,
         "Intl.RelativeTimeFormat.supportedLocalesOf" => 1,
         "intl.rtf.format" | "intl.rtf.formatToParts" => 2,
+        "Intl.ListFormat" | "intl.lf.resolvedOptions" => 0,
+        "Intl.ListFormat.supportedLocalesOf" | "intl.lf.format" | "intl.lf.formatToParts" => 1,
         "console.log" => 0,
         "o.hasOwnProperty" | "o.isPrototypeOf" | "o.propertyIsEnumerable" => 1,
         "o.toString" | "o.toLocaleString" | "o.valueOf" => 0,
@@ -515,6 +518,16 @@ impl Interp<'_> {
                 put(o, "DateTimeFormat", self.native("Intl.DateTimeFormat"), METHOD);
                 put(o, "PluralRules", self.native("Intl.PluralRules"), METHOD);
                 put(o, "RelativeTimeFormat", self.native("Intl.RelativeTimeFormat"), METHOD);
+                put(o, "ListFormat", self.native("Intl.ListFormat"), METHOD);
+            }
+            "Intl.ListFormat" => self.ctor(o, "Intl.ListFormat.prototype", &["Intl.ListFormat.supportedLocalesOf"]),
+            "Intl.ListFormat.prototype" => {
+                o.0.borrow_mut().proto = self.native("Object.prototype").obj().cloned();
+                put(o, "constructor", self.native("Intl.ListFormat"), METHOD);
+                put(o, "format", self.native("intl.lf.format"), METHOD);
+                put(o, "formatToParts", self.native("intl.lf.formatToParts"), METHOD);
+                put(o, "resolvedOptions", self.native("intl.lf.resolvedOptions"), METHOD);
+                put(o, "@@Symbol.toStringTag", V::str("Intl.ListFormat"), NO_ENUM | NO_WRITE);
             }
             "Intl.RelativeTimeFormat" => self.ctor(
                 o,
@@ -1895,6 +1908,7 @@ impl Interp<'_> {
                             | "Intl.DateTimeFormat"
                             | "Intl.PluralRules"
                             | "Intl.RelativeTimeFormat"
+                            | "Intl.ListFormat"
                     )
             }
             Kind::Bound(t, ..) => self.is_constructor(t),
