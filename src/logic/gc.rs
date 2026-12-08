@@ -116,11 +116,6 @@ impl Interp<'_> {
                 break;
             }
         }
-        // A generator kept for a later render whose body has not finished holds values on its own stack, which no
-        // marking reaches: a block scope it is inside, a temporary. Nothing is freed while one is reachable.
-        if self.made_generator.get() && held_by_generator(heap, epoch) {
-            return 0;
-        }
         for w in &reached_weak {
             // Decided before the container is borrowed to change it, since a key may be the container itself.
             let keep: Vec<bool> = match &w.0.borrow().kind {
@@ -188,17 +183,6 @@ impl Interp<'_> {
         drop(scope_garbage);
         freed
     }
-}
-
-/// Whether a reached generator may still run.
-#[cold]
-fn held_by_generator(heap: &Heap, epoch: u32) -> bool {
-    heap.objects.borrow().entries().any(|(_, w)| {
-        w.upgrade().is_some_and(|o| {
-            let d = o.borrow();
-            d.mark.get() == epoch && matches!(&d.kind, Kind::Generator(g) if g.unfinished())
-        })
-    })
 }
 
 /// Pushes `v` to be marked when it is an object not reached yet.

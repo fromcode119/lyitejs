@@ -16,15 +16,19 @@ What changed in each version of lyite.js, newest first.
 - Generators run: `function*`, generator methods, `yield` anywhere an expression can stand, `yield*`, and
   `return()`/`throw()` with the body's `finally` blocks. Each body runs on a small stack of its own that it stops
   and continues on, so code that makes no generator pays nothing for them. `async` generators and `for await`
-  run too, an `await` in their body letting the caller carry on as JavaScript does. A world that keeps an
-  unfinished generator for a later render frees nothing between renders while it is reachable, since its stack
-  holds values no collection can see.
+  run too, an `await` in their body letting the caller carry on as JavaScript does. A generator kept for a later
+  render, stopped part way, is collected around like any other value: what its stopped body holds (the block
+  it is in, a `for...of`'s iterator, the operands an expression had worked out before its `yield`) is kept
+  where the collector reaches it, so one that never finishes does not keep a world from freeing its cycles.
 - `for...of`, array destructuring and spread read an iterator one value at a time and close it when they leave
   early, so an endless generator can be looped over until a `break`. A rest element may be a pattern
   (`[a, ...[b, c]]`) or a property (`[...o.list] = xs`).
 - The `Iterator` global: `Iterator.from`, `Iterator.concat` and the helpers (`map`, `filter`, `take`, `drop`,
   `flatMap`, `reduce`, `toArray`, `forEach`, `some`, `every`, `find`), and `EvalError`, `URIError` and
   `AggregateError` reachable by name.
+- `values()`, `keys()`, `entries()` and `[Symbol.iterator]()` of an array, a map, a set or a string answer an
+  iterator object with `next`, inheriting from its own `%ArrayIteratorPrototype%` (and the map's, set's and
+  string's) above `Iterator.prototype`, as JavaScript's do, instead of an array.
 
 ## 0.2.0 · 7 December 2026
 

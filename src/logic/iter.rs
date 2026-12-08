@@ -185,7 +185,8 @@ impl Interp<'_> {
                     }
                     sources.push((item.clone(), m));
                 }
-                self.helper_object(V::Undef, move |it| {
+                let roots = sources.iter().flat_map(|(item, m)| [item.clone(), m.clone()]).collect();
+                self.helper_object(V::Undef, roots, move |it| {
                     for (item, m) in sources {
                         let inner = if m.is_nullish() {
                             it.get_iterator_object(&item)?
@@ -196,6 +197,7 @@ impl Interp<'_> {
                             return it.type_error("Result of the Symbol.iterator method is not an object");
                         }
                         let d = it.direct(&inner)?;
+                        let _held = it.held.hold_all([d.it.clone(), d.next.clone()].into_iter());
                         while let Some(v) = it.step_direct(&d)? {
                             let y = it.gen_yield(v);
                             it.close_if_abrupt(&d.it, y)?;
@@ -223,7 +225,8 @@ impl Interp<'_> {
                 self.callable_or_close(&o, &f)?;
                 let d = self.direct(&o)?;
                 let kind = name.to_string();
-                self.helper_object(o, move |it| {
+                let roots = vec![f.clone(), d.next.clone()];
+                self.helper_object(o, roots, move |it| {
                     let mut counter = 0.0;
                     loop {
                         let Some(value) = it.step_direct(&d)? else {
@@ -246,6 +249,7 @@ impl Interp<'_> {
                             _ => {
                                 let inner = it.flattenable(&r, false);
                                 let inner = it.close_if_abrupt(&d.it, inner)?;
+                                let _held = it.held.hold_all([inner.it.clone(), inner.next.clone()].into_iter());
                                 loop {
                                     let v = it.step_direct(&inner);
                                     let Some(v) = it.close_if_abrupt(&d.it, v)? else { break };
@@ -264,7 +268,8 @@ impl Interp<'_> {
                 let limit = self.limit_or_close(&o, &a(0))?;
                 let d = self.direct(&o)?;
                 let take = name == "iter.take";
-                self.helper_object(o, move |it| {
+                let roots = vec![d.next.clone()];
+                self.helper_object(o, roots, move |it| {
                     let mut remaining = limit;
                     if take {
                         loop {

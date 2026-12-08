@@ -271,7 +271,9 @@ fn is_method(name: &str) -> bool {
 /// The built-in method a value has under `key`, when it has one.
 pub fn method_for(v: &V, key: &str) -> Option<&'static str> {
     match v {
-        V::Str(_) => find(&STRING, key).or_else(|| find(&OBJECT, key)),
+        V::Str(_) => find(&STRING, key)
+            .or_else(|| (key == "@@Symbol.iterator").then_some("list.string"))
+            .or_else(|| find(&OBJECT, key)),
         V::Num(_) => find(&NUMBER, key).or_else(|| find(&OBJECT, key)),
         V::Bool(_) => match key {
             "toString" => Some("b.toString"),
@@ -2426,6 +2428,13 @@ impl<'p> Interp<'p> {
                         })? as f64));
                     }
                     "a.pop" => return self.with_items(o, |v| v.pop().unwrap_or(V::Undef)),
+                    // An array's own values, read by index as the iterator goes, as JavaScript reads them.
+                    "a.values" => {
+                        return Ok(self.list_iter(
+                            super::generator::ListKind::Array,
+                            super::generator::Iter::Array(o.clone(), 0),
+                        ))
+                    }
                     "a.shift" => return self.with_items(o, |v| if v.is_empty() { V::Undef } else { v.remove(0) }),
                     "a.unshift" => {
                         self.charge(args.len() * 16)?;
@@ -2652,15 +2661,20 @@ impl<'p> Interp<'p> {
                 }
                 self.array(out)
             }
-            "a.keys" => self.array((0..items.len()).map(|i| V::Num(i as f64)).collect()),
-            "a.values" => self.array(items),
-            "a.entries" => {
-                let out = items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| self.array(vec![V::Num(i as f64), v.clone()]))
-                    .collect();
-                self.array(out)
+            "a.keys" | "a.values" | "a.entries" => {
+                let out: Vec<V> = match name {
+                    "a.keys" => (0..items.len()).map(|i| V::Num(i as f64)).collect(),
+                    "a.values" => items,
+                    _ => items
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| self.array(vec![V::Num(i as f64), v.clone()]))
+                        .collect(),
+                };
+                self.list_iter(
+                    super::generator::ListKind::Array,
+                    super::generator::Iter::List(out.into_iter()),
+                )
             }
             "a.push" => V::Num({
                 self.charge(args.len() * 16)?;
@@ -2861,7 +2875,7 @@ impl<'p> Interp<'p> {
                     Kind::Set(s) => s.iter().map(|v| (v.clone(), v.clone())).collect(),
                     _ => vec![],
                 };
-                let out = pairs
+                let out: Vec<V> = pairs
                     .into_iter()
                     .map(|(k, v)| match name.split('.').nth(1).unwrap() {
                         "keys" => k,
@@ -2869,7 +2883,12 @@ impl<'p> Interp<'p> {
                         _ => self.array(vec![k, v]),
                     })
                     .collect();
-                self.array(out)
+                let kind = if name.starts_with("map.") {
+                    super::generator::ListKind::Map
+                } else {
+                    super::generator::ListKind::Set
+                };
+                self.list_iter(kind, super::generator::Iter::List(out.into_iter()))
             }
             "map.forEach" | "set.forEach" => {
                 let pairs: Vec<(V, V)> = match &o.0.borrow().kind {

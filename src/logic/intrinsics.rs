@@ -387,6 +387,7 @@ impl Interp<'_> {
             "String.prototype" => {
                 self.proto_members(o, "String", Some("Object.prototype"), b.string);
                 put(o, "length", V::Num(0.0), FIXED);
+                self.builtin_method(o, "@@Symbol.iterator", "list.string", 0);
             }
             "Number.prototype" => self.proto_members(o, "Number", Some("Object.prototype"), b.number),
             "Boolean.prototype" => {

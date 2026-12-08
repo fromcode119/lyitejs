@@ -81,20 +81,54 @@ pub struct Gen {
     /// An `async` generator's requests not answered yet, each with the promise it answers; the request being
     /// run has given up its completion.
     queue: RefCell<VecDeque<(Option<Resume>, O)>>,
+    /// What the stopped body's frames hold that no scope does (see [`Held`]).
+    held: Frames,
+    /// For an array's, a map's, a set's or a string's iterator, which it is and what it has left to give.
+    listing: Option<ListKind>,
+    list: RefCell<Option<Iter>>,
 }
 
-impl Gen {
-    /// Whether the body may still run: what its stack holds then is reachable only through it.
-    pub fn unfinished(&self) -> bool {
-        match self.state.get() {
-            State::Done => false,
-            State::Start => self.fiber.borrow().is_some(),
-            _ => true,
+/// The built-in lists with iterators of their own: each kind has its own prototype and `next`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ListKind {
+    Array,
+    Map,
+    Set,
+    String,
+}
+
+impl ListKind {
+    fn names(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            ListKind::Array => ("%ArrayIteratorPrototype%", "Array Iterator", "list.next.array"),
+            ListKind::Map => ("%MapIteratorPrototype%", "Map Iterator", "list.next.map"),
+            ListKind::Set => ("%SetIteratorPrototype%", "Set Iterator", "list.next.set"),
+            ListKind::String => ("%StringIteratorPrototype%", "String Iterator", "list.next.string"),
         }
     }
 
+    fn of_next(native: &str) -> Option<ListKind> {
+        Some(match native {
+            "list.next.array" => ListKind::Array,
+            "list.next.map" => ListKind::Map,
+            "list.next.set" => ListKind::Set,
+            "list.next.string" => ListKind::String,
+            _ => return None,
+        })
+    }
+}
+
+impl Gen {
     pub fn trace(&self, values: &mut Vec<V>, scopes: &mut Vec<Rc<Scope>>) {
         scopes.extend(self.scope.iter().cloned());
+        scopes.extend(self.held.at.borrow().iter().cloned());
+        values.extend(self.held.values.borrow().iter().cloned());
+        match &*self.list.borrow() {
+            Some(Iter::Array(o, _)) => values.push(V::Obj(o.clone())),
+            Some(Iter::List(rest)) => values.extend(rest.as_slice().iter().cloned()),
+            Some(Iter::Obj { it, next, .. }) => values.extend([it.clone(), next.clone()]),
+            None => {}
+        }
         values.extend(self.roots.borrow().iter().cloned());
         values.extend(self.underlying.iter().cloned());
         for (r, p) in self.queue.borrow().iter() {
@@ -102,6 +136,218 @@ impl Gen {
             if let Some(Resume::Next(v) | Resume::Throw(v) | Resume::Return(v)) = r {
                 values.push(v.clone());
             }
+        }
+    }
+}
+
+/// What the frames of a generator's body hold that the collector could not otherwise reach.
+///
+/// A stopped body's frames are on its own stack, where marking does not look: the block scopes it is inside, the
+/// iterator of a `for...of`, the operands an expression had worked out before a `yield` in it (`f(a(), yield)`),
+/// the error a `finally` will throw again. They are kept here while the body runs, and in the generator while it
+/// is stopped, so the collector marks them like any other value.
+///
+/// The scopes are reached through the innermost one the body stopped in: every block it is inside is an
+/// ancestor of that. The values are pushed by the frames that make them and taken off as those frames end.
+pub struct Frames {
+    values: RefCell<Vec<V>>,
+    /// The scope of the innermost expression that may stop the body, while one is being evaluated.
+    at: RefCell<Option<Rc<Scope>>>,
+    /// The call level, counted from the one the body runs at, of the expression that may stop the body; while
+    /// one is being evaluated at that level, the interpreter keeps every operand it works out.
+    rel: Cell<usize>,
+}
+
+/// [`Frames`] of the body running now, kept by the interpreter.
+pub struct Held {
+    /// Whether a generator's body is running (and not an `async` function it called, whose frames never stop).
+    on: Cell<bool>,
+    /// The call level the running body was continued at.
+    base: Cell<usize>,
+    frames: Frames,
+}
+
+impl Default for Frames {
+    fn default() -> Self {
+        Frames {
+            values: RefCell::new(Vec::new()),
+            at: RefCell::new(None),
+            rel: Cell::new(NONE),
+        }
+    }
+}
+
+impl Default for Held {
+    fn default() -> Self {
+        Held {
+            on: Cell::new(false),
+            base: Cell::new(0),
+            frames: Frames::default(),
+        }
+    }
+}
+
+const NONE: usize = usize::MAX;
+
+/// Keeps what [`Held::hold`] pushed until it is dropped.
+pub struct Hold<'a>(Option<(&'a Held, usize)>);
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        if let Some((h, mark)) = self.0 {
+            h.frames.values.borrow_mut().truncate(mark);
+        }
+    }
+}
+
+/// Puts back the scope [`Held::at`] replaced.
+pub struct At<'a>(&'a Held, Option<Rc<Scope>>);
+
+impl Drop for At<'_> {
+    fn drop(&mut self) {
+        *self.0.frames.at.borrow_mut() = self.1.take();
+    }
+}
+
+/// What [`Held::begin`] replaced, given back to [`Held::end`].
+pub struct Region {
+    rel: usize,
+    at: Option<Rc<Scope>>,
+    values: usize,
+}
+
+/// What a generator's start or an `async` call replaced, given back when it ends.
+pub struct Saved {
+    on: bool,
+    base: usize,
+    rel: usize,
+    frames: Option<Frames>,
+}
+
+impl Held {
+    /// Whether an expression evaluated at call level `depth` is one whose operands are kept.
+    #[inline(always)]
+    pub fn here(&self, depth: usize) -> bool {
+        let rel = self.frames.rel.get();
+        rel != NONE && depth.wrapping_sub(self.base.get()) == rel
+    }
+
+    /// Keeps `v` while the guard lives, when a generator's body is running and `v` is an object.
+    #[inline]
+    pub fn hold(&self, v: &V) -> Hold<'_> {
+        if !self.on.get() || !matches!(v, V::Obj(_)) {
+            return Hold(None);
+        }
+        self.hold_all(std::iter::once(v.clone()))
+    }
+
+    /// Keeps every value of `values` while the guard lives.
+    #[cold]
+    pub fn hold_all(&self, values: impl Iterator<Item = V>) -> Hold<'_> {
+        if !self.on.get() {
+            return Hold(None);
+        }
+        let mut list = self.frames.values.borrow_mut();
+        let mark = list.len();
+        list.extend(values.filter(|v| matches!(v, V::Obj(_))));
+        Hold(Some((self, mark)))
+    }
+
+    /// Keeps the iterator `i` reads from.
+    #[inline]
+    pub fn hold_iter(&self, i: &Iter) -> Hold<'_> {
+        if !self.on.get() {
+            return Hold(None);
+        }
+        match i {
+            Iter::Array(o, _) => self.hold_all(std::iter::once(V::Obj(o.clone()))),
+            Iter::List(rest) => self.hold_all(rest.as_slice().iter().cloned()),
+            Iter::Obj { it, next, .. } => self.hold_all([it.clone(), next.clone()].into_iter()),
+        }
+    }
+
+    /// Starts evaluating an expression that may stop the body, in `scope` at call level `depth`.
+    pub fn begin(&self, depth: usize, scope: &Rc<Scope>) -> Region {
+        Region {
+            rel: self.frames.rel.replace(depth.wrapping_sub(self.base.get())),
+            at: self.frames.at.replace(Some(scope.clone())),
+            values: self.frames.values.borrow().len(),
+        }
+    }
+
+    /// The body may stop while the guard lives, in `scope`.
+    pub fn at(&self, scope: &Rc<Scope>) -> At<'_> {
+        At(self, self.frames.at.replace(Some(scope.clone())))
+    }
+
+    pub fn end(&self, r: Region) {
+        self.frames.values.borrow_mut().truncate(r.values);
+        self.frames.rel.set(r.rel);
+        *self.frames.at.borrow_mut() = r.at;
+    }
+
+    /// The number of values kept, to [`Held::truncate`] back to.
+    #[inline]
+    pub fn mark(&self) -> usize {
+        self.frames.values.borrow().len()
+    }
+
+    #[inline]
+    pub fn truncate(&self, mark: usize) {
+        self.frames.values.borrow_mut().truncate(mark);
+    }
+
+    #[inline]
+    pub fn push(&self, v: V) {
+        self.frames.values.borrow_mut().push(v);
+    }
+
+    /// An `async` function called from the body: its frames never stop, so nothing of them is kept.
+    pub fn pause(&self) -> Saved {
+        Saved {
+            on: self.on.replace(false),
+            base: self.base.get(),
+            rel: self.frames.rel.replace(NONE),
+            frames: None,
+        }
+    }
+
+    pub fn unpause(&self, s: Saved) {
+        self.on.set(s.on);
+        self.base.set(s.base);
+        self.frames.rel.set(s.rel);
+    }
+
+    /// `g`'s body continues at call level `depth`: its frames become the ones kept.
+    fn enter(&self, g: &Gen, depth: usize) -> Saved {
+        let mine = self.swap_frames(&g.held);
+        Saved {
+            on: self.on.replace(true),
+            base: self.base.replace(depth),
+            rel: NONE,
+            frames: Some(mine),
+        }
+    }
+
+    /// `g`'s body stopped or ended: what its frames hold goes back into it.
+    fn leave(&self, g: &Gen, s: Saved) {
+        let theirs = self.swap_frames(&Frames::default());
+        g.held.values.replace(theirs.values.take());
+        g.held.at.replace(theirs.at.take());
+        g.held.rel.set(theirs.rel.get());
+        if let Some(f) = s.frames {
+            self.swap_frames(&f);
+        }
+        self.on.set(s.on);
+        self.base.set(s.base);
+    }
+
+    /// Puts `with`'s contents in place of the running frames' and answers what was there.
+    fn swap_frames(&self, with: &Frames) -> Frames {
+        Frames {
+            values: RefCell::new(self.frames.values.replace(with.values.take())),
+            at: RefCell::new(self.frames.at.replace(with.at.take())),
+            rel: Cell::new(self.frames.rel.replace(with.rel.get())),
         }
     }
 }
@@ -258,7 +504,6 @@ impl<'p> Interp<'p> {
     // ---- running a generator ---------------------------------------------------------------------------------
 
     fn generator_object(&self, brand: Brand, proto: O, scope: Option<Rc<Scope>>, roots: Vec<V>) -> (O, Rc<Gen>) {
-        self.made_generator.set(true);
         let g = Rc::new(Gen {
             state: Cell::new(State::Start),
             brand,
@@ -272,6 +517,9 @@ impl<'p> Interp<'p> {
             roots: RefCell::new(roots),
             underlying: None,
             queue: RefCell::new(VecDeque::new()),
+            held: Frames::default(),
+            listing: None,
+            list: RefCell::new(None),
         });
         (O::new(Kind::Generator(g.clone()), Some(proto)), g)
     }
@@ -319,7 +567,9 @@ impl<'p> Interp<'p> {
             _ => self.generator_prototype(is_async),
         };
         let brand = if is_async { Brand::Async } else { Brand::Sync };
-        let (o, g) = self.generator_object(brand, proto, Some(cx.scope.clone()), vec![cx.this.clone(), f.clone()]);
+        let mut roots = vec![cx.this.clone(), f.clone()];
+        roots.extend(cx.home.iter().map(|h| V::Obj(h.clone())));
+        let (o, g) = self.generator_object(brand, proto, Some(cx.scope.clone()), roots);
         let func = clo.func.clone();
         let made = self.give_fiber(&g, move |it| {
             let body = super::compile::Body::of_func(&func);
@@ -335,8 +585,14 @@ impl<'p> Interp<'p> {
         Ok(V::Obj(o))
     }
 
-    /// An iterator helper: `body` runs on a fiber and yields through [`Interp::gen_yield`].
-    pub(crate) fn helper_object(&self, underlying: V, body: impl FnOnce(&Interp<'_>) -> R<V> + 'static) -> R<V> {
+    /// An iterator helper: `body` runs on a fiber and yields through [`Interp::gen_yield`]. `roots` are the
+    /// values `body` keeps (the function a `map` calls), which the collector reaches through the helper.
+    pub(crate) fn helper_object(
+        &self,
+        underlying: V,
+        roots: Vec<V>,
+        body: impl FnOnce(&Interp<'_>) -> R<V> + 'static,
+    ) -> R<V> {
         let proto = self.helper_prototype();
         let g = Rc::new(Gen {
             state: Cell::new(State::Start),
@@ -348,9 +604,12 @@ impl<'p> Interp<'p> {
             depth: Cell::new(0),
             world: self as *const Interp<'p> as usize,
             scope: None,
-            roots: RefCell::new(Vec::new()),
+            roots: RefCell::new(roots),
             underlying: Some(underlying),
             queue: RefCell::new(VecDeque::new()),
+            held: Frames::default(),
+            listing: None,
+            list: RefCell::new(None),
         });
         if !self.give_fiber(&g, body) {
             return self.unsupported("an iterator helper on a platform without fibers");
@@ -404,7 +663,9 @@ impl<'p> Interp<'p> {
         let base = self.stack_base.get();
         self.depth.set(depth + g.depth.get());
         self.stack_base.set(fiber.top());
+        let held = self.held.enter(g, depth);
         let finished = fiber.resume();
+        self.held.leave(g, held);
         g.depth.set(self.depth.get().saturating_sub(depth));
         self.depth.set(depth);
         self.stack_base.set(base);
@@ -541,6 +802,7 @@ impl<'p> Interp<'p> {
             let next = self.get_str(&it, "next")?;
             (it, next)
         };
+        let _held = self.held.hold_all([iterator.clone(), next.clone()].into_iter());
         let settle = |r: V| -> R<V> {
             let r = if is_async { self.gen_await(r)? } else { r };
             if !matches!(r, V::Obj(_)) {
@@ -592,6 +854,7 @@ impl<'p> Interp<'p> {
 
     /// `yield*` in an `async` generator over a synchronous iterable, as `CreateAsyncFromSyncIterator` reads it.
     fn yield_star_from_sync(&self, iterator: V, next: V) -> R<V> {
+        let _held = self.held.hold_all([iterator.clone(), next.clone()].into_iter());
         let mut received = Resume::Next(V::Undef);
         loop {
             let r = match received {
@@ -843,7 +1106,15 @@ impl<'p> Interp<'p> {
                 &self.gen_of(this, Brand::Helper, "Iterator Helper.prototype.next")?,
                 Resume::Next(V::Undef),
             ),
-            "list.next" => self.step_sync(&self.gen_of(this, Brand::List, "next")?, Resume::Next(V::Undef)),
+            n if n.starts_with("list.next.") => self.list_next(this, n),
+            "list.string" => {
+                if this.is_nullish() {
+                    return self.type_error("String.prototype[Symbol.iterator] called on null or undefined");
+                }
+                let s = self.to_str(this)?;
+                let chars: Vec<V> = s.chars().map(|c| V::Str(Rc::from(c.to_string()))).collect();
+                Ok(self.list_iter(ListKind::String, Iter::List(chars.into_iter())))
+            }
             "helper.return" => self.step_sync(
                 &self.gen_of(this, Brand::Helper, "Iterator Helper.prototype.return")?,
                 Resume::Return(V::Undef),
@@ -870,7 +1141,16 @@ impl<'p> Interp<'p> {
         if m.is_nullish() {
             // A string, array, map or set whose iterator is built in: an iterator object over its values.
             if let Some(list) = self.builtin_list(v) {
-                return self.list_iterator(list);
+                let kind = match v {
+                    V::Str(_) => ListKind::String,
+                    V::Obj(o) => match &o.0.borrow().kind {
+                        Kind::Map(_) => ListKind::Map,
+                        Kind::Set(_) => ListKind::Set,
+                        _ => ListKind::Array,
+                    },
+                    _ => ListKind::Array,
+                };
+                return Ok(self.list_iter(kind, list));
             }
             return self.type_error(format!("{} is not iterable", self.describe(v)));
         }
@@ -935,10 +1215,18 @@ impl<'p> Interp<'p> {
     /// A `for...of` loop over `v`: `each` runs for every value; a `break`, `return` or `throw` out of it closes
     /// the iterator. With `aw`, a `for await` loop.
     #[inline]
-    pub(crate) fn for_of(&self, v: &V, aw: bool, label: Option<&str>, mut each: impl FnMut(V) -> R<()>) -> R<()> {
+    pub(crate) fn for_of(
+        &self,
+        v: &V,
+        aw: bool,
+        label: Option<&str>,
+        scope: &Rc<Scope>,
+        mut each: impl FnMut(V) -> R<()>,
+    ) -> R<()> {
         // An array, the common case: its items by index, with nothing to close.
         if let (false, V::Obj(o)) = (aw, v) {
             if o.is_array() {
+                let _held = self.held.hold(v);
                 let mut at = 0;
                 loop {
                     let item = match &o.0.borrow().kind {
@@ -959,6 +1247,9 @@ impl<'p> Interp<'p> {
             }
         }
         let mut iter = if aw { self.get_async_iter(v)? } else { self.get_iter(v)? };
+        let _held = self.held.hold_iter(&iter);
+        // A `for await` stops the body between its steps, in the scope the loop is in.
+        let _at = aw.then(|| self.held.at(scope));
         let mut guard = 0u64;
         loop {
             let item = if aw {
@@ -1000,6 +1291,7 @@ impl<'p> Interp<'p> {
         rest: impl FnOnce(&mut dyn FnMut() -> R<Vec<V>>) -> R<()>,
     ) -> R<()> {
         let mut iter = self.get_iter(v)?;
+        let _held = self.held.hold_iter(&iter);
         let mut done = false;
         let mut result = Ok(());
         for i in 0..n {
@@ -1082,21 +1374,86 @@ impl<'p> Interp<'p> {
     }
 
     /// An iterator object over the values of a built-in list, for code that needs one (`yield*`, `Iterator.from`).
-    fn list_iterator(&self, mut list: Iter) -> R<V> {
-        let proto = self.gen_intrinsic("%ListIteratorPrototype%", Some(self.iterator_prototype()), |p| {
-            self.builtin_method(p, "next", "list.next", 0);
+    fn list_iterator(&self, list: Iter) -> R<V> {
+        Ok(self.list_iter(ListKind::Array, list))
+    }
+
+    /// The prototype of a kind of built-in list iterator: `next` and its `Symbol.toStringTag`, above them
+    /// `Iterator.prototype`.
+    fn list_iter_prototype(&self, kind: ListKind) -> O {
+        let (name, tag, next) = kind.names();
+        self.gen_intrinsic(name, Some(self.iterator_prototype()), |p| {
+            self.builtin_method(p, "next", next, 0);
+            put(p, "@@Symbol.toStringTag", V::str(tag), TAG);
+        })
+    }
+
+    /// An array's, a map's, a set's or a string's iterator: what `values()`, `entries()`, `keys()` and
+    /// `[Symbol.iterator]()` answer. It steps through `list` without a body of its own to run.
+    pub(crate) fn list_iter(&self, kind: ListKind, list: Iter) -> V {
+        let proto = self.list_iter_prototype(kind);
+        let g = Rc::new(Gen {
+            state: Cell::new(State::Suspended),
+            brand: Brand::List,
+            fiber: RefCell::new(None),
+            suspender: Cell::new(None),
+            input: RefCell::new(None),
+            output: RefCell::new(None),
+            depth: Cell::new(0),
+            world: self as *const Interp<'p> as usize,
+            scope: None,
+            roots: RefCell::new(Vec::new()),
+            underlying: None,
+            queue: RefCell::new(VecDeque::new()),
+            held: Frames::default(),
+            listing: Some(kind),
+            list: RefCell::new(Some(list)),
         });
-        let (o, g) = self.generator_object(Brand::List, proto, None, Vec::new());
-        let made = self.give_fiber(&g, move |it| {
-            while let Some(v) = it.iter_step(&mut list)? {
-                it.gen_yield(v)?;
-            }
-            Ok(V::Undef)
-        });
-        if !made {
-            return self.unsupported("an iterator object on a platform without fibers");
+        V::Obj(O::new(Kind::Generator(g), Some(proto)))
+    }
+
+    /// The next value of a built-in list iterator `it`, when `next` is its kind's own: `None` when either is not.
+    fn list_step(&self, it: &V, next: &V) -> Option<R<Option<V>>> {
+        let kind = match &next.obj()?.0.borrow().kind {
+            Kind::Native(n, None) => ListKind::of_next(n)?,
+            _ => return None,
+        };
+        let g = match &it.obj()?.0.borrow().kind {
+            Kind::Generator(g) if g.listing == Some(kind) => g.clone(),
+            _ => return None,
+        };
+        let mut list = g.list.borrow_mut().take()?;
+        let r = self.iter_step(&mut list);
+        if matches!(r, Ok(Some(_))) {
+            *g.list.borrow_mut() = Some(list);
         }
-        Ok(V::Obj(o))
+        Some(r)
+    }
+
+    /// `next()` of a built-in list iterator.
+    fn list_next(&self, this: &V, native: &str) -> R<V> {
+        let kind = ListKind::of_next(native);
+        let found = match this.obj().map(|o| o.0.borrow()).as_deref().map(|d| &d.kind) {
+            Some(Kind::Generator(g)) if kind.is_some() && g.listing == kind => Some(g.clone()),
+            _ => None,
+        };
+        let g = match found {
+            Some(g) => g,
+            None => {
+                let tag = kind.map_or("Iterator", |k| k.names().1);
+                return self.type_error(format!("{tag}.prototype.next called on {}", self.describe(this)));
+            }
+        };
+        let Some(mut list) = g.list.borrow_mut().take() else {
+            return Ok(self.iter_result(V::Undef, true));
+        };
+        match self.iter_step(&mut list)? {
+            Some(v) => {
+                *g.list.borrow_mut() = Some(list);
+                Ok(self.iter_result(v, false))
+            }
+            None => Ok(self.iter_result(V::Undef, true)),
+        }
     }
 
     /// The next value, or `None` once the iterator is done.
@@ -1112,6 +1469,10 @@ impl<'p> Interp<'p> {
             }
             Iter::List(l) => Ok(l.next()),
             Iter::Obj { it, next, .. } => {
+                // A built-in list's own iterator gives its next value without a result object to read.
+                if let Some(r) = self.list_step(it, next) {
+                    return r;
+                }
                 let r = self.call(next, it.clone(), vec![])?;
                 self.result_object(&r)?;
                 if self.get_str(&r, "done")?.truthy() {
