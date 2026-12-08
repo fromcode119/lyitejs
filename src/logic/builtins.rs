@@ -705,7 +705,7 @@ impl<'p> Interp<'p> {
             }
         };
         Ok(V::Obj(O::new(
-            Kind::Regex(re, Rc::from(src), Rc::from(flags), V::Num(0.0)),
+            Kind::Regex(re, Rc::from(src), Rc::from(flags), super::value::LastIndex::At(0)),
             None,
         )))
     }
@@ -2043,47 +2043,72 @@ impl<'p> Interp<'p> {
                         };
                         // A template without `$` uses no groups, so only where each match is is searched for.
                         if let Some(t) = template.as_ref().filter(|t| !t.contains('$')) {
-                            let found = if global {
-                                re.find_iter(&s)
-                            } else {
-                                re.find(&s).into_iter().collect()
-                            };
-                            if found.is_empty() {
+                            // Written as each match is found: nothing is collected first.
+                            let Some(first) = re.find(&s) else {
                                 return Ok(V::Str(s));
-                            }
+                            };
                             let mut out = String::with_capacity(s.len());
                             let mut last = 0;
-                            for m in found {
+                            let mut found = Some(first);
+                            while let Some(m) = found {
                                 out.push_str(&s[last..m.start()]);
                                 out.push_str(t);
                                 last = m.end();
+                                found = if !global {
+                                    None
+                                } else {
+                                    // After an empty match the search moves on by one character.
+                                    let at = if m.end() > m.start() {
+                                        m.end()
+                                    } else {
+                                        m.end() + s[m.end()..].chars().next().map_or(1, char::len_utf8)
+                                    };
+                                    if at <= s.len() {
+                                        re.find_at(&s, at)
+                                    } else {
+                                        None
+                                    }
+                                };
                             }
                             out.push_str(&s[last..]);
                             return Ok(V::Str(Rc::from(out)));
                         }
-                        let matches = if global {
-                            re.captures_iter(&s)
-                        } else {
-                            re.captures(&s).into_iter().collect()
-                        };
-                        if matches.is_empty() {
+                        // Written as each match is found: a replacement function cannot change what a plain
+                        // expression finds in the text, so nothing is collected first.
+                        let Some(first) = re.captures(&s) else {
                             return Ok(V::Str(s));
-                        }
+                        };
                         let mut out = String::with_capacity(s.len());
                         let mut last = 0;
                         // Where the match starts in UTF-16 units, counted on from the last match rather than
                         // from the start of the text each time.
                         let mut units = 0;
-                        for c in &matches {
+                        let mut found = Some(first);
+                        while let Some(c) = found {
                             let m = c.get(0).unwrap();
                             out.push_str(&s[last..m.start()]);
                             units += utf16_index(&s[last..], m.start() - last);
                             match &template {
-                                None => out.push_str(&self.called_replacement(&rep, c, &s, units)?),
-                                Some(t) => expand_template(&mut out, t, c, &s),
+                                None => out.push_str(&self.called_replacement(&rep, &c, &s, units)?),
+                                Some(t) => expand_template(&mut out, t, &c, &s),
                             }
                             units += utf16_index(&s[m.start()..], m.end() - m.start());
                             last = m.end();
+                            found = if !global {
+                                None
+                            } else {
+                                // After an empty match the search moves on by one character.
+                                let at = if m.end() > m.start() {
+                                    m.end()
+                                } else {
+                                    m.end() + s[m.end()..].chars().next().map_or(1, char::len_utf8)
+                                };
+                                if at <= s.len() {
+                                    re.captures_at(&s, at)
+                                } else {
+                                    None
+                                }
+                            };
                         }
                         out.push_str(&s[last..]);
                         return Ok(V::Str(Rc::from(out)));
