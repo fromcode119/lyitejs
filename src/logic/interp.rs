@@ -1921,7 +1921,11 @@ impl<'p> Interp<'p> {
                     let d = o.0.borrow();
                     match &d.kind {
                         Kind::Array(items) => Err(items.clone()),
-                        Kind::Regex(_, src, flags, _) => Ok(format!("/{src}/{flags}")),
+                        Kind::Regex(_, src, flags, _) => Ok(format!(
+                            "/{}/{}",
+                            super::regexp::escape_source(src),
+                            super::regexp::canonical_flags(flags)
+                        )),
                         Kind::Date(t) => Ok(super::builtins::date_to_string(*t)),
                         Kind::Error => Ok(String::new()),
                         Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..) => {
@@ -2056,13 +2060,17 @@ impl<'p> Interp<'p> {
                         }
                         Kind::Map(m) if key == "size" => return Ok(V::Num(m.len() as f64)),
                         Kind::Set(s) if key == "size" => return Ok(V::Num(s.len() as f64)),
-                        Kind::Regex(_, src, flags, last) => match key {
-                            "source" => return Ok(V::Str(src.clone())),
-                            "flags" => return Ok(V::Str(flags.clone())),
-                            "global" => return Ok(V::Bool(flags.contains('g'))),
-                            "lastIndex" => return Ok(V::Num(*last as f64)),
-                            _ => {}
-                        },
+                        // An own property of the same name (one defined on the object) comes first; `flags` then reads
+                        // the flags through the object, as `RegExp.prototype.flags` does.
+                        Kind::Regex(_, src, flags, last) if !d.props.contains_key(key) => {
+                            if key == "flags" && !d.props.is_empty() {
+                                drop(d);
+                                return self.regexp_flags(receiver);
+                            }
+                            if let Some(v) = super::regexp::member(src, flags, last, key) {
+                                return Ok(v);
+                            }
+                        }
                         Kind::Class(c) => {
                             if key == "prototype" {
                                 return Ok(V::Obj(c.prototype.clone()));
@@ -2148,7 +2156,21 @@ impl<'p> Interp<'p> {
         let special = key.as_bytes().first().is_some_and(u8::is_ascii_digit)
             || matches!(
                 key,
-                "length" | "size" | "prototype" | "name" | "source" | "flags" | "global" | "lastIndex"
+                "length"
+                    | "size"
+                    | "prototype"
+                    | "name"
+                    | "source"
+                    | "flags"
+                    | "global"
+                    | "lastIndex"
+                    | "ignoreCase"
+                    | "multiline"
+                    | "dotAll"
+                    | "unicode"
+                    | "unicodeSets"
+                    | "sticky"
+                    | "hasIndices"
             );
         match base {
             V::Str(_) | V::Num(_) | V::Bool(_) if !special => {
@@ -2316,6 +2338,10 @@ impl<'p> Interp<'p> {
             }
             if let Kind::Proxy(..) = &d.kind {
                 return self.unsupported("writing through a Proxy");
+            }
+            if let (Kind::Regex(_, _, _, last), "lastIndex") = (&mut d.kind, key) {
+                *last = value;
+                return Ok(());
             }
             if let Some(slot @ Slot::Data(_)) = d.props.get_mut(key) {
                 *slot = Slot::Data(value);

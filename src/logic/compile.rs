@@ -1253,7 +1253,10 @@ fn other(e: &'static E) -> Ex {
             let made: OnceCell<(Rc<Re>, Rc<str>, Rc<str>)> = OnceCell::new();
             Box::new(move |it, _| {
                 if let Some((re, s, f)) = made.get() {
-                    return Ok(V::Obj(O::new(Kind::Regex(re.clone(), s.clone(), f.clone(), 0), None)));
+                    return Ok(V::Obj(O::new(
+                        Kind::Regex(re.clone(), s.clone(), f.clone(), V::Num(0.0)),
+                        None,
+                    )));
                 }
                 let v = it.regex_from(src, flags, true)?;
                 if let V::Obj(o) = &v {

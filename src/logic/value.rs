@@ -97,7 +97,8 @@ pub enum Kind {
     /// A built-in function, with the value it was read from when it is a method.
     Native(&'static str, Option<V>),
     Bound(V, V, Vec<V>),
-    Regex(Rc<Re>, Rc<str>, Rc<str>, usize),
+    /// A regular expression: the compiled pattern, its source, its flags and `lastIndex`, which may hold any value.
+    Regex(Rc<Re>, Rc<str>, Rc<str>, V),
     Map(Vec<(V, V)>),
     Set(Vec<V>),
     Date(f64),

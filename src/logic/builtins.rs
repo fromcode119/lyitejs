@@ -2,7 +2,7 @@
 //! `Math`, `JSON`, regular expressions, `Map`/`Set`, dates in UTC, `Proxy`, `Reflect`, and URI coding.
 //! Anything a render reaches that is not here stops the render with a clear message instead of guessing.
 
-use super::regexp::{Caps, Re};
+use super::regexp::{utf16_index, Caps, Re, Refused};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -118,7 +118,16 @@ const SET_LIST: &[&str] = &[
     "set.entries",
     "set.forEach",
 ];
-const REGEX_LIST: &[&str] = &["re.test", "re.exec", "re.toString"];
+const REGEX_LIST: &[&str] = &[
+    "re.test",
+    "re.exec",
+    "re.toString",
+    "re.@@Symbol.match",
+    "re.@@Symbol.matchAll",
+    "re.@@Symbol.replace",
+    "re.@@Symbol.search",
+    "re.@@Symbol.split",
+];
 const DATE_LIST: &[&str] = &[
     "d.getTime",
     "d.valueOf",
@@ -392,117 +401,6 @@ fn iso(t: f64) -> String {
     format!("{year}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", mo + 1, d, h, mi, s, ms)
 }
 
-/// A JavaScript pattern in the syntax of Rust's `regex`: flags as inline groups, `\d`/`\w`/`\b` kept to
-/// ASCII as JavaScript has them. Lookaround and back-references do not exist there: such a pattern is refused.
-pub fn js_regex(src: &str, flags: &str) -> Result<String, String> {
-    let mut out = String::with_capacity(src.len() + 8);
-    let inline: String = flags.chars().filter(|c| matches!(c, 'i' | 'm' | 's')).collect();
-    if !inline.is_empty() {
-        out.push_str(&format!("(?{inline})"));
-    }
-    let chars: Vec<char> = src.chars().collect();
-    let mut i = 0;
-    let mut in_class = false;
-    // Whether the last item of the current class was a set (`\s`, `\w`, `\d`): a `-` beside one is literal.
-    let mut after_set = false;
-    let is_set = |c: Option<&char>| matches!(c, Some('d' | 'D' | 'w' | 'W' | 's' | 'S'));
-    while i < chars.len() {
-        let c = chars[i];
-        if in_class && c == '-' && (after_set || (chars.get(i + 1) == Some(&'\\') && is_set(chars.get(i + 2)))) {
-            out.push_str("\\-");
-            after_set = false;
-            i += 1;
-            continue;
-        }
-        if c == '\\' && i + 1 < chars.len() {
-            let n = chars[i + 1];
-            after_set = in_class && is_set(Some(&n));
-            match n {
-                'd' => out.push_str(if in_class { "0-9" } else { "[0-9]" }),
-                'D' => out.push_str(if in_class { "&&[^0-9]" } else { "[^0-9]" }),
-                'w' => out.push_str(if in_class { "A-Za-z0-9_" } else { "[A-Za-z0-9_]" }),
-                'W' => out.push_str("[^A-Za-z0-9_]"),
-                'b' if !in_class => out.push_str("(?-u:\\b)"),
-                'B' if !in_class => out.push_str("(?-u:\\B)"),
-                '/' => out.push('/'),
-                '1'..='9' if !in_class => return Err(format!("back-reference in /{src}/")),
-                'u' if chars.get(i + 2) == Some(&'{') => {
-                    let end = chars[i..]
-                        .iter()
-                        .position(|&c| c == '}')
-                        .map(|p| p + i)
-                        .ok_or("bad \\u{}")?;
-                    out.push_str("\\x{");
-                    out.extend(&chars[i + 3..end]);
-                    out.push('}');
-                    i = end + 1;
-                    continue;
-                }
-                'u' => {
-                    out.push_str("\\x{");
-                    out.extend(chars.iter().skip(i + 2).take(4));
-                    out.push('}');
-                    i += 6;
-                    continue;
-                }
-                'c' => return Err(format!("control escape in /{src}/")),
-                _ => {
-                    out.push('\\');
-                    out.push(n);
-                }
-            }
-            i += 2;
-            continue;
-        }
-        if in_class {
-            after_set = false;
-            if c == ']' {
-                in_class = false;
-            }
-            if c == '[' {
-                out.push_str("\\[");
-                i += 1;
-                continue;
-            }
-            out.push(c);
-            i += 1;
-            continue;
-        }
-        match c {
-            '[' => {
-                in_class = true;
-                out.push('[');
-                if chars.get(i + 1) == Some(&']') {
-                    // `[]` matches nothing; `[^]` matches anything.
-                    out.pop();
-                    out.push_str("[^\\x{0}-\\x{10FFFF}]");
-                    in_class = false;
-                    i += 2;
-                    continue;
-                }
-                if chars.get(i + 1) == Some(&'^') && chars.get(i + 2) == Some(&']') {
-                    out.pop();
-                    out.push_str("(?s:.)");
-                    in_class = false;
-                    i += 3;
-                    continue;
-                }
-            }
-            '(' if chars.get(i + 1) == Some(&'?') => {
-                let look: String = chars.iter().skip(i + 2).take(2).collect();
-                if look.starts_with('=') || look.starts_with('!') || look == "<=" || look == "<!" {
-                    return Err(format!("lookaround in /{src}/"));
-                }
-                out.push(c);
-            }
-            '$' if !flags.contains('m') => out.push_str("\\z"),
-            _ => out.push(c),
-        }
-        i += 1;
-    }
-    Ok(out)
-}
-
 /// JavaScript's own limits on string and array length (V8's string limit), so data cannot make a render
 /// allocate without bound.
 pub const MAX_STRING: usize = (1 << 29) - 24;
@@ -521,27 +419,6 @@ thread_local! {
     static REGEX_CACHE: RefCell<foldhash::HashMap<String, Rc<Re>>> = RefCell::new(foldhash::HashMap::default());
 }
 
-fn utf16_index(s: &str, byte: usize) -> usize {
-    // Counted from the bytes without decoding: every byte that starts a character is one unit, and a character of
-    // four bytes is two (a surrogate pair). The loop has no branches, so it runs many bytes at a time.
-    s.as_bytes()[..byte]
-        .iter()
-        .map(|&b| usize::from(b & 0xc0 != 0x80) + usize::from(b >= 0xf0))
-        .sum()
-}
-fn byte_index(s: &str, unit: usize) -> usize {
-    if unit <= s.len() && s.as_bytes()[..unit].is_ascii() {
-        return unit;
-    }
-    let mut count = 0;
-    for (b, c) in s.char_indices() {
-        if count >= unit {
-            return b;
-        }
-        count += c.len_utf16();
-    }
-    s.len()
-}
 fn units(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
@@ -767,29 +644,11 @@ impl<'p> Interp<'p> {
         let re = match cached {
             Some(r) => r,
             None => {
-                // Patterns can come from data (`new RegExp(text)`): each is bounded in size, and so is the cache.
-                let r = match js_regex(src, flags) {
-                    Ok(t) => match regex::RegexBuilder::new(&t)
-                        .size_limit(1 << 20)
-                        .dfa_size_limit(1 << 20)
-                        .build()
-                    {
-                        Ok(r) => Rc::new(Re::linear(r)),
-                        Err(e) => return self.unsupported(format!("regular expression /{src}/{flags}: {e}")),
-                    },
-                    // Lookaround and back-references: JavaScript's own semantics, on the backtracking engine.
-                    Err(e) if trusted && (e.starts_with("lookaround") || e.starts_with("back-reference")) => {
-                        match Re::full(src, flags) {
-                            Ok(r) => Rc::new(r),
-                            Err(e) => {
-                                return Err(Ctl::Throw(self.error(
-                                    "SyntaxError",
-                                    &format!("Invalid regular expression: /{src}/{flags}: {e}"),
-                                )))
-                            }
-                        }
-                    }
-                    Err(e) => return self.unsupported(format!("regular expression: {e}")),
+                // Patterns can come from data (`new RegExp(text)`): the cache is bounded, and so is each pattern.
+                let r = match Re::new(src, flags, trusted) {
+                    Ok(r) => Rc::new(r),
+                    Err(Refused::Syntax(e)) => return Err(Ctl::Throw(self.error("SyntaxError", &e))),
+                    Err(Refused::Unsupported(e)) => return self.unsupported(e),
                 };
                 REGEX_CACHE.with(|c| {
                     let mut c = c.borrow_mut();
@@ -801,7 +660,10 @@ impl<'p> Interp<'p> {
                 r
             }
         };
-        Ok(V::Obj(O::new(Kind::Regex(re, Rc::from(src), Rc::from(flags), 0), None)))
+        Ok(V::Obj(O::new(
+            Kind::Regex(re, Rc::from(src), Rc::from(flags), V::Num(0.0)),
+            None,
+        )))
     }
 
     /// The prototype an error of the built-in type `name` has: its `constructor`, and `Error.prototype` above it.
@@ -886,7 +748,16 @@ impl<'p> Interp<'p> {
         if n == "Symbol"
             && matches!(
                 key,
-                "iterator" | "asyncIterator" | "toPrimitive" | "toStringTag" | "hasInstance"
+                "iterator"
+                    | "asyncIterator"
+                    | "toPrimitive"
+                    | "toStringTag"
+                    | "hasInstance"
+                    | "match"
+                    | "matchAll"
+                    | "replace"
+                    | "search"
+                    | "split"
             )
         {
             return Ok(Some(V::Obj(O::new(
@@ -1089,24 +960,7 @@ impl<'p> Interp<'p> {
                 };
                 V::Obj(O::new(Kind::Date(t), None))
             }
-            "RegExp" => {
-                // Copying an existing RegExp keeps its trust; a string is data.
-                let (src, flags, trusted) = match a(0) {
-                    V::Obj(o) if matches!(o.0.borrow().kind, Kind::Regex(..)) => {
-                        let d = o.0.borrow();
-                        let Kind::Regex(re, s, f, _) = &d.kind else {
-                            unreachable!()
-                        };
-                        (s.to_string(), f.to_string(), re.is_full())
-                    }
-                    v => (self.to_str(&v)?.to_string(), String::new(), false),
-                };
-                let flags = match a(1) {
-                    V::Undef => flags,
-                    f => self.to_str(&f)?.to_string(),
-                };
-                self.regex_from(&src, &flags, trusted)?
-            }
+            "RegExp" => self.regexp_construct(&a(0), &a(1), false)?,
             "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" => {
                 let msg = match a(0) {
                     V::Undef => String::new(),
@@ -1140,7 +994,7 @@ impl<'p> Interp<'p> {
             "a" => return self.array_method(name, &this, &args),
             "map" | "set" => return self.collection_method(name, &this, &args),
             "d" => return self.date_method(name, &this, &args),
-            "re" => return self.regex_method(name, &this, &args),
+            "re" => return self.regexp_method(name, &this, &args),
             "React" | "ReactDOM" | "hook" => return self.react_native(name, &this, &args),
             "url" | "usp" => return self.url_method(name, &this, &args),
             "fs" => return self.fs_native(name, &args),
@@ -1633,7 +1487,7 @@ impl<'p> Interp<'p> {
             }
             "URL.canParse" => return self.url_can_parse(&args),
             "Symbol.for" => self.registered_symbol(&self.to_str(&a(0))?),
-            "RegExp" => self.construct_native("RegExp", args, None)?,
+            "RegExp" => self.regexp_construct(&a(0), &a(1), true)?,
             "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" => {
                 self.construct_native(name, args, None)?
             }
@@ -1790,6 +1644,14 @@ impl<'p> Interp<'p> {
     }
 
     fn string_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
+        if matches!(
+            name,
+            "s.match" | "s.matchAll" | "s.replace" | "s.replaceAll" | "s.search" | "s.split"
+        ) {
+            if let Some(v) = self.string_regexp(name, this, args)? {
+                return Ok(v);
+            }
+        }
         let s = self.this_str(this)?;
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
         let u = || self.units_of(&s);
@@ -2039,12 +1901,13 @@ impl<'p> Interp<'p> {
             "s.split" => {
                 let limit = match a(1) {
                     V::Undef => usize::MAX,
-                    l => self.to_num(&l)? as u32 as usize,
+                    l => super::regexp::to_uint32(self.to_num(&l)?) as usize,
                 };
                 let sep = a(0);
                 let mut parts: Vec<V> = match &sep {
                     V::Undef => vec![V::Str(s.clone())],
-                    V::Obj(o) if matches!(o.0.borrow().kind, Kind::Regex(..)) => {
+                    // Only a plain regular expression reaches here as one (`string_regexp` has the rest).
+                    V::Obj(o) if self.plain_regex(&sep).is_some() => {
                         let re = regex_of(o);
                         let mut out = Vec::new();
                         let mut last = 0;
@@ -2089,11 +1952,12 @@ impl<'p> Interp<'p> {
                 let pat = a(0);
                 let rep = a(1);
                 if let V::Obj(o) = &pat {
-                    if matches!(o.0.borrow().kind, Kind::Regex(..)) {
+                    if self.plain_regex(&pat).is_some() {
                         let re = regex_of(o);
                         let global = regex_flags(o).contains('g');
-                        if name == "s.replaceAll" && !global {
-                            return self.type_error("replaceAll must be called with a global RegExp");
+                        if global {
+                            // The search starts at 0 and ends where nothing more is found, which sets it back to 0.
+                            self.set(&pat, "lastIndex", V::Num(0.0))?;
                         }
                         // A template is read once, not once per match; one without `$` is copied as it is.
                         let template = if rep.type_of() == "function" {
@@ -2187,7 +2051,11 @@ impl<'p> Interp<'p> {
                             offset += at + ch.len_utf8();
                             rest = &rest[at + ch.len_utf8()..];
                         } else {
+                            // The empty text is found once more at the very end, and then the search is over.
                             rest = "";
+                            if name == "s.replaceAll" {
+                                break;
+                            }
                         }
                     } else {
                         offset += step;
@@ -2200,65 +2068,33 @@ impl<'p> Interp<'p> {
                 out.push_str(rest);
                 V::Str(Rc::from(out))
             }
-            "s.match" | "s.matchAll" | "s.search" => {
-                let pat = match a(0) {
-                    V::Obj(o) if matches!(o.0.borrow().kind, Kind::Regex(..)) => V::Obj(o),
-                    V::Undef => self.regex("(?:)", "")?,
-                    other => self.regex(
-                        &regex_escape_src(&self.to_str(&other)?),
-                        if name == "s.matchAll" { "g" } else { "" },
-                    )?,
+            // Only a plain regular expression reaches here (`string_regexp` has the rest).
+            "s.match" | "s.search" => {
+                let pat = a(0);
+                let Some(o) = pat.obj().cloned() else {
+                    return self.unsupported(name);
                 };
-                let o = pat.obj().unwrap().clone();
                 let re = regex_of(&o);
-                let global = regex_flags(&o).contains('g');
+                let flags = regex_flags(&o);
                 match name {
                     "s.search" => V::Num(re.find(&s).map(|m| utf16_index(&s, m.start()) as f64).unwrap_or(-1.0)),
-                    "s.match" if global => {
+                    _ if flags.contains('g') => {
                         let all: Vec<V> = re.find_iter(&s).into_iter().map(|m| V::str(m.as_str())).collect();
+                        self.set(&pat, "lastIndex", V::Num(0.0))?;
                         if all.is_empty() {
                             V::Null
                         } else {
                             self.array(all)
                         }
                     }
-                    "s.match" => match re.captures(&s) {
-                        Some(c) => self.match_array(&re, &c, &s),
+                    _ => match re.captures(&s) {
+                        Some(c) => self.match_result(&re, &c, &s, flags.contains('d')),
                         None => V::Null,
                     },
-                    _ => {
-                        let all: Vec<V> = re
-                            .captures_iter(&s)
-                            .into_iter()
-                            .map(|c| self.match_array(&re, &c, &s))
-                            .collect();
-                        self.array(all)
-                    }
                 }
             }
             _ => return self.unsupported(format!("String.prototype.{}", &name[2..])),
         })
-    }
-
-    pub fn match_array(&self, re: &Re, c: &Caps, s: &str) -> V {
-        let items: Vec<V> = c
-            .iter()
-            .map(|g| g.map(|g| V::str(g.as_str())).unwrap_or(V::Undef))
-            .collect();
-        let arr = O::new(Kind::Array(items), None);
-        arr.set_own("index", V::Num(utf16_index(s, c.get(0).unwrap().start()) as f64));
-        arr.set_own("input", V::str(s));
-        let names: Vec<&str> = re.capture_names().collect();
-        if names.is_empty() {
-            arr.set_own("groups", V::Undef);
-        } else {
-            let g = O::new(Kind::Plain, None);
-            for n in names {
-                g.set_own(n, c.name(n).map(|m| V::str(m.as_str())).unwrap_or(V::Undef));
-            }
-            arr.set_own("groups", V::Obj(g));
-        }
-        V::Obj(arr)
     }
 
     /// What a replacer function returns for one match: called with the match, its groups, where it starts and
@@ -2888,59 +2724,6 @@ impl<'p> Interp<'p> {
         })
     }
 
-    fn regex_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
-        let Some(o) = this.obj().cloned() else {
-            return self.type_error("not a RegExp");
-        };
-        let s = self.to_str(&args.first().cloned().unwrap_or(V::Undef))?;
-        let re = regex_of(&o);
-        let flags = regex_flags(&o);
-        let sticky_or_global = flags.contains('g') || flags.contains('y');
-        let last = match &o.0.borrow().kind {
-            Kind::Regex(_, _, _, l) => *l,
-            _ => 0,
-        };
-        if name == "re.toString" {
-            return Ok(V::Str(self.to_str(this)?));
-        }
-        if name == "re.test" && !sticky_or_global {
-            // Neither the match nor `lastIndex` is wanted: only whether there is one.
-            return Ok(V::Bool(re.is_match(&s)));
-        }
-        let start = if sticky_or_global { byte_index(&s, last) } else { 0 };
-        if start > s.len() {
-            set_last(&o, 0);
-            return Ok(if name == "re.test" { V::Bool(false) } else { V::Null });
-        }
-        let found = re
-            .captures_at(&s, start)
-            .filter(|c| !flags.contains('y') || c.get(0).unwrap().start() == start);
-        match found {
-            Some(c) => {
-                if sticky_or_global {
-                    let m = c.get(0).unwrap();
-                    let end = if m.start() == m.end() {
-                        m.end() + s[m.end()..].chars().next().map(|c| c.len_utf8()).unwrap_or(1)
-                    } else {
-                        m.end()
-                    };
-                    set_last(&o, utf16_index(&s, end.min(s.len())) + usize::from(end > s.len()));
-                }
-                Ok(if name == "re.test" {
-                    V::Bool(true)
-                } else {
-                    self.match_array(&re, &c, &s)
-                })
-            }
-            None => {
-                if sticky_or_global {
-                    set_last(&o, 0);
-                }
-                Ok(if name == "re.test" { V::Bool(false) } else { V::Null })
-            }
-        }
-    }
-
     fn date_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
         let Some(o) = this.obj().cloned() else {
             return self.type_error("not a Date");
@@ -3126,21 +2909,6 @@ fn regex_flags(o: &O) -> Rc<str> {
         _ => Rc::from(""),
     }
 }
-fn set_last(o: &O, v: usize) {
-    if let Kind::Regex(_, _, _, l) = &mut o.0.borrow_mut().kind {
-        *l = v;
-    }
-}
-fn regex_escape_src(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        if "\\^$.|?*+()[]{}/".contains(c) {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
-}
 /// A replacement string for a string pattern: `$&`, `` $` ``, `$'` and `$$`.
 /// A replacement template for one regular-expression match: `$$`, `$&`, `` $` ``, `$'`, `$1`–`$99` and `$<name>`
 /// are filled in, and everything else is copied.
@@ -3172,7 +2940,7 @@ fn expand_template(out: &mut String, template: &str, c: &Caps, s: &str) {
                     None => None,
                 }
             }
-            b'<' => template[i + 2..].find('>').map(|end| {
+            b'<' if c.has_names() => template[i + 2..].find('>').map(|end| {
                 let name = &template[i + 2..i + 2 + end];
                 (3 + end, c.name(name).map(|x| x.as_str()).unwrap_or(""))
             }),
