@@ -486,12 +486,10 @@ fn statement_at(s: &S, label: Option<&'static str>) -> St {
             let pass = Pass::of(l);
             Box::new(move |it, cx| {
                 let target = of(it, cx)?;
-                let keys = match &target {
-                    V::Obj(o) => it.own_keys(o)?,
-                    V::Str(s) => (0..s.chars().count()).map(|i| Rc::from(i.to_string())).collect(),
-                    _ => vec![],
-                };
-                for k in keys {
+                for k in it.for_in_keys(&target)? {
+                    if !it.for_in_has(&target, &k) {
+                        continue;
+                    }
                     let inner = pass.enter(it, cx);
                     let flow = bind(it, inner.as_ref().unwrap_or(cx), V::Str(k))
                         .and_then(|()| body.run(it, inner.as_ref().unwrap_or(cx)));
@@ -1325,7 +1323,10 @@ fn other(e: &'static E) -> Ex {
                     let o = o.get(it, cx)?;
                     let k = it.key(&p.get(it, cx)?)?;
                     if let V::Obj(obj) = o {
-                        obj.0.borrow_mut().props.shift_remove(&k);
+                        let mut d = obj.0.borrow_mut();
+                        if d.props.shift_remove(&k).is_some() {
+                            d.set_hidden(&k, false);
+                        }
                     }
                     Ok(V::Bool(true))
                 })

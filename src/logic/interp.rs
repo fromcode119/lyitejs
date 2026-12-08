@@ -406,6 +406,14 @@ impl<'p> Interp<'p> {
                     .insert(super::props::intern(n), Slot::Accessor(get, Some(set)));
             }
         }
+        // Class members are not enumerable: `for…in` over an instance does not list its methods.
+        for o in [&prototype, &class_obj] {
+            let keys = o.all_keys();
+            let mut d = o.0.borrow_mut();
+            for k in keys {
+                d.set_hidden(&k, true);
+            }
+        }
         if let Some(id) = register {
             self.set_global(id, class_v.clone());
         }
@@ -936,12 +944,10 @@ impl<'p> Interp<'p> {
             }
             S::ForIn { pat, of, body, l } => {
                 let target = self.eval(of, cx)?;
-                let keys = match &target {
-                    V::Obj(o) => self.own_keys(o)?,
-                    V::Str(s) => (0..s.chars().count()).map(|i| Rc::from(i.to_string())).collect(),
-                    _ => vec![],
-                };
-                for k in keys {
+                for k in self.for_in_keys(&target)? {
+                    if !self.for_in_has(&target, &k) {
+                        continue;
+                    }
                     let inner = self.scoped(cx, l);
                     let inner = inner.as_ref().unwrap_or(cx);
                     self.bind(pat, V::Str(k), inner, true)?;
@@ -1313,7 +1319,10 @@ impl<'p> Interp<'p> {
                     let o = self.eval(o, cx)?;
                     let k = self.key(&self.eval(p, cx)?)?;
                     if let V::Obj(obj) = o {
-                        obj.0.borrow_mut().props.shift_remove(&k);
+                        let mut d = obj.0.borrow_mut();
+                        if d.props.shift_remove(&k).is_some() {
+                            d.set_hidden(&k, false);
+                        }
                     }
                 }
                 Ok(V::Bool(true))
@@ -1479,6 +1488,61 @@ impl<'p> Interp<'p> {
             .collect())
     }
 
+    /// The keys a `for…in` loop visits, in order: the object's own enumerable keys, then those of each prototype,
+    /// a key seen at a nearer level (enumerable or not) never again.
+    pub(crate) fn for_in_keys(&self, target: &V) -> R<Vec<Rc<str>>> {
+        let o = match target {
+            V::Obj(o) => o.clone(),
+            V::Str(s) => return Ok((0..self.utf16_len(s)).map(|i| Rc::from(i.to_string())).collect()),
+            _ => return Ok(vec![]),
+        };
+        if o.0.borrow().proto.is_none() {
+            return self.own_keys(&o);
+        }
+        let mut out = Vec::new();
+        let mut seen: HashSet<Rc<str>> = HashSet::new();
+        let mut cur = Some(o);
+        while let Some(c) = cur {
+            if matches!(c.0.borrow().kind, Kind::Proxy(..)) {
+                // A proxy answers its own keys through its trap; what is above it is not looked at.
+                for k in self.own_keys(&c)? {
+                    if seen.insert(k.clone()) {
+                        out.push(k);
+                    }
+                }
+                break;
+            }
+            let all = c.all_keys();
+            let d = c.0.borrow();
+            for k in all {
+                if seen.insert(k.clone()) && !d.is_hidden(&k) {
+                    out.push(k);
+                }
+            }
+            cur = d.proto.clone();
+        }
+        Ok(out)
+    }
+
+    /// Whether a `for…in` loop still visits `key`: a key deleted before its turn is skipped.
+    pub(crate) fn for_in_has(&self, target: &V, key: &str) -> bool {
+        let V::Obj(o) = target else { return true };
+        let mut cur = Some(o.clone());
+        while let Some(c) = cur {
+            let d = c.0.borrow();
+            match &d.kind {
+                Kind::Proxy(..) => return true,
+                Kind::Array(items) if key.parse::<usize>().is_ok_and(|i| i < items.len()) => return true,
+                _ => {}
+            }
+            if d.props.contains_key(key) {
+                return true;
+            }
+            cur = d.proto.clone();
+        }
+        false
+    }
+
     pub fn copy_props(&self, src: &V, into: &O) -> R<()> {
         self.copy_props_room(src, into, 0)
     }
@@ -1492,6 +1556,7 @@ impl<'p> Interp<'p> {
                 {
                     let from = s.0.borrow();
                     let simple = matches!(from.kind, Kind::Plain)
+                        && from.hidden.is_none()
                         && from.props.iter().all(|(k, v)| {
                             matches!(v, Slot::Data(_))
                                 && !k.as_bytes().first().is_some_and(u8::is_ascii_digit)
@@ -2015,7 +2080,9 @@ impl<'p> Interp<'p> {
                             drop(d);
                             let p = O::new(Kind::Plain, None);
                             p.set_own("constructor", target.clone());
+                            p.hide("constructor");
                             o.set_own("prototype", V::Obj(p.clone()));
+                            o.hide("prototype");
                             return Ok(V::Obj(p));
                         }
                         Kind::Native(n, _) => {
@@ -2336,6 +2403,7 @@ impl<'p> Interp<'p> {
             proto: None,
             frozen: false,
             mark: Cell::new(0),
+            hidden: None,
         }
     }
 }

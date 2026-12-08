@@ -1142,9 +1142,9 @@ impl<'p> Interp<'p> {
             "o.propertyIsEnumerable" => V::Bool(
                 this.obj()
                     .map(|o| {
-                        o.0.borrow()
-                            .props
-                            .contains_key(&self.key(&a(0)).unwrap_or_else(|_| Rc::from("")))
+                        let k = self.key(&a(0)).unwrap_or_else(|_| Rc::from(""));
+                        let d = o.0.borrow();
+                        d.props.contains_key(&k) && !d.is_hidden(&k)
                     })
                     .unwrap_or(false),
             ),
@@ -1340,13 +1340,20 @@ impl<'p> Interp<'p> {
                 let k = self.key(&a(1))?;
                 let get = self.get_str(&desc, "get")?;
                 let set = self.get_str(&desc, "set")?;
+                let enumerable = self.get_str(&desc, "enumerable")?;
+                let existed = o.0.borrow().props.contains_key(&k);
                 if !get.is_nullish() || !set.is_nullish() {
                     o.0.borrow_mut().props.insert(
-                        k,
+                        k.clone(),
                         Slot::Accessor((!get.is_nullish()).then_some(get), (!set.is_nullish()).then_some(set)),
                     );
                 } else {
                     o.set_own(&k, self.get_str(&desc, "value")?);
+                }
+                // A new property is enumerable only when the descriptor says so; an existing one keeps what it
+                // was unless the descriptor names it.
+                if !existed || !matches!(enumerable, V::Undef) {
+                    o.0.borrow_mut().set_hidden(&k, !enumerable.truthy());
                 }
                 a(0)
             }
@@ -1355,12 +1362,13 @@ impl<'p> Interp<'p> {
                 if let Some(d) = self.proxy_own_descriptor(&a(0), &k)? {
                     return Ok(d);
                 }
+                let enumerable = a(0).obj().is_some_and(|o| !o.0.borrow().is_hidden(&k));
                 match a(0).obj().and_then(|o| o.own(&k)) {
                     Some(Slot::Data(v)) => {
                         let d = O::new(Kind::Plain, None);
                         d.set_own("value", v);
                         d.set_own("writable", V::Bool(true));
-                        d.set_own("enumerable", V::Bool(true));
+                        d.set_own("enumerable", V::Bool(enumerable));
                         d.set_own("configurable", V::Bool(true));
                         V::Obj(d)
                     }
@@ -1368,6 +1376,8 @@ impl<'p> Interp<'p> {
                         let d = O::new(Kind::Plain, None);
                         d.set_own("get", g.unwrap_or(V::Undef));
                         d.set_own("set", s.unwrap_or(V::Undef));
+                        d.set_own("enumerable", V::Bool(enumerable));
+                        d.set_own("configurable", V::Bool(true));
                         V::Obj(d)
                     }
                     None => V::Undef,
