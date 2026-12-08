@@ -47,11 +47,7 @@ pub fn read_at(file: &Rc<std::fs::File>, at: u64, len: usize) -> Result<Vec<u8>,
 }
 
 /// Parses a piece of the program file that was read from `at`; the function bodies in it stay in the file.
-pub fn parse_at<T: serde::de::DeserializeOwned>(
-    file: &Rc<std::fs::File>,
-    at: u64,
-    text: &[u8],
-) -> Result<T, String> {
+pub fn parse_at<T: serde::de::DeserializeOwned>(file: &Rc<std::fs::File>, at: u64, text: &[u8]) -> Result<T, String> {
     let text = split_bodies(text, at);
     let outer = FILE.with(|f| f.borrow_mut().replace(file.clone()));
     let parsed = serde_json::from_slice(&text).map_err(|e| e.to_string());

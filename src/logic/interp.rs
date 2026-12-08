@@ -2388,7 +2388,12 @@ impl<'p> Interp<'p> {
                         Kind::Func(c) if (key == "length" || key == "name") && !d.props.contains_key(key) => {
                             if d.attrs.is_none() {
                                 return Ok(if key == "length" {
-                                    let n = c.func.params().iter().take_while(|p| p.def.is_none() && !p.rest).count();
+                                    let n = c
+                                        .func
+                                        .params()
+                                        .iter()
+                                        .take_while(|p| p.def.is_none() && !p.rest)
+                                        .count();
                                     V::Num(n as f64)
                                 } else {
                                     V::Str(c.func.name.clone().unwrap_or_else(|| Rc::from("")))

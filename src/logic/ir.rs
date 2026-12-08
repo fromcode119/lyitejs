@@ -149,7 +149,7 @@ thread_local! {
 
 impl GlobalSource {
     /// Where the text `raw` is: its place in the program file being read, or the text itself.
-    fn of<'de>(raw: &'de serde_json::value::RawValue) -> GlobalSource {
+    fn of(raw: &serde_json::value::RawValue) -> GlobalSource {
         LOADING.with(|l| match &*l.borrow() {
             Some(loading) => GlobalSource::File {
                 file: loading.file.clone(),

@@ -65,7 +65,11 @@ pub struct Table {
 impl Table {
     fn new(entries: Vec<(Arc<str>, Node)>) -> Table {
         let n = entries.len();
-        let mut by_key: Vec<u32> = if n > LINEAR_UP_TO { (0..n as u32).collect() } else { Vec::new() };
+        let mut by_key: Vec<u32> = if n > LINEAR_UP_TO {
+            (0..n as u32).collect()
+        } else {
+            Vec::new()
+        };
         let duplicate = if n > LINEAR_UP_TO {
             by_key.sort_by(|&a, &b| entries[a as usize].0.cmp(&entries[b as usize].0).then(a.cmp(&b)));
             by_key
@@ -301,7 +305,10 @@ mod tests {
         let frozen = Frozen::from_slice(text).unwrap();
         let wanted: serde_json::Value = serde_json::from_slice(text).unwrap();
         assert_eq!(serde_json::to_value(&frozen.root).unwrap(), wanted);
-        assert_eq!(serde_json::to_string(&frozen.root).unwrap(), serde_json::to_string(&wanted).unwrap());
+        assert_eq!(
+            serde_json::to_string(&frozen.root).unwrap(),
+            serde_json::to_string(&wanted).unwrap()
+        );
     }
 
     #[test]
@@ -313,8 +320,13 @@ mod tests {
         text.push_str("\"k5\":\"again\"}");
         let frozen = Arc::new(Frozen::from_slice(text.as_bytes()).unwrap());
         let wanted: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(serde_json::to_string(&frozen.root).unwrap(), serde_json::to_string(&wanted).unwrap());
-        let Node::Obj(table) = &frozen.root else { panic!("an object") };
+        assert_eq!(
+            serde_json::to_string(&frozen.root).unwrap(),
+            serde_json::to_string(&wanted).unwrap()
+        );
+        let Node::Obj(table) = &frozen.root else {
+            panic!("an object")
+        };
         assert!(matches!(&table.entries[table.find("k5").unwrap()].1, Node::Str(s) if &**s == "again"));
         assert!(table.find("k100").is_none());
     }
@@ -323,9 +335,13 @@ mod tests {
     fn same_text_is_the_same_memory() {
         let a = Frozen::from_slice(br#"{"greeting":"a longer sentence that repeats"}"#).unwrap();
         let b = Frozen::from_slice(br#"{"greeting":"a longer sentence that repeats"}"#).unwrap();
-        let (Node::Obj(x), Node::Obj(y)) = (&a.root, &b.root) else { panic!("objects") };
+        let (Node::Obj(x), Node::Obj(y)) = (&a.root, &b.root) else {
+            panic!("objects")
+        };
         assert!(Arc::ptr_eq(&x.entries[0].0, &y.entries[0].0));
-        let (Node::Str(x), Node::Str(y)) = (&x.entries[0].1, &y.entries[0].1) else { panic!("strings") };
+        let (Node::Str(x), Node::Str(y)) = (&x.entries[0].1, &y.entries[0].1) else {
+            panic!("strings")
+        };
         assert!(Arc::ptr_eq(x, y));
     }
 }

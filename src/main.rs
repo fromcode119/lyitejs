@@ -302,7 +302,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                         options.write_token = Some(token.trim().to_string());
                     }
                     "--max-shared-bytes" => {
-                        options.max_shared_bytes = value()?.parse().map_err(|_| "--max-shared-bytes must be a number")?
+                        options.max_shared_bytes =
+                            value()?.parse().map_err(|_| "--max-shared-bytes must be a number")?
                     }
                     "--max-results" => {
                         options.max_results = value()?.parse().map_err(|_| "--max-results must be a number")?
