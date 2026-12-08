@@ -875,9 +875,13 @@ fn pat_suspends(p: &Pat) -> bool {
     match p {
         Pat::Id { .. } => false,
         Pat::Target { t } => suspends(t),
-        Pat::Obj { props, .. } => props.iter().any(|p| {
-            p.computed.as_ref().is_some_and(suspends) || p.def.as_ref().is_some_and(suspends) || pat_suspends(&p.pat)
-        }),
+        Pat::Obj { props, rp, .. } => {
+            props.iter().any(|p| {
+                p.computed.as_ref().is_some_and(suspends)
+                    || p.def.as_ref().is_some_and(suspends)
+                    || pat_suspends(&p.pat)
+            }) || rp.as_deref().is_some_and(pat_suspends)
+        }
         Pat::Arr { items, rp, .. } => {
             items
                 .iter()
