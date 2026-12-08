@@ -1343,13 +1343,7 @@ fn other(e: &'static E) -> Ex {
                 Box::new(move |it, cx| {
                     let o = o.get(it, cx)?;
                     let k = it.key(&p.get(it, cx)?)?;
-                    if let V::Obj(obj) = o {
-                        let mut d = obj.0.borrow_mut();
-                        if d.props.shift_remove(&k).is_some() {
-                            d.set_hidden(&k, false);
-                        }
-                    }
-                    Ok(V::Bool(true))
+                    it.delete_value(&o, &k)
                 })
             }
             _ => Box::new(|_, _| Ok(V::Bool(true))),

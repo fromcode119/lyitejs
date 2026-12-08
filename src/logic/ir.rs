@@ -233,6 +233,9 @@ pub struct Func {
     /// Whether the function reads `arguments`, so the list is made only for one that does.
     #[serde(default)]
     pub args: bool,
+    /// The function's `name`: its own, or the one of the variable or key it is assigned to where it is written.
+    #[serde(default)]
+    pub name: Option<Rc<str>>,
     #[serde(skip)]
     pub layout: Lay,
 }
@@ -283,6 +286,9 @@ pub struct Cls {
     /// made in before its static parts run.
     #[serde(default, rename = "selfName")]
     pub self_name: Option<Rc<str>>,
+    /// The class's `name`: its own, or the variable's it is assigned to where it is written.
+    #[serde(default)]
+    pub name: Option<Rc<str>>,
     /// Legacy decorators of the class itself; one that returns a value replaces the class.
     #[serde(default)]
     pub decorators: Box<[E]>,

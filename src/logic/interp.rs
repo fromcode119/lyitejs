@@ -128,6 +128,8 @@ pub struct Interp<'p> {
     /// The generators whose bodies are running, innermost last: a `yield` stops the last one.
     /// `None` marks an `async` function called from one, whose `await`s are its own.
     pub(crate) running: RefCell<Vec<Option<Rc<super::generator::Gen>>>>,
+    /// Whether this world has made a generator: only then does a collection look for one still unfinished.
+    pub(crate) made_generator: Cell<bool>,
     pub react: super::render::ReactState,
     /// Object and array literals, made once per world as a module would hold them (see `E::Lit`).
     lits: RefCell<HashMap<usize, V, foldhash::fast::RandomState>>,
@@ -136,6 +138,8 @@ pub struct Interp<'p> {
     units: RefCell<Vec<KeptUnits>>,
     /// Values a host stored by name to pass to later renders without sending them again (see `World::keep`).
     pub kept: RefCell<Vec<(String, V)>>,
+    /// Whether the program has changed a built-in prototype (see `intrinsics`).
+    pub(crate) patched: Cell<bool>,
 }
 
 impl<'p> Interp<'p> {
@@ -164,10 +168,12 @@ impl<'p> Interp<'p> {
             evaluated: RefCell::new(HashSet::default()),
             stack_base: Cell::new(0),
             running: RefCell::new(Vec::new()),
+            made_generator: Cell::new(false),
             react: Default::default(),
             lits: RefCell::new(HashMap::default()),
             units: RefCell::new(Vec::new()),
             kept: RefCell::new(Vec::new()),
+            patched: Cell::new(false),
         }
     }
 
@@ -303,8 +309,16 @@ impl<'p> Interp<'p> {
         if let Some(v) = self.natives.borrow().get(name) {
             return v.clone();
         }
-        let v = V::Obj(O::new(Kind::Native(name, None), None));
+        let kind = if super::intrinsics::is_builtin_object(name) {
+            Kind::Builtin(name)
+        } else {
+            Kind::Native(name, None)
+        };
+        let o = O::new(kind, None);
+        let v = V::Obj(o.clone());
         self.natives.borrow_mut().insert(name, v.clone());
+        // Its own properties, which may name built-ins that name it in turn: it is found by then.
+        self.realize(name, &o);
         v
     }
 
@@ -521,6 +535,12 @@ impl<'p> Interp<'p> {
             Kind::Native(n, _) => Some(*n),
             Kind::Func(c) if c.func.gen => return self.type_error("not a constructor"),
             Kind::Func(_) => None,
+            // `new` of a bound function constructs the function it calls, with the bound arguments first.
+            Kind::Bound(t, _, bargs) => {
+                let (t, mut all) = (t.clone(), bargs.clone());
+                all.extend(args);
+                return self.construct(&t, all);
+            }
             _ => return self.type_error("not a constructor"),
         };
         match native {
@@ -647,6 +667,7 @@ impl<'p> Interp<'p> {
                 drop(d);
                 self.call(&t, this, args)
             }
+            Kind::Builtin("Function.prototype") => Ok(V::Undef),
             _ => {
                 drop(d);
                 self.type_error(format!("{} is not a function", self.describe(f)))
@@ -1346,12 +1367,7 @@ impl<'p> Interp<'p> {
                 if let E::Get { o, p, .. } = &**t {
                     let o = self.eval(o, cx)?;
                     let k = self.key(&self.eval(p, cx)?)?;
-                    if let V::Obj(obj) = o {
-                        let mut d = obj.0.borrow_mut();
-                        if d.props.shift_remove(&k).is_some() {
-                            d.set_hidden(&k, false);
-                        }
-                    }
+                    return self.delete_value(&o, &k);
                 }
                 Ok(V::Bool(true))
             }
@@ -1452,7 +1468,7 @@ impl<'p> Interp<'p> {
                 Ok(V::Obj(o))
             }
             E::Fn { func } => Ok(self.closure(func, cx)),
-            E::Class { cls } => self.class(cls, cx, "", None),
+            E::Class { cls } => self.class(cls, cx, cls.name.as_deref().unwrap_or(""), None),
             E::El { ty, props, children } => self.element(ty, props, children, cx),
             E::Regex { src, flags } => self.regex_from(src, flags, true),
             E::Tpl { parts } => {
@@ -1585,7 +1601,7 @@ impl<'p> Interp<'p> {
                 {
                     let from = s.0.borrow();
                     let simple = matches!(from.kind, Kind::Plain)
-                        && from.hidden.is_none()
+                        && from.attrs.is_none()
                         && from.props.iter().all(|(k, v)| {
                             matches!(v, Slot::Data(_))
                                 && !k.as_bytes().first().is_some_and(u8::is_ascii_digit)
@@ -1844,7 +1860,7 @@ impl<'p> Interp<'p> {
             if let Kind::Native(n, _) = &c.0.borrow().kind {
                 let d = o.0.borrow();
                 // An error answers through its prototype chain, as a class that extends one does.
-                let error_type = matches!(*n, "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError");
+                let error_type = *n != "Error" && super::intrinsics::ERROR_TYPES.contains(n);
                 if error_type || (*n == "Error" && !matches!(d.kind, Kind::Error)) {
                     drop(d);
                 } else {
@@ -1868,11 +1884,14 @@ impl<'p> Interp<'p> {
                 }
             }
         }
+        if cur.is_none() {
+            cur = v.obj().and_then(|o| self.proto_of(o));
+        }
         while let Some(p) = cur {
             if p.ptr_eq(&proto) {
                 return Ok(true);
             }
-            cur = p.0.borrow().proto.clone();
+            cur = self.proto_of(&p);
         }
         Ok(false)
     }
@@ -1884,6 +1903,26 @@ impl<'p> Interp<'p> {
         if is_date {
             return Ok(V::Str(self.to_str(v)?));
         }
+        let prim = match &o.0.borrow().kind {
+            Kind::Prim(p) => Some(p.clone()),
+            _ => None,
+        };
+        if let Some(p) = prim {
+            if !self.patched.get() {
+                return Ok(p);
+            }
+            // A wrapper's `valueOf` and `toString`, wherever they come from.
+            for name in ["valueOf", "toString"] {
+                let f = self.get_str(v, name)?;
+                if f.obj().is_some_and(|f| f.is_callable()) {
+                    let r = self.call(&f, v.clone(), vec![])?;
+                    if !matches!(r, V::Obj(_)) {
+                        return Ok(r);
+                    }
+                }
+            }
+            return self.type_error("Cannot convert object to primitive value");
+        }
         // A class with its own toString / valueOf.
         for name in ["valueOf", "toString"] {
             if let Some(f) = self.user_method(o, name) {
@@ -1893,7 +1932,23 @@ impl<'p> Interp<'p> {
                 }
             }
         }
+        if self.shadowed(o, "toString") {
+            // `toString` replaced by something that cannot be called, and `valueOf` gave no primitive.
+            return self.type_error("Cannot convert object to primitive value");
+        }
         Ok(V::Str(self.to_str(v)?))
+    }
+
+    /// Whether the object's own chain sets `name` to something that cannot be called, hiding the built-in one.
+    fn shadowed(&self, o: &O, name: &str) -> bool {
+        let mut cur = Some(o.clone());
+        while let Some(c) = cur {
+            if let Some(Slot::Data(f)) = c.own(name) {
+                return !f.obj().is_some_and(|x| x.is_callable());
+            }
+            cur = c.0.borrow().proto.clone();
+        }
+        false
     }
 
     fn user_method(&self, o: &O, name: &str) -> Option<V> {
@@ -1912,7 +1967,16 @@ impl<'p> Interp<'p> {
 
     pub fn to_num(&self, v: &V) -> R<f64> {
         match v {
-            V::Obj(_) => Ok(self.to_primitive(v)?.num()),
+            V::Obj(o) if matches!(o.0.borrow().kind, Kind::Symbol(_)) => {
+                self.type_error("Cannot convert a Symbol value to a number")
+            }
+            V::Obj(_) => {
+                let p = self.to_primitive(v)?;
+                if matches!(&p, V::Obj(o) if matches!(o.0.borrow().kind, Kind::Symbol(_))) {
+                    return self.type_error("Cannot convert a Symbol value to a number");
+                }
+                Ok(p.num())
+            }
             _ => Ok(v.num()),
         }
     }
@@ -1941,7 +2005,29 @@ impl<'p> Interp<'p> {
             V::Obj(o) => {
                 if let Some(f) = self.user_method(o, "toString") {
                     let r = self.call(&f, v.clone(), vec![])?;
-                    return self.to_str(&r);
+                    if !matches!(r, V::Obj(_)) {
+                        return self.to_str(&r);
+                    }
+                    // `toString` gave an object: `valueOf` may still give a primitive.
+                    if let Some(f) = self.user_method(o, "valueOf") {
+                        let r = self.call(&f, v.clone(), vec![])?;
+                        if !matches!(r, V::Obj(_)) {
+                            return self.to_str(&r);
+                        }
+                    }
+                    return self.type_error("Cannot convert object to primitive value");
+                }
+                if self.shadowed(o, "toString") {
+                    if let Some(f) = self.user_method(o, "valueOf") {
+                        let r = self.call(&f, v.clone(), vec![])?;
+                        if !matches!(r, V::Obj(_)) {
+                            return self.to_str(&r);
+                        }
+                    }
+                    return self.type_error("Cannot convert object to primitive value");
+                }
+                if matches!(o.0.borrow().kind, Kind::Symbol(_)) {
+                    return self.type_error("Cannot convert a Symbol value to a string");
                 }
                 let kind_text = {
                     let d = o.0.borrow();
@@ -1953,7 +2039,11 @@ impl<'p> Interp<'p> {
                         Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..) => {
                             Ok("function () { [native code] }".into())
                         }
-                        Kind::Symbol(d) => Ok(format!("Symbol({d})")),
+                        Kind::Prim(p) => {
+                            let p = p.clone();
+                            drop(d);
+                            return self.to_str(&p);
+                        }
                         // An instance of a class that extends an error type is written as an error is.
                         _ if self.inherits_error(o) => Ok(String::new()),
                         _ => Ok("[object Object]".into()),
@@ -2051,13 +2141,9 @@ impl<'p> Interp<'p> {
                         .map(|c| V::Str(Rc::from(String::from_utf16_lossy(&[*c]))))
                         .unwrap_or(V::Undef));
                 }
-                Ok(super::builtins::method_for(target, key)
-                    .map(|n| V::Obj(O::new(Kind::Native(n, Some(target.clone())), None)))
-                    .unwrap_or(V::Undef))
+                self.prim_member(target, key)
             }
-            V::Num(_) | V::Bool(_) => Ok(super::builtins::method_for(target, key)
-                .map(|n| V::Obj(O::new(Kind::Native(n, Some(target.clone())), None)))
-                .unwrap_or(V::Undef)),
+            V::Num(_) | V::Bool(_) => self.prim_member(target, key),
             V::Obj(o) => {
                 // Built-in kinds first: an array's length and items, a proxy's trap, a map's size.
                 {
@@ -2076,9 +2162,9 @@ impl<'p> Interp<'p> {
                             drop(d);
                             let trap = self.get_str(&h, "get")?;
                             if trap.is_nullish() {
-                                return self.get_str(&t, key);
+                                return self.get_from(&t, key, receiver);
                             }
-                            return self.call(&trap, h, vec![t, V::str(key), receiver.clone()]);
+                            return self.call(&trap, h, vec![t, self.key_value(key), receiver.clone()]);
                         }
                         Kind::Map(m) if key == "size" => return Ok(V::Num(m.len() as f64)),
                         Kind::Set(s) if key == "size" => return Ok(V::Num(s.len() as f64)),
@@ -2093,75 +2179,113 @@ impl<'p> Interp<'p> {
                             if key == "prototype" {
                                 return Ok(V::Obj(c.prototype.clone()));
                             }
-                            if key == "name" && !d.props.contains_key("name") {
+                            let gone = d.attrs.is_some() && d.stored_attr(key) & super::value::GONE != 0;
+                            if key == "name" && !d.props.contains_key("name") && !gone {
                                 return Ok(V::Str(c.name.clone()));
+                            }
+                            if key == "length" && !d.props.contains_key("length") && !gone {
+                                let n = c.cls.ctor.as_ref().map_or(0, |f| {
+                                    f.params.iter().take_while(|p| p.def.is_none() && !p.rest).count()
+                                });
+                                return Ok(V::Num(n as f64));
                             }
                         }
                         // A function's `length`: the parameters before the first with a default or the rest one.
-                        Kind::Func(c) if key == "length" && !d.props.contains_key("length") => {
-                            let n = c.func.params.iter().take_while(|p| p.def.is_none() && !p.rest).count();
-                            return Ok(V::Num(n as f64));
+                        Kind::Func(c) if (key == "length" || key == "name") && !d.props.contains_key(key) => {
+                            if d.attrs.is_none() {
+                                return Ok(if key == "length" {
+                                    let n = c.func.params.iter().take_while(|p| p.def.is_none() && !p.rest).count();
+                                    V::Num(n as f64)
+                                } else {
+                                    V::Str(c.func.name.clone().unwrap_or_else(|| Rc::from("")))
+                                });
+                            }
+                            drop(d);
+                            if let Some((Slot::Data(v), _)) = self.own_property(o, key)? {
+                                return Ok(v);
+                            }
+                            return self.get_from_chain(o, key, receiver);
                         }
-                        Kind::Func(_) if key == "prototype" => {
+                        Kind::Func(c) if key == "prototype" => {
                             if let Some(Slot::Data(v)) = d.props.get("prototype") {
                                 return Ok(v.clone());
+                            }
+                            if c.func.arrow || d.stored_attr("prototype") & super::value::GONE != 0 {
+                                drop(d);
+                                return self.get_from_chain(o, key, receiver);
                             }
                             drop(d);
                             let p = O::new(Kind::Plain, None);
                             p.set_own("constructor", target.clone());
                             p.hide("constructor");
                             o.set_own("prototype", V::Obj(p.clone()));
-                            o.hide("prototype");
+                            o.0.borrow_mut()
+                                .set_attr("prototype", super::value::NO_ENUM | super::value::NO_CONFIG);
                             return Ok(V::Obj(p));
+                        }
+                        Kind::Bound(..) if (key == "name" || key == "length") && !d.props.contains_key(key) => {
+                            drop(d);
+                            if let Some((Slot::Data(v), _)) = self.own_property(o, key)? {
+                                return Ok(v);
+                            }
+                            return self.get_from_chain(o, key, receiver);
+                        }
+                        Kind::Prim(V::Str(s)) => {
+                            let s = s.clone();
+                            if key == "length" || key.parse::<usize>().is_ok() {
+                                drop(d);
+                                return self.get_str(&V::Str(s), key);
+                            }
                         }
                         Kind::Native(n, _) => {
                             let n = *n;
-                            if !d.props.contains_key(key) {
+                            if !d.props.contains_key(key) && (d.attrs.is_none() || d.stored_attr(key) == 0) {
                                 drop(d);
                                 if let Some(v) = self.native_static(n, key)? {
                                     return Ok(v);
                                 }
-                                // What every function has: `call`, `apply`, `bind`.
-                                return Ok(super::builtins::method_for(target, key)
-                                    .map(|m| V::Obj(O::new(Kind::Native(m, Some(receiver.clone())), None)))
-                                    .unwrap_or(V::Undef));
+                            }
+                        }
+                        Kind::Builtin(n @ ("Intl" | "console")) => {
+                            let n = *n;
+                            if !d.props.contains_key(key) && (d.attrs.is_none() || d.stored_attr(key) == 0) {
+                                drop(d);
+                                if let Some(v) = self.native_static(n, key)? {
+                                    return Ok(v);
+                                }
                             }
                         }
                         _ => {}
                     }
                 }
-                let mut c = o.clone();
-                loop {
-                    // One borrow per object on the chain; only what is found is cloned.
-                    let next = {
-                        let d = c.0.borrow();
-                        match d.props.get(key) {
-                            Some(Slot::Data(v)) => return Ok(v.clone()),
-                            Some(Slot::Accessor(Some(g), _)) => {
-                                let g = g.clone();
-                                drop(d);
-                                return self.call(&g, receiver.clone(), vec![]);
-                            }
-                            Some(Slot::Accessor(None, _)) => return Ok(V::Undef),
-                            None => d.proto.clone(),
-                        }
-                    };
-                    match next {
-                        Some(p) => c = p,
-                        None => {
-                            // The end of the chain: what every object, function or array inherits.
-                            if let Some(n) = super::builtins::method_for(&V::Obj(c.clone()), key) {
-                                return Ok(V::Obj(O::new(Kind::Native(n, Some(receiver.clone())), None)));
-                            }
-                            if matches!(c.0.borrow().kind, Kind::Class(_)) {
-                                if let Some(n) = super::builtins::function_method(key) {
-                                    return Ok(V::Obj(O::new(Kind::Native(n, Some(receiver.clone())), None)));
-                                }
-                            }
-                            return Ok(V::Undef);
-                        }
+                self.get_from_chain(o, key, receiver)
+            }
+        }
+    }
+
+    /// `o[key]` read along the prototype chain, after what `get_from` answers for built-in kinds.
+    #[inline]
+    fn get_from_chain(&self, o: &O, key: &str, receiver: &V) -> R<V> {
+        let mut c = o.clone();
+        loop {
+            // One borrow per object on the chain; only what is found is cloned.
+            let next = {
+                let d = c.0.borrow();
+                match d.props.get(key) {
+                    Some(Slot::Data(v)) => return Ok(v.clone()),
+                    Some(Slot::Accessor(Some(g), _)) => {
+                        let g = g.clone();
+                        drop(d);
+                        return self.call(&g, receiver.clone(), vec![]);
                     }
+                    Some(Slot::Accessor(None, _)) => return Ok(V::Undef),
+                    None => d.proto.clone(),
                 }
+            };
+            match next {
+                Some(p) => c = p,
+                // The end of the chain: what every object, function or array inherits.
+                None => return self.inherited(&c, key, receiver),
             }
         }
     }
@@ -2177,7 +2301,7 @@ impl<'p> Interp<'p> {
                 "length" | "size" | "prototype" | "name" | "source" | "flags" | "global" | "lastIndex"
             );
         match base {
-            V::Str(_) | V::Num(_) | V::Bool(_) if !special => {
+            V::Str(_) | V::Num(_) | V::Bool(_) if !special && self.prim_fast() => {
                 Ok(super::builtins::method_for(base, key).map_or(Callee::Value(V::Undef), Callee::Native))
             }
             V::Obj(o) if !special && !matches!(o.0.borrow().kind, Kind::Proxy(..) | Kind::Native(..)) => {
@@ -2199,18 +2323,8 @@ impl<'p> Interp<'p> {
                     };
                     match next {
                         Some(p) => cur = p,
-                        None => {
-                            // The end of the chain: what every object, function or array inherits.
-                            if let Some(n) = super::builtins::method_for(&V::Obj(cur.clone()), key) {
-                                return Ok(Callee::Native(n));
-                            }
-                            if matches!(cur.0.borrow().kind, Kind::Class(_)) {
-                                if let Some(n) = super::builtins::function_method(key) {
-                                    return Ok(Callee::Native(n));
-                                }
-                            }
-                            return Ok(Callee::Value(V::Undef));
-                        }
+                        // The end of the chain: what every object, function or array inherits.
+                        None => return self.inherited_callee(&cur, key, base),
                     }
                 }
             }
@@ -2273,22 +2387,39 @@ impl<'p> Interp<'p> {
 
     pub fn has(&self, target: &V, key: &str) -> bool {
         let V::Obj(o) = target else { return false };
-        if let Kind::Array(items) = &o.0.borrow().kind {
-            if key == "length" {
+        match &o.0.borrow().kind {
+            Kind::Array(items) => {
+                if key == "length" {
+                    return true;
+                }
+                if let Ok(i) = key.parse::<usize>() {
+                    return i < items.len();
+                }
+            }
+            Kind::Prim(V::Str(s))
+                if key == "length" || key.parse::<usize>().is_ok_and(|i| i < s.encode_utf16().count()) =>
+            {
                 return true;
             }
-            if let Ok(i) = key.parse::<usize>() {
-                return i < items.len();
+            _ => {}
+        }
+        if matches!(key, "length" | "name") && matches!(o.0.borrow().kind, Kind::Func(_) | Kind::Class(_)) {
+            return true;
+        }
+        let mut cur = o.clone();
+        loop {
+            let next = {
+                let d = cur.0.borrow();
+                if d.props.contains_key(key) {
+                    return true;
+                }
+                d.proto.clone()
+            };
+            match next {
+                Some(p) => cur = p,
+                None => return self.inherits(&cur, key),
             }
         }
-        let mut cur = Some(o.clone());
-        while let Some(c) = cur {
-            if c.0.borrow().props.contains_key(key) {
-                return true;
-            }
-            cur = c.0.borrow().proto.clone();
-        }
-        false
     }
 
     pub fn set(&self, target: &V, key: &str, value: V) -> R<()> {
@@ -2308,12 +2439,17 @@ impl<'p> Interp<'p> {
                     self.describe(target)
                 ));
             }
-            return Ok(());
+            return self.type_error(format!(
+                "Cannot create property '{key}' on {} {}",
+                target.type_of(),
+                self.describe(target)
+            ));
         };
         {
             let mut d = o.0.borrow_mut();
             if d.frozen {
-                return Ok(());
+                drop(d);
+                return self.read_only(target, key);
             }
             if let Kind::Array(items) = &mut d.kind {
                 if key == "length" {
@@ -2324,6 +2460,13 @@ impl<'p> Interp<'p> {
                     if n as usize > items.len() + SPARSE_GAP {
                         return self.unsupported("growing an array by more than a million empty slots");
                     }
+                    if d.attrs.is_some() && d.stored_attr("length") & super::value::NO_WRITE != 0 {
+                        drop(d);
+                        return self.read_only(target, key);
+                    }
+                    let Kind::Array(items) = &mut d.kind else {
+                        unreachable!()
+                    };
                     self.charge((n as usize).saturating_sub(items.len()) * 16)?;
                     items.resize(n as usize, V::Undef);
                     return Ok(());
@@ -2333,17 +2476,57 @@ impl<'p> Interp<'p> {
                         return self.unsupported("writing far past the end of an array (a sparse array)");
                     }
                     if i >= items.len() {
+                        if d.closed || (d.attrs.is_some() && d.stored_attr("length") & super::value::NO_WRITE != 0) {
+                            drop(d);
+                            return self.type_error(format!("Cannot add property {key}, object is not extensible"));
+                        }
+                        let Kind::Array(items) = &mut d.kind else {
+                            unreachable!()
+                        };
                         self.charge((i + 1 - items.len()) * 16)?;
                         items.resize(i + 1, V::Undef);
                     }
+                    if d.attrs.is_some() && d.stored_attr(key) & super::value::NO_WRITE != 0 {
+                        drop(d);
+                        return self.read_only(target, key);
+                    }
+                    let Kind::Array(items) = &mut d.kind else {
+                        unreachable!()
+                    };
                     items[i] = value;
                     return Ok(());
                 }
             }
-            if let Kind::Proxy(..) = &d.kind {
-                return self.unsupported("writing through a Proxy");
+            match &d.kind {
+                Kind::Proxy(t, h) => {
+                    let (t, h) = (t.clone(), h.clone());
+                    drop(d);
+                    let trap = self.get_str(&h, "set")?;
+                    if trap.is_nullish() {
+                        return self.set_with(&t, key, held, value);
+                    }
+                    let ok = self.call(&trap, h, vec![t, self.key_value(key), value, target.clone()])?;
+                    if !ok.truthy() {
+                        return self.type_error(format!("'set' on proxy: trap returned falsish for property '{key}'"));
+                    }
+                    return Ok(());
+                }
+                Kind::Func(_) if matches!(key, "length" | "name") && !d.props.contains_key(key) => {
+                    drop(d);
+                    return self.read_only(target, key);
+                }
+                Kind::Prim(V::Str(_)) if key == "length" || key.parse::<usize>().is_ok() => {
+                    drop(d);
+                    return self.read_only(target, key);
+                }
+                k => self.touch(k),
             }
+            let read_only = d.attrs.is_some() && d.stored_attr(key) & super::value::NO_WRITE != 0;
             if let Some(slot @ Slot::Data(_)) = d.props.get_mut(key) {
+                if read_only {
+                    drop(d);
+                    return self.read_only(target, key);
+                }
                 *slot = Slot::Data(value);
                 return Ok(());
             }
@@ -2358,7 +2541,10 @@ impl<'p> Interp<'p> {
                     drop(d);
                     return match set {
                         Some(s) => self.call(&s, target.clone(), vec![value]).map(|_| ()),
-                        None => Ok(()),
+                        None => self.type_error(format!(
+                            "Cannot set property {key} of {} which has only a getter",
+                            self.describe(target)
+                        )),
                     };
                 }
                 match &d.proto {
@@ -2368,13 +2554,39 @@ impl<'p> Interp<'p> {
             };
             cur = next;
         }
+        if let Some(set) = self.inherited_setter(&cur, key) {
+            return match set {
+                Some(s) => self.call(&s, target.clone(), vec![value]).map(|_| ()),
+                None => self.type_error(format!(
+                    "Cannot set property {key} of {} which has only a getter",
+                    self.describe(target)
+                )),
+            };
+        }
         // Not an own property (that was written above) and no setter: a new one.
         let key = match held {
             Some(k) => k.clone(),
             None => super::props::intern(key),
         };
-        o.0.borrow_mut().props.push_new(key, Slot::Data(value));
+        let mut d = o.0.borrow_mut();
+        if d.closed {
+            drop(d);
+            return self.type_error(format!("Cannot add property {key}, object is not extensible"));
+        }
+        if d.attrs.is_some() {
+            // A property deleted from a built-in comes back as an ordinary one.
+            d.set_attr(&key, 0);
+        }
+        d.props.push_new(key, Slot::Data(value));
         Ok(())
+    }
+
+    /// An assignment to a read-only property, which the language refuses.
+    fn read_only<T>(&self, target: &V, key: &str) -> R<T> {
+        self.type_error(format!(
+            "Cannot assign to read only property '{key}' of {}",
+            self.describe(target)
+        ))
     }
 
     /// Everything a `for...of`, a spread or `Array.from` walks.
@@ -2422,8 +2634,11 @@ impl<'p> Interp<'p> {
             props: Default::default(),
             proto: None,
             frozen: false,
+            closed: false,
+            bare: false,
             mark: Cell::new(0),
-            hidden: None,
+            attrs: None,
+            slot: Cell::new(super::value::NO_SLOT),
         }
     }
 }

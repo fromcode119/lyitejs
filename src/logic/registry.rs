@@ -114,6 +114,9 @@ impl Interp<'_> {
                 Kind::Regex(..) => "RegExp.prototype",
                 Kind::Promise(_) => "Promise.prototype",
                 Kind::Symbol(_) => "Symbol.prototype",
+                // A built-in prototype or namespace (`Math`, `Intl`, `Array.prototype`).
+                Kind::Builtin(n) => n,
+                Kind::Prim(p) => return self.builtin_owner(p),
                 // A global object or constructor (`Math`, `Intl`, `Array`, `Intl.Locale`) for its static members.
                 Kind::Native(n, None) if !n.contains('.') || n.starts_with("Intl.") => {
                     if n.chars().next().is_some_and(|c| c.is_ascii_uppercase()) || *n == "console" {

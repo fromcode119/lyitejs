@@ -116,12 +116,10 @@ impl Interp<'_> {
             return self.type_error(format!("{} is not an object", self.describe(v)));
         }
         let m = self.get_str(v, "@@Symbol.iterator")?;
-        let it = if m.is_nullish() && self.builtin_list(v).is_some() {
-            self.get_iterator_object(v)?
-        } else if m.is_nullish() {
+        let it = if m.is_nullish() && self.builtin_list(v).is_none() {
             v.clone()
         } else {
-            self.call(&m, v.clone(), vec![])?
+            self.get_iterator_object(v)?
         };
         if !matches!(it, V::Obj(_)) {
             return self.type_error(format!("{} is not an object", self.describe(&it)));
@@ -192,7 +190,7 @@ impl Interp<'_> {
                         let inner = if m.is_nullish() {
                             it.get_iterator_object(&item)?
                         } else {
-                            it.call(&m, item, vec![])?
+                            it.call_iterator_method(&m, &item)?
                         };
                         if !matches!(inner, V::Obj(_)) {
                             return it.type_error("Result of the Symbol.iterator method is not an object");

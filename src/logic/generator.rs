@@ -15,8 +15,12 @@ use std::rc::Rc;
 
 use super::fiber::{Fiber, Suspender};
 use super::interp::{Ctl, Cx, Interp, R};
+use super::intrinsics::{put, FIXED, META, METHOD};
 use super::ir::E;
-use super::value::{Closure, Kind, Scope, Slot, O, V};
+use super::value::{Closure, Kind, Scope, Slot, NO_CONFIG, NO_ENUM, NO_WRITE, O, V};
+
+/// A `Symbol.toStringTag` or a `constructor` link between the generator intrinsics: configurable only.
+const TAG: u8 = NO_ENUM | NO_WRITE;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
@@ -80,6 +84,15 @@ pub struct Gen {
 }
 
 impl Gen {
+    /// Whether the body may still run: what its stack holds then is reachable only through it.
+    pub fn unfinished(&self) -> bool {
+        match self.state.get() {
+            State::Done => false,
+            State::Start => self.fiber.borrow().is_some(),
+            _ => true,
+        }
+    }
+
     pub fn trace(&self, values: &mut Vec<V>, scopes: &mut Vec<Rc<Scope>>) {
         scopes.extend(self.scope.iter().cloned());
         values.extend(self.roots.borrow().iter().cloned());
@@ -107,7 +120,7 @@ impl<'p> Interp<'p> {
     // ---- intrinsics ------------------------------------------------------------------------------------------
 
     /// A built-in prototype made once per world: `init` fills it in.
-    fn intrinsic(&self, name: &'static str, parent: Option<O>, init: impl FnOnce(&O)) -> O {
+    fn gen_intrinsic(&self, name: &'static str, parent: Option<O>, init: impl FnOnce(&O)) -> O {
         if let Some(V::Obj(o)) = self.natives.borrow().get(name) {
             return o.clone();
         }
@@ -117,13 +130,7 @@ impl<'p> Interp<'p> {
         o
     }
 
-    /// A non-enumerable data property, as built-in members are.
-    fn builtin(&self, o: &O, key: &str, v: V) {
-        o.set_own(key, v);
-        o.hide(key);
-    }
-
-    /// A built-in method as a non-enumerable property, with its `name` and `length`.
+    /// A built-in method as a writable, configurable, non-enumerable property, with its `name` and `length`.
     pub(crate) fn builtin_method(&self, o: &O, key: &str, native: &'static str, len: u32) {
         let f = self.native(native);
         if let V::Obj(f) = &f {
@@ -131,15 +138,15 @@ impl<'p> Interp<'p> {
                 Some(symbol) => format!("[{symbol}]"),
                 None => key.to_string(),
             };
-            self.builtin(f, "name", V::Str(Rc::from(name)));
-            self.builtin(f, "length", V::Num(len as f64));
+            put(f, "name", V::Str(Rc::from(name)), META);
+            put(f, "length", V::Num(len as f64), META);
         }
-        self.builtin(o, key, f);
+        put(o, key, f, METHOD);
     }
 
     /// `%IteratorPrototype%`: `[Symbol.iterator]() { return this }` and the helpers.
     pub fn iterator_prototype(&self) -> O {
-        self.intrinsic("%IteratorPrototype%", None, |p| {
+        self.gen_intrinsic("%IteratorPrototype%", None, |p| {
             self.builtin_method(p, "@@Symbol.iterator", "iter.self", 0);
             for (k, n, len) in super::iter::HELPERS {
                 self.builtin_method(p, k, n, len);
@@ -150,22 +157,19 @@ impl<'p> Interp<'p> {
                 .props
                 .insert(super::props::intern("@@Symbol.toStringTag"), tag);
             p.0.borrow_mut().props.insert(super::props::intern("constructor"), ctor);
-            p.hide("@@Symbol.toStringTag");
-            p.hide("constructor");
+            p.0.borrow_mut().set_attr("@@Symbol.toStringTag", METHOD);
+            p.0.borrow_mut().set_attr("constructor", METHOD);
         })
     }
 
     pub fn async_iterator_prototype(&self) -> O {
-        self.intrinsic("%AsyncIteratorPrototype%", None, |p| {
+        self.gen_intrinsic("%AsyncIteratorPrototype%", None, |p| {
             self.builtin_method(p, "@@Symbol.asyncIterator", "iter.self", 0);
         })
     }
 
     fn function_prototype(&self) -> Option<O> {
-        self.native_static("Function", "prototype")
-            .ok()
-            .flatten()
-            .and_then(|v| v.obj().cloned())
+        self.native("Function.prototype").obj().cloned()
     }
 
     /// `%GeneratorFunction.prototype%` or `%AsyncGeneratorFunction.prototype%`: what a generator function inherits.
@@ -183,49 +187,48 @@ impl<'p> Interp<'p> {
                 "GeneratorFunction",
             )
         };
-        self.intrinsic(name, self.function_prototype(), |p| {
+        self.gen_intrinsic(name, self.function_prototype(), |p| {
             let objects = self.generator_prototype(is_async);
-            self.builtin(p, "prototype", V::Obj(objects.clone()));
-            self.builtin(&objects, "constructor", V::Obj(p.clone()));
-            self.builtin(p, "@@Symbol.toStringTag", V::str(tag));
+            put(p, "prototype", V::Obj(objects.clone()), TAG);
+            put(&objects, "constructor", V::Obj(p.clone()), TAG);
+            put(p, "@@Symbol.toStringTag", V::str(tag), TAG);
             let c = self.native(ctor);
             if let V::Obj(c) = &c {
-                self.builtin(c, "prototype", V::Obj(p.clone()));
-                self.builtin(c, "name", V::str(ctor));
-                self.builtin(c, "length", V::Num(1.0));
+                put(c, "prototype", V::Obj(p.clone()), FIXED);
+                c.0.borrow_mut().proto = self.native("Function").obj().cloned();
             }
-            self.builtin(p, "constructor", c);
+            put(p, "constructor", c, TAG);
         })
     }
 
     /// `%GeneratorPrototype%` or `%AsyncGeneratorPrototype%`: `next`, `return` and `throw`.
     pub fn generator_prototype(&self, is_async: bool) -> O {
         if is_async {
-            self.intrinsic(
+            self.gen_intrinsic(
                 "%AsyncGeneratorPrototype%",
                 Some(self.async_iterator_prototype()),
                 |p| {
                     self.builtin_method(p, "next", "agen.next", 1);
                     self.builtin_method(p, "return", "agen.return", 1);
                     self.builtin_method(p, "throw", "agen.throw", 1);
-                    self.builtin(p, "@@Symbol.toStringTag", V::str("AsyncGenerator"));
+                    put(p, "@@Symbol.toStringTag", V::str("AsyncGenerator"), TAG);
                 },
             )
         } else {
-            self.intrinsic("%GeneratorPrototype%", Some(self.iterator_prototype()), |p| {
+            self.gen_intrinsic("%GeneratorPrototype%", Some(self.iterator_prototype()), |p| {
                 self.builtin_method(p, "next", "gen.next", 1);
                 self.builtin_method(p, "return", "gen.return", 1);
                 self.builtin_method(p, "throw", "gen.throw", 1);
-                self.builtin(p, "@@Symbol.toStringTag", V::str("Generator"));
+                put(p, "@@Symbol.toStringTag", V::str("Generator"), TAG);
             })
         }
     }
 
     pub fn helper_prototype(&self) -> O {
-        self.intrinsic("%IteratorHelperPrototype%", Some(self.iterator_prototype()), |p| {
+        self.gen_intrinsic("%IteratorHelperPrototype%", Some(self.iterator_prototype()), |p| {
             self.builtin_method(p, "next", "helper.next", 0);
             self.builtin_method(p, "return", "helper.return", 0);
-            self.builtin(p, "@@Symbol.toStringTag", V::str("Iterator Helper"));
+            put(p, "@@Symbol.toStringTag", V::str("Iterator Helper"), TAG);
         })
     }
 
@@ -247,13 +250,15 @@ impl<'p> Interp<'p> {
             Some(self.generator_function_prototype(is_async)),
         );
         let objects = O::new(Kind::Plain, Some(self.generator_prototype(is_async)));
-        self.builtin(&f, "prototype", V::Obj(objects));
+        // Writable, not enumerable, not configurable, as a generator function's `prototype` is.
+        put(&f, "prototype", V::Obj(objects), NO_ENUM | NO_CONFIG);
         V::Obj(f)
     }
 
     // ---- running a generator ---------------------------------------------------------------------------------
 
     fn generator_object(&self, brand: Brand, proto: O, scope: Option<Rc<Scope>>, roots: Vec<V>) -> (O, Rc<Gen>) {
+        self.made_generator.set(true);
         let g = Rc::new(Gen {
             state: Cell::new(State::Start),
             brand,
@@ -869,9 +874,21 @@ impl<'p> Interp<'p> {
             }
             return self.type_error(format!("{} is not iterable", self.describe(v)));
         }
-        let it = self.call(&m, v.clone(), vec![])?;
+        let it = self.call_iterator_method(&m, v)?;
         if !matches!(it, V::Obj(_)) {
             return self.type_error("Result of the Symbol.iterator method is not an object");
+        }
+        Ok(it)
+    }
+
+    /// `m.call(v)` for a `Symbol.iterator` method `m`. A built-in list's own (`Array.prototype[Symbol.iterator]`,
+    /// `Map.prototype.entries`) answers the values as a list here: the iterator is an object over them.
+    pub(crate) fn call_iterator_method(&self, m: &V, v: &V) -> R<V> {
+        let it = self.call(m, v.clone(), vec![])?;
+        if matches!(m, V::Obj(f) if matches!(f.0.borrow().kind, Kind::Native(..))) {
+            if let Some(list) = self.builtin_list(&it) {
+                return self.list_iterator(list);
+            }
         }
         Ok(it)
     }
@@ -1066,7 +1083,7 @@ impl<'p> Interp<'p> {
 
     /// An iterator object over the values of a built-in list, for code that needs one (`yield*`, `Iterator.from`).
     fn list_iterator(&self, mut list: Iter) -> R<V> {
-        let proto = self.intrinsic("%ListIteratorPrototype%", Some(self.iterator_prototype()), |p| {
+        let proto = self.gen_intrinsic("%ListIteratorPrototype%", Some(self.iterator_prototype()), |p| {
             self.builtin_method(p, "next", "list.next", 0);
         });
         let (o, g) = self.generator_object(Brand::List, proto, None, Vec::new());
