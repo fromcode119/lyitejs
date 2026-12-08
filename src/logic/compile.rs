@@ -16,7 +16,7 @@ use super::regexp::Re;
 use super::value::{num_to_str, strict_eq, Closure, Kind, PropCache, Resolved, Scope, Slot, O, V};
 
 pub type Ex = Box<dyn Fn(&Interp<'_>, &Cx) -> R<V>>;
-type St = Box<dyn Fn(&Interp<'_>, &Cx) -> R<()>>;
+pub(crate) type St = Box<dyn Fn(&Interp<'_>, &Cx) -> R<()>>;
 
 /// Where a call writes its arguments: the slot of each named parameter, the slot of a rest parameter, and the
 /// defaults, run in the function's own scope for a parameter that got `undefined`, each with the place of its
@@ -107,7 +107,7 @@ pub struct Body {
 
 /// The program's nodes outlive the closures made from them: a closure is kept in the `Func` whose body holds the
 /// node, and goes with it.
-fn keep<T: ?Sized>(x: &T) -> &'static T {
+pub(crate) fn keep<T: ?Sized>(x: &T) -> &'static T {
     // SAFETY: see above; the node is never moved or dropped while the `Func` that owns it is alive.
     unsafe { &*(x as *const T) }
 }
@@ -141,6 +141,7 @@ impl Body {
     #[inline]
     pub fn of_func(func: &Func) -> &Body {
         func.compiled.get_or_init(|| {
+            debug_assert!(func.vm.get().is_none(), "a function the register machine runs");
             // In a generator's body, an expression that may stop it keeps its operands (see `held`).
             let outer = GENERATOR.with(|g| g.replace(func.gen));
             let body = Body {
@@ -313,6 +314,10 @@ fn call(it: &Interp<'_>, cx: &Cx, f: &V, this: V, list: &[Opd]) -> R<V> {
         Target::Other => None,
     };
     if let Some(clo) = clo {
+        if super::vm::runs(&clo.func) {
+            let mut args = run_args_small(list, it, cx)?;
+            return super::vm::invoke(it, &clo, this, &mut args);
+        }
         let body = Body::of_func(&clo.func);
         if let Some(params) = &body.params {
             let scope = body.scope(it, &clo.func, &clo.env);
@@ -431,7 +436,7 @@ impl Block {
     }
 }
 
-fn statement(s: &S) -> St {
+pub(crate) fn statement(s: &S) -> St {
     statement_at(s, None)
 }
 
@@ -708,7 +713,7 @@ pub(crate) fn is_loop(s: &S) -> bool {
 }
 
 /// Binds a value to a pattern, as `Interp::bind` does, with the pattern's defaults made ready to run.
-type Bind = Box<dyn Fn(&Interp<'_>, &Cx, V) -> R<()>>;
+pub(crate) type Bind = Box<dyn Fn(&Interp<'_>, &Cx, V) -> R<()>>;
 
 /// A part of a pattern: its default, then how it binds.
 type Item = (Option<Ex>, Bind);
@@ -1106,12 +1111,12 @@ fn args(list: &[E]) -> Option<Box<[Opd]>> {
 /// and the built-in prototype of its kind, all find a method by its name alone while no built-in prototype has
 /// been changed (`Interp::prim_fast`); the place then calls it without looking for it again.
 #[derive(Default)]
-struct NativeSite(std::cell::Cell<Option<(u8, Group, &'static str)>>);
+pub(crate) struct NativeSite(std::cell::Cell<Option<(u8, Group, &'static str)>>);
 
 impl NativeSite {
     /// The sort of receiver whose built-in methods depend only on it, when `v` is one.
     #[inline]
-    fn sort(v: &V) -> Option<u8> {
+    pub(crate) fn sort(v: &V) -> Option<u8> {
         match v {
             V::Str(_) => Some(1),
             V::Num(_) => Some(2),
@@ -1135,13 +1140,13 @@ impl NativeSite {
     }
 
     #[inline]
-    fn get(&self, it: &Interp<'_>, receiver: &V) -> Option<(Group, &'static str)> {
+    pub(crate) fn get(&self, it: &Interp<'_>, receiver: &V) -> Option<(Group, &'static str)> {
         let (sort, group, name) = self.0.get()?;
         (it.prim_fast() && Self::sort(receiver) == Some(sort)).then_some((group, name))
     }
 
     /// Remembers the built-in `method` answered for this receiver.
-    fn fill(&self, receiver: &V, name: &'static str) {
+    pub(crate) fn fill(&self, receiver: &V, name: &'static str) {
         if let Some(sort) = Self::sort(receiver) {
             self.0.set(Some((sort, Group::of(name), name)));
         }
@@ -1153,11 +1158,11 @@ impl NativeSite {
 /// the same built-in and its property of that name is still that built-in, or it has none and the member is
 /// still made from the names.
 #[derive(Default)]
-struct StaticSite(std::cell::Cell<Option<(&'static str, Group, &'static str)>>);
+pub(crate) struct StaticSite(std::cell::Cell<Option<(&'static str, Group, &'static str)>>);
 
 impl StaticSite {
     #[inline]
-    fn get(&self, receiver: &V, key: &str) -> Option<(Group, &'static str)> {
+    pub(crate) fn get(&self, receiver: &V, key: &str) -> Option<(Group, &'static str)> {
         let (owner, group, name) = self.0.get()?;
         let V::Obj(o) = receiver else { return None };
         let d = o.0.borrow();
@@ -1178,7 +1183,7 @@ impl StaticSite {
     }
 
     /// Remembers `value`, read as `receiver[key]`, when it is the built-in named after both.
-    fn fill(&self, receiver: &V, key: &str, value: &V) {
+    pub(crate) fn fill(&self, receiver: &V, key: &str, value: &V) {
         let (V::Obj(r), V::Obj(f)) = (receiver, value) else {
             return;
         };
@@ -1810,13 +1815,13 @@ fn tpl_units(it: &Interp<'_>, cx: &Cx, done: &str, wtf: &[u16], rest: &[Part]) -
 }
 
 /// Two strings joined, as `binary` joins them for `+`.
-fn join(it: &Interp<'_>, x: &str, y: &str) -> R<V> {
+pub(crate) fn join(it: &Interp<'_>, x: &str, y: &str) -> R<V> {
     it.string_size(x.len() + y.len())?;
     Ok(V::Str(super::value::concat(x, y)))
 }
 
 /// A number written into a string as `to_str` writes it; a whole number directly, without a string of its own.
-fn push_num(out: &mut String, n: f64) {
+pub(crate) fn push_num(out: &mut String, n: f64) {
     if n.fract() == 0.0 && n.abs() < 1e15 {
         use std::fmt::Write;
         let _ = write!(out, "{}", n as i64);

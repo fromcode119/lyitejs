@@ -18,6 +18,7 @@ mod icu_data;
 mod icu_dict;
 mod icu_fallback_data;
 mod icu_res;
+pub mod image;
 pub mod interp;
 mod intl;
 mod intl_data;
@@ -60,6 +61,7 @@ mod table;
 mod typed;
 mod url;
 pub mod value;
+pub(crate) mod vm;
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -88,71 +90,44 @@ impl Logic {
     /// Loads a program file, with the data files the build wrote beside it.
     /// A program built against a prelude is loaded with it, as one program.
     pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Logic, String> {
-        Logic::from_program(Logic::read(path.as_ref(), 0)?)
-    }
-
-    fn read(path: &std::path::Path, depth: usize) -> Result<ir::Program, String> {
-        let mut program = ir::Program::load_set(path, depth as u16)?;
-        let dir = path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
-        if let Some(link) = program.link.take() {
-            if depth >= 8 {
+        let path = path.as_ref();
+        let (mut images, mut metas, mut dirs) = (Vec::new(), Vec::new(), Vec::new());
+        let mut next = Some(path.to_path_buf());
+        while let Some(path) = next.take() {
+            if images.len() > 8 {
                 return Err(format!("{}: preludes linked more than 8 deep", path.display()));
             }
-            let prelude = Logic::read(&dir.join(link), depth + 1)?;
-            // The program's own declarations come first; what it shares with the prelude (a library both reach
-            // by the same path) is the same module, kept once.
-            for (id, global) in prelude.globals {
-                program.globals.entry(id).or_insert(global);
-            }
-            for (id, ns) in prelude.modules {
-                program.modules.entry(id).or_insert(ns);
-            }
-            for (id, init) in prelude.inits {
-                program.inits.entry(id).or_insert(init);
-            }
-            for (id, effects) in prelude.effects {
-                program.effects.entry(id).or_insert(effects);
-            }
-            for (name, id) in prelude.entries {
-                program.entries.entry(name.clone()).or_insert(id);
-                if let Some(boot) = prelude.boot.get(&name) {
-                    program.boot.entry(name).or_insert_with(|| boot.clone());
-                }
-            }
-            program.problems.extend(prelude.problems);
-            program.linked.extend(prelude.dir.map(|d| (d, prelude.files_dir)));
-            program.linked.extend(prelude.linked);
-            program.source_sets.extend(prelude.source_sets);
+            let image = image::Image::open(&path)?;
+            let meta = image.meta().map_err(|e| format!("{}: {e}", path.display()))?;
+            let dir = path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
+            next = meta.link.as_ref().map(|link| dir.join(link));
+            dirs.push(Some((dir, meta.files_dir.clone())));
+            images.push(image);
+            metas.push(meta);
         }
-        program.own_sources(depth as u16, Some(dir.clone()));
-        program.dir = Some(dir);
-        Ok(program)
+        let dir = dirs.first().cloned().flatten().map(|(d, _)| d);
+        let mut program = ir::Program::new(images, metas, dirs);
+        program.dir = dir;
+        // Indexing a program without a current index file reads its whole text: what that left free goes back.
+        release_free_memory();
+        Logic::from_program(program)
     }
 
     /// Loads a program from its text. Data files are not found this way: use [`Logic::from_file`] for a program
     /// that has them.
     pub fn from_json(text: &str) -> Result<Logic, String> {
-        let mut program: ir::Program = serde_json::from_str(text).map_err(|e| format!("translated program: {e}"))?;
-        program.own_sources(0, None);
-        Logic::from_program(program)
+        let image = image::Image::of_text(text).map_err(|e| format!("translated program: {e}"))?;
+        let meta = image.meta().map_err(|e| format!("translated program: {e}"))?;
+        Logic::from_program(ir::Program::new(vec![image], vec![meta], vec![None]))
     }
 
-    fn from_program(mut program: ir::Program) -> Result<Logic, String> {
+    fn from_program(program: ir::Program) -> Result<Logic, String> {
         if program.version != 1 {
             return Err(format!(
                 "translated program version {} is not supported",
                 program.version
             ));
         }
-        program.global_index = std::rc::Rc::new(
-            program
-                .globals
-                .keys()
-                .enumerate()
-                .map(|(i, id)| (id.clone(), i))
-                .collect(),
-        );
-        resolve::program(&program);
         Ok(Logic { program })
     }
 

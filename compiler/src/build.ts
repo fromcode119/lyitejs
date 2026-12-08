@@ -77,6 +77,7 @@ export function readBuildFile(file: string): BuildFile {
 
 export function build(b: BuildFile): Built {
   const t0 = performance.now();
+  const files = dataFiles(b.out);
   const program = translate({
     tsconfig: b.tsconfig,
     projects: b.projects,
@@ -84,10 +85,10 @@ export function build(b: BuildFile): Built {
     entries: b.entries.map((e) => ({ file: e.file, name: e.export, as: e.as })),
     expose: b.expose,
     link: b.link === undefined ? undefined : readLink(b.link),
+    encode: files.encode,
   });
   if (b.link !== undefined) program.link = path.relative(path.dirname(b.out), b.link).split(path.sep).join('/');
   fs.mkdirSync(path.dirname(b.out), { recursive: true });
-  const files = dataFiles(b.out);
   fs.rmSync(files.dir, { recursive: true, force: true });
   // Files the modules read beside themselves, under `<program>.data/files/` at their path from the root.
   const { files: shipped, ...rest } = program;
@@ -112,15 +113,64 @@ export function build(b: BuildFile): Built {
       return { file: `${path.basename(files.dir)}/src/${n}.js` };
     });
   }
-  fs.writeFileSync(b.out, JSON.stringify(written, files.replacer));
+  writeProgram(b.out, written, files);
   return { program, out: b.out, ms: performance.now() - t0 };
 }
 
-/** What a program built against a prelude needs from it. */
+/** What a program built against a prelude needs from it: three of its fields, read without the rest (its
+ * declarations are most of the file, and parsing them would hold several times the file's size). */
 function readLink(file: string): Link {
-  const prelude = JSON.parse(fs.readFileSync(file, 'utf8')) as Program;
+  const prelude = topLevelFields(fs.readFileSync(file, 'utf8'), ['exposed', 'exposedBoot', 'modules']) as Partial<Program>;
   if (!prelude.exposed) throw new Error(`${file}: not a prelude, it exposes nothing`);
-  return { exposed: prelude.exposed, exposedBoot: prelude.exposedBoot ?? [], modules: prelude.modules };
+  return { exposed: prelude.exposed, exposedBoot: prelude.exposedBoot ?? [], modules: prelude.modules ?? {} };
+}
+
+/** The named fields of the JSON object `text`, each parsed on its own; the others are skipped over unparsed. */
+export function topLevelFields(text: string, names: string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const wanted = new Set(names);
+  let i = text.indexOf('{') + 1;
+  const skipSpace = () => { while (i < text.length && /\s/.test(text[i])) i++; };
+  // The end of the string that starts at `i` (its opening quote).
+  const stringEnd = (at: number): number => {
+    for (let k = at + 1; k < text.length; k++) {
+      if (text[k] === '\\') k++;
+      else if (text[k] === '"') return k + 1;
+    }
+    throw new Error('unterminated string');
+  };
+  // The end of the value that starts at `i`.
+  const valueEnd = (at: number): number => {
+    if (text[at] === '"') return stringEnd(at);
+    if (text[at] !== '{' && text[at] !== '[') {
+      let k = at;
+      while (k < text.length && !/[,}\]\s]/.test(text[k])) k++;
+      return k;
+    }
+    let depth = 0;
+    for (let k = at; k < text.length; k++) {
+      const c = text[k];
+      if (c === '"') k = stringEnd(k) - 1;
+      else if (c === '{' || c === '[') depth++;
+      else if (c === '}' || c === ']') { if (--depth === 0) return k + 1; }
+    }
+    throw new Error('unterminated value');
+  };
+  for (;;) {
+    skipSpace();
+    if (i >= text.length || text[i] === '}') return out;
+    const keyEnd = stringEnd(i);
+    const key = JSON.parse(text.slice(i, keyEnd)) as string;
+    i = keyEnd;
+    skipSpace();
+    i++; // the colon
+    skipSpace();
+    const end = valueEnd(i);
+    if (wanted.has(key)) out[key] = JSON.parse(text.slice(i, end));
+    i = end;
+    skipSpace();
+    if (text[i] === ',') i++;
+  }
 }
 
 /** Data this large is written to a file of its own beside the program, so a server holds it only once read. */
@@ -131,18 +181,76 @@ const DATA_FILE_BYTES = 16 * 1024;
  * at it: the server keeps nothing of it in memory until a render reads it, and most data, such as every language
  * of a dictionary, is never read.
  */
-function dataFiles(out: string): { dir: string; replacer: (key: string, value: unknown) => unknown } {
+type DataFiles = {
+  dir: string;
+  /** For `JSON.stringify`: a large data literal written to its file, in the order the program's text reaches it. */
+  replacer: (key: string, value: unknown) => unknown;
+  /** A declaration as its JSON text, kept from when it is translated: its large data literals are marked in it, and
+   * numbered and written to their files only as the program is written, so that they are in the program's order. */
+  encode: (g: unknown) => string;
+  /** The text `encode` made, its data literals written to their files. */
+  resolve: (text: string) => string;
+};
+function dataFiles(out: string): DataFiles {
   const dir = path.join(path.dirname(out), path.basename(out, path.extname(out)) + '.data');
   let n = 0;
+  const write = (j: string): { k: 'lit'; file: string } => {
+    if (n === 0) fs.mkdirSync(dir, { recursive: true });
+    const file = `${n++}.json`;
+    fs.writeFileSync(path.join(dir, file), j);
+    return { k: 'lit', file: path.basename(dir) + '/' + file };
+  };
+  const isData = (value: unknown): value is { k: 'lit'; j: string } => {
+    const lit = value as { k?: unknown; j?: unknown } | null;
+    return lit !== null && typeof lit === 'object' && lit.k === 'lit' && typeof lit.j === 'string' && lit.j.length >= DATA_FILE_BYTES;
+  };
+  // A mark no program text holds: a string that is exactly a NUL and this build's own random name.
+  const mark = `\u0000lyite-data-${crypto.randomUUID()}-`;
+  const marked = new RegExp(`\\{"k":"lit","file":${JSON.stringify(mark).slice(0, -1).replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')}(\\d+)"\\}`, 'g');
+  const pending: (string | undefined)[] = [];
   return {
     dir,
-    replacer(_key, value) {
-      const lit = value as { k?: unknown; j?: unknown } | null;
-      if (lit === null || typeof lit !== 'object' || lit.k !== 'lit' || typeof lit.j !== 'string' || lit.j.length < DATA_FILE_BYTES) return value;
-      if (n === 0) fs.mkdirSync(dir, { recursive: true });
-      const file = `${n++}.json`;
-      fs.writeFileSync(path.join(dir, file), lit.j);
-      return { k: 'lit', file: path.basename(dir) + '/' + file };
-    },
+    replacer: (_key, value) => (isData(value) ? write(value.j) : value),
+    encode: (g) => JSON.stringify(g, (_key, value) => (isData(value) ? { k: 'lit', file: mark + (pending.push(value.j) - 1) } : value)),
+    resolve: (text) => text.replace(marked, (_m, i: string) => {
+      const j = pending[Number(i)]!;
+      pending[Number(i)] = undefined;
+      return JSON.stringify(write(j));
+    }),
   };
+}
+
+/** The program as `JSON.stringify(program, files.replacer)` writes it, written as it is made: the declarations are
+ * already JSON text (`encode`), and no text of the whole program is ever held. */
+function writeProgram(out: string, program: Program, files: DataFiles): void {
+  const fd = fs.openSync(out, 'w');
+  let buffer = '';
+  const put = (text: string) => {
+    buffer += text;
+    if (buffer.length >= 1 << 20) { fs.writeSync(fd, buffer); buffer = ''; }
+  };
+  try {
+    put('{');
+    let first = true;
+    for (const [key, value] of Object.entries(program)) {
+      if (key === 'globals') {
+        put(`${first ? '' : ','}${JSON.stringify(key)}:{`);
+        let one = true;
+        for (const [id, text] of Object.entries(value as Record<string, unknown>)) {
+          put(`${one ? '' : ','}${JSON.stringify(id)}:${files.resolve(text as string)}`);
+          one = false;
+        }
+        put('}');
+      } else {
+        const text = JSON.stringify(value, files.replacer);
+        if (text === undefined) continue;
+        put(`${first ? '' : ','}${JSON.stringify(key)}:${text}`);
+      }
+      first = false;
+    }
+    put('}');
+    fs.writeSync(fd, buffer);
+  } finally {
+    fs.closeSync(fd);
+  }
 }

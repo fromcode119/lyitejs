@@ -226,6 +226,7 @@ lyite page        <page dir> [data.json]                    # a compiled page's 
 lyite page-parity <page dir> <data.json> <expected.html>
 lyite page-bench  <page dir> <runs>
 lyite logic  <program.json> <entry> <call.json> [expected.html]   # a translated app's HTML, or the comparison
+lyite image  <program.json>...                                   # write the index each process maps
 ```
 
 ## License

@@ -173,7 +173,7 @@ impl<'p> Interp<'p> {
     pub fn new(prog: &'p Program, env: V, now: f64) -> Self {
         Interp {
             prog,
-            globals: RefCell::new(vec![None; prog.globals.len()]),
+            globals: RefCell::new(vec![None; prog.global_count()]),
             busy: RefCell::new(HashSet::default()),
             natives: RefCell::new(HashMap::default()),
             root: Scope::root(),
@@ -286,17 +286,12 @@ impl<'p> Interp<'p> {
 
     // ---- module values ---------------------------------------------------------------------------------------
     pub fn global(&self, id: &str) -> R<V> {
-        let slot = self.prog.global_index.get(id).copied();
+        let slot = self.prog.global_place(id);
         if let Some(v) = slot.and_then(|i| self.globals.borrow()[i].clone()) {
             return Ok(v);
         }
         if !self.busy.borrow_mut().insert(id.to_string()) {
-            let hoisted = self
-                .prog
-                .globals
-                .get(id)
-                .and_then(|g| g.get(self.prog).ok())
-                .is_some_and(|g| g.is_var);
+            let hoisted = self.prog.global(id).and_then(Result::ok).is_some_and(|g| g.is_var);
             if hoisted {
                 return Ok(V::Undef);
             }
@@ -306,10 +301,8 @@ impl<'p> Interp<'p> {
         }
         let def = self
             .prog
-            .globals
-            .get(id)
+            .global(id)
             .ok_or_else(|| Ctl::Throw(self.error("ReferenceError", &format!("{id} is not in the program"))))?
-            .get(self.prog)
             .map_err(|message| Ctl::Throw(self.error("Error", &message)))?;
         let cx = Cx {
             scope: self.root.clone(),
@@ -334,7 +327,7 @@ impl<'p> Interp<'p> {
     }
 
     fn set_global(&self, id: &str, value: V) {
-        if let Some(&i) = self.prog.global_index.get(id) {
+        if let Some(i) = self.prog.global_place(id) {
             self.globals.borrow_mut()[i] = Some(value);
         }
     }
@@ -764,6 +757,10 @@ impl<'p> Interp<'p> {
 
     /// A call of `f`, whose closure is `clo`.
     pub fn run_closure(&self, f: &V, clo: &Closure, this: V, args: Vec<V>) -> R<V> {
+        if super::vm::runs(&clo.func) {
+            let mut args = args;
+            return super::vm::invoke(self, clo, this, &mut args);
+        }
         let body = super::compile::Body::of_func(&clo.func);
         if let Some(params) = body.plain_params() {
             let scope = body.scope(self, &clo.func, &clo.env);
@@ -3200,7 +3197,7 @@ impl<'p> Interp<'p> {
             return v.clone();
         }
         let o = O::new(Kind::Plain, None);
-        if let Some(exports) = self.prog.modules.get(id) {
+        if let Some(Ok(exports)) = self.prog.module(id) {
             for name in exports.keys() {
                 let getter = V::Obj(O::new(
                     Kind::Native("ns.export", Some(super::promise::ns_key(id, name))),
@@ -3221,7 +3218,12 @@ impl<'p> Interp<'p> {
     pub fn namespace_export(&self, key: &V) -> R<V> {
         let k = self.to_str(key)?;
         let (module, name) = k.split_once('\u{0}').unwrap_or((&k, ""));
-        let Some(e) = self.prog.modules.get(module).and_then(|m| m.get(name)) else {
+        let exports = match self.prog.module(module) {
+            Some(Ok(exports)) => exports,
+            Some(Err(message)) => return Err(Ctl::Throw(self.error("Error", &message))),
+            None => return Ok(V::Undef),
+        };
+        let Some(e) = exports.get(name) else {
             return Ok(V::Undef);
         };
         let cx = Cx {
@@ -3252,10 +3254,10 @@ impl<'p> Interp<'p> {
             if !self.evaluated.borrow_mut().insert(id.to_string()) {
                 continue;
             }
-            let Some(list) = self.prog.effects.get(id) else {
+            let Some(list) = self.prog.effects(id) else {
                 continue;
             };
-            for e in list.get(self.prog).map_err(|m| Ctl::Throw(self.error("Error", &m)))? {
+            for e in list.map_err(|m| Ctl::Throw(self.error("Error", &m)))? {
                 self.eval(e, &cx)?;
             }
         }
@@ -3266,10 +3268,10 @@ impl<'p> Interp<'p> {
         if !self.evaluated.borrow_mut().insert(id.to_string()) {
             return Ok(());
         }
-        let Some(list) = self.prog.inits.get(id) else {
+        let Some(list) = self.prog.inits(id) else {
             return Ok(());
         };
-        let list = list.get(self.prog).map_err(|m| Ctl::Throw(self.error("Error", &m)))?;
+        let list = list.map_err(|m| Ctl::Throw(self.error("Error", &m)))?;
         let cx = Cx {
             scope: self.root.clone(),
             this: V::Undef,

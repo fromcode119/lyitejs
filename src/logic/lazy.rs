@@ -11,7 +11,6 @@
 
 use serde::Deserialize;
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::value::Layout;
@@ -23,7 +22,7 @@ const MIN_LAZY: usize = 12;
 /// program's globals.
 pub struct Context {
     pub stack: Vec<Rc<Layout>>,
-    pub index: Rc<HashMap<Rc<str>, usize>>,
+    pub index: Rc<super::image::Places>,
 }
 
 thread_local! {
@@ -194,6 +193,14 @@ impl<T: serde::de::DeserializeOwned + Default> Lazy<T> {
             .unwrap_or_else(|e| panic!("a function of the program: {e}")),
             None => T::default(),
         })
+    }
+}
+
+impl<T> Lazy<T> {
+    /// The part's text in the program file, read again; `None` for a part read with its declaration.
+    pub fn text(&self) -> Option<Vec<u8>> {
+        let (file, at, len, _) = self.place.as_ref()?;
+        read_at(file, *at, *len as usize).ok()
     }
 }
 
