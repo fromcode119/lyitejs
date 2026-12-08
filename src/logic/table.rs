@@ -113,7 +113,7 @@ pub trait Entry: Clone {
 #[inline]
 fn plus_zero(v: V) -> V {
     match v {
-        V::Num(x) if x == 0.0 => V::Num(0.0),
+        V::Num(x) if x == 0.0 && x.is_sign_negative() => V::Num(0.0),
         v => v,
     }
 }
