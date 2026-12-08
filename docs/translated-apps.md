@@ -80,7 +80,8 @@ What is not there stops the render and names itself, so a page is never written 
 
 - A calendar other than Gregorian and the locale's own (`-u-ca-japanese`, `calendar: 'buddhist'` in `en`).
 - A numbering system in `Intl.RelativeTimeFormat` other than the locale's own.
-- `Intl.Collator` and `String.prototype.localeCompare` with a locale or options, `Intl.Segmenter`, `Intl.DurationFormat` and `Intl.supportedValuesOf`.
+- `Intl.Collator`, `Intl.Segmenter`, `Intl.DurationFormat` and `Intl.supportedValuesOf`.
+- `String.prototype.localeCompare` of text other than printable ASCII, in a locale other than English, or with options.
 - In `Intl.NumberFormat`: units, scientific and engineering notation, and `formatRange`.
 - In `Intl.DisplayNames`: any locale but English, and types other than `language`.
 
