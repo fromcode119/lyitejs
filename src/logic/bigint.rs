@@ -60,6 +60,16 @@ impl BigInt {
         BigInt::make(v < 0, BigInt::from_u64(v.unsigned_abs()).mag)
     }
 
+    /// The value modulo 2^64, as the 64 bits of its two's complement (`BigInt64Array` stores this).
+    pub fn wrapping_u64(&self) -> u64 {
+        let lo = self.mag.first().copied().unwrap_or(0) as u64 | (self.mag.get(1).copied().unwrap_or(0) as u64) << 32;
+        if self.neg {
+            lo.wrapping_neg()
+        } else {
+            lo
+        }
+    }
+
     pub fn is_zero(&self) -> bool {
         self.mag.is_empty()
     }
@@ -512,9 +522,18 @@ pub fn of(v: &V) -> Option<Rc<BigInt>> {
 }
 
 /// Whether two objects are BigInts of the same value: `===` compares them as numbers, not as objects.
+/// Whether two objects that are not the same are still one value: two BigInts of one number, or two symbols of one
+/// key. A symbol is known by its key (`desc#n`, unique to each `Symbol()`), so the symbol a property key stands for
+/// can be made again from the key (`Reflect.ownKeys`, `Object.getOwnPropertySymbols`) and still be that symbol.
 pub fn same(x: &O, y: &O) -> bool {
-    match (&x.0.borrow().kind, &y.0.borrow().kind) {
+    // An object being changed (a map that holds itself as a key while `set` looks for one) is neither.
+    let (Ok(x), Ok(y)) = (x.0.try_borrow(), y.0.try_borrow()) else {
+        return false;
+    };
+    match (&x.kind, &y.kind) {
         (Kind::BigInt(a), Kind::BigInt(b)) => a == b,
+        (Kind::Symbol(a), Kind::Symbol(b)) => a == b,
+        (Kind::Wtf(a), Kind::Wtf(b)) => a == b,
         _ => false,
     }
 }
@@ -692,7 +711,7 @@ impl Interp<'_> {
             V::Obj(_) => match of(other) {
                 Some(o) => *o == *b,
                 None => {
-                    if other.type_of() == "symbol" {
+                    if matches!(other.type_of(), "symbol" | "string") {
                         return Ok(false);
                     }
                     let p = self.to_primitive(other)?;
@@ -835,7 +854,7 @@ impl Interp<'_> {
 
     /// ToBigInt: a BigInt, a boolean, or a string of an integer; anything else is a `TypeError` (or a
     /// `SyntaxError` for a string that is not an integer).
-    fn to_bigint(&self, v: &V) -> R<Rc<BigInt>> {
+    pub(crate) fn to_bigint(&self, v: &V) -> R<Rc<BigInt>> {
         let p = self.to_primitive(v)?;
         if let Some(b) = of(&p) {
             return Ok(b);

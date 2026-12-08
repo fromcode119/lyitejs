@@ -250,6 +250,7 @@ impl Interp<'_> {
         }
         let shape = match &o.0.borrow().kind {
             Kind::Plain | Kind::Element | Kind::Context => Shape::Object,
+            Kind::Array(_) if o.0.borrow().item_accessors() => Shape::Array(self.read_items(o)?),
             Kind::Array(items) => Shape::Array(items.clone()),
             Kind::Map(pairs) => Shape::Map(pairs.to_vec()),
             Kind::Set(items) => Shape::Set(items.to_vec()),
@@ -290,7 +291,7 @@ impl Interp<'_> {
                 for (k, value) in &pairs {
                     out.push((self.structured_clone(k, memory)?, self.structured_clone(value, memory)?));
                 }
-                copy.0.borrow_mut().kind = Kind::Map(Table::from_entries(out));
+                copy.0.borrow_mut().kind = Kind::Map(Box::new(Table::from_entries(out)));
                 return Ok(V::Obj(copy));
             }
             Shape::Set(items) => {
@@ -300,7 +301,7 @@ impl Interp<'_> {
                 for item in &items {
                     out.push(self.structured_clone(item, memory)?);
                 }
-                copy.0.borrow_mut().kind = Kind::Set(Table::from_entries(out));
+                copy.0.borrow_mut().kind = Kind::Set(Box::new(Table::from_entries(out)));
                 return Ok(V::Obj(copy));
             }
             Shape::Error => {

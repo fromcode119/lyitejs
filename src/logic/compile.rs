@@ -19,11 +19,15 @@ pub type Ex = Box<dyn Fn(&Interp<'_>, &Cx) -> R<V>>;
 type St = Box<dyn Fn(&Interp<'_>, &Cx) -> R<()>>;
 
 /// Where a call writes its arguments: the slot of each named parameter, the slot of a rest parameter, and the
-/// defaults, run in the function's own scope for a parameter that got `undefined`.
+/// defaults, run in the function's own scope for a parameter that got `undefined`, each with the place of its
+/// parameter in `slots`.
 pub struct Params {
     pub slots: Box<[u32]>,
     pub rest: Option<u32>,
-    defaults: Box<[(u32, Ex)]>,
+    defaults: Box<[(usize, Ex)]>,
+    /// Whether a default may read its own parameter or a later one, which must then be uninitialised (its
+    /// temporal dead zone). Without one, each default is simply filled in.
+    tdz: bool,
 }
 
 impl Params {
@@ -44,15 +48,45 @@ impl Params {
         }
     }
 
-    /// Runs the default of each parameter that is `undefined`, in order, in the scope of the call.
+    /// Runs the default of each parameter that is `undefined`, in order, in the scope of the call. From the first
+    /// parameter with a default on, each one is bound in its turn and is uninitialised until then, so a default
+    /// that reads its own parameter or a later one throws a ReferenceError, as in JavaScript.
     #[inline]
     pub fn fill_defaults(&self, it: &Interp<'_>, cx: &Cx) -> R<()> {
-        for (k, def) in self.defaults.iter() {
-            let missing = matches!(cx.scope.slots.borrow()[*k as usize], Some(V::Undef) | None);
-            if missing {
-                let v = def(it, cx)?;
-                cx.scope.slots.borrow_mut()[*k as usize] = Some(v);
+        let Some(&(first, _)) = self.defaults.first() else {
+            return Ok(());
+        };
+        if !self.tdz {
+            for (i, def) in self.defaults.iter() {
+                let k = self.slots[*i] as usize;
+                let missing = matches!(cx.scope.slots.borrow()[k], Some(V::Undef) | None);
+                if missing {
+                    let v = def(it, cx)?;
+                    cx.scope.slots.borrow_mut()[k] = Some(v);
+                }
             }
+            return Ok(());
+        }
+        let mut later: smallvec::SmallVec<[Option<V>; 4]> = {
+            let mut s = cx.scope.slots.borrow_mut();
+            self.slots[first..]
+                .iter()
+                .chain(self.rest.iter())
+                .map(|&k| s[k as usize].take())
+                .collect()
+        };
+        let mut defaults = self.defaults.iter().peekable();
+        for (j, &k) in self.slots[first..].iter().enumerate() {
+            let mut v = later[j].take();
+            if let Some((_, def)) = defaults.next_if(|(i, _)| *i == first + j) {
+                if matches!(v, Some(V::Undef) | None) {
+                    v = Some(def(it, cx)?);
+                }
+            }
+            cx.scope.slots.borrow_mut()[k as usize] = v;
+        }
+        if let Some(k) = self.rest {
+            cx.scope.slots.borrow_mut()[k as usize] = later.last_mut().and_then(Option::take);
         }
         Ok(())
     }
@@ -196,6 +230,15 @@ fn plain_params(func: &Func) -> Option<Params> {
     let mut slots = Vec::with_capacity(func.params().len());
     let mut rest = None;
     let mut defaults = Vec::new();
+    let names: Vec<&str> = func
+        .params()
+        .iter()
+        .map(|p| match &p.pat {
+            Pat::Id { n, .. } => &**n,
+            _ => "",
+        })
+        .collect();
+    let mut tdz = false;
     for (i, p) in func.params().iter().enumerate() {
         let Pat::Id { r, .. } = &p.pat else { return None };
         let slot = r.get().filter(|r| r.hops == 0 && Rc::ptr_eq(&r.layout, layout))?.slot;
@@ -208,7 +251,8 @@ fn plain_params(func: &Func) -> Option<Params> {
             continue;
         }
         if let Some(def) = &p.def {
-            defaults.push((slot, expr(def)));
+            tdz |= may_read(def, &names[i..]);
+            defaults.push((slots.len(), expr(def)));
         }
         slots.push(slot);
     }
@@ -216,7 +260,28 @@ fn plain_params(func: &Func) -> Option<Params> {
         slots: slots.into(),
         rest,
         defaults: defaults.into(),
+        tdz,
     })
+}
+
+/// Whether `e` may read one of `names` while it is evaluated. Conservative: a function, a class or anything not
+/// listed here may.
+fn may_read(e: &E, names: &[&str]) -> bool {
+    let any = |items: &[E]| items.iter().any(|x| may_read(x, names));
+    match e {
+        E::Lit(_) | E::Undef | E::This | E::Global { .. } | E::Host { .. } | E::React { .. } | E::Ref { .. } => false,
+        E::Var { n, .. } => names.contains(&&**n),
+        E::Get { o, p, .. } => may_read(o, names) || may_read(p, names),
+        E::Un { a, .. } => may_read(a, names),
+        E::Spread { v } => may_read(v, names),
+        E::Bin { a, b, .. } | E::Logic { a, b, .. } => may_read(a, names) || may_read(b, names),
+        E::Cond { c, t, e } => may_read(c, names) || may_read(t, names) || may_read(e, names),
+        E::Chain { items, .. } | E::Seq { items } | E::Arr { items } => any(items),
+        E::Obj { props } => any(props),
+        E::Prop { key, v } => may_read(key, names) || may_read(v, names),
+        E::Call { f, a, .. } | E::New { f, a } => may_read(f, names) || any(a),
+        _ => true,
+    }
 }
 
 /// What a call from compiled code calls, read from the function object before anything runs.
@@ -769,14 +834,11 @@ pub(crate) fn pattern(p: &Pat, declare: bool) -> Bind {
                 // A short array, as `[key, value]` of `Object.entries`, is read in place.
                 if rest.is_none() {
                     let direct = match &v {
-                        V::Obj(o) => match &o.0.borrow().kind {
-                            Kind::Array(list) => Some(
-                                (0..items.len())
-                                    .map(|i| list.get(i).cloned().unwrap_or(V::Undef))
-                                    .collect::<Vec<V>>(),
-                            ),
-                            _ => None,
-                        },
+                        V::Obj(o) => o.0.borrow().plain_items().map(|list| {
+                            (0..items.len())
+                                .map(|i| list.get(i).cloned().unwrap_or(V::Undef))
+                                .collect::<Vec<V>>()
+                        }),
                         _ => None,
                     };
                     if let Some(values) = direct {
@@ -1577,14 +1639,17 @@ fn other(e: &'static E) -> Ex {
                 .collect();
             Box::new(move |it, cx| {
                 let mut out = String::with_capacity(text);
-                for p in parts.iter() {
+                for (at, p) in parts.iter().enumerate() {
                     match p {
                         Part::Text(t) => out.push_str(t),
                         Part::Expr(e) => {
                             match e.get(it, cx)? {
                                 V::Str(s) => out.push_str(&s),
                                 V::Num(n) => push_num(&mut out, n),
-                                v => out.push_str(&it.to_str(&v)?),
+                                v => match super::value::wtf_of(&v) {
+                                    Some(w) => return tpl_units(it, cx, &out, &w, &parts[at + 1..]),
+                                    None => out.push_str(&it.to_str(&v)?),
+                                },
                             }
                             it.string_size(out.len())?;
                         }
@@ -1720,6 +1785,28 @@ fn not_numbers(it: &Interp<'_>, op: &Op, l: V, r: V) -> R<V> {
         }
     }
     it.binary(op, l, r)
+}
+
+/// The rest of a template literal once a part is a string with a lone surrogate on: joined by code units.
+#[cold]
+#[inline(never)]
+fn tpl_units(it: &Interp<'_>, cx: &Cx, done: &str, wtf: &[u16], rest: &[Part]) -> R<V> {
+    let mut u: Vec<u16> = done.encode_utf16().collect();
+    u.extend_from_slice(wtf);
+    for p in rest {
+        match p {
+            Part::Text(t) => u.extend(t.encode_utf16()),
+            Part::Expr(e) => {
+                let v = e.get(it, cx)?;
+                match super::value::wtf_of(&v) {
+                    Some(w) => u.extend_from_slice(&w),
+                    None => u.extend(it.to_str(&v)?.encode_utf16()),
+                }
+            }
+        }
+        it.string_size(u.len() * 2)?;
+    }
+    Ok(V::from_units(&u))
 }
 
 /// Two strings joined, as `binary` joins them for `+`.

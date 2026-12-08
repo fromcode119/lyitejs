@@ -6,6 +6,7 @@ mod bigint;
 mod builtins;
 mod collation;
 mod collator;
+mod collection;
 mod compile;
 mod date_format;
 mod fiber;
@@ -21,8 +22,6 @@ mod intl_date;
 mod intl_date_data;
 mod intl_interval;
 mod intl_list_data;
-mod intl_norm;
-mod intl_norm_data;
 mod intl_number;
 mod intl_number_data;
 mod intl_plural_data;
@@ -37,6 +36,9 @@ mod iter;
 mod json_in;
 mod lazy;
 mod list_format;
+mod mapped;
+mod normalize;
+mod normalize_data;
 mod number_format;
 mod plural_rules;
 mod promise;
@@ -48,6 +50,7 @@ mod relative_time;
 mod render;
 mod resolve;
 mod table;
+mod typed;
 mod url;
 pub mod value;
 
@@ -82,7 +85,7 @@ impl Logic {
     }
 
     fn read(path: &std::path::Path, depth: usize) -> Result<ir::Program, String> {
-        let mut program = ir::Program::load(path)?;
+        let mut program = ir::Program::load_set(path, depth as u16)?;
         let dir = path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
         if let Some(link) = program.link.take() {
             if depth >= 8 {
@@ -112,7 +115,9 @@ impl Logic {
             program.problems.extend(prelude.problems);
             program.linked.extend(prelude.dir.map(|d| (d, prelude.files_dir)));
             program.linked.extend(prelude.linked);
+            program.source_sets.extend(prelude.source_sets);
         }
+        program.own_sources(depth as u16, Some(dir.clone()));
         program.dir = Some(dir);
         Ok(program)
     }
@@ -120,7 +125,9 @@ impl Logic {
     /// Loads a program from its text. Data files are not found this way: use [`Logic::from_file`] for a program
     /// that has them.
     pub fn from_json(text: &str) -> Result<Logic, String> {
-        Logic::from_program(serde_json::from_str(text).map_err(|e| format!("translated program: {e}"))?)
+        let mut program: ir::Program = serde_json::from_str(text).map_err(|e| format!("translated program: {e}"))?;
+        program.own_sources(0, None);
+        Logic::from_program(program)
     }
 
     fn from_program(mut program: ir::Program) -> Result<Logic, String> {
@@ -203,8 +210,8 @@ pub enum Unrendered {
     Rejected(String),
 }
 
-/// How much a heap grows past double before it is collected, so a world with almost nothing alive is not
-/// collected after every render.
+/// How much a heap grows past one and a half times before it is collected, so a world with almost nothing alive
+/// is not collected after every render.
 const MIN_GROWTH: usize = 1024;
 
 /// The most renders one request takes: the first, and again while what it suspended on settled by its end (a
@@ -331,14 +338,17 @@ impl World<'_> {
         (r.map_err(Unrendered::Failed), settled)
     }
 
-    /// Frees what renders left behind once the heap has doubled since the last collection. A server calls it
+    /// Frees what renders left behind once the heap has grown by half since the last collection. A server calls it
     /// after it has answered, so no request waits for the collector.
     ///
     /// The heap counts only what is alive: an object or scope reference counting frees leaves it at once. So it
-    /// grows by what a render leaves in cycles, and doubling is reached every few renders rather than after each.
+    /// grows by what a render leaves in cycles, and half again is reached every few renders rather than after each.
+    /// Half, not double: a renderer's resident memory follows its largest heap, and on the largest page measured
+    /// growing to one and a half times took seven megabytes less than growing to double, for no measurable CPU.
     pub fn collect_if_grown(&self) {
-        if self.heap.len() > 2 * self.live.get() + MIN_GROWTH {
+        if 2 * self.heap.len() > 3 * self.live.get() + 2 * MIN_GROWTH {
             self.collect();
+            release_free_memory();
         }
     }
 
@@ -354,6 +364,22 @@ impl World<'_> {
     /// Objects and scopes the world currently tracks.
     pub fn heap_size(&self) -> usize {
         self.heap.len()
+    }
+}
+
+/// Gives the pages a collection freed in the middle of the C heap back to the system. glibc returns only what is
+/// free at the top of its heap on its own, so what a collection frees below a block still in use would stay
+/// resident; other allocators return free pages themselves.
+fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: glibc's own call; it only releases pages its allocator holds free.
+        unsafe {
+            malloc_trim(0);
+        }
     }
 }
 
@@ -380,7 +406,10 @@ fn call_values(interp: &Interp, entry: &str, args: Vec<V>) -> Result<String, Str
         match &node {
             V::Str(s) => Ok(s.to_string()),
             V::Obj(o)
-                if !matches!(o.0.borrow().kind, value::Kind::Element | value::Kind::BigInt(_)) && !o.is_array() =>
+                if !matches!(
+                    o.0.borrow().kind,
+                    value::Kind::Element | value::Kind::BigInt(_) | value::Kind::Wtf(_)
+                ) && !o.is_array() =>
             {
                 interp.json_text(&node)
             }

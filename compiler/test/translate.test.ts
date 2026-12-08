@@ -98,8 +98,10 @@ test('lyite-compile build writes large data beside the program, read only when a
     fs.writeFileSync(path.join(dir, 'build.json'), JSON.stringify({ tsconfig: 'tsconfig.json', entries: [{ file: 'app.tsx', export: 'page' }], out: 'out/program.json' }));
     execFileSync(process.execPath, [cli, 'build', path.join(dir, 'build.json')], { encoding: 'utf8' });
     const text = fs.readFileSync(path.join(dir, 'out', 'program.json'), 'utf8');
-    // The two dictionaries are files of their own; the small one stays in the program.
-    assert.deepEqual(fs.readdirSync(path.join(dir, 'out', 'program.data')).sort(), ['0.json', '1.json']);
+    // The two dictionaries are files of their own; the small one stays in the program. The module texts
+    // Function.prototype.toString reads are under src/.
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'out', 'program.data')).sort(), ['0.json', '1.json', 'src']);
+    assert.ok(!text.includes('export function page'), 'the module texts are not in the program');
     assert.ok(!text.includes('en 1999') && !text.includes('bg 1999'), 'the dictionaries are not in the program');
     assert.ok(text.includes('world'));
     const call = path.join(dir, 'call.json');
@@ -108,7 +110,7 @@ test('lyite-compile build writes large data beside the program, read only when a
     // A new build replaces the files of the last one.
     fs.writeFileSync(path.join(dir, 'out', 'program.data', '7.json'), '{}');
     execFileSync(process.execPath, [cli, 'build', path.join(dir, 'build.json')], { encoding: 'utf8' });
-    assert.deepEqual(fs.readdirSync(path.join(dir, 'out', 'program.data')).sort(), ['0.json', '1.json']);
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'out', 'program.data')).sort(), ['0.json', '1.json', 'src']);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

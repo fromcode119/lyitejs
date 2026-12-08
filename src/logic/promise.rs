@@ -141,21 +141,8 @@ impl<'p> Interp<'p> {
                 self.settle(p, false, e);
                 return Ok(());
             }
-            if let Some(state) = Self::state_of(v) {
-                match state {
-                    PState::Fulfilled(x) => self.settle(p, true, x),
-                    PState::Rejected(x) => self.settle(p, false, x),
-                    PState::Pending(_) => self.add_reaction(
-                        v,
-                        Reaction {
-                            on_fulfilled: V::Undef,
-                            on_rejected: V::Undef,
-                            derived: Some(p.clone()),
-                        },
-                    ),
-                }
-                return Ok(());
-            }
+            // A thenable, a promise included, is adopted in a job of its own, which calls its `then`: resolving with
+            // a promise takes two jobs longer than with a plain value, as in JavaScript.
             let then = match self.get_str(&value, "then") {
                 Ok(t) => t,
                 Err(Ctl::Throw(e)) if !self.is_unsupported(&e) => {
@@ -252,6 +239,21 @@ impl<'p> Interp<'p> {
                     }
                 }
                 Job::Adopt(p, thenable, then) => {
+                    // A promise whose `then` is the built-in one: its reaction settles `p`, without the two
+                    // resolving functions and the promise `then` would make for nothing to read.
+                    let builtin =
+                        matches!(&then, V::Obj(f) if matches!(f.0.borrow().kind, Kind::Native("promise.then", _)));
+                    if builtin && Self::is_promise(&thenable) {
+                        if let V::Obj(t) = &thenable {
+                            let r = Reaction {
+                                on_fulfilled: V::Undef,
+                                on_rejected: V::Undef,
+                                derived: Some(p.clone()),
+                            };
+                            self.add_reaction(t, r);
+                        }
+                        continue;
+                    }
                     let res = V::Obj(O::new(
                         Kind::Native("promise.resolve-fn", Some(V::Obj(p.clone()))),
                         None,

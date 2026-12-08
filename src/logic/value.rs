@@ -71,6 +71,9 @@ pub const NO_WRITE: u8 = 2;
 pub const NO_CONFIG: u8 = 4;
 /// A property an object of its kind has without storing it (a function's `length` or `name`), deleted.
 pub const GONE: u8 = 8;
+/// An array item that is a getter or a setter: the accessor is kept among the array's properties under the
+/// item's key, and the item itself holds `undefined`. Every path that reads items in place checks for it.
+pub const ITEM_ACCESSOR: u8 = 16;
 
 impl Data {
     /// The attributes of own key `key` as stored, without what `frozen` adds.
@@ -109,6 +112,37 @@ impl Data {
             },
             None if bits != 0 => self.attrs = Some(Box::new(vec![(super::props::intern(key), bits)])),
             None => {}
+        }
+    }
+
+    /// Whether some item of this array is a getter or a setter ([`ITEM_ACCESSOR`]).
+    #[inline]
+    pub fn item_accessors(&self) -> bool {
+        self.attrs
+            .as_ref()
+            .is_some_and(|a| a.iter().any(|(_, b)| b & ITEM_ACCESSOR != 0))
+    }
+
+    /// The items of an array to read in place: `None` for any other object, or an array with an accessor item.
+    #[inline]
+    pub fn plain_items(&self) -> Option<&Vec<V>> {
+        match &self.kind {
+            Kind::Array(items) if self.attrs.is_none() || !self.item_accessors() => Some(items),
+            _ => None,
+        }
+    }
+
+    /// Takes away the accessor items at place `from` and after, which an array made shorter no longer has.
+    pub fn drop_item_accessors_from(&mut self, from: usize) {
+        let Some(a) = &self.attrs else { return };
+        let gone: Vec<Rc<str>> = a
+            .iter()
+            .filter(|(k, b)| b & ITEM_ACCESSOR != 0 && k.parse::<usize>().is_ok_and(|i| i >= from))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in gone {
+            self.props.shift_remove(&k);
+            self.set_attr(&k, 0);
         }
     }
 
@@ -183,16 +217,21 @@ pub enum Kind {
     Class(Rc<ClassData>),
     /// A built-in function, with the value it was read from when it is a method.
     Native(&'static str, Option<V>),
-    Bound(V, V, Vec<V>),
+    /// A bound function: what it calls, the `this` and the arguments it was bound with.
+    Bound(Box<(V, V, Vec<V>)>),
     /// A regular expression: the compiled pattern, its source, its flags and `lastIndex`.
     Regex(Rc<Re>, Rc<str>, Rc<str>, LastIndex),
-    Map(super::table::Table<(V, V)>),
-    Set(super::table::Table<V>),
+    Map(Box<super::table::Table<(V, V)>>),
+    Set(Box<super::table::Table<V>>),
     Date(f64),
     Element,
     Symbol(Rc<str>),
     /// A BigInt (`123n`): a primitive, held as a frozen object as a symbol is (see `bigint.rs`).
     BigInt(Rc<super::bigint::BigInt>),
+    /// A string holding a lone surrogate, which UTF-8 cannot: its UTF-16 code units. Every other string is
+    /// `V::Str`. Held in an object, as a BigInt is, so that the common value stays as it is; it is a primitive all
+    /// the same (see `wtf_of`).
+    Wtf(Rc<[u16]>),
     Proxy(V, V),
     Context,
     Error,
@@ -203,6 +242,8 @@ pub enum Kind {
     Builtin(&'static str),
     /// A primitive in an object (`new String("a")`, `Object(1)`).
     Prim(V),
+    /// An `ArrayBuffer`, a typed array or a `DataView` (see `typed.rs`).
+    Bytes(Box<super::typed::Bytes>),
     /// An `Intl` object (`Intl.DateTimeFormat`, `Intl.PluralRules`…) and its resolved state, which no property
     /// reaches, so a script can neither read nor forge it.
     Intl(Rc<IntlState>),
@@ -632,14 +673,22 @@ impl O {
         let d = self.0.borrow();
         let mut ints: Vec<(u64, Rc<str>)> = Vec::new();
         let mut rest = Vec::new();
-        if let Kind::Array(items) = &d.kind {
-            for i in 0..items.len() {
-                ints.push((i as u64, Rc::from(i.to_string())));
-            }
+        let items = match &d.kind {
+            Kind::Array(items) => items.len(),
+            Kind::Bytes(_) => super::interp::Interp::typed_len(self).unwrap_or(0),
+            Kind::Wtf(u) => u.len(),
+            _ => 0,
+        };
+        for i in 0..items {
+            ints.push((i as u64, Rc::from(i.to_string())));
         }
         for k in d.props.keys() {
             if !k.as_bytes().first().is_some_and(u8::is_ascii_digit) {
                 rest.push(k.clone());
+                continue;
+            }
+            // An accessor item is among the items already.
+            if matches!(d.kind, Kind::Array(_)) && k.parse::<usize>().is_ok_and(|i| i < items) {
                 continue;
             }
             match k.parse::<u64>() {
@@ -801,6 +850,7 @@ impl V {
                 Kind::Func(_) | Kind::Native(..) | Kind::Bound(..) | Kind::Class(_) => "function",
                 Kind::Symbol(_) => "symbol",
                 Kind::BigInt(_) => "bigint",
+                Kind::Wtf(_) => "string",
                 Kind::Proxy(t, _) => t.type_of(),
                 Kind::Builtin("Function.prototype") => "function",
                 _ => "object",
@@ -869,6 +919,49 @@ pub fn str_to_num(s: &str) -> f64 {
 
 pub fn num_to_str(n: f64) -> String {
     js_number(n)
+}
+
+impl V {
+    /// The string these UTF-16 code units make: `Str` when they are well formed, `Wtf` when one is a lone
+    /// surrogate.
+    pub fn from_units(u: &[u16]) -> V {
+        if !u.iter().any(|c| (0xd800..0xe000).contains(c)) {
+            return V::Str(Rc::from(String::from_utf16_lossy(u)));
+        }
+        match String::from_utf16(u) {
+            Ok(s) => V::Str(Rc::from(s)),
+            Err(_) => {
+                let o = O::new(Kind::Wtf(Rc::from(u)), None);
+                o.0.borrow_mut().frozen = true;
+                V::Obj(o)
+            }
+        }
+    }
+
+    /// The UTF-16 code units of a string value; `None` for any other value.
+    pub fn units(&self) -> Option<Vec<u16>> {
+        match self {
+            V::Str(s) => Some(s.encode_utf16().collect()),
+            v => wtf_of(v).map(|u| u.to_vec()),
+        }
+    }
+}
+
+/// The code units of a string with a lone surrogate on; `None` for any other value.
+#[inline]
+pub fn wtf_of(v: &V) -> Option<Rc<[u16]>> {
+    match v {
+        V::Obj(o) => match &o.0.borrow().kind {
+            Kind::Wtf(u) => Some(u.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The text of a string with lone surrogates, each one given as U+FFFD, as it is written out.
+pub fn lossy(u: &[u16]) -> Rc<str> {
+    Rc::from(String::from_utf16_lossy(u))
 }
 
 /// `===`
@@ -1050,5 +1143,16 @@ impl Drop for HeapGuard {
         // Replaced after `ACTIVE` no longer names it, as this may drop the last `Rc` of the heap.
         let left = CURRENT.with(|c| c.replace(previous));
         drop(left);
+    }
+}
+#[cfg(test)]
+mod size {
+    /// What every object and value costs: a change that grows these grows every page's memory.
+    #[test]
+    fn objects_stay_small() {
+        use super::*;
+        assert!(std::mem::size_of::<V>() <= 24);
+        assert!(std::mem::size_of::<Kind>() <= 56);
+        assert!(std::mem::size_of::<Data>() <= 128);
     }
 }

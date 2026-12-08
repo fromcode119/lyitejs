@@ -3,7 +3,7 @@
 
 use indexmap::IndexMap;
 use serde::Deserialize;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -49,6 +49,105 @@ pub struct Program {
     /// program's own directory does not hold is read from them.
     #[serde(skip)]
     pub linked: Vec<(std::path::PathBuf, Option<String>)>,
+    /// The text of each module a function or class was written in ([`Src`]): inline, or a file beside the program.
+    #[serde(default)]
+    pub sources: Vec<SourceText>,
+    /// The sources of this program and of each prelude loaded with it, by [`Src::set`]: where their files are read
+    /// from, and each text once it has been read.
+    #[serde(skip)]
+    pub source_sets: HashMap<u16, SourceSet>,
+}
+
+/// A module's text, as the program holds it.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum SourceText {
+    Text(Rc<str>),
+    File { file: String },
+}
+
+/// The module texts of one program file.
+pub struct SourceSet {
+    pub dir: Option<std::path::PathBuf>,
+    pub texts: Vec<SourceText>,
+    pub read: RefCell<HashMap<u32, Rc<str>>>,
+}
+
+/// Where a function's or class's text is: the program file it came from (0 for the program, 1 for its prelude, and
+/// so on), its module there, and the UTF-8 byte range in that module's text.
+#[derive(Clone, Copy)]
+pub struct Src {
+    pub set: u16,
+    pub file: u32,
+    pub start: u32,
+    pub end: u32,
+}
+
+thread_local! {
+    /// The program file whose declarations are being read, for [`Src::set`].
+    static SOURCE_SET: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+}
+
+/// The program file whose declarations are being read now.
+pub(super) fn source_set() -> u16 {
+    SOURCE_SET.with(|s| s.get())
+}
+
+/// Runs `f` reading the declarations of program file `set`: a part read later, when first used, is still of the file
+/// it came from.
+pub(super) fn in_set<T>(set: u16, f: impl FnOnce() -> T) -> T {
+    let outer = SOURCE_SET.with(|s| s.replace(set));
+    let r = f();
+    SOURCE_SET.with(|s| s.set(outer));
+    r
+}
+
+fn src<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Src>, D::Error> {
+    let r = <Option<[u32; 3]>>::deserialize(d)?;
+    Ok(r.map(|[file, start, end]| Src {
+        set: SOURCE_SET.with(|s| s.get()),
+        file,
+        start,
+        end,
+    }))
+}
+
+impl Program {
+    /// The text of a function or class, as it was written; `None` when the program does not carry it.
+    pub fn source_text(&self, src: Src) -> Option<Rc<str>> {
+        let set = self.source_sets.get(&src.set)?;
+        let text = {
+            let cached = set.read.borrow().get(&src.file).cloned();
+            match cached {
+                Some(t) => t,
+                None => {
+                    let t: Rc<str> = match set.texts.get(src.file as usize)? {
+                        SourceText::Text(t) => t.clone(),
+                        SourceText::File { file } => {
+                            let path = set.dir.as_ref()?.join(file);
+                            Rc::from(std::fs::read_to_string(path).ok()?)
+                        }
+                    };
+                    set.read.borrow_mut().insert(src.file, t.clone());
+                    t
+                }
+            }
+        };
+        text.get(src.start as usize..src.end as usize).map(Rc::from)
+    }
+
+    /// Makes the program's own sources set `set`, read from `dir`.
+    pub fn own_sources(&mut self, set: u16, dir: Option<std::path::PathBuf>) {
+        let texts = std::mem::take(&mut self.sources);
+        self.source_sets.insert(
+            set,
+            SourceSet {
+                dir,
+                texts,
+                read: RefCell::new(HashMap::new()),
+            },
+        );
+    }
 }
 
 impl Program {
@@ -127,12 +226,14 @@ pub struct LazyGlobal {
     ready: OnceCell<Box<Result<Global, String>>>,
 }
 
+/// Where a declaration's text is, and the program file it is part of, for [`Src::set`].
 enum GlobalSource {
-    Text(Box<serde_json::value::RawValue>),
+    Text(Box<serde_json::value::RawValue>, u16),
     File {
         file: Rc<std::fs::File>,
         at: u64,
         len: usize,
+        set: u16,
     },
 }
 
@@ -150,23 +251,25 @@ thread_local! {
 impl GlobalSource {
     /// Where the text `raw` is: its place in the program file being read, or the text itself.
     fn of(raw: &serde_json::value::RawValue) -> GlobalSource {
+        let set = source_set();
         LOADING.with(|l| match &*l.borrow() {
             Some(loading) => GlobalSource::File {
                 file: loading.file.clone(),
                 at: (raw.get().as_ptr() as usize - loading.base) as u64,
                 len: raw.get().len(),
+                set,
             },
-            None => GlobalSource::Text(raw.to_owned()),
+            None => GlobalSource::Text(raw.to_owned(), set),
         })
     }
 
     fn parse<T: serde::de::DeserializeOwned>(&self) -> Result<T, String> {
         match self {
-            GlobalSource::Text(raw) => serde_json::from_str(raw.get()).map_err(|e| e.to_string()),
-            GlobalSource::File { file, at, len } => {
+            GlobalSource::Text(raw, set) => in_set(*set, || serde_json::from_str(raw.get()).map_err(|e| e.to_string())),
+            GlobalSource::File { file, at, len, set } => in_set(*set, || {
                 let text = lazy::read_at(file, *at, *len)?;
                 lazy::parse_at(file, *at, &text)
-            }
+            }),
         }
     }
 }
@@ -238,15 +341,25 @@ impl Program {
     /// Reads a program file. Its declarations stay in the file until they are used ([`LazyGlobal`]); the file
     /// stays open for that.
     pub fn load(path: &std::path::Path) -> Result<Program, String> {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Program::load_set(path, 0)
+    }
+
+    /// Reads a program file as sources set `set` ([`Src::set`]): the program 0, its prelude 1, and so on.
+    pub fn load_set(path: &std::path::Path, set: u16) -> Result<Program, String> {
         let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        // Mapped, not read into the heap: the text is needed only while it is parsed (see `mapped.rs`).
+        let mapped = super::mapped::Mapped::of(&file).map_err(|e| format!("{}: {e}", path.display()))?;
+        let text = std::str::from_utf8(mapped.bytes())
+            .map_err(|e| format!("{}: stream did not contain valid UTF-8: {e}", path.display()))?;
         LOADING.with(|l| {
             *l.borrow_mut() = Some(Loading {
                 base: text.as_ptr() as usize,
                 file: Rc::new(file),
             })
         });
-        let program = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()));
+        let program = in_set(set, || {
+            serde_json::from_str(text).map_err(|e| format!("{}: {e}", path.display()))
+        });
         LOADING.with(|l| *l.borrow_mut() = None);
         program
     }
@@ -270,6 +383,9 @@ pub struct Func {
     /// before the nodes its closures point into.
     #[serde(skip)]
     pub compiled: OnceCell<Box<super::compile::Body>>,
+    /// Where its text is, for `Function.prototype.toString`.
+    #[serde(default, deserialize_with = "src")]
+    pub src: Option<Src>,
     params: Lazy<Box<[Param]>>,
     body: Lazy<Box<[S]>>,
     #[serde(default)]
@@ -330,6 +446,16 @@ impl Func {
 }
 
 #[derive(Deserialize)]
+pub struct Computed {
+    pub key: E,
+    /// `m` a method, `g` a getter, `s` a setter.
+    pub kind: Rc<str>,
+    #[serde(rename = "static")]
+    pub is_static: bool,
+    pub f: Rc<Func>,
+}
+
+#[derive(Deserialize)]
 pub struct Param {
     pub pat: Pat,
     pub def: Option<E>,
@@ -350,6 +476,13 @@ pub struct Field {
 
 #[derive(Deserialize)]
 pub struct Cls {
+    /// Where its text is, for `Function.prototype.toString`.
+    #[serde(default, deserialize_with = "src")]
+    pub src: Option<Src>,
+    /// Methods and accessors whose name is computed (`[key]() {}`), in source order: the key is evaluated when
+    /// the class is made.
+    #[serde(default)]
+    pub computed: Box<[Computed]>,
     pub ext: Option<E>,
     pub ctor: Option<Rc<Func>>,
     pub fields: Box<[Field]>,

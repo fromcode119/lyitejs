@@ -1318,7 +1318,7 @@ fn fcd16(c: i32) -> u16 {
     if c < 0x300 {
         return 0;
     }
-    let cc = super::intl_norm::ccc(c as u32) as u16;
+    let cc = super::normalize::ccc(c as u32) as u16;
     (cc << 8) | cc
 }
 
@@ -2009,21 +2009,21 @@ pub fn collation_text(s: &str) -> Vec<u16> {
         if (0xac00..=0xd7a3).contains(&c) {
             chars.push(c);
         } else {
-            chars.extend(super::intl_norm::decompose(ch.encode_utf8(&mut [0; 4]), false));
+            super::normalize::decompose(c, false, &mut chars);
         }
     }
     let mut i = 0;
     while i < chars.len() {
-        if super::intl_norm::ccc(chars[i]) == 0 {
+        if super::normalize::ccc(chars[i]) == 0 {
             i += 1;
             continue;
         }
         let start = i;
-        while i < chars.len() && super::intl_norm::ccc(chars[i]) != 0 {
+        while i < chars.len() && super::normalize::ccc(chars[i]) != 0 {
             i += 1;
         }
         if i - start > 1 {
-            chars[start..i].sort_by_key(|&c| super::intl_norm::ccc(c));
+            chars[start..i].sort_by_key(|&c| super::normalize::ccc(c));
         }
     }
     for c in chars {

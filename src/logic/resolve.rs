@@ -222,6 +222,10 @@ impl Resolver {
         if let Some(ctor) = &c.ctor {
             self.func(ctor);
         }
+        for m in c.computed.iter() {
+            self.expr(&m.key);
+            self.func(&m.f);
+        }
         for f in c.methods.values().chain(c.getters.values()).chain(c.setters.values()) {
             self.func(f);
         }

@@ -50,7 +50,7 @@ pub fn is_builtin_object(name: &str) -> bool {
             | "Intl.Collator.prototype"
             | "Intl.Locale.prototype"
             | "console"
-    )
+    ) || super::typed::is_typed_object(name)
 }
 
 /// The error types, each a constructor with a prototype of its own above `Error.prototype`.
@@ -103,7 +103,7 @@ pub fn native_length(name: &str) -> Option<u8> {
         | "Object.getOwnPropertyNames"
         | "Object.getOwnPropertyDescriptors"
         | "Object.getOwnPropertySymbols" => 1,
-        "Array.isArray" | "Array.from" => 1,
+        "Array.isArray" | "Array.from" | "Array.fromAsync" => 1,
         "Array.of" => 0,
         "String.fromCharCode" | "String.fromCodePoint" => 1,
         "Number.isFinite" | "Number.isNaN" | "Number.isInteger" | "Number.isSafeInteger" => 1,
@@ -114,7 +114,7 @@ pub fn native_length(name: &str) -> Option<u8> {
         "JSON.stringify" => 3,
         "Date.now" => 0,
         "Date.parse" => 1,
-        "Symbol.for" | "Symbol.keyFor" => 1,
+        "Symbol.for" | "Symbol.keyFor" | "RegExp.escape" => 1,
         "Reflect.apply" | "Reflect.defineProperty" | "Reflect.set" => 3,
         "Reflect.construct"
         | "Reflect.deleteProperty"
@@ -126,6 +126,7 @@ pub fn native_length(name: &str) -> Option<u8> {
         "Promise.all" | "Promise.allSettled" | "Promise.any" | "Promise.race" | "Promise.reject"
         | "Promise.resolve" => 1,
         "promise.then" => 2,
+        "promise.resolve-fn" | "promise.reject-fn" => 1,
         "promise.catch" | "promise.finally" => 1,
         "Intl.getCanonicalLocales" | "Intl.NumberFormat.supportedLocalesOf" | "intl.nf.formatToParts" => 1,
         "Intl.NumberFormat" | "intl.nf.resolvedOptions" | "intl.nf.format.get" => 0,
@@ -174,6 +175,8 @@ pub fn native_length(name: &str) -> Option<u8> {
         n if n.starts_with("d.") => 0,
         "s.replace" | "s.replaceAll" | "s.slice" | "s.split" | "s.substring" | "s.substr" => 2,
         "s.normalize"
+        | "s.isWellFormed"
+        | "s.toWellFormed"
         | "s.toLowerCase"
         | "s.toUpperCase"
         | "s.toLocaleLowerCase"
@@ -188,12 +191,12 @@ pub fn native_length(name: &str) -> Option<u8> {
         "a.entries" | "a.flat" | "a.keys" | "a.pop" | "a.reverse" | "a.shift" | "a.toReversed" | "a.toString"
         | "a.values" => 0,
         n if n.starts_with("a.") => 1,
-        _ => return None,
+        n => return super::typed::native_length(n),
     })
 }
 
 /// The name a built-in function has: the last part of its own (`a.map` is `map`).
-fn short_name(name: &'static str) -> &'static str {
+pub(crate) fn short_name(name: &'static str) -> &'static str {
     match name {
         "map.size" | "set.size" => "get size",
         "species" => "get [Symbol.species]",
@@ -212,6 +215,8 @@ fn short_name(name: &'static str) -> &'static str {
         "sym.description" => "get description",
         "intl.nf.format.get" | "intl.dtf.format.get" => "get format",
         "intl.col.compare.get" => "get compare",
+        // The functions that resolve or reject a promise have no name.
+        "promise.resolve-fn" | "promise.reject-fn" => "",
         "re.@@Symbol.match" => "[Symbol.match]",
         "re.@@Symbol.matchAll" => "[Symbol.matchAll]",
         "re.@@Symbol.replace" => "[Symbol.replace]",
@@ -266,7 +271,7 @@ impl Desc {
 
 /// Whether `v` is an object in the language's sense: a symbol or a BigInt is a primitive.
 pub fn is_object(v: &V) -> bool {
-    matches!(v, V::Obj(o) if !matches!(o.0.borrow().kind, Kind::Symbol(_) | Kind::BigInt(_)))
+    matches!(v, V::Obj(o) if !matches!(o.0.borrow().kind, Kind::Symbol(_) | Kind::BigInt(_) | Kind::Wtf(_)))
 }
 
 /// An accessor's function, or `None` for `undefined`.
@@ -282,6 +287,9 @@ impl Interp<'_> {
         if let Some(len) = native_length(name) {
             put(o, "length", V::Num(len as f64), META);
             put(o, "name", V::str(short_name(name)), META);
+        }
+        if self.realize_typed(name, o) {
+            return;
         }
         let b = super::builtins::lists();
         match name {
@@ -306,6 +314,7 @@ impl Interp<'_> {
                     "Object.defineProperty",
                     "Object.defineProperties",
                     "Object.getOwnPropertyNames",
+                    "Object.getOwnPropertySymbols",
                     "Object.getOwnPropertyDescriptor",
                     "Object.getOwnPropertyDescriptors",
                     "Object.is",
@@ -313,7 +322,11 @@ impl Interp<'_> {
                 ],
             ),
             "Function" => self.ctor(o, "Function.prototype", &[]),
-            "Array" => self.ctor(o, "Array.prototype", &["Array.isArray", "Array.from", "Array.of"]),
+            "Array" => self.ctor(
+                o,
+                "Array.prototype",
+                &["Array.isArray", "Array.from", "Array.fromAsync", "Array.of"],
+            ),
             "String" => self.ctor(o, "String.prototype", &["String.fromCharCode", "String.fromCodePoint"]),
             "Boolean" => self.ctor(o, "Boolean.prototype", &[]),
             "Number" => {
@@ -368,7 +381,7 @@ impl Interp<'_> {
             "Set" => self.ctor(o, "Set.prototype", &[]),
             "WeakMap" => self.ctor(o, "WeakMap.prototype", &[]),
             "WeakSet" => self.ctor(o, "WeakSet.prototype", &[]),
-            "RegExp" => self.ctor(o, "RegExp.prototype", &[]),
+            "RegExp" => self.ctor(o, "RegExp.prototype", &["RegExp.escape"]),
             "Date" => self.ctor(o, "Date.prototype", &["Date.now", "Date.parse", "Date.UTC"]),
             "Proxy" => put(o, "revocable", self.native("Proxy.revocable"), METHOD),
             "Iterator" => {
@@ -707,11 +720,17 @@ impl Interp<'_> {
             Kind::Date(_) => "Date.prototype",
             Kind::Symbol(_) => "Symbol.prototype",
             Kind::BigInt(_) => "BigInt.prototype",
+            Kind::Wtf(_) => "String.prototype",
             Kind::Prim(v) if super::bigint::is_bigint(v) => "BigInt.prototype",
             Kind::Prim(V::Str(_)) => "String.prototype",
             Kind::Prim(V::Num(_)) => "Number.prototype",
             Kind::Prim(V::Bool(_)) => "Boolean.prototype",
             Kind::Builtin(_) | Kind::Proxy(..) => return None,
+            Kind::Bytes(b) => match &**b {
+                super::typed::Bytes::Buffer(_) => "ArrayBuffer.prototype",
+                super::typed::Bytes::Array(v) => v.ty.proto(),
+                super::typed::Bytes::Data(_) => "DataView.prototype",
+            },
             _ => "Object.prototype",
         })
     }
@@ -907,7 +926,7 @@ impl Interp<'_> {
         }
         // A bound function's `name` and `length` come from the function it calls.
         let bound = match &o.0.borrow().kind {
-            Kind::Bound(t, _, args) if matches!(key, "name" | "length") => Some((t.clone(), args.len())),
+            Kind::Bound(b) if matches!(key, "name" | "length") => Some((b.0.clone(), b.2.len())),
             _ => None,
         };
         if let Some((t, n)) = bound {
@@ -932,9 +951,16 @@ impl Interp<'_> {
                 return Ok(Some((Slot::Data(v), META)));
             }
         }
-        let d = o.0.borrow();
+        let mut d = o.0.borrow();
+        if matches!(d.kind, Kind::Bytes(_)) {
+            drop(d);
+            if let Some(found) = self.typed_has(o, key) {
+                return Ok(found.then(|| (Slot::Data(self.typed_get(o, key).unwrap_or(V::Undef)), 0)));
+            }
+            d = o.0.borrow();
+        }
         if let Some(slot) = d.props.get(key) {
-            let mut bits = d.attr(key) & !GONE;
+            let mut bits = d.attr(key) & !(GONE | super::value::ITEM_ACCESSOR);
             if matches!(slot, Slot::Accessor(..)) {
                 bits &= !NO_WRITE;
             }
@@ -964,12 +990,9 @@ impl Interp<'_> {
                 } else {
                     index(key).and_then(|i| {
                         let units: Vec<u16> = s.encode_utf16().collect();
-                        units.get(i).map(|u| {
-                            (
-                                Slot::Data(V::Str(Rc::from(String::from_utf16_lossy(&[*u])))),
-                                NO_WRITE | NO_CONFIG,
-                            )
-                        })
+                        units
+                            .get(i)
+                            .map(|u| (Slot::Data(V::from_units(&[*u])), NO_WRITE | NO_CONFIG))
                     })
                 }
             }
@@ -1180,6 +1203,11 @@ impl Interp<'_> {
             let d = self.desc_value(desc);
             return Ok(self.call(&trap, h, vec![t, self.key_value(key), d])?.truthy());
         }
+        if matches!(o.0.borrow().kind, Kind::Bytes(_)) {
+            if let Some(done) = self.typed_define(o, key, desc)? {
+                return Ok(done);
+            }
+        }
         self.touch(&o.0.borrow().kind);
         let array_len = match &o.0.borrow().kind {
             Kind::Array(items) => Some(items.len()),
@@ -1190,8 +1218,33 @@ impl Interp<'_> {
                 return self.define_array_length(o, desc, len);
             }
             if let Some(i) = index(key) {
-                if desc.is_accessor() {
-                    return self.unsupported("a getter or setter on an array item (Object.defineProperty)");
+                if desc.is_accessor() && i >= len {
+                    // A new item that is a getter or a setter: `undefined` among the items, the accessor beside them.
+                    let mut d = o.0.borrow_mut();
+                    if d.closed || d.frozen || d.stored_attr("length") & NO_WRITE != 0 {
+                        return Ok(false);
+                    }
+                    if i > len + (1 << 20) {
+                        drop(d);
+                        return self.unsupported("writing far past the end of an array (a sparse array)");
+                    }
+                    self.charge((i + 1 - len) * 16)?;
+                    let mut bits = super::value::ITEM_ACCESSOR;
+                    if desc.enumerable != Some(true) {
+                        bits |= NO_ENUM;
+                    }
+                    if desc.configurable != Some(true) {
+                        bits |= NO_CONFIG;
+                    }
+                    if let Kind::Array(items) = &mut d.kind {
+                        items.resize(i + 1, V::Undef);
+                    }
+                    d.props.insert(
+                        super::props::intern(key),
+                        Slot::Accessor(func(&desc.get), func(&desc.set)),
+                    );
+                    d.set_attr(key, bits);
+                    return Ok(true);
                 }
                 if i >= len {
                     let mut d = o.0.borrow_mut();
@@ -1339,7 +1392,19 @@ impl Interp<'_> {
         if let (Kind::Array(items), Some(i), Slot::Data(v)) = (&mut d.kind, index(key), &slot) {
             if let Some(item) = items.get_mut(i) {
                 *item = v.clone();
+                // An accessor item that becomes a data one leaves the properties for the items.
+                if d.attrs.is_some() && d.stored_attr(key) & super::value::ITEM_ACCESSOR != 0 {
+                    d.props.shift_remove(key);
+                }
                 d.set_attr(key, bits);
+                return Ok(true);
+            }
+        }
+        if let (Kind::Array(items), Some(i), Slot::Accessor(..)) = (&mut d.kind, index(key), &slot) {
+            if let Some(item) = items.get_mut(i) {
+                *item = V::Undef;
+                d.props.insert(super::props::intern(key), slot);
+                d.set_attr(key, bits | super::value::ITEM_ACCESSOR);
                 return Ok(true);
             }
         }
@@ -1398,16 +1463,20 @@ impl Interp<'_> {
         V::Obj(d)
     }
 
-    /// A key as a value: a symbol's key (`@@…`) as the symbol, when it is a well-known one.
+    /// A key as a value: a symbol's key (`@@…`) as the symbol. A well-known symbol is the one `Symbol` holds; any
+    /// other is made again from its key, which makes it the same symbol (see `bigint::same`).
     pub(crate) fn key_value(&self, key: &str) -> V {
-        if let Some(name) = key.strip_prefix("@@Symbol.") {
+        let Some(sym) = key.strip_prefix("@@") else {
+            return V::str(key);
+        };
+        if let Some(name) = sym.strip_prefix("Symbol.") {
             if let Ok(V::Obj(s)) = self.get_str(&self.native("Symbol"), name) {
                 if matches!(s.0.borrow().kind, Kind::Symbol(_)) {
                     return V::Obj(s);
                 }
             }
         }
-        V::str(key)
+        V::Obj(O::new(Kind::Symbol(Rc::from(sym)), None))
     }
 
     /// `delete o[key]`: `false` when the property cannot be deleted.
@@ -1423,6 +1492,13 @@ impl Interp<'_> {
             return Ok(self.call(&trap, h, vec![t, self.key_value(key)])?.truthy());
         }
         let mut d = o.0.borrow_mut();
+        if matches!(d.kind, Kind::Bytes(_)) {
+            drop(d);
+            if let Some(found) = self.typed_has(o, key) {
+                return Ok(!found);
+            }
+            d = o.0.borrow_mut();
+        }
         self.touch(&d.kind);
         let frozen = d.frozen;
         if d.props.contains_key(key) {
@@ -1430,6 +1506,12 @@ impl Interp<'_> {
                 return Ok(false);
             }
             d.props.shift_remove(key);
+            // An accessor item: the array is dense, so the last item goes, any other is left `undefined`.
+            if let (Kind::Array(items), Some(i)) = (&mut d.kind, index(key)) {
+                if i + 1 == items.len() {
+                    items.pop();
+                }
+            }
             // A built-in's member, once deleted, stays deleted.
             let keep = if matches!(d.kind, Kind::Native(..) | Kind::Builtin(_)) {
                 GONE
@@ -1462,6 +1544,9 @@ impl Interp<'_> {
                         }
                         if d.attrs.is_some() && d.stored_attr(key) & NO_CONFIG != 0 {
                             return Ok(false);
+                        }
+                        if d.attrs.is_some() && d.stored_attr(key) & super::value::ITEM_ACCESSOR != 0 {
+                            d.props.shift_remove(key);
                         }
                         d.set_attr(key, 0);
                         let Kind::Array(items) = &mut d.kind else {
@@ -1507,6 +1592,10 @@ impl Interp<'_> {
             v @ V::Obj(_) if super::bigint::is_bigint(v) => Ok(O::new(
                 Kind::Prim(v.clone()),
                 self.native("BigInt.prototype").obj().cloned(),
+            )),
+            v @ V::Obj(_) if super::value::wtf_of(v).is_some() => Ok(O::new(
+                Kind::Prim(v.clone()),
+                self.native("String.prototype").obj().cloned(),
             )),
             V::Obj(o) => Ok(o.clone()),
             V::Undef | V::Null => self.type_error("Cannot convert undefined or null to object"),
@@ -1650,6 +1739,16 @@ impl Interp<'_> {
                 let o = self.to_object(&a(0))?;
                 let keys = self.own_property_keys(&o)?;
                 self.array(keys.into_iter().filter(|k| !k.starts_with("@@")).map(V::Str).collect())
+            }
+            "Object.getOwnPropertySymbols" => {
+                let o = self.to_object(&a(0))?;
+                let keys = self.own_property_keys(&o)?;
+                self.array(
+                    keys.iter()
+                        .filter(|k| k.starts_with("@@"))
+                        .map(|k| self.key_value(k))
+                        .collect(),
+                )
             }
             "Reflect.ownKeys" => {
                 let o = target("Reflect.ownKeys")?;
@@ -1885,7 +1984,7 @@ impl Interp<'_> {
     /// The elements of an array-like object, by its `length`.
     fn array_like(&self, v: &V) -> R<Vec<V>> {
         if let V::Obj(o) = v {
-            if let Kind::Array(items) = &o.0.borrow().kind {
+            if let Some(items) = o.0.borrow().plain_items() {
                 return Ok(items.clone());
             }
         }
@@ -1926,14 +2025,21 @@ impl Interp<'_> {
                             | "Intl.DisplayNames"
                             | "Intl.Locale"
                             | "Intl.NumberFormat"
+                            | "ArrayBuffer"
+                            | "DataView"
+                            | "%TypedArray%"
+                            | "TextEncoder"
+                            | "TextDecoder"
+                            | "WeakRef"
                             | "Intl.DateTimeFormat"
                             | "Intl.PluralRules"
                             | "Intl.RelativeTimeFormat"
                             | "Intl.ListFormat"
                             | "Intl.Collator"
                     )
+                    || super::typed::TYPED.contains(n)
             }
-            Kind::Bound(t, ..) => self.is_constructor(t),
+            Kind::Bound(b) => self.is_constructor(&b.0),
             Kind::Proxy(t, _) => self.is_constructor(t),
             _ => false,
         }
