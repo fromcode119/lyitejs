@@ -317,6 +317,31 @@ pub struct Resolved {
     pub layout: Rc<Layout>,
 }
 
+thread_local! {
+    /// What a reference to a register points at: no scope has this layout.
+    static REGISTERS: Rc<Layout> = Rc::new(Layout { names: Box::new([]) });
+}
+
+impl Resolved {
+    /// So many hops that no scope is that far up: a name the register machine keeps in a register.
+    pub const REGISTER: u32 = u32::MAX;
+
+    /// A reference to the register machine's register `reg` (see `vm`).
+    pub fn register(reg: u32) -> Resolved {
+        Resolved {
+            hops: Resolved::REGISTER,
+            slot: reg,
+            layout: REGISTERS.with(Rc::clone),
+        }
+    }
+
+    /// The register it points at, for a name the register machine keeps in one.
+    #[inline]
+    pub fn reg(&self) -> Option<u32> {
+        (self.hops == Resolved::REGISTER).then_some(self.slot)
+    }
+}
+
 impl Scope {
     fn make(layout: Rc<Layout>, parent: Option<Rc<Scope>>) -> Rc<Scope> {
         let n = layout.names.len();

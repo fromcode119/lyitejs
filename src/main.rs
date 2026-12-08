@@ -19,6 +19,7 @@ const USAGE: &str = "usage:
   lyite page-parity <page dir> <data.json> <expected.html>
   lyite page-bench  <page dir> <runs>
   lyite logic  <program.json> <entry> <call.json> [expected.html]
+  lyite image  <program.json>...
   lyite builtins <candidates.json|->
   lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--max-shared-bytes n] [--write-token-file path] [--program program.json] [--program-env env.json]";
 
@@ -119,6 +120,15 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 html.len(),
                 per.as_secs_f64() * 1e3
             );
+            Ok(ExitCode::SUCCESS)
+        }
+        // The index of each program file named, written beside it, so every process that loads the same file maps
+        // one copy of it. A prelude is a program file of its own: name it too.
+        ("image", programs) if !programs.is_empty() => {
+            for program in programs {
+                let (path, written) = lyite::logic::image::Image::write(std::path::Path::new(program))?;
+                println!("{} {}", if written { "wrote" } else { "current" }, path.display());
+            }
             Ok(ExitCode::SUCCESS)
         }
         ("builtins", [file]) => {
