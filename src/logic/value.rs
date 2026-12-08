@@ -160,8 +160,8 @@ pub enum Kind {
     Bound(V, V, Vec<V>),
     /// A regular expression: the compiled pattern, its source, its flags and `lastIndex`, which may hold any value.
     Regex(Rc<Re>, Rc<str>, Rc<str>, V),
-    Map(Vec<(V, V)>),
-    Set(Vec<V>),
+    Map(super::table::Table<(V, V)>),
+    Set(super::table::Table<V>),
     Date(f64),
     Element,
     Symbol(Rc<str>),

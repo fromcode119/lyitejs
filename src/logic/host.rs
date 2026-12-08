@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use super::interp::{Ctl, Interp, R};
+use super::table::Table;
 use super::value::{Kind, Slot, O, V};
 
 /// What a clone has copied so far, by the address of each original.
@@ -250,8 +251,8 @@ impl Interp<'_> {
         let shape = match &o.0.borrow().kind {
             Kind::Plain | Kind::Element | Kind::Context => Shape::Object,
             Kind::Array(items) => Shape::Array(items.clone()),
-            Kind::Map(pairs) => Shape::Map(pairs.clone()),
-            Kind::Set(items) => Shape::Set(items.clone()),
+            Kind::Map(pairs) => Shape::Map(pairs.to_vec()),
+            Kind::Set(items) => Shape::Set(items.to_vec()),
             Kind::Date(t) => Shape::Done(V::Obj(O::new(Kind::Date(*t), None))),
             Kind::Regex(re, src, flags, _) => Shape::Done(V::Obj(O::new(
                 Kind::Regex(re.clone(), src.clone(), flags.clone(), V::Num(0.0)),
@@ -283,23 +284,23 @@ impl Interp<'_> {
                 return Ok(V::Obj(copy));
             }
             Shape::Map(pairs) => {
-                let copy = O::new(Kind::Map(Vec::new()), None);
+                let copy = O::new(Kind::Map(Default::default()), None);
                 memory.insert(address(o), V::Obj(copy.clone()));
                 let mut out = Vec::with_capacity(pairs.len());
                 for (k, value) in &pairs {
                     out.push((self.structured_clone(k, memory)?, self.structured_clone(value, memory)?));
                 }
-                copy.0.borrow_mut().kind = Kind::Map(out);
+                copy.0.borrow_mut().kind = Kind::Map(Table::from_entries(out));
                 return Ok(V::Obj(copy));
             }
             Shape::Set(items) => {
-                let copy = O::new(Kind::Set(Vec::new()), None);
+                let copy = O::new(Kind::Set(Default::default()), None);
                 memory.insert(address(o), V::Obj(copy.clone()));
                 let mut out = Vec::with_capacity(items.len());
                 for item in &items {
                     out.push(self.structured_clone(item, memory)?);
                 }
-                copy.0.borrow_mut().kind = Kind::Set(out);
+                copy.0.borrow_mut().kind = Kind::Set(Table::from_entries(out));
                 return Ok(V::Obj(copy));
             }
             Shape::Error => {

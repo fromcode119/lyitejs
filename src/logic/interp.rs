@@ -2819,7 +2819,7 @@ impl<'p> Interp<'p> {
                 let d = o.0.borrow();
                 match &d.kind {
                     Kind::Array(items) => Ok(items.clone()),
-                    Kind::Set(items) => Ok(items.clone()),
+                    Kind::Set(items) => Ok(items.to_vec()),
                     Kind::Map(m) => Ok(m
                         .iter()
                         .map(|(k, v)| V::Obj(O::new(Kind::Array(vec![k.clone(), v.clone()]), None)))

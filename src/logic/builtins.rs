@@ -7,7 +7,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::interp::{to_i32, utf16_cmp, Ctl, Interp, R};
-use super::value::{num_to_str, same_value_zero, strict_eq, Kind, Slot, O, V};
+use super::table::{Key, Table};
+use super::value::{num_to_str, strict_eq, Kind, Slot, O, V};
 
 const STRING_LIST: &[&str] = &[
     "s.split",
@@ -935,16 +936,12 @@ impl<'p> Interp<'p> {
                 _ => self.array(args),
             },
             "Map" | "WeakMap" => {
-                let mut m: Vec<(V, V)> = Vec::new();
+                let mut m: Table<(V, V)> = Table::new();
                 if !a(0).is_nullish() {
                     for e in self.iterate(&a(0))? {
                         let k = self.get_str(&e, "0")?;
                         let v = self.get_str(&e, "1")?;
-                        if let Some(slot) = m.iter_mut().find(|(x, _)| same_value_zero(x, &k)) {
-                            slot.1 = v;
-                        } else {
-                            m.push((k, v));
-                        }
+                        m.set((k, v));
                     }
                 }
                 let proto = (n == "WeakMap")
@@ -957,12 +954,10 @@ impl<'p> Interp<'p> {
                 V::Obj(o)
             }
             "Set" | "WeakSet" => {
-                let mut s: Vec<V> = Vec::new();
+                let mut s: Table<V> = Table::new();
                 if !a(0).is_nullish() {
                     for v in self.iterate(&a(0))? {
-                        if !Interp::includes(&s, &v) {
-                            s.push(v);
-                        }
+                        s.set(v);
                     }
                 }
                 let proto = (n == "WeakSet")
@@ -2677,51 +2672,46 @@ impl<'p> Interp<'p> {
                 self.describe(this)
             ));
         }
+        // Worked out before the collection is borrowed: the key may be the collection itself.
+        let key = || Key::of(&a(0));
         Ok(match name {
-            "map.get" => match &o.0.borrow().kind {
-                Kind::Map(m) => m
-                    .iter()
-                    .find(|(k, _)| same_value_zero(k, &a(0)))
-                    .map(|(_, v)| v.clone())
-                    .unwrap_or(V::Undef),
-                _ => V::Undef,
-            },
+            "map.get" => {
+                let key = key();
+                match &o.0.borrow().kind {
+                    Kind::Map(m) => m.get(&key).map(|(_, v)| v.clone()).unwrap_or(V::Undef),
+                    _ => V::Undef,
+                }
+            }
             "map.set" => {
+                let key = key();
                 if let Kind::Map(m) = &mut o.0.borrow_mut().kind {
-                    if let Some(slot) = m.iter_mut().find(|(k, _)| same_value_zero(k, &a(0))) {
-                        slot.1 = a(1);
-                    } else {
-                        m.push((a(0), a(1)));
-                    }
+                    m.set_keyed(key, (a(0), a(1)));
                 }
                 this.clone()
             }
             "set.add" => {
+                let key = key();
                 if let Kind::Set(s) = &mut o.0.borrow_mut().kind {
-                    if !Interp::includes(s, &a(0)) {
-                        s.push(a(0));
-                    }
+                    s.set_keyed(key, a(0));
                 }
                 this.clone()
             }
-            "map.has" | "set.has" => V::Bool(match &o.0.borrow().kind {
-                Kind::Map(m) => m.iter().any(|(k, _)| same_value_zero(k, &a(0))),
-                Kind::Set(s) => Interp::includes(s, &a(0)),
-                _ => false,
-            }),
-            "map.delete" | "set.delete" => V::Bool(match &mut o.0.borrow_mut().kind {
-                Kind::Map(m) => {
-                    let before = m.len();
-                    m.retain(|(k, _)| !same_value_zero(k, &a(0)));
-                    before != m.len()
-                }
-                Kind::Set(s) => {
-                    let before = s.len();
-                    s.retain(|k| !same_value_zero(k, &a(0)));
-                    before != s.len()
-                }
-                _ => false,
-            }),
+            "map.has" | "set.has" => {
+                let key = key();
+                V::Bool(match &o.0.borrow().kind {
+                    Kind::Map(m) => m.has(&key),
+                    Kind::Set(s) => s.has(&key),
+                    _ => false,
+                })
+            }
+            "map.delete" | "set.delete" => {
+                let key = key();
+                V::Bool(match &mut o.0.borrow_mut().kind {
+                    Kind::Map(m) => m.remove(&key),
+                    Kind::Set(s) => s.remove(&key),
+                    _ => false,
+                })
+            }
             "map.size" | "set.size" => match &o.0.borrow().kind {
                 Kind::Map(m) if name == "map.size" => V::Num(m.len() as f64),
                 Kind::Set(items) if name == "set.size" => V::Num(items.len() as f64),
@@ -2746,7 +2736,7 @@ impl<'p> Interp<'p> {
             }
             "map.keys" | "map.values" | "map.entries" | "set.keys" | "set.values" | "set.entries" => {
                 let pairs: Vec<(V, V)> = match &o.0.borrow().kind {
-                    Kind::Map(m) => m.clone(),
+                    Kind::Map(m) => m.to_vec(),
                     Kind::Set(s) => s.iter().map(|v| (v.clone(), v.clone())).collect(),
                     _ => vec![],
                 };
@@ -2767,7 +2757,7 @@ impl<'p> Interp<'p> {
             }
             "map.forEach" | "set.forEach" => {
                 let pairs: Vec<(V, V)> = match &o.0.borrow().kind {
-                    Kind::Map(m) => m.clone(),
+                    Kind::Map(m) => m.to_vec(),
                     Kind::Set(s) => s.iter().map(|v| (v.clone(), v.clone())).collect(),
                     _ => vec![],
                 };

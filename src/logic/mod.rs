@@ -26,6 +26,7 @@ mod regexp_syntax;
 pub mod registry;
 mod render;
 mod resolve;
+mod table;
 mod url;
 pub mod value;
 
