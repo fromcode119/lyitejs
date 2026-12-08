@@ -5,8 +5,8 @@
 //! components, loading modules) reaches the same state either way. An `await` of something that never settles
 //! here (a timer, the network) stops the render with a clear message instead of waiting.
 
+use crate::logic::jstr::Str;
 use std::cell::RefCell;
-use std::rc::Rc;
 
 use super::interp::{Ctl, Interp, R};
 use super::value::{Kind, Slot, O, V};
@@ -504,5 +504,5 @@ pub fn ns_slot(getter: V) -> Slot {
 }
 
 pub fn ns_key(module: &str, export: &str) -> V {
-    V::Str(Rc::from(format!("{module}\u{0}{export}")))
+    V::Str(Str::from(format!("{module}\u{0}{export}")))
 }

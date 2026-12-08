@@ -10,7 +10,7 @@ use super::intl_number as numbers;
 use super::intl_tz::{self as tz, Tz};
 use super::intl_zone;
 use super::value::{Kind, O, V};
-use std::rc::Rc;
+use crate::logic::jstr::Str;
 
 /// A formatter as it is kept on its object.
 pub struct Resolved {
@@ -354,7 +354,7 @@ impl Interp<'_> {
         Err(Ctl::Throw(self.error("RangeError", message)))
     }
 
-    pub(super) fn dtf_option(&self, options: &V, key: &str, allowed: &[&str], service: &str) -> R<Option<Rc<str>>> {
+    pub(super) fn dtf_option(&self, options: &V, key: &str, allowed: &[&str], service: &str) -> R<Option<Str>> {
         let value = self.get_str(options, key)?;
         if matches!(value, V::Undef) {
             return Ok(None);
@@ -409,7 +409,7 @@ impl Interp<'_> {
                 .find("-x-")
                 .filter(|i| *i > 0 && !lower_all[..*i].split('-').any(|p| p.len() == 1 && p != "u"));
             let (text, private) = match private_at {
-                Some(i) => (Rc::from(&text[..i]), lower_all[i..].to_string()),
+                Some(i) => (Str::from(&text[..i]), lower_all[i..].to_string()),
                 None => (text, String::new()),
             };
             let lower = text.to_ascii_lowercase();
@@ -675,7 +675,7 @@ impl Interp<'_> {
         }
         self.dtf_option(&options, "formatMatcher", &["basic", "best fit"], service)?;
         let styles = ["full", "long", "medium", "short"];
-        let st = |s: Option<Rc<str>>| -> &'static str {
+        let st = |s: Option<Str>| -> &'static str {
             s.and_then(|s| styles.iter().find(|x| **x == &*s).copied())
                 .unwrap_or("")
         };
@@ -847,7 +847,7 @@ impl Interp<'_> {
         // V8's `format` (not `formatToParts` or `formatRange`) writes ICU's narrow no-break space as a plain one.
         let s = s.replace('\u{202f}', " ");
         self.string_size(s.len())?;
-        Ok(V::Str(Rc::from(s)))
+        Ok(V::Str(Str::from(s)))
     }
 
     /// `Date.prototype.toLocaleString` and its date and time forms, for a time value.
@@ -904,7 +904,7 @@ impl Interp<'_> {
                     if parts.iter().all(|p| p.2 == "shared") {
                         s = s.replace('\u{202f}', " ");
                     }
-                    return Ok(V::Str(Rc::from(s)));
+                    return Ok(V::Str(Str::from(s)));
                 }
                 Ok(self.parts_array(parts.iter().map(|p| (p.0, p.1.as_str(), Some(p.2))).collect()))
             }

@@ -8,7 +8,7 @@
 //! prototype. Once one has (a polyfill, a test that patches `Array.prototype`), reads that reach the end of an
 //! object's own prototype chain continue in the built-in prototype of its kind instead.
 
-use std::rc::Rc;
+use crate::logic::jstr::Str;
 
 use super::interp::{Callee, Ctl, Interp, R};
 use super::value::{strict_eq, Kind, Slot, GONE, NO_CONFIG, NO_ENUM, NO_WRITE, O, V};
@@ -377,7 +377,7 @@ impl Interp<'_> {
                     "search",
                     "split",
                 ] {
-                    let sym = O::new(Kind::Symbol(Rc::from(format!("Symbol.{k}"))), None);
+                    let sym = O::new(Kind::Symbol(Str::from(format!("Symbol.{k}"))), None);
                     put(o, k, V::Obj(sym), FIXED);
                 }
             }
@@ -955,9 +955,9 @@ impl Interp<'_> {
                 let v = if key == "name" {
                     let name = match self.get_str(&t, "name")? {
                         V::Str(s) => s,
-                        _ => Rc::from(""),
+                        _ => Str::from(""),
                     };
-                    V::Str(Rc::from(format!("bound {name}")))
+                    V::Str(Str::from(format!("bound {name}")))
                 } else {
                     let len = match self.get_str(&t, "length")? {
                         V::Num(x) if x.is_finite() => (x.trunc() - n as f64).max(0.0),
@@ -1025,7 +1025,7 @@ impl Interp<'_> {
                     Some((Slot::Data(V::Num(n as f64)), META | frozen))
                 }
                 "name" => Some((
-                    Slot::Data(V::Str(c.func.name.clone().unwrap_or_else(|| Rc::from("")))),
+                    Slot::Data(V::Str(c.func.name.clone().unwrap_or_else(|| Str::from("")))),
                     META | frozen,
                 )),
                 _ => None,
@@ -1061,7 +1061,7 @@ impl Interp<'_> {
 
     /// Every own key of `o`, enumerable or not, in the language's order: integer keys ascending, then the others
     /// as they were made, symbols (`@@…`) included.
-    pub(crate) fn own_property_keys(&self, o: &O) -> R<Vec<Rc<str>>> {
+    pub(crate) fn own_property_keys(&self, o: &O) -> R<Vec<Str>> {
         if matches!(o.0.borrow().kind, Kind::Proxy(..)) {
             return self.own_keys(o);
         }
@@ -1069,24 +1069,24 @@ impl Interp<'_> {
         let d = o.0.borrow();
         let has = |k: &str| d.props.contains_key(k);
         let gone = |k: &str| d.attrs.is_some() && d.stored_attr(k) & GONE != 0;
-        let mut front: Vec<Rc<str>> = Vec::new();
+        let mut front: Vec<Str> = Vec::new();
         match &d.kind {
             Kind::Array(items) => {
                 // The items come first in `all_keys`; `length` follows them.
                 let at = items.len().min(keys.len());
-                keys.insert(at, Rc::from("length"));
+                keys.insert(at, Str::from("length"));
             }
             Kind::Prim(V::Str(s)) => {
                 let n = s.encode_utf16().count();
-                let mut ints: Vec<Rc<str>> = (0..n).map(|i| Rc::from(i.to_string())).collect();
-                ints.push(Rc::from("length"));
+                let mut ints: Vec<Str> = (0..n).map(|i| Str::from(i.to_string())).collect();
+                ints.push(Str::from("length"));
                 ints.extend(keys);
                 keys = ints;
             }
             Kind::Func(_) | Kind::Bound(..) => {
                 for k in ["length", "name"] {
                     if !has(k) && !gone(k) {
-                        front.push(Rc::from(k));
+                        front.push(Str::from(k));
                     }
                 }
             }
@@ -1094,11 +1094,11 @@ impl Interp<'_> {
                 for k in ["length", "name", "prototype"] {
                     let deleted = k != "prototype" && gone(k);
                     if !has(k) && !deleted {
-                        front.push(Rc::from(k));
+                        front.push(Str::from(k));
                     }
                 }
             }
-            Kind::Regex(..) => front.push(Rc::from("lastIndex")),
+            Kind::Regex(..) => front.push(Str::from("lastIndex")),
             _ => {}
         }
         if front.is_empty() {
@@ -1494,7 +1494,7 @@ impl Interp<'_> {
                 }
             }
         }
-        V::Obj(O::new(Kind::Symbol(Rc::from(sym)), None))
+        V::Obj(O::new(Kind::Symbol(Str::from(sym)), None))
     }
 
     /// `delete o[key]`: `false` when the property cannot be deleted.
@@ -1644,7 +1644,7 @@ impl Interp<'_> {
             _ => "Object",
         };
         let tag = self.get_str(&V::Obj(o), "@@Symbol.toStringTag")?;
-        Ok(V::Str(Rc::from(match tag {
+        Ok(V::Str(Str::from(match tag {
             V::Str(t) => format!("[object {t}]"),
             _ => format!("[object {builtin}]"),
         })))
@@ -1736,7 +1736,7 @@ impl Interp<'_> {
                     }
                 };
                 match (regex, key) {
-                    (Some((src, _)), "source") => V::Str(Rc::from(super::regexp::escape_source(&src))),
+                    (Some((src, _)), "source") => V::Str(Str::from(super::regexp::escape_source(&src))),
                     (None, "source") => V::str("(?:)"),
                     (_, "flags") => {
                         // Read through the flag accessors, in the order the language lists them.
@@ -1746,7 +1746,7 @@ impl Interp<'_> {
                                 out.push(c);
                             }
                         }
-                        V::Str(Rc::from(out))
+                        V::Str(Str::from(out))
                     }
                     (Some((_, flags)), k) => V::Bool(flags.chars().any(|c| flag(c) == k)),
                     (None, _) => V::Undef,
@@ -2097,16 +2097,16 @@ impl Interp<'_> {
     }
 
     /// What `String(symbol)` gives: `Symbol(description)`.
-    pub(crate) fn symbol_text(&self, o: &O) -> Rc<str> {
+    pub(crate) fn symbol_text(&self, o: &O) -> Str {
         match &o.0.borrow().kind {
             // Without the number that tells symbols of one description apart.
-            Kind::Symbol(d) => Rc::from(format!(
+            Kind::Symbol(d) => Str::from(format!(
                 "Symbol({})",
                 d.rsplit_once('#')
                     .filter(|(_, n)| n.bytes().all(|b| b.is_ascii_digit()))
                     .map_or(&**d, |(x, _)| x)
             )),
-            _ => Rc::from(""),
+            _ => Str::from(""),
         }
     }
 

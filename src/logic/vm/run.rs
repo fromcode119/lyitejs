@@ -1,6 +1,7 @@
 //! The machine's loop: each instruction does what the compiled closure for its form does, through the same
 //! helpers.
 
+use crate::logic::jstr::Str;
 use std::rc::Rc;
 
 use super::{Code, Pending, I, K, NONE};
@@ -510,7 +511,7 @@ fn template(it: &Interp<'_>, parts: &[Option<&'static str>], text: usize, regs: 
         }
     }
     it.string_size(out.len())?;
-    Ok(V::Str(Rc::from(out)))
+    Ok(V::Str(Str::from(out)))
 }
 
 /// The rest of a template literal once a value is a string with a lone surrogate in it: joined by code units.

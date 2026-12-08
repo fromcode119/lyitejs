@@ -5,6 +5,7 @@
 //! [`BigInt`], a sign and a magnitude in 32-bit limbs; the operators, `BigInt()`, `BigInt.asIntN`/`asUintN` and
 //! the prototype's `toString` and `valueOf` are what the runtime provides.
 
+use crate::logic::jstr::Str;
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -846,7 +847,7 @@ impl Interp<'_> {
                 if !(2.0..=36.0).contains(&radix) {
                     return self.bigint_range_error("toString() radix must be between 2 and 36");
                 }
-                Ok(V::Str(Rc::from(b.to_string_radix(radix as u32))))
+                Ok(V::Str(Str::from(b.to_string_radix(radix as u32))))
             }
             _ => self.unsupported(format!("{name} is not implemented in lyite")),
         }

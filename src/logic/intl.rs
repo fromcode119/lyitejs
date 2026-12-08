@@ -3,6 +3,7 @@
 
 use super::interp::{Interp, R};
 use super::value::V;
+use crate::logic::jstr::Str;
 
 use super::interp::Ctl;
 use super::intl_data::{
@@ -320,7 +321,7 @@ impl Interp<'_> {
             }
         }
         let options = a(1);
-        let option = |key: &str| -> R<Option<Rc<str>>> {
+        let option = |key: &str| -> R<Option<Str>> {
             match self.get_str(&options, key)? {
                 V::Undef => Ok(None),
                 v => Ok(Some(self.to_str(&v)?)),
@@ -355,7 +356,7 @@ impl Interp<'_> {
     }
 
     /// A new object of an `Intl` service: its prototype and its resolved state, kept where no script reaches it.
-    pub(super) fn intl_object(&self, service: &'static str, proto: &'static str, state: impl Into<Rc<str>>) -> V {
+    pub(super) fn intl_object(&self, service: &'static str, proto: &'static str, state: impl Into<Str>) -> V {
         let proto = self.native(proto).obj().cloned();
         V::Obj(O::new(Kind::Intl(IntlState::new(service, state)), proto))
     }

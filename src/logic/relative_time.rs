@@ -6,6 +6,7 @@ use super::intl_number::{self as engine, Display, Format, Grouping, Notation, Nu
 use super::intl_number::{RoundingType, SignDisplay, Style};
 use super::intl_relative_data as data;
 use super::value::{Kind, O, V};
+use crate::logic::jstr::Str;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -222,11 +223,11 @@ impl Interp<'_> {
         ))
     }
 
-    fn rtf_of(&self, this: &V, method: &str) -> R<(Resolved, Rc<str>)> {
+    fn rtf_of(&self, this: &V, method: &str) -> R<(Resolved, Str)> {
         let state = self.intl_state(this, SERVICE, method)?;
         let (text, locale) = state.state.split_once('\n').unwrap_or((&state.state, ""));
         match Resolved::decode(text) {
-            Some(r) => Ok((r, Rc::from(locale))),
+            Some(r) => Ok((r, Str::from(locale))),
             None => self.type_error("incompatible receiver"),
         }
     }

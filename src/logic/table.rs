@@ -12,6 +12,7 @@
 //! Up to [`SMALL`] entries a lookup compares keys from the front, with no index; past it a hash index from key to
 //! position is kept.
 
+use crate::logic::jstr::Str;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -32,12 +33,12 @@ pub enum Key {
     Bool(bool),
     /// The bits of the number, with `-0` made `0` and every NaN made one NaN.
     Num(u64),
-    Str(Rc<str>),
+    Str(Str),
     Big(Rc<BigInt>),
     /// A string with a lone surrogate, by its code units.
     Wtf(Rc<[u16]>),
     /// A symbol, by its identity key: a symbol read back from a property key is another object for the same symbol.
-    Sym(Rc<str>),
+    Sym(Str),
     /// Any other object, by address: the table holds the object, so the address is not reused while it is a key.
     Obj(usize),
 }
@@ -106,7 +107,7 @@ impl Key {
             (Key::Undef, V::Undef) | (Key::Null, V::Null) => true,
             (Key::Bool(a), V::Bool(b)) => a == b,
             (Key::Num(a), V::Num(b)) => *a == num_bits(*b),
-            (Key::Str(a), V::Str(b)) => Rc::ptr_eq(a, b) || **a == **b,
+            (Key::Str(a), V::Str(b)) => Str::ptr_eq(a, b) || **a == **b,
             (Key::Wtf(a), V::Obj(o)) => {
                 matches!(o.0.try_borrow().as_deref(), Ok(d) if matches!(&d.kind, Kind::Wtf(b) if b == a))
             }

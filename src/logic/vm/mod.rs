@@ -1,5 +1,5 @@
-//! A register machine for function bodies, switched on with `LYITE_VM=1`; the compiled closures (`compile`) run
-//! them otherwise.
+//! A register machine for function bodies, on unless `LYITE_VM=0`; the compiled closures (`compile`) run them
+//! when it is off, and run what it has no instruction for.
 //!
 //! A function's names that nothing but its own body can see live in registers of a frame on one stack, instead of
 //! in a scope made for each call: reading one is reading a slot, and a call that keeps no closure makes no scope at
@@ -12,6 +12,7 @@ mod emit;
 mod plan;
 mod run;
 
+use crate::logic::jstr::Str;
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
@@ -32,25 +33,25 @@ pub(crate) const NONE: u32 = u32::MAX;
 pub(crate) enum K {
     Val(V),
     /// A property name written in the code, as a value and as a key, and what the place found the last time.
-    Key(V, Rc<str>, PropCache),
+    Key(V, Str, PropCache),
     /// A method called by name: what the place found the last time, and the object's node for an error.
     Method(Box<Method>),
     /// A variable kept in a scope: its node and where the loader found it.
-    Var(&'static E, &'static Rc<str>, &'static Resolved),
+    Var(&'static E, &'static Str, &'static Resolved),
     /// A declaration of a name kept in a scope.
     Decl(&'static Pat),
     /// A module value: its place once known, and its id.
     Ref(&'static OnceCell<usize>, &'static str),
-    Name(&'static Rc<str>),
+    Name(&'static Str),
     /// A name asked about with `typeof`, and where the loader found it, if it did.
-    TypeName(&'static Rc<str>, &'static OnceCell<Resolved>),
+    TypeName(&'static Str, &'static OnceCell<Resolved>),
     Func(&'static Rc<Func>),
     /// A binary operator: what it computes, and its text for the general case.
     BinOp(OpCode, &'static str),
     /// A node for an error message, or the place an assignment writes.
     Node(&'static E),
     /// The keys of an object literal, and the shape every object made there has.
-    Shape(Box<[Rc<str>]>, OnceCell<Option<Rc<super::props::Shape>>>),
+    Shape(Box<[Str]>, OnceCell<Option<Rc<super::props::Shape>>>),
     /// The parts of a template literal, a text or a value from the next register, and the length of the texts.
     Tpl(Box<[Option<&'static str>]>, usize),
     Ex(Ex),
@@ -59,7 +60,7 @@ pub(crate) enum K {
 }
 
 pub(crate) struct Method {
-    pub key: Rc<str>,
+    pub key: Str,
     pub cache: PropCache,
     pub site: NativeSite,
     pub statics: StaticSite,

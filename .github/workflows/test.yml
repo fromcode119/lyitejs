@@ -36,6 +36,10 @@ jobs:
       - name: Test
         run: cargo test --release --locked
 
+      # The same tests with the register machine off: every function then runs as the compiled closures run it.
+      - name: Test without the register machine
+        run: LYITE_VM=0 cargo test --release --locked
+
       - name: Release build
         run: cargo build --release --locked
 

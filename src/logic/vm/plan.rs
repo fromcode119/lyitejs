@@ -7,8 +7,8 @@
 //! kept in a scope). Which names are kept depends on which parts are left, and the other way round, so both are
 //! worked out together until they no longer change.
 
+use crate::logic::jstr::Str;
 use std::collections::HashSet;
-use std::rc::Rc;
 
 use super::super::ir::{Cls, Func, Lit, Param, Pat, TplPart, E, S};
 
@@ -17,7 +17,7 @@ pub struct Plan {
     /// The nodes (expressions, statements, patterns) the compiled closures run, by address.
     pub(crate) fallback: HashSet<usize>,
     /// The names kept in the function's scope rather than in registers.
-    pub(crate) captured: HashSet<Rc<str>>,
+    pub(crate) captured: HashSet<Str>,
     /// The instructions, made the first time the function runs.
     pub(crate) code: std::cell::OnceCell<Box<super::Code>>,
     /// How many registers the names take, from the layout.
@@ -31,10 +31,11 @@ impl Plan {
     }
 }
 
-/// Whether the register machine runs functions at all (`LYITE_VM=1`); the compiled closures run them otherwise.
+/// Whether the register machine runs functions at all: it does unless `LYITE_VM=0`, which leaves every function to
+/// the compiled closures.
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LYITE_VM").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("LYITE_VM").is_none_or(|v| v != "0"))
 }
 
 /// The plan for a function about to be laid out, or `None` when the machine does not run it.
@@ -85,10 +86,10 @@ pub fn plan(f: &Func, params: &[Param], body: &[S]) -> Option<Plan> {
 }
 
 struct Planner<'a> {
-    captured: &'a HashSet<Rc<str>>,
+    captured: &'a HashSet<Str>,
     fallback: HashSet<usize>,
     /// Every name the parts left to the closures read or declare.
-    names: HashSet<Rc<str>>,
+    names: HashSet<Str>,
 }
 
 impl Planner<'_> {
@@ -299,7 +300,7 @@ fn assignable(t: &E) -> bool {
 }
 
 /// The names a statement list declares in the scope it runs in, as the loader counts them.
-pub(crate) fn body_names(body: &[S], out: &mut Vec<Rc<str>>) {
+pub(crate) fn body_names(body: &[S], out: &mut Vec<Str>) {
     for s in body {
         match s {
             S::Let { pat, .. } => pat_names(pat, out),
@@ -309,7 +310,7 @@ pub(crate) fn body_names(body: &[S], out: &mut Vec<Rc<str>>) {
     }
 }
 
-pub(crate) fn pat_names(p: &Pat, out: &mut Vec<Rc<str>>) {
+pub(crate) fn pat_names(p: &Pat, out: &mut Vec<Str>) {
     match p {
         Pat::Id { n, .. } => out.push(n.clone()),
         Pat::Obj { props, rest, rp } => {
@@ -370,7 +371,7 @@ fn escapes(s: &S) -> bool {
 }
 
 /// Collects the names inside functions and classes written in a body: every name they read or declare.
-struct Inner<'a>(&'a mut HashSet<Rc<str>>);
+struct Inner<'a>(&'a mut HashSet<Str>);
 
 impl Inner<'_> {
     fn stmts(&mut self, body: &[S]) {
@@ -399,10 +400,10 @@ impl Inner<'_> {
 }
 
 /// Collects every name a part reads or declares, those of the functions and classes inside it included.
-struct Names<'a>(&'a mut HashSet<Rc<str>>);
+struct Names<'a>(&'a mut HashSet<Str>);
 
 impl Names<'_> {
-    fn each(out: &mut HashSet<Rc<str>>) -> impl FnMut(Node<'_>) + '_ {
+    fn each(out: &mut HashSet<Str>) -> impl FnMut(Node<'_>) + '_ {
         move |node| match node {
             Node::Func(f) => func_names(f, out),
             Node::Class(c) => class_names(c, out),
@@ -427,7 +428,7 @@ impl Names<'_> {
 
 /// Every name a function reads or declares: from its text in the program file when it has one (without parsing
 /// it), from its nodes otherwise.
-pub(crate) fn func_names(f: &Func, out: &mut HashSet<Rc<str>>) {
+pub(crate) fn func_names(f: &Func, out: &mut HashSet<Str>) {
     let [params, body] = f.texts();
     match params {
         Some(text) => scan_names(&text, out),
@@ -446,7 +447,7 @@ pub(crate) fn func_names(f: &Func, out: &mut HashSet<Rc<str>>) {
     }
 }
 
-fn class_names(c: &Cls, out: &mut HashSet<Rc<str>>) {
+fn class_names(c: &Cls, out: &mut HashSet<Str>) {
     if let Some(n) = &c.self_name {
         out.insert(n.clone());
     }
@@ -492,7 +493,7 @@ fn class_names(c: &Cls, out: &mut HashSet<Rc<str>>) {
 
 /// The names in a function's program text: the values of its `n`, `rest` and `selfName` keys, the only keys a
 /// variable is written under (more than that is harmless: an extra name only stays in the scope).
-fn scan_names(text: &[u8], out: &mut HashSet<Rc<str>>) {
+fn scan_names(text: &[u8], out: &mut HashSet<Str>) {
     let mut i = 0;
     let string_end = |mut j: usize| -> usize {
         while j < text.len() && text[j] != b'"' {
@@ -532,7 +533,7 @@ fn scan_names(text: &[u8], out: &mut HashSet<Rc<str>>) {
             std::str::from_utf8(raw).ok().map(str::to_string)
         };
         if let Some(n) = name {
-            out.insert(Rc::from(n));
+            out.insert(Str::from(n));
         }
         i = vend + 1;
     }
@@ -540,7 +541,7 @@ fn scan_names(text: &[u8], out: &mut HashSet<Rc<str>>) {
 
 /// What a walk over a body meets: a name, a function or a class (whose insides it does not walk).
 enum Node<'a> {
-    Name(&'a Rc<str>),
+    Name(&'a Str),
     Func(&'a Func),
     Class(&'a Cls),
 }

@@ -8,21 +8,29 @@
 //! An object that is not built that way (a dictionary filled from data, an object a key was deleted from) keeps
 //! its keys beside its values in one list of its own.
 //!
-//! Most objects a render makes have a few keys, so keys are one list searched from the front: no hashing. Past
-//! [`SMALL`] keys a hash index from key to position is added, so a large object (a dictionary of translations) is
-//! still read in constant time.
+//! Every key is kept with its hash ([`Str::hash32`]), which a string works out once and then carries. A lookup
+//! compares hashes before it compares any text, and a shape keeps a summary of its keys' hashes ([`Shape::bloom`]),
+//! so most lookups of a key the object does not have (`key in pseudos`, a read that goes on to the prototype)
+//! are answered by one test. Past [`SMALL`] keys a table from hash to position is added, so a large object (a
+//! dictionary of translations) is still read in constant time.
 
 use std::cell::{Cell, RefCell, UnsafeCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::mem::MaybeUninit;
 use std::rc::Rc;
 
-use foldhash::fast::RandomState;
-
+use super::jstr::{text_hash, KeptHash, Str};
 use super::value::Slot;
 
 /// Up to this many keys an object is searched without an index.
 const SMALL: usize = 16;
+
+/// Up to this many keys of its own an object is searched without an index: past a few, a probe of the index costs
+/// less than a scan.
+const SMALL_OWN: usize = 8;
+
+/// A key longer than this whose hash is not known yet is looked for without working the hash out, where it can.
+const LONG_KEY: usize = 48;
 
 /// Shapes with more keys than this are not shared: an object that large is a dictionary, built from data.
 const SHARED_KEYS: usize = 32;
@@ -32,70 +40,237 @@ const SHARED_NEXT: usize = 256;
 /// The most shared shapes a thread makes, for the same reason.
 const SHARED_MAX: usize = 1 << 15;
 
-/// A key as an index holds it, compared as [`same`] compares keys: by address first, then by text without a call
-/// to `memcmp`.
+/// A key a lookup asks for: its text and its hash. A [`Str`] gives the hash it keeps; a `&str` has it worked out.
+pub trait KeyRef {
+    fn text(&self) -> &str;
+    fn hash32(&self) -> u32;
+    /// The hash when it is already known, without working it out.
+    #[inline]
+    fn known_hash(&self) -> Option<u32> {
+        None
+    }
+}
+
+impl KeyRef for str {
+    #[inline]
+    fn text(&self) -> &str {
+        self
+    }
+    #[inline]
+    fn hash32(&self) -> u32 {
+        text_hash(self)
+    }
+}
+
+impl KeyRef for Str {
+    #[inline]
+    fn text(&self) -> &str {
+        self.as_str()
+    }
+    #[inline]
+    fn hash32(&self) -> u32 {
+        Str::hash32(self)
+    }
+    #[inline]
+    fn known_hash(&self) -> Option<u32> {
+        self.kept_hash()
+    }
+}
+
+impl KeyRef for String {
+    #[inline]
+    fn text(&self) -> &str {
+        self.as_str()
+    }
+    #[inline]
+    fn hash32(&self) -> u32 {
+        text_hash(self)
+    }
+}
+
+impl<K: KeyRef + ?Sized> KeyRef for &K {
+    #[inline]
+    fn text(&self) -> &str {
+        (**self).text()
+    }
+    #[inline]
+    fn hash32(&self) -> u32 {
+        (**self).hash32()
+    }
+    #[inline]
+    fn known_hash(&self) -> Option<u32> {
+        (**self).known_hash()
+    }
+}
+
+/// A key a lookup carries through several objects (a prototype chain): its text, and its hash once worked out, so
+/// the hash of a `&str` is worked out at most once for all of them, and only if an object is searched at all.
+pub struct Hashed<'a> {
+    pub text: &'a str,
+    /// The string the text is, when the caller holds one: its kept hash is used, and kept there once worked out.
+    owner: Option<&'a Str>,
+    hash: Cell<u32>,
+}
+
+impl<'a> Hashed<'a> {
+    /// The string held, when the key came as one.
+    #[inline]
+    pub fn owner(&self) -> Option<&'a Str> {
+        self.owner
+    }
+
+    /// The key as a string to store: the one held, interned when it can be.
+    pub fn to_key(&self) -> Str {
+        match self.owner {
+            Some(s) => intern_str(s),
+            None => intern_hashed(self.text, self.hash32()),
+        }
+    }
+}
+
+impl<'a> From<&'a str> for Hashed<'a> {
+    #[inline]
+    fn from(text: &'a str) -> Hashed<'a> {
+        Hashed {
+            text,
+            owner: None,
+            hash: Cell::new(0),
+        }
+    }
+}
+impl<'a> From<&'a Str> for Hashed<'a> {
+    #[inline]
+    fn from(s: &'a Str) -> Hashed<'a> {
+        Hashed {
+            text: s.as_str(),
+            owner: Some(s),
+            hash: Cell::new(0),
+        }
+    }
+}
+impl<'a> From<&&'a str> for Hashed<'a> {
+    #[inline]
+    fn from(text: &&'a str) -> Hashed<'a> {
+        Hashed::from(*text)
+    }
+}
+impl<'a> From<&'a String> for Hashed<'a> {
+    #[inline]
+    fn from(s: &'a String) -> Hashed<'a> {
+        Hashed::from(s.as_str())
+    }
+}
+impl<'a, 'b> From<&'b Hashed<'a>> for Hashed<'a> {
+    #[inline]
+    fn from(h: &'b Hashed<'a>) -> Hashed<'a> {
+        Hashed {
+            text: h.text,
+            owner: h.owner,
+            hash: Cell::new(h.hash.get()),
+        }
+    }
+}
+
+impl KeyRef for Hashed<'_> {
+    #[inline]
+    fn text(&self) -> &str {
+        self.text
+    }
+    #[inline]
+    fn hash32(&self) -> u32 {
+        let h = self.hash.get();
+        if h != 0 {
+            return h;
+        }
+        let h = match self.owner {
+            Some(s) => s.hash32(),
+            None => text_hash(self.text),
+        };
+        self.hash.set(h);
+        h
+    }
+    #[inline]
+    fn known_hash(&self) -> Option<u32> {
+        match self.hash.get() {
+            0 => self.owner.and_then(Str::kept_hash),
+            h => Some(h),
+        }
+    }
+}
+
+/// The bit a key's hash sets in a [`Shape::bloom`].
+#[inline(always)]
+fn bit(h: u32) -> u64 {
+    1u64 << (h >> 26)
+}
+
+/// Whether stored key `k` is `key`: the same memory, or the same text.
+#[inline(always)]
+fn same(k: &Str, key: &str) -> bool {
+    // A key read through the string the object stores (interned literal keys, `Object.keys`) is the same memory:
+    // no need to compare the text.
+    std::ptr::eq(k.as_str().as_ptr(), key.as_ptr()) && k.len() == key.len() || k.as_str() == key
+}
+
+/// From hash to position, for a list of more than [`SMALL`] keys: open addressing, each slot holding a hash and
+/// the position after it, so a probe compares hashes without reading the keys.
 #[derive(Clone)]
-pub struct Key(Rc<str>);
-
-/// The text a lookup asks for, as the index compares it.
-#[repr(transparent)]
-struct KeyText(str);
-
-impl KeyText {
-    fn of(s: &str) -> &KeyText {
-        // SAFETY: `KeyText` is `repr(transparent)` over `str`, so a `&str` and a `&KeyText` have the same layout
-        // and pointer metadata, and the reference keeps the lifetime of the text it was made from.
-        unsafe { &*(s as *const str as *const KeyText) }
-    }
+pub struct Index {
+    slots: Box<[u64]>,
+    len: usize,
 }
 
-impl std::borrow::Borrow<KeyText> for Key {
-    fn borrow(&self) -> &KeyText {
-        KeyText::of(&self.0)
+impl Index {
+    fn with_room(n: usize) -> Index {
+        Index {
+            slots: vec![0; (n * 2).next_power_of_two().max(32)].into_boxed_slice(),
+            len: 0,
+        }
     }
-}
 
-impl std::hash::Hash for KeyText {
-    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
-        self.0.hash(h)
+    /// An index of `hashes`, each at its position.
+    fn of(hashes: impl ExactSizeIterator<Item = u32>) -> Index {
+        let mut index = Index::with_room(hashes.len());
+        for (i, h) in hashes.enumerate() {
+            index.put(h, i as u32);
+        }
+        index
     }
-}
 
-impl std::hash::Hash for Key {
-    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
-        // As `KeyText` hashes, which `Borrow` requires.
-        self.0.hash(h)
+    /// Whether one more key would fill it past half.
+    fn full(&self) -> bool {
+        (self.len + 1) * 2 > self.slots.len()
     }
-}
 
-impl PartialEq for KeyText {
-    fn eq(&self, other: &KeyText) -> bool {
-        self.0.len() == other.0.len()
-            && (std::ptr::eq(self.0.as_ptr(), other.0.as_ptr()) || same_text(self.0.as_bytes(), other.0.as_bytes()))
+    fn put(&mut self, h: u32, at: u32) {
+        let mask = self.slots.len() - 1;
+        let mut i = h as usize & mask;
+        while self.slots[i] != 0 {
+            i = (i + 1) & mask;
+        }
+        self.slots[i] = (h as u64) << 32 | (at as u64 + 1);
+        self.len += 1;
     }
-}
-impl Eq for KeyText {}
 
-impl PartialEq for Key {
-    fn eq(&self, other: &Key) -> bool {
-        KeyText::of(&self.0) == KeyText::of(&other.0)
+    /// The first position with hash `h` that `is` accepts.
+    #[inline]
+    fn find(&self, h: u32, mut is: impl FnMut(usize) -> bool) -> Option<usize> {
+        let mask = self.slots.len() - 1;
+        let mut i = h as usize & mask;
+        loop {
+            let s = self.slots[i];
+            if s == 0 {
+                return None;
+            }
+            if (s >> 32) as u32 == h {
+                let at = (s as u32 - 1) as usize;
+                if is(at) {
+                    return Some(at);
+                }
+            }
+            i = (i + 1) & mask;
+        }
     }
-}
-impl Eq for Key {}
-
-type Index = HashMap<Key, u32, RandomState>;
-
-fn index_of<'a>(keys: impl Iterator<Item = &'a Rc<str>>, len: usize) -> Index {
-    let mut index = HashMap::with_capacity_and_hasher(len * 2, RandomState::default());
-    for (i, k) in keys.enumerate() {
-        index.insert(Key(k.clone()), i as u32);
-    }
-    index
-}
-
-#[inline]
-fn lookup(index: &Index, key: &str) -> Option<usize> {
-    index.get(KeyText::of(key)).map(|&i| i as usize)
 }
 
 /// The keys objects built the same way share, in order. A shape is never changed: adding a key leads to another
@@ -107,19 +282,22 @@ fn lookup(index: &Index, key: &str) -> Option<usize> {
 pub struct Shape {
     chain: Rc<Chain>,
     len: usize,
+    /// One bit per key, chosen by its hash: a key whose bit is not set is not among these keys.
+    bloom: u64,
     next: RefCell<Next>,
 }
 
 /// The keys of a run of shapes, each the one before with a key added. Keys are only ever added at the end, after
 /// the last one a shape holds, and never moved, so what a shape reads of the list does not change under it.
 struct Chain {
-    keys: Box<[UnsafeCell<MaybeUninit<Rc<str>>>]>,
+    keys: Box<[UnsafeCell<MaybeUninit<Str>>]>,
+    /// The hash of each key, at the same place.
+    hashes: Box<[Cell<u32>]>,
     /// How many of `keys` are written.
     len: Cell<usize>,
-    /// From key to place, once the list is longer than [`SMALL`]: a shape finds its own keys among them by their
+    /// From hash to place, once the list is longer than [`SMALL`]: a shape finds its own keys among them by their
     /// place, which is before its length.
-    // Boxed so a short list (nearly all) carries one pointer, not a whole map.
-    #[allow(clippy::box_collection)]
+    // Boxed so a short list (nearly all) carries one pointer, not a whole table.
     index: RefCell<Option<Box<Index>>>,
 }
 
@@ -127,6 +305,7 @@ impl Chain {
     fn new(capacity: usize) -> Chain {
         Chain {
             keys: (0..capacity).map(|_| UnsafeCell::new(MaybeUninit::uninit())).collect(),
+            hashes: (0..capacity).map(|_| Cell::new(0)).collect(),
             len: Cell::new(0),
             index: RefCell::new(None),
         }
@@ -134,25 +313,32 @@ impl Chain {
 
     /// The first `n` keys, which are written.
     #[inline]
-    fn keys(&self, n: usize) -> &[Rc<str>] {
+    fn keys(&self, n: usize) -> &[Str] {
         debug_assert!(n <= self.len.get());
         // SAFETY: the first `len` entries are written and never written again, `UnsafeCell<MaybeUninit<T>>` has the
         // layout of `T`, and an entry is written only past `len`, through its own cell, never one read here.
-        unsafe { std::slice::from_raw_parts(self.keys.as_ptr().cast::<Rc<str>>(), n) }
+        unsafe { std::slice::from_raw_parts(self.keys.as_ptr().cast::<Str>(), n) }
     }
 
     /// Writes `key` after the last key; the caller knows there is room and that it is not in the list.
-    fn push(&self, key: Rc<str>) {
+    fn push(&self, key: Str) {
         let at = self.len.get();
+        let h = key.hash32();
         // SAFETY: entry `at` is past every written one, so nothing reads it; it is written once.
         unsafe { (*self.keys[at].get()).write(key) };
+        self.hashes[at].set(h);
         self.len.set(at + 1);
         let mut index = self.index.borrow_mut();
         match &mut *index {
-            Some(index) => {
-                index.insert(Key(self.keys(at + 1)[at].clone()), at as u32);
+            Some(index) => index.put(h, at as u32),
+            None if at + 1 > SMALL => {
+                // Room for the whole list, which is as long as a chain gets.
+                let mut made = Index::with_room(self.keys.len());
+                for (i, h) in self.hashes[..=at].iter().enumerate() {
+                    made.put(h.get(), i as u32);
+                }
+                *index = Some(Box::new(made));
             }
-            None if at + 1 > SMALL => *index = Some(Box::new(index_of(self.keys(at + 1).iter(), at + 1))),
             None => {}
         }
     }
@@ -167,16 +353,35 @@ impl Drop for Chain {
     }
 }
 
+/// A key in a map of shapes, hashed by the hash it keeps.
+#[derive(Clone)]
+#[repr(transparent)]
+struct Key(Str);
+
+impl std::hash::Hash for Key {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        h.write_u32(self.0.hash32())
+    }
+}
+impl PartialEq for Key {
+    #[inline]
+    fn eq(&self, other: &Key) -> bool {
+        self.0 == other.0
+    }
+}
+impl Eq for Key {}
+
 /// The shapes one shape leads to, by the key added: a list while there are few, a map past [`SMALL`]. The one
 /// taken last is checked first, by the key's address: objects made in a loop add the same keys again and again.
 ///
 /// Every shared shape has one, and most lead to one shape or none: so the list holds exactly what it has, the map
 /// is boxed, and the last one taken is its place in the list rather than a second copy of the entry.
 struct Next {
-    list: Vec<(Rc<str>, Rc<Shape>)>,
+    list: Vec<(Str, Rc<Shape>)>,
     // Boxed so a shape that leads to few others (nearly all) carries one pointer, not a whole map.
     #[allow(clippy::box_collection)]
-    map: Option<Box<HashMap<Key, Rc<Shape>, RandomState>>>,
+    map: Option<Box<HashMap<Key, Rc<Shape>, KeptHash>>>,
     last: u32,
 }
 
@@ -192,48 +397,64 @@ impl Default for Next {
 
 thread_local! {
     /// The shape of an object with no keys, where every shape starts.
-    static EMPTY: Rc<Shape> = Rc::new(Shape { chain: Rc::new(Chain::new(0)), len: 0, next: RefCell::new(Next::default()) });
+    static EMPTY: Rc<Shape> = Rc::new(Shape {
+        chain: Rc::new(Chain::new(0)),
+        len: 0,
+        bloom: 0,
+        next: RefCell::new(Next::default()),
+    });
     static SHARED: Cell<usize> = const { Cell::new(0) };
 }
 
 impl Shape {
     /// The keys, in order.
     #[inline]
-    pub fn keys(&self) -> &[Rc<str>] {
+    pub fn keys(&self) -> &[Str] {
         self.chain.keys(self.len)
     }
 
+    /// The place of `key`, a long one whose hash is not known: found by comparing lengths first, as working out
+    /// the hash of a long text costs more than this.
+    fn find_long(&self, key: &str) -> Option<usize> {
+        self.keys().iter().position(|k| same(k, key))
+    }
+
     #[inline]
-    fn find(&self, key: &str) -> Option<usize> {
+    fn find(&self, key: &str, h: u32) -> Option<usize> {
+        if self.bloom & bit(h) == 0 {
+            return None;
+        }
         if self.len > SMALL {
             // The index holds the whole list; a key past this shape's own is another shape's.
+            let keys = self.chain.keys(self.chain.len.get());
             return self
                 .chain
                 .index
                 .borrow()
                 .as_ref()
-                .and_then(|index| lookup(index, key))
-                .filter(|&i| i < self.len);
+                .and_then(|index| index.find(h, |i| i < self.len && same(&keys[i], key)));
         }
-        self.keys().iter().position(|k| same(k, key))
+        let hashes = &self.chain.hashes[..self.len];
+        let keys = self.keys();
+        (0..self.len).find(|&i| hashes[i].get() == h && same(&keys[i], key))
     }
 
     /// The shape with `key` added after these keys; `None` when no more shapes are shared this way.
-    fn with(&self, key: &Rc<str>) -> Option<Rc<Shape>> {
+    fn with(&self, key: &Str) -> Option<Rc<Shape>> {
         let mut next = self.next.borrow_mut();
         if let Some((k, s)) = next.list.get(next.last as usize) {
-            if Rc::ptr_eq(k, key) {
+            if Str::ptr_eq(k, key) {
                 return Some(s.clone());
             }
         }
         let found = match &next.map {
-            Some(map) => map.get(KeyText::of(key)).cloned(),
+            Some(map) => map.get(&Key(key.clone())).cloned(),
             None => {
                 let at = next
                     .list
                     .iter()
-                    .position(|(k, _)| Rc::ptr_eq(k, key))
-                    .or_else(|| next.list.iter().position(|(k, _)| same(k, key)));
+                    .position(|(k, _)| Str::ptr_eq(k, key))
+                    .or_else(|| next.list.iter().position(|(k, _)| k == key));
                 at.map(|i| {
                     next.last = i as u32;
                     next.list[i].1.clone()
@@ -263,6 +484,7 @@ impl Shape {
         let s = Rc::new(Shape {
             chain,
             len: self.len + 1,
+            bloom: self.bloom | bit(key.hash32()),
             next: RefCell::new(Next::default()),
         });
         match &mut next.map {
@@ -285,7 +507,7 @@ impl Shape {
 }
 
 /// The shared shape of an object given `keys`, distinct, in this order; `None` when no more shapes are shared.
-pub fn shape_of(keys: &[Rc<str>]) -> Option<Rc<Shape>> {
+pub fn shape_of(keys: &[Str]) -> Option<Rc<Shape>> {
     let mut shape = EMPTY.with(Rc::clone);
     for k in keys {
         shape = shape.with(k)?;
@@ -298,56 +520,108 @@ pub fn shape_of(keys: &[Rc<str>]) -> Option<Rc<Shape>> {
 const INTERN_LEN: usize = 40;
 const INTERN_MAX: usize = 1 << 16;
 
+/// The interned strings, found by hash and text: open addressing over the list of strings, each slot holding a
+/// hash and the place after it, so a lookup that already knows the hash of its text works out nothing again.
+#[derive(Default)]
+struct Interned {
+    slots: Vec<u64>,
+    strs: Vec<Str>,
+}
+
+impl Interned {
+    fn find(&self, text: &str, h: u32) -> Option<&Str> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut i = h as usize & mask;
+        loop {
+            let s = self.slots[i];
+            if s == 0 {
+                return None;
+            }
+            if (s >> 32) as u32 == h {
+                let k = &self.strs[(s as u32 - 1) as usize];
+                if k.as_str() == text {
+                    return Some(k);
+                }
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    fn add(&mut self, key: Str, h: u32) {
+        if (self.strs.len() + 1) * 2 > self.slots.len() {
+            let mut slots = vec![0u64; (self.slots.len() * 2).max(1024)];
+            let mask = slots.len() - 1;
+            for (at, k) in self.strs.iter().enumerate() {
+                let kh = k.hash32();
+                let mut i = kh as usize & mask;
+                while slots[i] != 0 {
+                    i = (i + 1) & mask;
+                }
+                slots[i] = (kh as u64) << 32 | (at as u64 + 1);
+            }
+            self.slots = slots;
+        }
+        let mask = self.slots.len() - 1;
+        let mut i = h as usize & mask;
+        while self.slots[i] != 0 {
+            i = (i + 1) & mask;
+        }
+        self.slots[i] = (h as u64) << 32 | (self.strs.len() as u64 + 1);
+        self.strs.push(key);
+    }
+}
+
 thread_local! {
-    static KEYS: RefCell<HashSet<Rc<str>, RandomState>> = RefCell::new(HashSet::default());
+    static KEYS: RefCell<Interned> = RefCell::new(Interned::default());
 }
 
 /// One shared string per key text: the property names a program writes (literals, patterns, class members) and
 /// the keys it stores. An object's key and the key a read asks for are then the same memory, and [`Props`] finds
 /// it by comparing pointers instead of text.
-pub fn intern(s: &str) -> Rc<str> {
+pub fn intern(s: &str) -> Str {
     if s.len() > INTERN_LEN {
-        return Rc::from(s);
+        return Str::from(s);
+    }
+    intern_hashed(s, text_hash(s))
+}
+
+/// [`intern`] of a text whose hash is known.
+fn intern_hashed(s: &str, h: u32) -> Str {
+    if s.len() > INTERN_LEN {
+        return Str::from(s);
     }
     KEYS.with(|k| {
         let mut keys = k.borrow_mut();
-        if let Some(found) = keys.get(s) {
+        if let Some(found) = keys.find(s, h) {
             return found.clone();
         }
-        let key: Rc<str> = Rc::from(s);
-        if keys.len() < INTERN_MAX {
-            keys.insert(key.clone());
+        let key = Str::from(s);
+        key.keep_hash(h);
+        if keys.strs.len() < INTERN_MAX {
+            key.set_interned();
+            keys.add(key.clone(), h);
         }
         key
     })
 }
 
-#[inline(always)]
-fn same(k: &Rc<str>, key: &str) -> bool {
-    // A key read through the string the object stores (interned literal keys, `Object.keys`) is the same memory:
-    // no need to compare the text.
-    k.len() == key.len() && (std::ptr::eq(k.as_ptr(), key.as_ptr()) || same_text(k.as_bytes(), key.as_bytes()))
+/// [`intern`] for a string already held: itself when it is the interned copy.
+pub fn intern_str(s: &Str) -> Str {
+    if s.is_interned() || s.len() > INTERN_LEN {
+        return s.clone();
+    }
+    intern_hashed(s, s.hash32())
 }
 
-/// Two texts of the same length compared in place: property names are short, and a call to `memcmp` costs more
-/// than comparing them eight bytes at a time.
-#[inline(always)]
-fn same_text(a: &[u8], b: &[u8]) -> bool {
-    if a.first() != b.first() {
-        return false;
-    }
-    let n = a.len();
-    if n > 32 {
-        return a == b;
-    }
-    let mut i = 0;
-    while i + 8 <= n {
-        if u64::from_ne_bytes(a[i..i + 8].try_into().unwrap()) != u64::from_ne_bytes(b[i..i + 8].try_into().unwrap()) {
-            return false;
-        }
-        i += 8;
-    }
-    a[i..].iter().zip(&b[i..]).all(|(x, y)| x == y)
+/// One own property of an object with keys of its own.
+#[derive(Clone)]
+pub struct Entry {
+    key: Str,
+    hash: u32,
+    slot: Slot,
 }
 
 /// An object's own properties.
@@ -355,10 +629,10 @@ fn same_text(a: &[u8], b: &[u8]) -> bool {
 pub enum Props {
     /// Keys from a shared shape (`None` for no keys yet), values in its order.
     Shaped(Option<Rc<Shape>>, Vec<Slot>),
-    /// Keys of this object's own, each beside its value; the index past [`SMALL`] keys.
-    // Boxed so an object without an index (nearly all of them) carries one pointer, not a whole map.
-    #[allow(clippy::box_collection)]
-    Own(Vec<(Rc<str>, Slot)>, Option<Box<Index>>),
+    /// Keys of this object's own, each beside its value; the bit of each key's hash, as a shape keeps them
+    /// ([`Shape::bloom`]); the index past [`SMALL_OWN`] keys.
+    // Boxed so an object without an index (nearly all of them) carries one pointer, not a whole table.
+    Own(Vec<Entry>, u64, Option<Box<Index>>),
 }
 
 impl Default for Props {
@@ -371,23 +645,27 @@ impl Default for Props {
 const OWN: *const Shape = std::ptr::dangling();
 
 pub enum Iter<'a> {
-    Shaped(std::iter::Zip<std::slice::Iter<'a, Rc<str>>, std::slice::Iter<'a, Slot>>),
-    Own(std::slice::Iter<'a, (Rc<str>, Slot)>),
+    Shaped(std::iter::Zip<std::slice::Iter<'a, Str>, std::slice::Iter<'a, Slot>>),
+    Own(std::slice::Iter<'a, Entry>),
 }
 
 impl<'a> Iterator for Iter<'a> {
-    type Item = (&'a Rc<str>, &'a Slot);
+    type Item = (&'a Str, &'a Slot);
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Iter::Shaped(it) => it.next(),
-            Iter::Own(it) => it.next().map(|(k, v)| (k, v)),
+            Iter::Own(it) => it.next().map(|e| (&e.key, &e.slot)),
         }
     }
 }
 
-fn index_of_entries(entries: &[(Rc<str>, Slot)]) -> Option<Box<Index>> {
-    (entries.len() > SMALL).then(|| Box::new(index_of(entries.iter().map(|(k, _)| k), entries.len())))
+fn index_of_entries(entries: &[Entry]) -> Option<Box<Index>> {
+    (entries.len() > SMALL_OWN).then(|| Box::new(Index::of(entries.iter().map(|e| e.hash))))
+}
+
+fn bloom_of(entries: &[Entry]) -> u64 {
+    entries.iter().fold(0, |b, e| b | bit(e.hash))
 }
 
 impl Props {
@@ -404,10 +682,10 @@ impl Props {
                 copy.extend(values.iter().cloned());
                 Props::Shaped(s.clone(), copy)
             }
-            Props::Own(entries, index) => {
+            Props::Own(entries, bloom, index) => {
                 let mut copy = Vec::with_capacity(entries.len() + n);
                 copy.extend(entries.iter().cloned());
-                Props::Own(copy, index.clone())
+                Props::Own(copy, *bloom, index.clone())
             }
         }
     }
@@ -446,14 +724,44 @@ impl Props {
         }
     }
 
+    /// The position of `key`, a `&str` (its hash worked out here) or a [`Str`] (the hash it keeps).
     #[inline]
-    pub fn find(&self, key: &str) -> Option<usize> {
+    pub fn find<K: KeyRef + ?Sized>(&self, key: &K) -> Option<usize> {
+        let text = key.text();
+        let h = match key.known_hash() {
+            Some(h) => h,
+            None if text.len() <= LONG_KEY => key.hash32(),
+            None => return self.find_long(key),
+        };
+        self.find_hashed(text, h)
+    }
+
+    /// [`Props::find`] for a long key whose hash is not known yet: a list of few keys is searched by comparing
+    /// lengths first, so a text that may be read once is not hashed whole.
+    #[inline(never)]
+    fn find_long<K: KeyRef + ?Sized>(&self, key: &K) -> Option<usize> {
+        let text = key.text();
         match self {
-            Props::Shaped(s, _) => s.as_deref()?.find(key),
-            Props::Own(entries, index) => match index {
-                Some(index) => lookup(index, key),
-                None => entries.iter().position(|(k, _)| same(k, key)),
-            },
+            Props::Shaped(None, _) => None,
+            Props::Shaped(Some(s), _) if s.len <= SMALL => s.find_long(text),
+            Props::Own(entries, _, None) => entries.iter().position(|e| same(&e.key, text)),
+            _ => self.find_hashed(text, key.hash32()),
+        }
+    }
+
+    #[inline]
+    fn find_hashed(&self, key: &str, h: u32) -> Option<usize> {
+        match self {
+            Props::Shaped(s, _) => s.as_deref()?.find(key, h),
+            Props::Own(entries, bloom, index) => {
+                if bloom & bit(h) == 0 {
+                    return None;
+                }
+                match index {
+                    Some(index) => index.find(h, |i| same(&entries[i].key, key)),
+                    None => entries.iter().position(|e| e.hash == h && same(&e.key, key)),
+                }
+            }
         }
     }
 
@@ -462,7 +770,7 @@ impl Props {
     pub fn slot(&self, i: usize) -> &Slot {
         match self {
             Props::Shaped(_, values) => &values[i],
-            Props::Own(entries, _) => &entries[i].1,
+            Props::Own(entries, ..) => &entries[i].slot,
         }
     }
 
@@ -470,12 +778,12 @@ impl Props {
     fn slot_mut(&mut self, i: usize) -> &mut Slot {
         match self {
             Props::Shaped(_, values) => &mut values[i],
-            Props::Own(entries, _) => &mut entries[i].1,
+            Props::Own(entries, ..) => &mut entries[i].slot,
         }
     }
 
     /// Adds a key the object does not have.
-    fn add(&mut self, key: Rc<str>, value: Slot) {
+    fn add(&mut self, key: Str, value: Slot) {
         if let Props::Shaped(shape, values) = self {
             let next = match shape {
                 None => EMPTY.with(|e| e.with(&key)),
@@ -488,46 +796,59 @@ impl Props {
             }
             self.make_own();
         }
-        let Props::Own(entries, index) = self else {
+        let Props::Own(entries, bloom, index) = self else {
             unreachable!("made own above")
         };
         let at = entries.len();
-        entries.push((key, value));
+        let hash = key.hash32();
+        *bloom |= bit(hash);
+        entries.push(Entry { key, hash, slot: value });
         match index {
-            Some(index) => {
-                index.insert(Key(entries[at].0.clone()), at as u32);
-            }
-            None => *index = index_of_entries(entries),
+            Some(i) if !i.full() => i.put(hash, at as u32),
+            _ => *index = index_of_entries(entries),
         }
     }
 
     /// Gives the object keys of its own, in the same order.
     fn make_own(&mut self) {
         let Props::Shaped(shape, values) = self else { return };
-        let keys = shape.as_deref().map_or(&[][..], Shape::keys);
+        let (keys, hashes): (&[Str], &[Cell<u32>]) = match shape.as_deref() {
+            Some(s) => (s.keys(), &s.chain.hashes[..s.len]),
+            None => (&[], &[]),
+        };
         let mut entries = Vec::with_capacity(values.len() + 1);
-        entries.extend(keys.iter().cloned().zip(std::mem::take(values)));
+        entries.extend(
+            keys.iter()
+                .zip(hashes)
+                .zip(std::mem::take(values))
+                .map(|((k, h), slot)| Entry {
+                    key: k.clone(),
+                    hash: h.get(),
+                    slot,
+                }),
+        );
         let index = index_of_entries(&entries);
-        *self = Props::Own(entries, index);
+        let bloom = bloom_of(&entries);
+        *self = Props::Own(entries, bloom, index);
     }
 
     #[inline]
-    pub fn get(&self, key: &str) -> Option<&Slot> {
+    pub fn get<K: KeyRef + ?Sized>(&self, key: &K) -> Option<&Slot> {
         self.find(key).map(|i| self.slot(i))
     }
 
     #[inline]
-    pub fn get_mut(&mut self, key: &str) -> Option<&mut Slot> {
+    pub fn get_mut<K: KeyRef + ?Sized>(&mut self, key: &K) -> Option<&mut Slot> {
         self.find(key).map(move |i| self.slot_mut(i))
     }
 
     #[inline]
-    pub fn contains_key(&self, key: &str) -> bool {
+    pub fn contains_key<K: KeyRef + ?Sized>(&self, key: &K) -> bool {
         self.find(key).is_some()
     }
 
     /// Sets `key`, keeping its place if it is already there; returns what it held.
-    pub fn insert(&mut self, key: Rc<str>, value: Slot) -> Option<Slot> {
+    pub fn insert(&mut self, key: Str, value: Slot) -> Option<Slot> {
         if let Some(i) = self.find(&key) {
             return Some(std::mem::replace(self.slot_mut(i), value));
         }
@@ -536,42 +857,34 @@ impl Props {
     }
 
     /// Adds `key`, which the caller knows the object does not have yet (the distinct keys of an object literal).
-    pub fn push_new(&mut self, key: Rc<str>, value: Slot) {
+    pub fn push_new(&mut self, key: Str, value: Slot) {
         self.add(key, value);
     }
 
     /// Removes `key`; the keys after it keep their order. The object keeps keys of its own from then on.
-    pub fn shift_remove(&mut self, key: &str) -> Option<Slot> {
+    pub fn shift_remove<K: KeyRef + ?Sized>(&mut self, key: &K) -> Option<Slot> {
         let i = self.find(key)?;
         self.make_own();
-        let Props::Own(entries, index) = self else {
+        let Props::Own(entries, bloom, index) = self else {
             unreachable!("made own above")
         };
-        let (removed, slot) = entries.remove(i);
-        if let Some(map) = index {
-            if entries.len() > SMALL {
-                // The keys after it move up one place.
-                map.remove(KeyText::of(&removed));
-                for (k, _) in &entries[i..] {
-                    if let Some(at) = map.get_mut(KeyText::of(k)) {
-                        *at -= 1;
-                    }
-                }
-            } else {
-                *index = None;
-            }
+        let removed = entries.remove(i);
+        *bloom = bloom_of(entries);
+        if index.is_some() {
+            // The keys after it move up one place.
+            *index = index_of_entries(entries);
         }
-        Some(slot)
+        Some(removed.slot)
     }
 
     pub fn reserve(&mut self, n: usize) {
         match self {
             Props::Shaped(_, values) => values.reserve(n),
-            Props::Own(entries, _) => entries.reserve(n),
+            Props::Own(entries, ..) => entries.reserve(n),
         }
     }
 
-    pub fn extend(&mut self, items: impl IntoIterator<Item = (Rc<str>, Slot)>) {
+    pub fn extend(&mut self, items: impl IntoIterator<Item = (Str, Slot)>) {
         for (k, v) in items {
             self.insert(k, v);
         }
@@ -582,11 +895,11 @@ impl Props {
             Props::Shaped(s, values) => {
                 Iter::Shaped(s.as_deref().map_or(&[][..], Shape::keys).iter().zip(values.iter()))
             }
-            Props::Own(entries, _) => Iter::Own(entries.iter()),
+            Props::Own(entries, ..) => Iter::Own(entries.iter()),
         }
     }
 
-    pub fn keys(&self) -> impl Iterator<Item = &Rc<str>> {
+    pub fn keys(&self) -> impl Iterator<Item = &Str> {
         self.iter().map(|(k, _)| k)
     }
 
@@ -597,7 +910,7 @@ impl Props {
     pub fn len(&self) -> usize {
         match self {
             Props::Shaped(_, values) => values.len(),
-            Props::Own(entries, _) => entries.len(),
+            Props::Own(entries, ..) => entries.len(),
         }
     }
 

@@ -5,6 +5,7 @@ use super::icu_brk::Rules;
 use super::interp::{Interp, R};
 use super::intl_number as engine;
 use super::value::{IntlState, Kind, O, V};
+use crate::logic::jstr::Str;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -51,7 +52,7 @@ fn rules(locale: &str, granularity: usize) -> Result<&'static Rules, String> {
 /// rule status; its iterators share it.
 struct Segmented {
     granularity: usize,
-    input: Rc<str>,
+    input: Str,
     units: Rc<[u16]>,
     marks: Vec<(usize, i32)>,
 }
@@ -156,7 +157,7 @@ impl Interp<'_> {
             Ok(r) => r,
             Err(what) => return self.unsupported(format!("Intl.Segmenter: {what}")),
         };
-        let input: Rc<str> = Rc::from(input);
+        let input: Str = Str::from(input);
         let units = self.units_of(&input);
         let marks = rules.boundaries(&units, granularity == 1);
         let s = Rc::new(Segmented {

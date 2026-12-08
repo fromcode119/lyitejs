@@ -4,6 +4,16 @@ What changed in each version of lyite.js, newest first.
 
 ## Unreleased
 
+- Functions run on the register machine by default: their own names live in registers instead of a scope made for
+  each call, and each property read keeps what it found last. A component library's page renders about 7% faster.
+  `LYITE_VM=0` turns it off and runs every function as compiled closures, as before.
+- A string is one pointer to text that carries its hash, so every value takes two words instead of three, and a
+  property lookup compares kept hashes and a per-shape summary of them instead of text: most lookups of a key an
+  object does not have, along a whole prototype chain, are answered without reading a key. A component library's
+  style code (dynamic `in` checks, `for…in`, merges) runs about 6% fewer instructions, and a small site uses less
+  memory.
+- Key hashes are seeded at random once per process, so keys taken from request data cannot be chosen to fall on
+  the same slots of an object's index. Nothing is ordered by hash, so output is the same under any seed.
 - `Intl.DateTimeFormat`, `Intl.PluralRules`, `Intl.RelativeTimeFormat` and `Intl.ListFormat` write what Node 22
   with ICU 78.3 and CLDR 48 writes, in every locale and time zone it knows, and `toLocaleString`,
   `toLocaleDateString` and `toLocaleTimeString` on a date go through the same formatter. Each is checked against

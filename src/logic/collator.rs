@@ -5,10 +5,10 @@ use super::collation::{self as coll, Settings, Tailoring};
 use super::date_format::Requested;
 use super::interp::{Interp, R};
 use super::value::{Kind, O, V};
+use crate::logic::jstr::Str;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
-use std::rc::Rc;
 use std::sync::OnceLock;
 
 const SERVICE: &str = "Intl.Collator";
@@ -506,8 +506,8 @@ impl Interp<'_> {
             }
             "intl.col.compare" => {
                 let r = self.collator_of(this, "compare")?;
-                let x: Rc<str> = self.to_str(&a(0))?;
-                let y: Rc<str> = self.to_str(&a(1))?;
+                let x: Str = self.to_str(&a(0))?;
+                let y: Str = self.to_str(&a(1))?;
                 self.collator_compare(&r, &x, &y)
             }
             "intl.col.resolvedOptions" => {

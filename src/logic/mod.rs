@@ -41,6 +41,7 @@ mod intrinsics;
 pub mod ir;
 mod iter;
 mod json_in;
+pub mod jstr;
 mod lazy;
 mod list_format;
 mod mapped;

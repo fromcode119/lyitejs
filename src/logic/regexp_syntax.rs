@@ -7,12 +7,12 @@
 //! What the linear engine cannot express at all (lookaround, back-references, classes of strings) is marked, and
 //! what it can only approximate (the line anchors of a multiline pattern) is marked too.
 
+use crate::logic::jstr::Str;
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Named groups: each name once, in the order it first appears, with the numbers of the groups that carry it.
-pub type GroupNames = Vec<(Rc<str>, Vec<usize>)>;
+pub type GroupNames = Vec<(Str, Vec<usize>)>;
 
 /// Code point ranges, sorted and disjoint, ends included.
 pub type Set = Vec<(u32, u32)>;
@@ -143,7 +143,7 @@ fn scan_groups(c: &[char]) -> (usize, GroupNames) {
                     let (name, end) = group_name(c, i + 3);
                     match names.iter_mut().find(|(k, _)| **k == *name) {
                         Some((_, v)) => v.push(n),
-                        None => names.push((Rc::from(name), vec![n])),
+                        None => names.push((Str::from(name), vec![n])),
                     }
                     i = end;
                 }

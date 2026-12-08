@@ -5,6 +5,7 @@
 //! Each form does what the tree walk does for it, through the same helpers. A form not made here (a class, a JSX
 //! element, `import()`) becomes a closure that hands its node to the tree walk, so the two always agree.
 
+use crate::logic::jstr::Str;
 use std::cell::OnceCell;
 use std::rc::Rc;
 
@@ -94,7 +95,7 @@ impl Params {
 
 /// A body: the function declarations it hoists, then its statements.
 pub struct Body {
-    hoisted: Box<[(Rc<str>, Rc<Func>)]>,
+    hoisted: Box<[(Str, Rc<Func>)]>,
     statements: Box<[St]>,
     /// A last statement `return v`: its value, which a call takes as it is instead of through `Ctl::Ret`.
     tail: Option<Ex>,
@@ -719,7 +720,7 @@ pub(crate) type Bind = Box<dyn Fn(&Interp<'_>, &Cx, V) -> R<()>>;
 type Item = (Option<Ex>, Bind);
 
 /// A property of an object pattern: its name, or what computes it, and the part it binds.
-type PatPart = (Rc<str>, Option<Ex>, Item);
+type PatPart = (Str, Option<Ex>, Item);
 
 pub(crate) fn pattern(p: &Pat, declare: bool) -> Bind {
     let p = keep(p);
@@ -764,14 +765,14 @@ pub(crate) fn pattern(p: &Pat, declare: bool) -> Bind {
                 (None, Some(p)) => Some(pattern(p, declare)),
                 (None, None) => None,
             };
-            let named: Box<[Rc<str>]> = props.iter().map(|p| p.key.clone()).collect();
+            let named: Box<[Str]> = props.iter().map(|p| p.key.clone()).collect();
             Box::new(move |it, cx, v| {
                 if v.is_nullish() {
                     return it.type_error("Cannot destructure undefined or null");
                 }
                 let _held = it.held.hold(&v);
                 // The names taken so far, which a `...rest` leaves out: known up front unless some are computed.
-                let mut taken: Vec<Rc<str>> = Vec::new();
+                let mut taken: Vec<Str> = Vec::new();
                 for (name, computed, (def, bind)) in parts.iter() {
                     let key = match computed {
                         Some(k) => {
@@ -799,7 +800,7 @@ pub(crate) fn pattern(p: &Pat, declare: bool) -> Bind {
                     bind(it, cx, item)?;
                 }
                 if let Some(bind) = &rest {
-                    let taken: &[Rc<str>] = if computed_keys { &taken } else { &named };
+                    let taken: &[Str] = if computed_keys { &taken } else { &named };
                     let out = O::new(Kind::Plain, None);
                     if let V::Obj(o) = &v {
                         for k in o.keys() {
@@ -893,7 +894,7 @@ pub(crate) fn pattern(p: &Pat, declare: bool) -> Bind {
 }
 
 /// The name a `...rest` of a pattern binds: by name, as `Interp::bind` binds it, since the loader does not place it.
-fn rest_name(n: &Rc<str>, declare: bool) -> Bind {
+fn rest_name(n: &Str, declare: bool) -> Bind {
     let n = n.clone();
     if declare {
         return Box::new(move |_, cx, v| {
@@ -1002,7 +1003,7 @@ fn fallback(e: &E) -> Ex {
 
 /// An operand: a variable or a constant is read in place, anything else through its closure.
 enum Opd {
-    Var(&'static E, &'static Rc<str>, &'static Resolved),
+    Var(&'static E, &'static Str, &'static Resolved),
     Lit(V),
     This,
     /// A module value, read from its place once it has been made.
@@ -1066,7 +1067,7 @@ fn compound(
     value: &Opd,
     op: &Op,
     t: &E,
-    resolved: Option<(&Rc<str>, &Resolved)>,
+    resolved: Option<(&Str, &Resolved)>,
 ) -> R<V> {
     let c = cur.get(it, cx)?;
     let rhs = value.get(it, cx)?;
@@ -1083,14 +1084,14 @@ fn compound(
 }
 
 /// A variable the loader resolved, read from its slot.
-fn var(e: &'static E, n: &'static Rc<str>, r: &'static Resolved) -> Ex {
+fn var(e: &'static E, n: &'static Str, r: &'static Resolved) -> Ex {
     Box::new(move |it, cx| match cx.scope.get_resolved(r, n) {
         Some(v) => Ok(v),
         None => it.eval_full(e, cx),
     })
 }
 
-fn set_var(it: &Interp<'_>, t: &E, scope: &Scope, n: &Rc<str>, r: &Resolved, v: V, cx: &Cx) -> R<()> {
+fn set_var(it: &Interp<'_>, t: &E, scope: &Scope, n: &Str, r: &Resolved, v: V, cx: &Cx) -> R<()> {
     if scope.set_resolved(r, n, v.clone()) {
         Ok(())
     } else {
@@ -1162,7 +1163,7 @@ pub(crate) struct StaticSite(std::cell::Cell<Option<(&'static str, Group, &'stat
 
 impl StaticSite {
     #[inline]
-    pub(crate) fn get(&self, receiver: &V, key: &str) -> Option<(Group, &'static str)> {
+    pub(crate) fn get<K: super::props::KeyRef + ?Sized>(&self, receiver: &V, key: &K) -> Option<(Group, &'static str)> {
         let (owner, group, name) = self.0.get()?;
         let V::Obj(o) = receiver else { return None };
         let d = o.0.borrow();
@@ -1172,7 +1173,7 @@ impl StaticSite {
         }
         match d.props.get(key) {
             // A key it has none of, unless it was deleted: read from the names, as `get_from` reads it.
-            None if d.attrs.is_none() || d.stored_attr(key) == 0 => Some((group, name)),
+            None if d.attrs.is_none() || d.stored_attr(key.text()) == 0 => Some((group, name)),
             None => None,
             Some(Slot::Data(V::Obj(f))) => match f.0.borrow().kind {
                 Kind::Native(n, None) if std::ptr::eq(n, name) || n == name => Some((group, name)),
@@ -1223,7 +1224,7 @@ fn run_args(list: &[Opd], it: &Interp<'_>, cx: &Cx) -> R<Vec<V>> {
 }
 
 /// A property name written in the code: `o.name`, `o["name"]`.
-fn literal_key(p: &E) -> Option<Rc<str>> {
+fn literal_key(p: &E) -> Option<Str> {
     match p {
         E::Lit(Lit::Prim(V::Str(s))) => Some(s.clone()),
         _ => None,
@@ -1516,7 +1517,7 @@ pub fn expr(e: &E) -> Ex {
         }
         E::Obj { props } if props.iter().any(|p| matches!(p, E::Spread { .. })) => {
             // Spreads and keys written in the code, in order: `{ ...base, key: value }`.
-            let mut parts: Vec<(Option<Rc<str>>, Ex, usize)> = Vec::with_capacity(props.len());
+            let mut parts: Vec<(Option<Str>, Ex, usize)> = Vec::with_capacity(props.len());
             for (i, p) in props.iter().enumerate() {
                 // How many keys come after this part: room made for them when a spread copies a whole object.
                 let after = props[i + 1..].iter().filter(|p| matches!(p, E::Prop { .. })).count();
@@ -1546,7 +1547,7 @@ pub fn expr(e: &E) -> Ex {
         E::Obj { props } => {
             // Distinct keys written in the code, each with a plain value: made in one pass, without looking for
             // a key the object cannot have yet.
-            let mut keys: Vec<Rc<str>> = Vec::with_capacity(props.len());
+            let mut keys: Vec<Str> = Vec::with_capacity(props.len());
             let mut values: Vec<Ex> = Vec::with_capacity(props.len());
             for p in props.iter() {
                 let E::Prop { key, v } = p else { return fallback(e) };
@@ -1610,7 +1611,7 @@ fn other(e: &'static E) -> Ex {
         // A literal makes a new object each time it runs, around the same compiled pattern: the pattern is kept here
         // after the first, so later runs neither look it up nor copy its text.
         E::Regex { src, flags } => {
-            let made: OnceCell<(Rc<Re>, Rc<str>, Rc<str>)> = OnceCell::new();
+            let made: OnceCell<(Rc<Re>, Str, Str)> = OnceCell::new();
             Box::new(move |it, _| {
                 if let Some((re, s, f)) = made.get() {
                     return Ok(V::Obj(O::new(
@@ -1661,7 +1662,7 @@ fn other(e: &'static E) -> Ex {
                     }
                 }
                 it.string_size(out.len())?;
-                Ok(V::Str(Rc::from(out)))
+                Ok(V::Str(Str::from(out)))
             })
         }
         E::New { f, a } => {
@@ -1838,7 +1839,7 @@ enum Part {
 
 /// What `typeof` is asked about: a variable is looked up without failing when it was never declared.
 enum TypeOf {
-    Var(&'static Rc<str>, &'static OnceCell<Resolved>),
+    Var(&'static Str, &'static OnceCell<Resolved>),
     Opd(Opd),
 }
 
@@ -1871,7 +1872,7 @@ impl TypeOf {
 
 /// `typeof x === "string"` and its kin: the answer compared with the name, without making the answer's string.
 /// Gives what is asked about, the name, and whether the operator is a "not equal".
-fn type_test(code: OpCode, a: &E, b: &E) -> Option<(TypeOf, Rc<str>, bool)> {
+fn type_test(code: OpCode, a: &E, b: &E) -> Option<(TypeOf, Str, bool)> {
     if !matches!(code, OpCode::StrictEq | OpCode::StrictNe | OpCode::Eq | OpCode::Ne) {
         return None;
     }

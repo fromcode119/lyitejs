@@ -6,6 +6,7 @@
 //! platform a server runs on. A typed array's items are integer-indexed properties: a numeric key reads or writes
 //! an item, or nothing when it is out of range, and never reaches the prototype chain.
 
+use crate::logic::jstr::Str;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -513,7 +514,7 @@ impl Interp<'_> {
                 Some(s) => format!("get [{s}]"),
                 None => format!("get {key}"),
             };
-            put(f, "name", V::Str(Rc::from(shown)), META);
+            put(f, "name", V::Str(Str::from(shown)), META);
             put(f, "length", V::Num(0.0), META);
         }
         let mut d = o.0.borrow_mut();
@@ -1148,7 +1149,7 @@ impl Interp<'_> {
             "te.encoding" => V::str("utf-8"),
             "te.encode" => {
                 let s = match a(0) {
-                    V::Undef => Rc::from(""),
+                    V::Undef => Str::from(""),
                     v => self.to_str(&v)?,
                 };
                 let o = self.new_typed(Ty::U8, s.len(), None)?;
@@ -1229,7 +1230,7 @@ impl Interp<'_> {
                     Err(_) if opt("@@[[fatal]]") => {
                         return self.type_error("The encoded data was not valid for encoding utf-8")
                     }
-                    Err(_) => V::Str(Rc::from(String::from_utf8_lossy(body).into_owned())),
+                    Err(_) => V::Str(Str::from(String::from_utf8_lossy(body).into_owned())),
                 }
             }
             "wr.deref" => match this.obj().map(|o| (o.0.borrow().proto.clone(), o.clone())) {
@@ -1242,7 +1243,7 @@ impl Interp<'_> {
             "atob" => {
                 let s = self.to_str(&a(0))?;
                 match atob(&s) {
-                    Some(t) => V::Str(Rc::from(t)),
+                    Some(t) => V::Str(Str::from(t)),
                     None => {
                         return Err(Ctl::Throw(
                             self.error("Error", "The string to be decoded is not correctly encoded."),
@@ -1253,12 +1254,12 @@ impl Interp<'_> {
             "btoa" => {
                 let s = self.to_str(&a(0))?;
                 match btoa(&s) {
-                    Some(t) => V::Str(Rc::from(t)),
+                    Some(t) => V::Str(Str::from(t)),
                     None => return Err(Ctl::Throw(self.error("Error", "Invalid character"))),
                 }
             }
-            "escape" => V::Str(Rc::from(escape(&self.to_str(&a(0))?))),
-            "unescape" => V::Str(Rc::from(unescape(&self.to_str(&a(0))?))),
+            "escape" => V::Str(Str::from(escape(&self.to_str(&a(0))?))),
+            "unescape" => V::Str(Str::from(unescape(&self.to_str(&a(0))?))),
             _ => return self.unsupported(name),
         })
     }
@@ -1329,7 +1330,7 @@ impl Interp<'_> {
                     let s = self.call(&f, v, vec![a(0), a(1)])?;
                     parts.push(self.to_str(&s)?.to_string());
                 }
-                V::Str(Rc::from(parts.join(",")))
+                V::Str(Str::from(parts.join(",")))
             }
             "fill" => {
                 let e = self.elem(ty, &a(0))?;

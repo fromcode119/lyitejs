@@ -2,6 +2,7 @@
 //! `typeof`, and objects with prototypes, getters and insertion order.
 
 use super::regexp::Re;
+use crate::logic::jstr::Str;
 use serde_json::Value as J;
 use std::cell::{Cell, RefCell};
 
@@ -9,20 +10,34 @@ use smallvec::SmallVec;
 use std::rc::{Rc, Weak};
 
 use super::ir::{Cls, Func};
-use super::props::{Props, Shape};
+use super::props::{Hashed, Props, Shape};
 use crate::js_number;
 
 /// The tag takes a whole word: with a one-byte tag, a value moved right after it was made was read back as one
 /// wide load over several narrow stores, which stalls the processor; the size is the same either way.
-#[derive(Clone)]
 #[repr(u64)]
 pub enum V {
     Undef,
     Null,
     Bool(bool),
     Num(f64),
-    Str(Rc<str>),
+    Str(Str),
     Obj(O),
+}
+
+impl Clone for V {
+    /// A value without an owner to count is copied as it is; only a string or an object adds an owner. Copying is
+    /// most of what a call does with its arguments, and one test is cheaper than a jump through every variant.
+    #[inline(always)]
+    fn clone(&self) -> V {
+        match self {
+            V::Str(s) => V::Str(s.clone()),
+            V::Obj(o) => V::Obj(o.clone()),
+            // SAFETY: the other variants hold only `bool` and `f64`, which are `Copy`: a bitwise copy of the value
+            // is a valid, independent value, and nothing is owned twice.
+            _ => unsafe { std::ptr::read(self) },
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -61,7 +76,7 @@ impl Drop for Data {
 }
 
 /// Own keys and their attributes ([`Data::attrs`]).
-pub type Attrs = Vec<(Rc<str>, u8)>;
+pub type Attrs = Vec<(Str, u8)>;
 
 /// Not enumerable: skipped by `Object.keys`, spreads and `for…in`.
 pub const NO_ENUM: u8 = 1;
@@ -135,7 +150,7 @@ impl Data {
     /// Takes away the accessor items at place `from` and after, which an array made shorter no longer has.
     pub fn drop_item_accessors_from(&mut self, from: usize) {
         let Some(a) = &self.attrs else { return };
-        let gone: Vec<Rc<str>> = a
+        let gone: Vec<Str> = a
             .iter()
             .filter(|(k, b)| b & ITEM_ACCESSOR != 0 && k.parse::<usize>().is_ok_and(|i| i >= from))
             .map(|(k, _)| k.clone())
@@ -179,7 +194,7 @@ pub struct ClassData {
     pub env: Rc<Scope>,
     pub parent: Option<V>,
     pub prototype: O,
-    pub name: Rc<str>,
+    pub name: Str,
     /// How many properties the last instance ended its constructor with: room made for them up front.
     pub size: Cell<u32>,
 }
@@ -220,12 +235,12 @@ pub enum Kind {
     /// A bound function: what it calls, the `this` and the arguments it was bound with.
     Bound(Box<(V, V, Vec<V>)>),
     /// A regular expression: the compiled pattern, its source, its flags and `lastIndex`.
-    Regex(Rc<Re>, Rc<str>, Rc<str>, LastIndex),
+    Regex(Rc<Re>, Str, Str, LastIndex),
     Map(Box<super::table::Table<(V, V)>>),
     Set(Box<super::table::Table<V>>),
     Date(f64),
     Element,
-    Symbol(Rc<str>),
+    Symbol(Str),
     /// A BigInt (`123n`): a primitive, held as a frozen object as a symbol is (see `bigint.rs`).
     BigInt(Rc<super::bigint::BigInt>),
     /// A string holding a lone surrogate, which UTF-8 cannot: its UTF-16 code units. Every other string is
@@ -253,7 +268,7 @@ pub enum Kind {
 /// them, and the bound `format` function once it has been read.
 pub struct IntlState {
     pub service: &'static str,
-    pub state: Rc<str>,
+    pub state: Str,
     pub format: RefCell<Option<V>>,
     /// What a service works out once from `state` and keeps (a `Segments` object's boundaries); and where an
     /// iterator over it is.
@@ -262,7 +277,7 @@ pub struct IntlState {
 }
 
 impl IntlState {
-    pub fn new(service: &'static str, state: impl Into<Rc<str>>) -> Rc<IntlState> {
+    pub fn new(service: &'static str, state: impl Into<Str>) -> Rc<IntlState> {
         Rc::new(IntlState {
             service,
             state: state.into(),
@@ -275,7 +290,7 @@ impl IntlState {
 
 /// The names a scope declares, worked out once when the program is loaded (see `resolve.rs`): each has a slot.
 pub struct Layout {
-    pub names: Box<[Rc<str>]>,
+    pub names: Box<[Str]>,
 }
 
 impl Layout {
@@ -294,7 +309,7 @@ pub struct Scope {
     /// One value per name of the layout; `None` until its declaration has run.
     pub slots: RefCell<SmallVec<[Option<V>; 4]>>,
     /// Names the layout does not have, kept by name.
-    pub extra: RefCell<Vec<(Rc<str>, V)>>,
+    pub extra: RefCell<Vec<(Str, V)>>,
     /// Whether `extra` holds anything: read on every variable access that passes this scope.
     pub has_extra: Cell<bool>,
     pub parent: Option<Rc<Scope>>,
@@ -425,11 +440,11 @@ impl Scope {
     pub fn with_layout(parent: &Rc<Scope>, layout: &Rc<Layout>) -> Rc<Scope> {
         Scope::make(layout.clone(), Some(parent.clone()))
     }
-    pub fn declare(&self, name: &Rc<str>, value: V) {
+    pub fn declare(&self, name: &Str, value: V) {
         let names = &self.layout.names;
         let slot = names
             .iter()
-            .position(|n| Rc::ptr_eq(n, name))
+            .position(|n| Str::ptr_eq(n, name))
             .or_else(|| names.iter().position(|n| n == name));
         if let Some(i) = slot {
             self.slots.borrow_mut()[i] = Some(value);
@@ -595,7 +610,8 @@ impl O {
     /// A data property read along a chain of plain objects; `None` for anything else (an accessor, a built-in
     /// kind, the end of the chain), which the full lookup then answers.
     #[inline]
-    pub fn plain_get(&self, key: &str) -> Option<V> {
+    pub fn plain_get<'k>(&self, key: impl Into<Hashed<'k>>) -> Option<V> {
+        let key = &key.into();
         let mut next = {
             let d = self.0.borrow();
             if !matches!(d.kind, Kind::Plain) {
@@ -656,15 +672,16 @@ impl O {
         Rc::ptr_eq(&self.0, &other.0)
     }
     /// `set_own` with a key the caller already holds, so a new one is not allocated.
-    pub fn set_own_rc(&self, key: &Rc<str>, value: V) {
+    pub fn set_own_rc(&self, key: &Str, value: V) {
         self.0.borrow_mut().props.insert(key.clone(), Slot::Data(value));
     }
-    pub fn set_own(&self, key: &str, value: V) {
+    pub fn set_own<'k>(&self, key: impl Into<Hashed<'k>>, value: V) {
+        let key = key.into();
         let mut d = self.0.borrow_mut();
-        if let Some(slot) = d.props.get_mut(key) {
+        if let Some(slot) = d.props.get_mut(&key) {
             *slot = Slot::Data(value);
         } else {
-            d.props.insert(super::props::intern(key), Slot::Data(value));
+            d.props.push_new(key.to_key(), Slot::Data(value));
         }
     }
     pub fn own(&self, key: &str) -> Option<Slot> {
@@ -687,7 +704,7 @@ impl O {
         )
     }
     /// Own enumerable keys in JavaScript's order: integer keys ascending, then the rest as inserted.
-    pub fn keys(&self) -> Vec<Rc<str>> {
+    pub fn keys(&self) -> Vec<Str> {
         let mut keys = self.all_keys();
         let d = self.0.borrow();
         if d.attrs.is_some() {
@@ -700,9 +717,9 @@ impl O {
         self.0.borrow_mut().set_hidden(key, true);
     }
     /// Own keys, enumerable or not, in JavaScript's order: integer keys ascending, then the rest as inserted.
-    pub fn all_keys(&self) -> Vec<Rc<str>> {
+    pub fn all_keys(&self) -> Vec<Str> {
         let d = self.0.borrow();
-        let mut ints: Vec<(u64, Rc<str>)> = Vec::new();
+        let mut ints: Vec<(u64, Str)> = Vec::new();
         let mut rest = Vec::new();
         let items = match &d.kind {
             Kind::Array(items) => items.len(),
@@ -711,7 +728,7 @@ impl O {
             _ => 0,
         };
         for i in 0..items {
-            ints.push((i as u64, Rc::from(i.to_string())));
+            ints.push((i as u64, Str::from(i.to_string())));
         }
         for k in d.props.keys() {
             if !k.as_bytes().first().is_some_and(u8::is_ascii_digit) {
@@ -783,7 +800,8 @@ impl PropCache {
     }
 
     /// `o.plain_get(key)`, remembering where the value was when it is a data property of `o` or of its prototype.
-    pub fn get_and_fill(&self, o: &O, key: &str) -> Option<V> {
+    pub fn get_and_fill<'k>(&self, o: &O, key: impl Into<Hashed<'k>>) -> Option<V> {
+        let key = &key.into();
         // A place that keeps seeing objects of new shapes stops remembering: that only costs it.
         let fills = self.fills.get();
         if fills >= MAX_FILLS {
@@ -849,7 +867,7 @@ impl PropCache {
 
 impl V {
     pub fn str(s: &str) -> V {
-        V::Str(Rc::from(s))
+        V::Str(Str::from(s))
     }
     pub fn is_nullish(&self) -> bool {
         matches!(self, V::Undef | V::Null)
@@ -957,10 +975,10 @@ impl V {
     /// surrogate.
     pub fn from_units(u: &[u16]) -> V {
         if !u.iter().any(|c| (0xd800..0xe000).contains(c)) {
-            return V::Str(Rc::from(String::from_utf16_lossy(u)));
+            return V::Str(Str::from(String::from_utf16_lossy(u)));
         }
         match String::from_utf16(u) {
-            Ok(s) => V::Str(Rc::from(s)),
+            Ok(s) => V::Str(Str::from(s)),
             Err(_) => {
                 let o = O::new(Kind::Wtf(Rc::from(u)), None);
                 o.0.borrow_mut().frozen = true;
@@ -991,8 +1009,8 @@ pub fn wtf_of(v: &V) -> Option<Rc<[u16]>> {
 }
 
 /// The text of a string with lone surrogates, each one given as U+FFFD, as it is written out.
-pub fn lossy(u: &[u16]) -> Rc<str> {
-    Rc::from(String::from_utf16_lossy(u))
+pub fn lossy(u: &[u16]) -> Str {
+    Str::from(String::from_utf16_lossy(u))
 }
 
 /// `===`
@@ -1007,19 +1025,9 @@ pub fn strict_eq(a: &V, b: &V) -> bool {
     }
 }
 
-/// `x` and `y` joined, written straight into the memory of the shared string: one allocation and one copy,
-/// where building a `String` and making it shared takes two of each.
-pub fn concat(x: &str, y: &str) -> Rc<str> {
-    let mut joined: Rc<[std::mem::MaybeUninit<u8>]> = Rc::new_uninit_slice(x.len() + y.len());
-    let bytes = Rc::get_mut(&mut joined).expect("a new allocation has no other owner");
-    let (head, tail) = bytes.split_at_mut(x.len());
-    // SAFETY: `MaybeUninit<u8>` has the layout of `u8`; each half is exactly as long as the text copied into it.
-    unsafe {
-        std::ptr::copy_nonoverlapping(x.as_ptr(), head.as_mut_ptr().cast::<u8>(), x.len());
-        std::ptr::copy_nonoverlapping(y.as_ptr(), tail.as_mut_ptr().cast::<u8>(), y.len());
-    }
-    // SAFETY: every byte was written above, and two strings joined are UTF-8; `str` has the layout of `[u8]`.
-    unsafe { Rc::from_raw(Rc::into_raw(joined.assume_init()) as *const str) }
+/// `x` and `y` joined: one allocation and one copy.
+pub fn concat(x: &str, y: &str) -> Str {
+    Str::concat(x, y)
 }
 
 /// SameValueZero: `===` except NaN equals NaN (Map, Set, `includes`).
@@ -1182,8 +1190,8 @@ mod size {
     #[test]
     fn objects_stay_small() {
         use super::*;
-        assert!(std::mem::size_of::<V>() <= 24);
-        assert!(std::mem::size_of::<Kind>() <= 56);
-        assert!(std::mem::size_of::<Data>() <= 128);
+        assert!(std::mem::size_of::<V>() <= 16);
+        assert!(std::mem::size_of::<Kind>() <= 40);
+        assert!(std::mem::size_of::<Data>() <= 112);
     }
 }
