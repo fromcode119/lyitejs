@@ -1391,8 +1391,9 @@ impl Interp<'_> {
                 V::Bool(self.own_property(&o, &k)?.is_some_and(|(_, b)| b & NO_ENUM == 0))
             }
             "o.isPrototypeOf" => {
-                let V::Obj(v) = a(0) else {
-                    return Ok(Some(V::Bool(false)));
+                let v = match a(0) {
+                    V::Obj(v) if is_object(&a(0)) => v,
+                    _ => return Ok(Some(V::Bool(false))),
                 };
                 let t = self.to_object(this)?;
                 let mut cur = self.proto_of(&v);
@@ -1666,7 +1667,7 @@ impl Interp<'_> {
                 V::Bool(self.delete_prop(&o, &self.key(&a(1))?)?)
             }
             "Reflect.apply" => {
-                if !a(0).obj().is_some_and(|o| o.is_callable()) {
+                if a(0).type_of() != "function" {
                     return self.type_error("Reflect.apply target is not a function");
                 }
                 if !matches!(a(2), V::Obj(_)) {

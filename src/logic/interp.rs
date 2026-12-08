@@ -1903,7 +1903,23 @@ impl<'p> Interp<'p> {
                 }
             }
         }
+        if self.shadowed(o, "toString") {
+            // `toString` replaced by something that cannot be called, and `valueOf` gave no primitive.
+            return self.type_error("Cannot convert object to primitive value");
+        }
         Ok(V::Str(self.to_str(v)?))
+    }
+
+    /// Whether the object's own chain sets `name` to something that cannot be called, hiding the built-in one.
+    fn shadowed(&self, o: &O, name: &str) -> bool {
+        let mut cur = Some(o.clone());
+        while let Some(c) = cur {
+            if let Some(Slot::Data(f)) = c.own(name) {
+                return !f.obj().is_some_and(|x| x.is_callable());
+            }
+            cur = c.0.borrow().proto.clone();
+        }
+        false
     }
 
     fn user_method(&self, o: &O, name: &str) -> Option<V> {
@@ -1964,6 +1980,15 @@ impl<'p> Interp<'p> {
                         return self.to_str(&r);
                     }
                     // `toString` gave an object: `valueOf` may still give a primitive.
+                    if let Some(f) = self.user_method(o, "valueOf") {
+                        let r = self.call(&f, v.clone(), vec![])?;
+                        if !matches!(r, V::Obj(_)) {
+                            return self.to_str(&r);
+                        }
+                    }
+                    return self.type_error("Cannot convert object to primitive value");
+                }
+                if self.shadowed(o, "toString") {
                     if let Some(f) = self.user_method(o, "valueOf") {
                         let r = self.call(&f, v.clone(), vec![])?;
                         if !matches!(r, V::Obj(_)) {

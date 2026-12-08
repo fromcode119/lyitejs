@@ -2955,8 +2955,15 @@ impl<'p> Interp<'p> {
     }
 
     fn regex_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
-        let Some(o) = this.obj().cloned() else {
-            return self.type_error("not a RegExp");
+        let Some(o) = this
+            .obj()
+            .filter(|o| matches!(o.0.borrow().kind, Kind::Regex(..)))
+            .cloned()
+        else {
+            return self.type_error(format!(
+                "RegExp.prototype.{} called on a value that is not a RegExp",
+                &name[3..]
+            ));
         };
         let s = self.to_str(&args.first().cloned().unwrap_or(V::Undef))?;
         let re = regex_of(&o);

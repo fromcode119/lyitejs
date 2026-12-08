@@ -838,13 +838,15 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
       ts.forEachChild(node, walk);
     };
     for (const st of body) walk(st);
+    // A function declared under the same name already holds it from the start; hoisting the var would hide it.
+    const functions = new Set(body.flatMap((st) => (ts.isFunctionDeclaration(st) && st.name ? [st.name.text] : [])));
     const names: string[] = [];
     for (const st of body) {
       if (!ts.isVariableStatement(st) || !isVar(st.declarationList)) continue;
       const declared = st.declarationList.declarations.flatMap((d) => declaredNames(d.name));
-      if (!declared.some((name) => (first.get(name) ?? Infinity) < st.end)) continue;
+      if (!declared.some((name) => !functions.has(name) && (first.get(name) ?? Infinity) < st.end)) continue;
       movedVars.add(st.declarationList);
-      for (const name of declared) if (!names.includes(name)) names.push(name);
+      for (const name of declared) if (!functions.has(name) && !names.includes(name)) names.push(name);
     }
     return names;
   };
