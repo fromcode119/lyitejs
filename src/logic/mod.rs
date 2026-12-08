@@ -4,12 +4,16 @@
 
 mod bigint;
 mod builtins;
+mod collation;
+mod collator;
 mod compile;
 mod date_format;
 mod fiber;
 mod gc;
 mod generator;
 mod host;
+mod icu_data;
+mod icu_res;
 pub mod interp;
 mod intl;
 mod intl_data;

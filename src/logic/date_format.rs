@@ -395,7 +395,7 @@ impl Interp<'_> {
                 Some(i) if !lower[..i].split('-').any(|p| p.len() == 1) => (&text[..i], Some(&lower[i + 3..])),
                 _ => (&*text, None),
             };
-            let tag = match parse_tag(base) {
+            let mut tag = match parse_tag(base) {
                 Parsed::Tag(t) => t.to_string(),
                 Parsed::Invalid => return self.dtf_range_error(&invalid_tag_message(&text)),
                 Parsed::Extension => return self.unsupported(format!("the locale {text}, which has an extension")),
@@ -403,7 +403,10 @@ impl Interp<'_> {
             let mut keywords: Vec<(String, String)> = Vec::new();
             if let Some(ext) = ext {
                 let parts: Vec<&str> = ext.split('-').collect();
-                if parts.iter().any(|p| p.len() == 1) || parts.iter().any(|p| p.is_empty() || p.len() > 8) {
+                if parts.iter().any(|p| p.is_empty() || p.len() > 8) {
+                    return self.dtf_range_error(&format!("Invalid language tag: {}", text.to_ascii_lowercase()));
+                }
+                if parts.iter().any(|p| p.len() == 1) {
                     return self.unsupported(format!("the locale {text}, which has an extension"));
                 }
                 let mut i = 0;
@@ -422,8 +425,15 @@ impl Interp<'_> {
                     }
                     i = j;
                 }
-                keywords.sort();
             }
+            // The POSIX variant is the `va` keyword (`en-US-POSIX` is `en-US-u-va-posix`).
+            if tag.len() > 6 && tag[tag.len() - 6..].eq_ignore_ascii_case("-posix") {
+                tag.truncate(tag.len() - 6);
+                if !keywords.iter().any(|(k, _)| k == "va") {
+                    keywords.push(("va".into(), "posix".into()));
+                }
+            }
+            keywords.sort();
             let r = Requested { tag, keywords, private };
             if !out.iter().any(|o| o.text() == r.text()) {
                 out.push(r);

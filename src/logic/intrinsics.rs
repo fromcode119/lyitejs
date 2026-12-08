@@ -47,6 +47,7 @@ pub fn is_builtin_object(name: &str) -> bool {
             | "Intl.PluralRules.prototype"
             | "Intl.RelativeTimeFormat.prototype"
             | "Intl.ListFormat.prototype"
+            | "Intl.Collator.prototype"
             | "Intl.Locale.prototype"
             | "console"
     )
@@ -129,6 +130,7 @@ pub fn native_length(name: &str) -> Option<u8> {
         "Intl.getCanonicalLocales" | "Intl.NumberFormat.supportedLocalesOf" | "intl.nf.formatToParts" => 1,
         "Intl.NumberFormat" | "intl.nf.resolvedOptions" | "intl.nf.format.get" => 0,
         "intl.nf.formatRange" => 2,
+        "intl.nf.format" => 1,
         "Intl.DateTimeFormat.supportedLocalesOf" | "intl.dtf.formatToParts" => 1,
         "Intl.DateTimeFormat" | "intl.dtf.resolvedOptions" | "intl.dtf.format.get" => 0,
         "intl.dtf.format" => 1,
@@ -141,6 +143,9 @@ pub fn native_length(name: &str) -> Option<u8> {
         "intl.rtf.format" | "intl.rtf.formatToParts" => 2,
         "Intl.ListFormat" | "intl.lf.resolvedOptions" => 0,
         "Intl.ListFormat.supportedLocalesOf" | "intl.lf.format" | "intl.lf.formatToParts" => 1,
+        "Intl.Collator" | "intl.col.resolvedOptions" | "intl.col.compare.get" => 0,
+        "Intl.Collator.supportedLocalesOf" => 1,
+        "intl.col.compare" => 2,
         "console.log" => 0,
         "o.hasOwnProperty" | "o.isPrototypeOf" | "o.propertyIsEnumerable" => 1,
         "o.toString" | "o.toLocaleString" | "o.valueOf" => 0,
@@ -205,6 +210,8 @@ fn short_name(name: &'static str) -> &'static str {
             _ => "get unicodeSets",
         },
         "sym.description" => "get description",
+        "intl.nf.format.get" | "intl.dtf.format.get" => "get format",
+        "intl.col.compare.get" => "get compare",
         "re.@@Symbol.match" => "[Symbol.match]",
         "re.@@Symbol.matchAll" => "[Symbol.matchAll]",
         "re.@@Symbol.replace" => "[Symbol.replace]",
@@ -519,6 +526,15 @@ impl Interp<'_> {
                 put(o, "PluralRules", self.native("Intl.PluralRules"), METHOD);
                 put(o, "RelativeTimeFormat", self.native("Intl.RelativeTimeFormat"), METHOD);
                 put(o, "ListFormat", self.native("Intl.ListFormat"), METHOD);
+                put(o, "Collator", self.native("Intl.Collator"), METHOD);
+            }
+            "Intl.Collator" => self.ctor(o, "Intl.Collator.prototype", &["Intl.Collator.supportedLocalesOf"]),
+            "Intl.Collator.prototype" => {
+                o.0.borrow_mut().proto = self.native("Object.prototype").obj().cloned();
+                put(o, "constructor", self.native("Intl.Collator"), METHOD);
+                self.getter(o, "compare", "intl.col.compare.get");
+                put(o, "resolvedOptions", self.native("intl.col.resolvedOptions"), METHOD);
+                put(o, "@@Symbol.toStringTag", V::str("Intl.Collator"), NO_ENUM | NO_WRITE);
             }
             "Intl.ListFormat" => self.ctor(o, "Intl.ListFormat.prototype", &["Intl.ListFormat.supportedLocalesOf"]),
             "Intl.ListFormat.prototype" => {
@@ -1914,6 +1930,7 @@ impl Interp<'_> {
                             | "Intl.PluralRules"
                             | "Intl.RelativeTimeFormat"
                             | "Intl.ListFormat"
+                            | "Intl.Collator"
                     )
             }
             Kind::Bound(t, ..) => self.is_constructor(t),

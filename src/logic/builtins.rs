@@ -906,6 +906,8 @@ impl<'p> Interp<'p> {
             ("Intl", "RelativeTimeFormat") => Some("Intl.RelativeTimeFormat"),
             ("Intl.RelativeTimeFormat", "supportedLocalesOf") => Some("Intl.RelativeTimeFormat.supportedLocalesOf"),
             ("Intl", "ListFormat") => Some("Intl.ListFormat"),
+            ("Intl", "Collator") => Some("Intl.Collator"),
+            ("Intl.Collator", "supportedLocalesOf") => Some("Intl.Collator.supportedLocalesOf"),
             ("Intl.ListFormat", "supportedLocalesOf") => Some("Intl.ListFormat.supportedLocalesOf"),
             ("console", _) => Some("console.log"),
             ("Promise", "resolve") => Some("Promise.resolve"),
@@ -969,6 +971,7 @@ impl<'p> Interp<'p> {
             "Intl.PluralRules" => return self.construct_plural_rules(&args),
             "Intl.RelativeTimeFormat" => return self.construct_relative_time_format(&args),
             "Intl.ListFormat" => return self.construct_list_format(&args),
+            "Intl.Collator" => return self.construct_collator(&args),
             "Object" => match a(0) {
                 V::Undef | V::Null => V::Obj(O::new(Kind::Plain, None)),
                 v => V::Obj(self.to_object(&v)?),
@@ -1545,6 +1548,9 @@ impl<'p> Interp<'p> {
             "Intl.PluralRules.supportedLocalesOf" => return self.pr_supported_locales(&a(0), &a(1)),
             "Intl.RelativeTimeFormat.supportedLocalesOf" => return self.rtf_supported_locales(&a(0), &a(1)),
             "Intl.ListFormat.supportedLocalesOf" => return self.lf_supported_locales(&a(0), &a(1)),
+            // Like `Intl.NumberFormat`, `Intl.Collator()` without `new` makes one too.
+            "Intl.Collator" => return self.construct_collator(args),
+            "Intl.Collator.supportedLocalesOf" => return self.collator_supported_locales(&a(0), &a(1)),
             "Intl.DisplayNames"
             | "Intl.Locale"
             | "Intl.PluralRules"
