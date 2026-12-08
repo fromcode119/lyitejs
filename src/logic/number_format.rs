@@ -170,7 +170,12 @@ impl Interp<'_> {
     fn nf_resolve(&self, locales: &V, options: &V) -> R<Resolved> {
         let requested = self.nf_locales(locales)?;
         let options = match options {
-            V::Undef => V::Obj(O::new(Kind::Plain, None)),
+            // No options: an object with no prototype, so nothing set on `Object.prototype` is read as one.
+            V::Undef => {
+                let o = O::new(Kind::Plain, None);
+                o.0.borrow_mut().bare = true;
+                V::Obj(o)
+            }
             V::Null => return self.type_error("Cannot convert undefined or null to object"),
             other => other.clone(),
         };
