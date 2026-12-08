@@ -270,19 +270,58 @@ test('a class that registers itself when its module runs is made then, though no
       "import { jsx } from 'react/jsx-runtime';",
       "import { Shell } from './shell.mjs';",
       "export function page() { return jsx('p', { children: Shell.all() }); }",
-      // A generator is not translated yet: it is named as a problem, and the rest of the program still builds.
-      'export function* count(n) { for (let i = 1; i <= n; i++) yield i; }',
-      'export const counted = () => [...count(2)];',
+      // A part the compiler does not translate is named as a problem, and the rest of the program still builds.
+      'export const tagged = () => { debugger; return 1; };',
     ].join('\n'));
     fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { allowJs: true, module: 'esnext', moduleResolution: 'bundler', target: 'es2022' }, include: ['*.mjs'] }));
-    fs.writeFileSync(path.join(dir, 'build.json'), JSON.stringify({ tsconfig: 'tsconfig.json', entries: [{ file: 'app.mjs', export: 'page' }, { file: 'app.mjs', export: 'counted' }], out: 'out/program.json' }));
+    fs.writeFileSync(path.join(dir, 'build.json'), JSON.stringify({ tsconfig: 'tsconfig.json', entries: [{ file: 'app.mjs', export: 'page' }, { file: 'app.mjs', export: 'tagged' }], out: 'out/program.json' }));
     const log = execFileSync(process.execPath, [cli, 'build', path.join(dir, 'build.json'), '--allow-problems'], { encoding: 'utf8' });
-    assert.match(log, /YieldExpression/);
+    assert.match(log, /unsupported statement .*debugger/);
     assert.doesNotMatch(log, /shell\.mjs:\d+ /);
     const { renderToString } = await import('react-dom/server');
     const { page } = await import(pathToFileURL(path.join(dir, 'app.mjs')).href);
     const expected = renderToString(page());
     assert.equal(expected, '<p>default+extra+words</p>');
+    fs.writeFileSync(path.join(dir, 'expected.html'), expected);
+    fs.writeFileSync(path.join(dir, 'call.json'), JSON.stringify({ args: [], env: {}, now: 0 }));
+    const out = execFileSync(LYITE, ['logic', path.join(dir, 'out', 'program.json'), 'page', path.join(dir, 'call.json'), path.join(dir, 'expected.html')], { encoding: 'utf8' });
+    assert.match(out, /^identical/, `${out}\nReact: ${expected}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('generators run lazily, close when left early, delegate, and drive the iterator helpers', async () => {
+  const cli = path.join(here, '..', 'src', 'cli.ts');
+  const dir = fs.mkdtempSync(path.join(here, '.generators-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'app.mjs'), [
+      "import { jsx } from 'react/jsx-runtime';",
+      'const log = [];',
+      'function* naturals() { let i = 0; try { while (true) yield i++; } finally { log.push(`closed at ${i}`); } }',
+      'function* pairs(list) { for (const x of list) { const back = yield x; if (back) log.push(back); } return list.length; }',
+      'function* both() { const n = yield* pairs([\'a\', \'b\']); yield n; }',
+      'class Bag { constructor(items) { this.items = items; } *[Symbol.iterator]() { yield* this.items; } }',
+      'export function page() {',
+      '  log.length = 0;',
+      '  const firstThree = [];',
+      '  for (const n of naturals()) { if (n === 3) break; firstThree.push(n); }',
+      '  const [a, b] = naturals();',
+      '  const it = pairs([\'x\', \'y\']);',
+      '  it.next();',
+      '  it.next(\'sent\');',
+      '  const picked = naturals().map((n) => n * 2).filter((n) => n % 3 === 0).take(3).toArray();',
+      '  const bag = [...new Bag([1, 2, 3])].reverse();',
+      '  return jsx(\'p\', { children: [firstThree.join(\',\'), a + b, [...both()].join(\'\'), picked.join(\',\'), bag.join(\'\'), log.join(\';\')].join(\' | \') });',
+      '}',
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { allowJs: true, module: 'esnext', moduleResolution: 'bundler', target: 'es2022' }, include: ['*.mjs'] }));
+    fs.writeFileSync(path.join(dir, 'build.json'), JSON.stringify({ tsconfig: 'tsconfig.json', entries: [{ file: 'app.mjs', export: 'page' }], out: 'out/program.json' }));
+    execFileSync(process.execPath, [cli, 'build', path.join(dir, 'build.json')], { encoding: 'utf8' });
+    const { renderToString } = await import('react-dom/server');
+    const { page } = await import(pathToFileURL(path.join(dir, 'app.mjs')).href);
+    const expected = renderToString(page());
+    assert.equal(expected, '<p>0,1,2 | 1 | ab2 | 0,6,12 | 321 | closed at 4;closed at 2;sent;closed at 7</p>');
     fs.writeFileSync(path.join(dir, 'expected.html'), expected);
     fs.writeFileSync(path.join(dir, 'call.json'), JSON.stringify({ args: [], env: {}, now: 0 }));
     const out = execFileSync(LYITE, ['logic', path.join(dir, 'out', 'program.json'), 'page', path.join(dir, 'call.json'), path.join(dir, 'expected.html')], { encoding: 'utf8' });
@@ -311,6 +350,17 @@ test('a built-in method called with another this, numbers and dates written for 
       '    x.toLocaleString(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 }), x.toFixed(2),',
       "  ].join(' ')).join(' | ');",
       '}',
+      // Prices as a pricing page writes them: whole amounts without a fraction, in a try because a bad code throws.
+      'function prices(locale) {',
+      '  return [0, 9, 19.5, 1234.5, -42.125].flatMap((price) => ["USD", "EUR", "BGN", "JPY"].map((currency) => {',
+      '    try { return new Intl.NumberFormat(locale, { style: "currency", currency, minimumFractionDigits: Number.isInteger(price) ? 0 : 2 }).format(price); }',
+      '    catch (e) { return e.name; }',
+      "  })).concat(new Intl.NumberFormat(locale, { style: 'percent', signDisplay: 'exceptZero' }).format(0.256),",
+      "    new Intl.NumberFormat(locale, { notation: 'compact' }).format(1234567),",
+      "    new Intl.NumberFormat(locale, { style: 'currency', currency: 'EUR', currencyDisplay: 'name' }).format(2),",
+      "    JSON.stringify(new Intl.NumberFormat(locale, { style: 'currency', currency: 'EUR' }).formatToParts(-1234.5)),",
+      "    (() => { try { return new Intl.NumberFormat(locale, { style: 'currency' }).format(1); } catch (e) { return e.name; } })()).join(' | ');",
+      '}',
       // Dates as shops and course pages write them; every one names its time zone, so Node here writes the same.
       'const options = [undefined, { day: "numeric", month: "long", year: "numeric" }, { day: "numeric", month: "short", year: "numeric" },',
       '  { weekday: "long", day: "numeric", month: "long" }, { month: "long" }, { dateStyle: "long" }, { dateStyle: "medium" },',
@@ -333,7 +383,7 @@ test('a built-in method called with another this, numbers and dates written for 
       '}',
       'export function page(locale) {',
       "  const props = without({ focusable: false, size: 1, className: 'icon' }, ['size']);",
-      "  return jsx('div', { children: [jsx('svg', props), slice.call([1, 2, 3], 1).join(','), Object.prototype.toString.bind([])(), numbers(locale), dates(locale), errors()] });",
+      "  return jsx('div', { children: [jsx('svg', props), slice.call([1, 2, 3], 1).join(','), Object.prototype.toString.bind([])(), numbers(locale), prices(locale), dates(locale), errors()] });",
       '}',
     ].join('\n'));
     fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { allowJs: true, module: 'esnext', moduleResolution: 'bundler', target: 'es2022' }, include: ['*.mjs'] }));
@@ -547,6 +597,58 @@ test('for…in visits own then inherited enumerable keys, as JavaScript orders a
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/** Builds `lines` as a page module and checks lyite renders what React renders for `page(3)`. */
+async function rendersAsReact(prefix: string, lines: string[]) {
+  const cli = path.join(here, '..', 'src', 'cli.ts');
+  const dir = fs.mkdtempSync(path.join(here, prefix));
+  try {
+    fs.writeFileSync(path.join(dir, 'app.mjs'), lines.join('\n'));
+    fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { allowJs: true, module: 'esnext', moduleResolution: 'bundler', target: 'es2022' }, include: ['*.mjs'] }));
+    fs.writeFileSync(path.join(dir, 'build.json'), JSON.stringify({ tsconfig: 'tsconfig.json', entries: [{ file: 'app.mjs', export: 'page' }], out: 'out/program.json' }));
+    const log = execFileSync(process.execPath, [cli, 'build', path.join(dir, 'build.json')], { encoding: 'utf8' });
+    assert.doesNotMatch(log, /could not be translated/);
+    const { renderToString } = await import('react-dom/server');
+    const { page } = await import(pathToFileURL(path.join(dir, 'app.mjs')).href);
+    const expected = renderToString(page(3));
+    fs.writeFileSync(path.join(dir, 'expected.html'), expected);
+    fs.writeFileSync(path.join(dir, 'call.json'), JSON.stringify({ args: [3], env: {}, now: 0 }));
+    const out = execFileSync(LYITE, ['logic', path.join(dir, 'out', 'program.json'), 'page', path.join(dir, 'call.json'), path.join(dir, 'expected.html')], { encoding: 'utf8' });
+    assert.match(out, /^identical/, `${out}\nReact: ${expected}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('a descriptor without a value changes only the attributes and keeps the value, as Babel\'s class helpers rely on', async () => {
+  await rendersAsReact('.define-keep-', [
+    "import { jsx } from 'react/jsx-runtime';",
+    'function Shape() {} Shape.prototype.area = function () { return 4; };',
+    'function _createClass(C) { Object.defineProperty(C, "prototype", { writable: false }); return C; }',
+    'class Box { size() { return 2; } }',
+    'export function page(n) {',
+    '  const proto = Shape.prototype; _createClass(Shape); _createClass(Box);',
+    '  const o = { a: n }; Object.defineProperty(o, "a", { enumerable: false });',
+    '  const d = Object.getOwnPropertyDescriptor(Shape, "prototype");',
+    '  const out = [Shape.prototype === proto, new Shape().area(), typeof Box.prototype, new Box().size(), d.writable, o.a, Object.keys(o).length];',
+    "  return jsx('pre', { children: out.join(',') });",
+    '}',
+  ]);
+});
+
+test('a built-in instance finds its constructor on its prototype, so new value.constructor(...) makes another', async () => {
+  await rendersAsReact('.builtin-ctor-', [
+    "import { jsx } from 'react/jsx-runtime';",
+    'function constructFrom(date, value) { return new date.constructor(value); }',
+    'export function page(n) {',
+    '  const pairs = [[new Date(0), Date], [[], Array], [new Map(), Map], [new Set(), Set], [/a/, RegExp], [new Error("x"), Error], [new TypeError("x"), TypeError],',
+    '    [new WeakMap(), WeakMap], [Promise.resolve(1), Promise], [n, Number], ["s", String], [true, Boolean], [function () {}, Function], [{}, Object]];',
+    '  const out = pairs.map(([v, C]) => v.constructor === C);',
+    '  out.push(constructFrom(new Date(5), n * 1000).getTime(), Object.prototype.hasOwnProperty.call(Date.prototype, "constructor"), Object.prototype.hasOwnProperty.call(new Date(0), "constructor"));',
+    "  return jsx('pre', { children: out.join(',') });",
+    '}',
+  ]);
 });
 
 test('a dynamically imported chunk evaluates the chunks it imports first, so their top-level decorators run', async () => {

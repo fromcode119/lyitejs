@@ -1256,6 +1256,16 @@ impl<'p> Interp<'p> {
                     let items = self.iterate(node)?;
                     return self.render_children(&items, out);
                 }
+                // A BigInt is text, as a number is.
+                if matches!(o.0.borrow().kind, Kind::BigInt(_)) {
+                    self.push_text(&self.to_str(node)?, out);
+                    return Ok(());
+                }
+                // A BigInt is text, its digits, as a number is.
+                if let Some(b) = super::bigint::of(node) {
+                    self.push_text(&b.to_string_radix(10), out);
+                    return Ok(());
+                }
                 if let Some((ty, props)) = self.element_parts(node) {
                     return self.render_element(&ty, &props, out);
                 }
@@ -1523,6 +1533,10 @@ impl<'p> Interp<'p> {
                 if v.type_of() == "function" || v.type_of() == "symbol" {
                     return Ok(Mj::UNDEFINED);
                 }
+                // A BigInt is written as its digits, as `'' + value` writes it.
+                if matches!(o.0.borrow().kind, Kind::BigInt(_)) {
+                    return Ok(Mj::from(&*self.to_str(v)?));
+                }
                 if o.is_array() {
                     let mut items = Vec::new();
                     for i in self.iterate(v)? {
@@ -1718,6 +1732,7 @@ impl<'p> Interp<'p> {
         Ok(match v {
             V::Str(s) => s.to_string(),
             V::Num(n) => js_number(*n),
+            V::Obj(o) if matches!(o.0.borrow().kind, Kind::BigInt(_)) => self.to_str(v)?.to_string(),
             V::Obj(o) if o.is_array() => {
                 let mut s = String::new();
                 for i in self.iterate(v)? {

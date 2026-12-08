@@ -189,7 +189,18 @@ test('children an iterable object yields, by Symbol.iterator or the older "@@ite
     'const legacy = { "@@iterator": function () { let i = 0; return { next: () => (i++ < 3 ? { value: jsx("b", { children: i }, i), done: false } : { value: undefined, done: true }) }; } };',
     'const modern = { [Symbol.iterator]() { const items = ["a", jsx("i", { children: "b" }, "b")]; let i = 0; return { next: () => (i < items.length ? { value: items[i++], done: false } : { value: undefined, done: true }) }; } };',
     'export function page() {',
-    '  return jsxs("div", { children: [jsx("p", { children: legacy }), jsx("p", { children: modern }), Children.count(legacy), Children.toArray(legacy).length] });',
+    'const generated = { *[Symbol.iterator]() { yield "x"; yield jsx("u", { children: "y" }, "y"); } };',
+    'function* items() { yield 1; yield jsx("s", { children: 2 }, "s"); }',
+    '  return jsxs("div", { children: [jsx("p", { children: legacy }), jsx("p", { children: modern }), jsx("p", { children: generated }), jsx("p", { children: items() }), Children.count(legacy), Children.toArray(legacy).length, Children.count(items())] });',
+    '}',
+  ]));
+
+test('a BigInt renders as its digits: as text, an attribute and a form value', () =>
+  rendersAsReact('bigint', [
+    "import { jsx, jsxs } from 'react/jsx-runtime';",
+    'export function page() {',
+    '  return jsxs("form", { "data-n": 7n, children: [42n, " ", -3n, jsx("input", { value: 5n, readOnly: true }), jsx("textarea", { defaultValue: 9n }),',
+    '    jsx("select", { defaultValue: 2n, children: [jsx("option", { value: "1", children: "a" }, 1), jsx("option", { value: "2", children: "b" }, 2), jsx("option", { children: 3n }, 3)] }), jsx("title", { children: 11n })] });',
     '}',
   ]));
 
