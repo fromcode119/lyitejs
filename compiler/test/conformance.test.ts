@@ -255,6 +255,34 @@ test('a date as a number is its time, and its UTC setters take the fields below 
   }, async (dir) => { await sameAsReact(dir); });
 });
 
+test('a let, const or class read before its declaration has run is a ReferenceError, not a name further out', async () => {
+  await inDir({
+    'app.mjs': [
+      'import { jsxs } from \'react/jsx-runtime\';',
+      'const r = [];',
+      'const t = (name, f) => { try { r.push(name + \':\' + String(f())); } catch (e) { r.push(name + \':\' + e.constructor.name + \':\' + e.message); } };',
+      'var x = \'outer\';',
+      'export function page() {',
+      '  r.length = 0;',
+      '  t(\'class-extends-self\', () => { var y = (class y extends y {}); return y; });',
+      '  t(\'let-before\', () => { const read = () => z; const v = read(); let z = 1; return v; });',
+      '  t(\'shadow\', () => { const f = () => x; { const g = f(); let x = 2; return g + x; } });',
+      '  t(\'inner-before\', () => { { const v = x; let x = 3; return v; } });',
+      '  t(\'typeof-tdz\', () => { { const v = typeof q; let q = 1; return v; } });',
+      '  t(\'typeof-undeclared\', () => typeof nothingHere);',
+      '  t(\'assign-before\', () => { { w = 5; let w; return w; } });',
+      '  t(\'after\', () => { let a = 1; const b = () => a; return b(); });',
+      '  t(\'class-static-self\', () => { class K { static me = K.name; } return K.me; });',
+      '  t(\'closure-later\', () => { const f = () => later; let later = 7; return f(); });',
+      '  t(\'fn-hoist\', () => { return h(); function h() { return \'h\'; } });',
+      '  t(\'var-hoist\', () => { const v = vv; var vv = 1; return v; });',
+      '  t(\'switch\', () => { switch (1) { case 0: let s = 1; break; case 1: try { return s; } catch (e) { return e.constructor.name; } } });',
+      '  return jsxs(\'p\', { children: r.join(\' | \') });',
+      '}',
+    ].join('\n'),
+  }, async (dir) => { await sameAsReact(dir); });
+});
+
 test('a var read in its own initialiser is undefined, and a long run of one operator loads and evaluates in order', async () => {
   const terms = Array.from({ length: 150 }, (_, i) => `c === ${i}`).join(' || ');
   const words = Array.from({ length: 150 }, (_, i) => `'${i % 10}'`).join(' + ');

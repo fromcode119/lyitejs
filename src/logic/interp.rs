@@ -667,6 +667,18 @@ impl<'p> Interp<'p> {
         Ok(())
     }
 
+    /// The ReferenceError of a name that cannot be read or assigned: not declared, or declared further on and not
+    /// yet initialised.
+    #[cold]
+    pub(crate) fn name_error(&self, scope: &Scope, n: &str) -> Ctl {
+        let message = if scope.uninitialised(n) {
+            format!("Cannot access '{n}' before initialization")
+        } else {
+            format!("{n} is not defined")
+        };
+        Ctl::Throw(self.error("ReferenceError", &message))
+    }
+
     pub fn define(&self, target: &V, key: &str, v: V) {
         if let V::Obj(o) = target {
             o.set_own(key, v);
@@ -832,7 +844,7 @@ impl<'p> Interp<'p> {
                     Some(r) => cx.scope.set_resolved(r, n, v),
                     None => cx.scope.assign(n, v),
                 } {
-                    return Err(Ctl::Throw(self.error("ReferenceError", &format!("{n} is not defined"))));
+                    return Err(self.name_error(&cx.scope, n));
                 }
             }
             Pat::Obj { props, rest, rp } => {
@@ -1363,7 +1375,7 @@ impl<'p> Interp<'p> {
                 .map_or_else(|| cx.scope.lookup(n), |r| cx.scope.get_resolved(r, n))
             {
                 Some(v) => Ok(v),
-                None => Err(Ctl::Throw(self.error("ReferenceError", &format!("{n} is not defined")))),
+                None => Err(self.name_error(&cx.scope, n)),
             },
             E::This => Ok(cx.this.clone()),
             E::Super => match &cx.home {
@@ -1424,7 +1436,12 @@ impl<'p> Interp<'p> {
                         let v = r
                             .get()
                             .map_or_else(|| cx.scope.lookup(n), |r| cx.scope.get_resolved(r, n));
-                        return Ok(V::str(v.map(|v| v.type_of()).unwrap_or("undefined")));
+                        return match v {
+                            Some(v) => Ok(V::str(v.type_of())),
+                            // `typeof` of a name in its temporal dead zone throws, as a read does.
+                            None if cx.scope.uninitialised(n) => Err(self.name_error(&cx.scope, n)),
+                            None => Ok(V::str("undefined")),
+                        };
                     }
                     return Ok(V::str(self.eval(a, cx)?.type_of()));
                 }
@@ -1886,7 +1903,7 @@ impl<'p> Interp<'p> {
                     None => cx.scope.assign(n, value),
                 };
                 if !done {
-                    return Err(Ctl::Throw(self.error("ReferenceError", &format!("{n} is not defined"))));
+                    return Err(self.name_error(&cx.scope, n));
                 }
                 Ok(())
             }

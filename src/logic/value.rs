@@ -336,13 +336,35 @@ impl Scope {
             .find(|(n, _)| &**n == name)
             .map(|(_, v)| v.clone())
     }
+    /// A name's value, from the nearest scope that declares it. A `let`, `const` or class whose declaration has not
+    /// run yet is `None` (its temporal dead zone): it hides a name of the same spelling further out.
     pub fn lookup(&self, name: &str) -> Option<V> {
         let mut scope = self;
         loop {
+            if let Some(i) = scope.layout.slot_of(name) {
+                return scope.slots.borrow()[i].clone();
+            }
             if let Some(v) = scope.own(name) {
                 return Some(v);
             }
             scope = scope.parent.as_deref()?;
+        }
+    }
+    /// Whether the nearest scope that declares `name` has not run its declaration yet: a read is then "Cannot access
+    /// before initialization", not "is not defined".
+    pub fn uninitialised(&self, name: &str) -> bool {
+        let mut scope = self;
+        loop {
+            if let Some(i) = scope.layout.slot_of(name) {
+                return scope.slots.borrow()[i].is_none();
+            }
+            if scope.extra.borrow().iter().any(|(n, _)| &**n == name) {
+                return false;
+            }
+            match scope.parent.as_deref() {
+                Some(p) => scope = p,
+                None => return false,
+            }
         }
     }
     pub fn assign(&self, name: &str, value: V) -> bool {
@@ -350,10 +372,12 @@ impl Scope {
         loop {
             if let Some(i) = scope.layout.slot_of(name) {
                 let mut slots = scope.slots.borrow_mut();
-                if slots[i].is_some() {
-                    slots[i] = Some(value);
-                    return true;
+                // Before its declaration has run, the name cannot be assigned (its temporal dead zone).
+                if slots[i].is_none() {
+                    return false;
                 }
+                slots[i] = Some(value);
+                return true;
             }
             if let Some(slot) = scope.extra.borrow_mut().iter_mut().find(|(n, _)| &**n == name) {
                 slot.1 = value;
@@ -379,8 +403,7 @@ impl Scope {
         }
         Rc::ptr_eq(&scope.layout, &r.layout).then_some(scope)
     }
-    /// The value of a resolved reference: its slot, or, before its declaration has run, the lookup by name from
-    /// the scope above (what JavaScript scoping gives this interpreter elsewhere).
+    /// The value of a resolved reference: its slot, which is `None` before its declaration has run.
     #[inline(always)]
     pub fn get_resolved(&self, r: &Resolved, name: &str) -> Option<V> {
         let Some(t) = self.target(r) else {
@@ -393,10 +416,7 @@ impl Scope {
             Ok(slots) => slots[r.slot as usize].clone(),
             Err(_) => t.slots.borrow()[r.slot as usize].clone(),
         };
-        match found {
-            Some(v) => Some(v),
-            None => t.parent.as_deref().and_then(|p| p.lookup(name)),
-        }
+        found
     }
     #[inline(always)]
     pub fn set_resolved(&self, r: &Resolved, name: &str, value: V) -> bool {
@@ -414,7 +434,7 @@ impl Scope {
     #[inline(never)]
     fn set_by_name(&self, r: &Resolved, name: &str, value: V) -> bool {
         match self.target(r) {
-            Some(t) => t.parent.as_deref().is_some_and(|p| p.assign(name, value)),
+            Some(_) => false,
             None => self.assign(name, value),
         }
     }

@@ -1296,7 +1296,8 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     if (ts.isLabeledStatement(s) && s.label.text === 'yield') problem(s.label, 'yield used as a label in strict code');
     if (ts.isLabeledStatement(s)) return [{ k: 'label', label: s.label.text, body: stmt(s.statement, L, scope) }];
     if (ts.isFunctionDeclaration(s) && s.name) return [{ k: 'let', pat: { k: 'id', n: s.name.text }, v: { k: 'fn', fn: { ...fn(s, L, false), name: s.name.text } } }];
-    if (ts.isClassDeclaration(s) && s.name) return [{ k: 'let', pat: { k: 'id', n: s.name.text }, v: { k: 'class', cls: { ...cls(s, L), name: s.name.text } } }];
+    // The class's own name is bound before its static parts run, which may use it (`static me = K.name`).
+    if (ts.isClassDeclaration(s) && s.name) return [{ k: 'let', pat: { k: 'id', n: s.name.text }, v: { k: 'class', cls: { ...cls(s, L), selfName: s.name.text, name: s.name.text } } }];
     if (ts.isEmptyStatement(s) || ts.isTypeAliasDeclaration(s) || ts.isInterfaceDeclaration(s)) return [];
     problem(s, `unsupported statement ${ts.SyntaxKind[s.kind]}`);
     return [];

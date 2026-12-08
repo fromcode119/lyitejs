@@ -655,7 +655,7 @@ pub(crate) fn pattern(p: &Pat, declare: bool) -> Bind {
             if done {
                 Ok(())
             } else {
-                Err(Ctl::Throw(it.error("ReferenceError", &format!("{n} is not defined"))))
+                Err(it.name_error(&cx.scope, n))
             }
         }),
         Pat::Obj { props, rest, rp } => {
@@ -820,7 +820,7 @@ fn rest_name(n: &Rc<str>, declare: bool) -> Bind {
         if cx.scope.assign(&n, v) {
             Ok(())
         } else {
-            Err(Ctl::Throw(it.error("ReferenceError", &format!("{n} is not defined"))))
+            Err(it.name_error(&cx.scope, &n))
         }
     })
 }
@@ -1629,7 +1629,12 @@ impl TypeOf {
                 let v = r
                     .get()
                     .map_or_else(|| cx.scope.lookup(n), |r| cx.scope.get_resolved(r, n));
-                v.as_ref().map_or("undefined", V::type_of)
+                match v {
+                    Some(v) => v.type_of(),
+                    // A name in its temporal dead zone throws, as a read does.
+                    None if cx.scope.uninitialised(n) => return Err(it.name_error(&cx.scope, n)),
+                    None => "undefined",
+                }
             }
             TypeOf::Opd(a) => a.get(it, cx)?.type_of(),
         })
