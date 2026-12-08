@@ -35,6 +35,20 @@ pub struct Data {
     pub frozen: bool,
     /// The last collection that found this object reachable.
     pub mark: Cell<u32>,
+    /// Its place in the heap of the world that made it ([`Heap::object`]), or [`NO_SLOT`].
+    pub slot: Cell<u32>,
+}
+
+/// The place of an object or scope no heap tracks.
+pub const NO_SLOT: u32 = u32::MAX;
+
+impl Drop for Data {
+    fn drop(&mut self) {
+        let slot = self.slot.get();
+        if slot != NO_SLOT {
+            Heap::release(slot, |h| &h.objects);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -111,6 +125,17 @@ pub struct Scope {
     pub mark: Cell<u32>,
     /// Whether the collector tracks it: only a scope a closure or class keeps can be part of a cycle.
     pub tracked: Cell<bool>,
+    /// Its place in the heap that tracks it, or [`NO_SLOT`].
+    pub slot: Cell<u32>,
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        let slot = self.slot.get();
+        if slot != NO_SLOT {
+            Heap::release(slot, |h| &h.scopes);
+        }
+    }
 }
 
 /// Where a variable reference lives, as the loader worked it out: so many scopes up, in this slot of a scope with
@@ -132,6 +157,7 @@ impl Scope {
             parent,
             mark: Cell::new(0),
             tracked: Cell::new(false),
+            slot: Cell::new(NO_SLOT),
         });
         // Filled where it lies: slots made on the stack first and then moved were read back before their
         // writes had landed, which stalls the processor on every call.
@@ -173,6 +199,7 @@ impl Scope {
         s.parent = None;
         // No heap holds it (`get_mut` succeeded), so the next capture must register it again.
         s.tracked.set(false);
+        s.slot.set(NO_SLOT);
         Some(scope)
     }
     /// A recycled scope, placed under `parent`.
@@ -315,6 +342,7 @@ impl O {
             proto,
             frozen: false,
             mark: Cell::new(0),
+            slot: Cell::new(NO_SLOT),
         }))))
     }
     /// A plain object with these properties.
@@ -329,6 +357,7 @@ impl O {
             proto,
             frozen: false,
             mark: Cell::new(0),
+            slot: Cell::new(NO_SLOT),
         }))))
     }
     /// A data property read along a chain of plain objects; `None` for anything else (an accessor, a built-in
@@ -683,52 +712,128 @@ pub fn same_value_zero(a: &V, b: &V) -> bool {
 /// refers to itself in a cycle (a closure and the scope it closes over), which reference counting alone never frees.
 #[derive(Default)]
 pub struct Heap {
-    pub objects: RefCell<Vec<Weak<RefCell<Data>>>>,
-    pub scopes: RefCell<Vec<Weak<Scope>>>,
+    pub objects: RefCell<Registry<RefCell<Data>>>,
+    pub scopes: RefCell<Registry<Scope>>,
     /// The `WeakMap`s and `WeakSet`s: an entry stays only while its key is reachable some other way.
     pub weak: RefCell<Vec<Weak<RefCell<Data>>>>,
     /// The number of the current collection; what carries it in `mark` was reached by it.
     pub epoch: Cell<u32>,
 }
 
+/// What a heap tracks of one kind, each at a place of its own. An object or scope gives its place back when
+/// reference counting frees it, and the next one made takes it: the registry holds only what is alive, so its
+/// length is the heap's, and a freed object's memory goes back to be used again at once.
+pub struct Registry<T> {
+    entries: Vec<Option<Weak<T>>>,
+    /// Places given back, the latest last.
+    free: Vec<u32>,
+}
+
+impl<T> Default for Registry<T> {
+    fn default() -> Self {
+        Registry {
+            entries: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+}
+
+impl<T> Registry<T> {
+    fn add(&mut self, w: Weak<T>) -> u32 {
+        match self.free.pop() {
+            Some(i) => {
+                self.entries[i as usize] = Some(w);
+                i
+            }
+            None => {
+                self.entries.push(Some(w));
+                (self.entries.len() - 1) as u32
+            }
+        }
+    }
+
+    /// Gives place `i` back when what is there has been freed. A place that holds something alive is left alone:
+    /// an object dropped while another world's heap is current names a place of its own heap, not of that one.
+    pub fn release(&mut self, i: u32) {
+        if let Some(e) = self.entries.get_mut(i as usize) {
+            if e.as_ref().is_some_and(|w| w.strong_count() == 0) {
+                *e = None;
+                self.free.push(i);
+            }
+        }
+    }
+
+    /// What is tracked, by place; a freed place is `None`.
+    pub fn entries(&self) -> impl Iterator<Item = (u32, &Weak<T>)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| e.as_ref().map(|w| (i as u32, w)))
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len() - self.free.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 thread_local! {
     /// The heap of the world rendering on this thread, if any; a one-off render registers nothing.
     static CURRENT: RefCell<Option<Rc<Heap>>> = const { RefCell::new(None) };
+    /// The same heap as `CURRENT`, for what runs on every object made and freed. It has no destructor, so reading
+    /// it is a plain load, at any moment, even while the thread ends.
+    static ACTIVE: Cell<*const Heap> = const { Cell::new(std::ptr::null()) };
 }
 
 impl Heap {
     /// Makes `heap` the one new objects and scopes on this thread belong to, until the returned guard drops.
     pub fn enter(heap: &Rc<Heap>) -> HeapGuard {
         let previous = CURRENT.with(|c| c.replace(Some(heap.clone())));
+        ACTIVE.with(|a| a.set(Rc::as_ptr(heap)));
         HeapGuard(previous)
     }
 
+    /// The heap of the world rendering on this thread, if any.
+    #[inline]
+    fn active<R>(f: impl FnOnce(&Heap) -> R) -> Option<R> {
+        let p = ACTIVE.try_with(Cell::get).ok()?;
+        // SAFETY: `ACTIVE` is set together with `CURRENT`, by `enter` and `HeapGuard::drop`, to the heap `CURRENT`
+        // holds an `Rc` of. While it is not null that heap is alive, and it is only ever borrowed shared.
+        (!p.is_null()).then(|| f(unsafe { &*p }))
+    }
+
     fn object(o: O) -> O {
-        CURRENT.with(|c| {
-            if let Some(h) = &*c.borrow() {
-                h.objects.borrow_mut().push(Rc::downgrade(&o.0));
-            }
+        Heap::active(|h| {
+            let slot = h.objects.borrow_mut().add(Rc::downgrade(&o.0));
+            o.0.borrow().slot.set(slot);
         });
         o
     }
 
     fn scope(s: &Rc<Scope>) {
-        CURRENT.with(|c| {
-            if let Some(h) = &*c.borrow() {
-                h.scopes.borrow_mut().push(Rc::downgrade(s));
+        Heap::active(|h| s.slot.set(h.scopes.borrow_mut().add(Rc::downgrade(s))));
+    }
+
+    /// Gives back `slot` of the current heap's registry, as what was there is being freed. When the registry is
+    /// busy (the collector is reading it) the place stays, and the next collection gives it back.
+    #[inline]
+    fn release<T>(slot: u32, registry: impl Fn(&Heap) -> &RefCell<Registry<T>>) {
+        Heap::active(|h| {
+            if let Ok(mut r) = registry(h).try_borrow_mut() {
+                r.release(slot);
             }
         });
     }
 
     /// Marks `o`, a `WeakMap` or `WeakSet`, as holding its keys weakly.
     pub fn weak_container(o: &O) {
-        CURRENT.with(|c| {
-            if let Some(h) = &*c.borrow() {
-                h.weak.borrow_mut().push(Rc::downgrade(&o.0));
-            }
-        });
+        Heap::active(|h| h.weak.borrow_mut().push(Rc::downgrade(&o.0)));
     }
 
+    /// Objects and scopes alive and tracked.
     pub fn len(&self) -> usize {
         self.objects.borrow().len() + self.scopes.borrow().len()
     }
@@ -743,6 +848,9 @@ pub struct HeapGuard(Option<Rc<Heap>>);
 impl Drop for HeapGuard {
     fn drop(&mut self) {
         let previous = self.0.take();
-        CURRENT.with(|c| *c.borrow_mut() = previous);
+        ACTIVE.with(|a| a.set(previous.as_ref().map_or(std::ptr::null(), Rc::as_ptr)));
+        // Replaced after `ACTIVE` no longer names it, as this may drop the last `Rc` of the heap.
+        let left = CURRENT.with(|c| c.replace(previous));
+        drop(left);
     }
 }
