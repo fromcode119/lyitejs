@@ -383,6 +383,9 @@ impl Interp<'_> {
                 if len > (1u64 << 32) as f64 {
                     return self.unsupported("a list of more than 2³² locales");
                 }
+                // As `Array.from`: the list is charged to the render before it is read, however long the length
+                // says it is, so a forged length stops at the render's budget instead of looping for ever.
+                self.charge((len as usize).saturating_mul(std::mem::size_of::<V>()))?;
                 let mut items = Vec::new();
                 for k in 0..len as u64 {
                     let key = k.to_string();

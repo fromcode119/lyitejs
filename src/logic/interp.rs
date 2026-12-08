@@ -2055,9 +2055,17 @@ impl<'p> Interp<'p> {
             }
             // A symbol is a primitive held in an object: equal to an object only through what that converts to,
             // and to no other primitive.
+            // The other side is converted once: only a symbol can then be equal, and a primitive held in an object
+            // (a BigInt) is not, so the comparison never turns back on itself.
             (V::Obj(x), V::Obj(y)) => match (Self::is_symbol(x), Self::is_symbol(y)) {
-                (true, false) => self.loose_eq(a, &self.to_primitive(b)?)?,
-                (false, true) => self.loose_eq(&self.to_primitive(a)?, b)?,
+                (true, false) => match self.to_primitive(b)? {
+                    V::Obj(p) if Self::is_symbol(&p) => Rc::ptr_eq(&x.0, &p.0),
+                    _ => false,
+                },
+                (false, true) => match self.to_primitive(a)? {
+                    V::Obj(p) if Self::is_symbol(&p) => Rc::ptr_eq(&p.0, &y.0),
+                    _ => false,
+                },
                 _ => false,
             },
             (V::Obj(x), _) if Self::is_symbol(x) => false,
@@ -2154,10 +2162,19 @@ impl<'p> Interp<'p> {
             return Ok(None);
         };
         let r = self.call(&f, v.clone(), vec![V::str(hint)])?;
-        if matches!(&r, V::Obj(x) if !matches!(x.0.borrow().kind, Kind::Symbol(_) | Kind::BigInt(_) | Kind::Wtf(_))) {
+        if !Self::is_primitive(&r) {
             return self.type_error("Cannot convert object to primitive value");
         }
         Ok(Some(r))
+    }
+
+    /// Whether a value is a primitive: a symbol, a BigInt and a string with a lone surrogate are held in objects
+    /// here, and are primitives all the same.
+    fn is_primitive(v: &V) -> bool {
+        match v {
+            V::Obj(x) => matches!(x.0.borrow().kind, Kind::Symbol(_) | Kind::BigInt(_) | Kind::Wtf(_)),
+            _ => true,
+        }
     }
 
     fn to_primitive_hint(&self, v: &V, hint: &str) -> R<V> {
@@ -2185,7 +2202,7 @@ impl<'p> Interp<'p> {
                 let f = self.get_str(v, name)?;
                 if f.obj().is_some_and(|f| f.is_callable()) {
                     let r = self.call(&f, v.clone(), vec![])?;
-                    if !matches!(r, V::Obj(_)) {
+                    if Self::is_primitive(&r) {
                         return Ok(r);
                     }
                 }
@@ -2201,7 +2218,7 @@ impl<'p> Interp<'p> {
         for name in order {
             if let Some(f) = self.user_method_got(o, name)? {
                 let r = self.call(&f, v.clone(), vec![])?;
-                if !matches!(r, V::Obj(_)) {
+                if Self::is_primitive(&r) {
                     return Ok(r);
                 }
             }
