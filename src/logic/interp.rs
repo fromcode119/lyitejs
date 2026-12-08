@@ -131,6 +131,8 @@ pub struct Interp<'p> {
     /// The UTF-16 units of the strings last read by index, so a loop over a long string
     /// (`charCodeAt(i)`, `slice`, `length`) does not convert the whole string at every step.
     units: RefCell<Vec<KeptUnits>>,
+    /// Values a host stored by name to pass to later renders without sending them again (see `World::keep`).
+    pub kept: RefCell<Vec<(String, V)>>,
 }
 
 impl<'p> Interp<'p> {
@@ -161,6 +163,7 @@ impl<'p> Interp<'p> {
             react: Default::default(),
             lits: RefCell::new(HashMap::default()),
             units: RefCell::new(Vec::new()),
+            kept: RefCell::new(Vec::new()),
         }
     }
 
@@ -173,6 +176,7 @@ impl<'p> Interp<'p> {
         out.extend(self.visiting.borrow().iter().map(|o| V::Obj(o.clone())));
         out.push(self.env.clone());
         out.push(V::Obj(self.global_this.clone()));
+        out.extend(self.kept.borrow().iter().map(|(_, v)| v.clone()));
         self.jobs.trace(out);
         self.react.trace(out);
     }

@@ -244,6 +244,33 @@ fn a_world_keeps_module_state_and_frees_what_each_render_leaves_behind() {
 }
 
 #[test]
+fn a_kept_value_is_placed_into_an_argument_and_survives_collection() {
+    // function f(x) { return x.words.hello + " " + x.name; }
+    let x = json!({ "k": "var", "n": "x" });
+    let get = |o: Value, p: &str| json!({ "k": "get", "o": o, "p": { "k": "lit", "v": p } });
+    let body = json!({ "k": "bin", "op": "+",
+        "a": { "k": "bin", "op": "+", "a": get(get(x.clone(), "words"), "hello"), "b": { "k": "lit", "v": " " } },
+        "b": get(x.clone(), "name") });
+    let logic = program(body);
+    let world = logic.world(&json!({}));
+    let place = || {
+        vec![lyite::logic::Place {
+            arg: 0,
+            key: "words".into(),
+            name: "dict".into(),
+        }]
+    };
+    let missing = world.render_with("f", &[json!({ "name": "Ana" })], &place(), 0.0);
+    assert!(matches!(missing, Err(lyite::logic::Unrendered::NotKept(n)) if n == "dict"));
+    world.keep("dict", &json!({ "hello": "Hi" }));
+    for _ in 0..3 {
+        let html = world.render_with("f", &[json!({ "name": "Ana" })], &place(), 0.0);
+        assert!(matches!(html, Ok(ref s) if s == "Hi Ana"));
+        world.collect();
+    }
+}
+
+#[test]
 fn a_weak_map_keeps_an_entry_only_while_its_key_is_reachable() {
     // const cache = new WeakMap(); const keep = {};
     // function f() { cache.set({}, { n: 1 }); if (!cache.has(keep)) cache.set(keep, { n: 7 }); return `${cache.get(keep).n}`; }

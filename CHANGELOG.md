@@ -48,6 +48,9 @@ What changed in each version of lyite.js, newest first.
   slots and reuse a finished call's scope; objects built the same way share one shape, property names are
   interned, and property reads and method lookups remember where they found the key. A large styled page renders
   about 20% faster.
+- A translated app's large, rarely changing arguments (a dictionary of translations, a configuration) are kept
+  in the program with `PUT /shared/<name>` and placed by name with `"shared"`, so a render does not send and read
+  them again.
 - A component library that caches a theme per theme object kept every render's theme, so a server grew without
   bound.
 
