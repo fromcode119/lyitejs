@@ -311,6 +311,17 @@ test('a built-in method called with another this, numbers and dates written for 
       '    x.toLocaleString(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 }), x.toFixed(2),',
       "  ].join(' ')).join(' | ');",
       '}',
+      // Prices as a pricing page writes them: whole amounts without a fraction, in a try because a bad code throws.
+      'function prices(locale) {',
+      '  return [0, 9, 19.5, 1234.5, -42.125].flatMap((price) => ["USD", "EUR", "BGN", "JPY"].map((currency) => {',
+      '    try { return new Intl.NumberFormat(locale, { style: "currency", currency, minimumFractionDigits: Number.isInteger(price) ? 0 : 2 }).format(price); }',
+      '    catch (e) { return e.name; }',
+      "  })).concat(new Intl.NumberFormat(locale, { style: 'percent', signDisplay: 'exceptZero' }).format(0.256),",
+      "    new Intl.NumberFormat(locale, { notation: 'compact' }).format(1234567),",
+      "    new Intl.NumberFormat(locale, { style: 'currency', currency: 'EUR', currencyDisplay: 'name' }).format(2),",
+      "    JSON.stringify(new Intl.NumberFormat(locale, { style: 'currency', currency: 'EUR' }).formatToParts(-1234.5)),",
+      "    (() => { try { return new Intl.NumberFormat(locale, { style: 'currency' }).format(1); } catch (e) { return e.name; } })()).join(' | ');",
+      '}',
       // Dates as shops and course pages write them; every one names its time zone, so Node here writes the same.
       'const options = [undefined, { day: "numeric", month: "long", year: "numeric" }, { day: "numeric", month: "short", year: "numeric" },',
       '  { weekday: "long", day: "numeric", month: "long" }, { month: "long" }, { dateStyle: "long" }, { dateStyle: "medium" },',
@@ -333,7 +344,7 @@ test('a built-in method called with another this, numbers and dates written for 
       '}',
       'export function page(locale) {',
       "  const props = without({ focusable: false, size: 1, className: 'icon' }, ['size']);",
-      "  return jsx('div', { children: [jsx('svg', props), slice.call([1, 2, 3], 1).join(','), Object.prototype.toString.bind([])(), numbers(locale), dates(locale), errors()] });",
+      "  return jsx('div', { children: [jsx('svg', props), slice.call([1, 2, 3], 1).join(','), Object.prototype.toString.bind([])(), numbers(locale), prices(locale), dates(locale), errors()] });",
       '}',
     ].join('\n'));
     fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { allowJs: true, module: 'esnext', moduleResolution: 'bundler', target: 'es2022' }, include: ['*.mjs'] }));
