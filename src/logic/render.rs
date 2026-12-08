@@ -500,7 +500,7 @@ impl<'p> Interp<'p> {
         let iterable = O::new(Kind::Plain, None);
         iterable.set_own(
             "@@Symbol.iterator",
-            V::Obj(O::new(Kind::Bound(legacy, node.clone(), Vec::new()), None)),
+            V::Obj(O::new(Kind::Bound(Box::new((legacy, node.clone(), Vec::new()))), None)),
         );
         Ok(Some(self.iterate(&V::Obj(iterable))?))
     }

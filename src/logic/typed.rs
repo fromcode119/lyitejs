@@ -927,7 +927,7 @@ impl Interp<'_> {
                 }
                 // Held as a weak set holds its values: the collector drops it once nothing else reaches it.
                 let proto = proto.or_else(|| self.native("WeakRef.prototype").obj().cloned());
-                let o = O::new(Kind::Set(super::table::Table::from_entries([target])), proto);
+                let o = O::new(Kind::Set(Box::new(super::table::Table::from_entries([target]))), proto);
                 super::value::Heap::weak_container(&o);
                 V::Obj(o)
             }

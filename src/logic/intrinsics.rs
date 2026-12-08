@@ -910,7 +910,7 @@ impl Interp<'_> {
         }
         // A bound function's `name` and `length` come from the function it calls.
         let bound = match &o.0.borrow().kind {
-            Kind::Bound(t, _, args) if matches!(key, "name" | "length") => Some((t.clone(), args.len())),
+            Kind::Bound(b) if matches!(key, "name" | "length") => Some((b.0.clone(), b.2.len())),
             _ => None,
         };
         if let Some((t, n)) = bound {
@@ -2022,7 +2022,7 @@ impl Interp<'_> {
                     )
                     || super::typed::TYPED.contains(n)
             }
-            Kind::Bound(t, ..) => self.is_constructor(t),
+            Kind::Bound(b) => self.is_constructor(&b.0),
             Kind::Proxy(t, _) => self.is_constructor(t),
             _ => false,
         }

@@ -523,12 +523,12 @@ impl Interp<'_> {
         match name {
             "re.exec" => {
                 let o = self.regex_this(this, "exec")?;
-                let s = self.to_str(&a(0))?;
+                let s = self.regex_subject(&a(0))?;
                 self.regexp_builtin_exec(&o, &s)
             }
             "re.test" => {
                 self.object_this(this, "test")?;
-                let s = self.to_str(&a(0))?;
+                let s = self.regex_subject(&a(0))?;
                 if let Some(o) = self.plain_regex(this) {
                     let (re, flags) = parts(&o);
                     if !flags.contains('g') {
@@ -550,27 +550,27 @@ impl Interp<'_> {
             }
             "re.@@Symbol.match" => {
                 self.object_this(this, "[Symbol.match]")?;
-                let s = self.to_str(&a(0))?;
+                let s = self.regex_subject(&a(0))?;
                 self.regexp_match(this, &s)
             }
             "re.@@Symbol.matchAll" => {
                 self.object_this(this, "[Symbol.matchAll]")?;
-                let s = self.to_str(&a(0))?;
+                let s = self.regex_subject(&a(0))?;
                 self.regexp_match_all(this, &s)
             }
             "re.@@Symbol.search" => {
                 self.object_this(this, "[Symbol.search]")?;
-                let s = self.to_str(&a(0))?;
+                let s = self.regex_subject(&a(0))?;
                 self.regexp_search(this, &s)
             }
             "re.@@Symbol.replace" => {
                 self.object_this(this, "[Symbol.replace]")?;
-                let s = self.to_str(&a(0))?;
+                let s = self.regex_subject(&a(0))?;
                 self.regexp_replace(this, &s, &a(1))
             }
             "re.@@Symbol.split" => {
                 self.object_this(this, "[Symbol.split]")?;
-                let s = self.to_str(&a(0))?;
+                let s = self.regex_subject(&a(0))?;
                 self.regexp_split(this, &s, &a(1))
             }
             "re.next" => self.regexp_iterator_next(this),
@@ -662,6 +662,15 @@ impl Interp<'_> {
     }
 
     /// `RegExpExec`: the object's own `exec` when it has another, else the built-in one.
+    /// The text a regular expression searches. The matcher reads UTF-8, which holds no lone surrogate: a string with
+    /// one is refused rather than searched with U+FFFD in its place, which would match what it does not hold.
+    fn regex_subject(&self, v: &V) -> R<Rc<str>> {
+        if super::value::wtf_of(v).is_some() {
+            return self.unsupported("a regular expression over a string with a lone surrogate");
+        }
+        self.to_str(v)
+    }
+
     pub fn regexp_exec(&self, r: &V, s: &Rc<str>) -> R<V> {
         let exec = self.get_str(r, "exec")?;
         let builtin = matches!(&exec, V::Obj(f) if matches!(f.0.borrow().kind, Kind::Native("re.exec", _)));
@@ -780,7 +789,7 @@ impl Interp<'_> {
         if matches!(matcher, V::Undef) {
             return done(self);
         }
-        let s = self.to_str(&at(1)?)?;
+        let s = self.regex_subject(&at(1)?)?;
         let result = self.regexp_exec(&matcher, &s)?;
         if matches!(result, V::Null) {
             return done(self);

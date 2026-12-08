@@ -1160,7 +1160,7 @@ impl<'p> Interp<'p> {
                 let proto = (n == "WeakMap")
                     .then(|| self.native("WeakMap.prototype").obj().cloned())
                     .flatten();
-                let o = O::new(Kind::Map(m), proto);
+                let o = O::new(Kind::Map(Box::new(m)), proto);
                 if n == "WeakMap" {
                     super::value::Heap::weak_container(&o);
                 }
@@ -1176,7 +1176,7 @@ impl<'p> Interp<'p> {
                 let proto = (n == "WeakSet")
                     .then(|| self.native("WeakSet.prototype").obj().cloned())
                     .flatten();
-                let o = O::new(Kind::Set(s), proto);
+                let o = O::new(Kind::Set(Box::new(s)), proto);
                 if n == "WeakSet" {
                     super::value::Heap::weak_container(&o);
                 }
@@ -1427,7 +1427,7 @@ impl<'p> Interp<'p> {
                     Some((t, rest)) => (t.clone(), rest.to_vec()),
                     None => (V::Undef, Vec::new()),
                 };
-                V::Obj(O::new(Kind::Bound(self.unbound(&this), t, rest), None))
+                V::Obj(O::new(Kind::Bound(Box::new((self.unbound(&this), t, rest))), None))
             }
             "f.toString" => match self.function_text(&this) {
                 Some(text) => V::Str(text.into()),
@@ -1443,7 +1443,10 @@ impl<'p> Interp<'p> {
                     return self.unsupported("the Function constructor compiling code");
                 }
                 let global = V::Obj(self.global_this.clone());
-                V::Obj(O::new(Kind::Bound(self.native("f.globalThis"), global, vec![]), None))
+                V::Obj(O::new(
+                    Kind::Bound(Box::new((self.native("f.globalThis"), global, vec![]))),
+                    None,
+                ))
             }
             "f.globalThis" => this,
             "Array" => self.construct_native("Array", args.to_vec(), None)?,
@@ -1857,27 +1860,59 @@ impl<'p> Interp<'p> {
                 V::Str(Rc::from(out))
             }
             "decodeURIComponent" | "decodeURI" => {
-                let s = self.to_str(&a(0))?;
-                let bytes = s.as_bytes();
-                let mut out = Vec::with_capacity(bytes.len());
-                let mut i = 0;
-                while i < bytes.len() {
-                    if bytes[i] == b'%' {
-                        match hex_byte(bytes, i + 1) {
-                            Some(b) => {
-                                out.push(b);
-                                i += 3;
-                                continue;
+                let decode = |s: &str| -> R<String> {
+                    let bytes = s.as_bytes();
+                    let mut out = Vec::with_capacity(bytes.len());
+                    let mut i = 0;
+                    while i < bytes.len() {
+                        if bytes[i] == b'%' {
+                            match hex_byte(bytes, i + 1) {
+                                Some(b) => {
+                                    out.push(b);
+                                    i += 3;
+                                    continue;
+                                }
+                                None => return Err(Ctl::Throw(self.error("URIError", "URI malformed"))),
                             }
-                            None => return Err(Ctl::Throw(self.error("URIError", "URI malformed"))),
                         }
+                        out.push(bytes[i]);
+                        i += 1;
                     }
-                    out.push(bytes[i]);
-                    i += 1;
-                }
-                match String::from_utf8(out) {
-                    Ok(t) => V::Str(Rc::from(t)),
-                    Err(_) => return Err(Ctl::Throw(self.error("URIError", "URI malformed"))),
+                    String::from_utf8(out).map_err(|_| Ctl::Throw(self.error("URIError", "URI malformed")))
+                };
+                match super::value::wtf_of(&a(0)) {
+                    // A lone surrogate is no escape and stays as it is; the text around it is decoded.
+                    Some(u) => {
+                        let mut out: Vec<u16> = Vec::with_capacity(u.len());
+                        let mut run: Vec<u16> = Vec::new();
+                        let flush = |run: &mut Vec<u16>, out: &mut Vec<u16>| -> R<()> {
+                            if let Ok(t) = String::from_utf16(run) {
+                                out.extend(decode(&t)?.encode_utf16());
+                            }
+                            run.clear();
+                            Ok(())
+                        };
+                        let mut i = 0;
+                        while i < u.len() {
+                            let c = u[i];
+                            let pair = (0xd800..0xdc00).contains(&c)
+                                && u.get(i + 1).is_some_and(|l| (0xdc00..0xe000).contains(l));
+                            if pair {
+                                run.extend_from_slice(&u[i..i + 2]);
+                                i += 2;
+                            } else if (0xd800..0xe000).contains(&c) {
+                                flush(&mut run, &mut out)?;
+                                out.push(c);
+                                i += 1;
+                            } else {
+                                run.push(c);
+                                i += 1;
+                            }
+                        }
+                        flush(&mut run, &mut out)?;
+                        V::from_units(&out)
+                    }
+                    None => V::Str(Rc::from(decode(&self.to_str(&a(0))?)?)),
                 }
             }
             "Object.prototype" | "Array.prototype" | "Math" | "JSON" | "Reflect" | "Intl" | "console" => {

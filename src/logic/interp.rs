@@ -600,8 +600,8 @@ impl<'p> Interp<'p> {
             }
             Kind::Func(_) => None,
             // `new` of a bound function constructs the function it calls, with the bound arguments first.
-            Kind::Bound(t, _, bargs) => {
-                let (t, mut all) = (t.clone(), bargs.clone());
+            Kind::Bound(b) => {
+                let (t, mut all) = (b.0.clone(), b.2.clone());
                 all.extend(args);
                 return self.construct(&t, all);
             }
@@ -739,8 +739,8 @@ impl<'p> Interp<'p> {
                 drop(d);
                 self.call_native(n, this, &args)
             }
-            Kind::Bound(target, bthis, bargs) => {
-                let (target, bthis, mut all) = (target.clone(), bthis.clone(), bargs.clone());
+            Kind::Bound(b) => {
+                let (target, bthis, mut all) = (**b).clone();
                 drop(d);
                 all.extend(args);
                 self.call(&target, bthis, all)

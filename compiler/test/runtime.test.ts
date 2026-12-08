@@ -441,6 +441,10 @@ test('strings with a lone surrogate: made, joined, read by code unit, compared, 
   T(() => [h, 'a'].join('-').length);
   T(() => JSON.stringify({a: h}));
   T(() => Object.entries(h + "b").length);
+  T(() => decodeURI(h) === h);
+  T(() => decodeURIComponent('%41' + h + '%42').length);
+  T(() => decodeURIComponent('%E2' + h));
+  T(() => String.fromCodePoint(0xd800, 0x41).length);
 `));
 });
 
