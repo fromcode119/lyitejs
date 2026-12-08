@@ -1163,10 +1163,8 @@ fn period_rules(tag: &str) -> Option<PeriodRules> {
         if let Ok(i) = data::DAY_PERIOD_LOCALES.binary_search_by(|(k, _)| (*k).cmp(&name)) {
             break data::DAY_PERIOD_LOCALES[i].1;
         }
-        match name.rfind('_') {
-            Some(i) => name.truncate(i),
-            None => return None,
-        }
+        let i = name.rfind('_')?;
+        name.truncate(i);
     };
     let text = data::DAY_PERIOD_RULES.iter().find(|(k, _)| *k == set)?.1;
     let mut r = PeriodRules {
