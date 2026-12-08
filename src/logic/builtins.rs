@@ -87,6 +87,7 @@ const ARRAY_LIST: &[&str] = &[
     "a.at",
     "a.fill",
     "a.toString",
+    "a.toLocaleString",
     "a.toSorted",
     "a.toReversed",
     "a.with",
@@ -2990,6 +2991,25 @@ impl<'p> Interp<'p> {
                 }
                 let joined = parts.join(&sep);
                 V::Str(Rc::from(joined))
+            }
+            // ECMA-402: each element's own `toLocaleString`, given the locales and options.
+            "a.toLocaleString" => {
+                let _depth = self.enter()?;
+                let mut parts = Vec::with_capacity(items.len());
+                let mut total = 0usize;
+                for i in &items {
+                    let part: Rc<str> = if i.is_nullish() {
+                        Rc::from("")
+                    } else {
+                        let f = self.get_str(i, "toLocaleString")?;
+                        let s = self.call(&f, i.clone(), vec![a(0), a(1)])?;
+                        self.to_str(&s)?
+                    };
+                    total = total.saturating_add(part.len() + 1);
+                    self.string_size(total)?;
+                    parts.push(part);
+                }
+                V::Str(Rc::from(parts.join(",")))
             }
             "a.slice" => {
                 let start = rel(&a(0), items.len(), 0.0)?;

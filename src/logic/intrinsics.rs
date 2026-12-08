@@ -189,7 +189,7 @@ pub fn native_length(name: &str) -> Option<u8> {
         n if n.starts_with("s.") => 1,
         "a.slice" | "a.splice" | "a.with" => 2,
         "a.entries" | "a.flat" | "a.keys" | "a.pop" | "a.reverse" | "a.shift" | "a.toReversed" | "a.toString"
-        | "a.values" => 0,
+        | "a.toLocaleString" | "a.values" => 0,
         n if n.starts_with("a.") => 1,
         n => return super::typed::native_length(n),
     })

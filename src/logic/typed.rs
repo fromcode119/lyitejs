@@ -1326,7 +1326,7 @@ impl Interp<'_> {
                 let mut parts = Vec::with_capacity(len);
                 for v in with_view(&o, View::values).unwrap_or_default() {
                     let f = self.get_str(&v, "toLocaleString")?;
-                    let s = self.call(&f, v, vec![])?;
+                    let s = self.call(&f, v, vec![a(0), a(1)])?;
                     parts.push(self.to_str(&s)?.to_string());
                 }
                 V::Str(Rc::from(parts.join(",")))
