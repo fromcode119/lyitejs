@@ -23,7 +23,7 @@ $ lyite serve templates --listen unix:/run/site.sock
 
 ## Shared values
 
-A large value that rarely changes (a dictionary) is sent once with `PUT /shared/<name>` instead of with every render. A name that is not stored answers 409, so the client stores it and renders again. The 32 most recently stored values are kept.
+A large value that rarely changes (a dictionary) is sent once with `PUT /shared/<name>` instead of with every render. A name that is not stored answers 409, so the client stores it and renders again. The values are kept compactly (keys and short strings that are the same text are one copy, across values too), and a template reads them where they are, so a render copies nothing of them. At most 32 values and `--max-shared-bytes` (8 MiB) of their JSON text are kept; storing past that forgets the value used longest ago, which the next render that names it answers 409 for.
 
 ## Limits and timeouts
 

@@ -4,6 +4,14 @@ What changed in each version of lyite.js, newest first.
 
 ## Unreleased
 
+- A server that renders templates keeps the values stored with `PUT /shared/<name>` in a fraction of the memory and
+  within a limit: each is kept as one list per object, with equal keys and short strings shared across values, and a
+  template reads it where it is instead of a copy made for every render. At most 32 values and `--max-shared-bytes`
+  (8 MiB) of JSON text are kept, the value used longest ago forgotten first (a client that names it gets 409 and
+  stores it again). A dictionary stored in thirty versions held 154 MB and now holds under 15 MB.
+- A program loaded from its file keeps a function's body in the file until the function is first called: a page
+  reads and lays out only the functions it runs.
+
 - A JavaScript built-in the runtime does not implement is named when the app is translated, with its file and
   line (`src/price.tsx:5 Intl.NumberFormat is not implemented in lyite`), and fails the build like any code that
   cannot be translated. Globals, their static members, constructors in a namespace and the methods of their

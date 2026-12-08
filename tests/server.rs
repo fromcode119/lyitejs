@@ -192,6 +192,39 @@ fn renders_with_a_value_stored_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn keeps_stored_values_within_the_budget_and_forgets_the_one_used_longest_ago() {
+    let dir = std::env::temp_dir().join(format!("lyite-budget-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("p.html"), "<p>{{ t.word }}</p>").unwrap();
+    let socket = dir.join("b.sock").to_string_lossy().to_string();
+    let options = ServeOptions {
+        templates: dir.clone(),
+        listen: format!("unix:{socket}"),
+        max_shared_bytes: 110,
+        ..ServeOptions::default()
+    };
+    std::thread::spawn(move || serve(options).unwrap());
+    let render = |name: &str| {
+        post(
+            &socket,
+            &format!(r#"{{"template":"p.html","data":{{}},"report":true,"shared":{{"t":"{name}"}}}}"#),
+        )
+    };
+    let word = |w: &str| format!(r#"{{"word":"{w}","pad":"{}"}}"#, "x".repeat(30));
+    assert!(put(&socket, "a", &word("one")).starts_with("HTTP/1.1 204"));
+    assert!(put(&socket, "b", &word("two")).starts_with("HTTP/1.1 204"));
+    // Using `a` makes `b` the one used longest ago.
+    let first = render("a");
+    assert!(first.contains("<p>one</p>"), "{first}");
+    assert!(put(&socket, "c", &word("three")).starts_with("HTTP/1.1 204"));
+    assert!(render("a").contains("<p>one</p>"), "a is kept");
+    assert!(render("c").contains("<p>three</p>"), "c is kept");
+    let forgotten = render("b");
+    assert!(forgotten.starts_with("HTTP/1.1 409"), "{forgotten}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn post_to(socket: &str, path: &str, body: &str) -> String {
     call(
         socket,
