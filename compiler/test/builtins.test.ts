@@ -123,6 +123,8 @@ test('a call the checker cannot see (typed any) that reaches a missing built-in 
 });
 
 test('builtins.json is what the runtime provides now', () => {
-  const out = execFileSync(process.execPath, [cli, 'builtins', LYITE, '--check'], { encoding: 'utf8' });
+  // A built binary sits in target/, away from the repository's data file: the probe of Intl.Collator reads it.
+  const data = path.join(here, '..', '..', 'data', 'lyite-icu.dat');
+  const out = execFileSync(process.execPath, [cli, 'builtins', LYITE, '--check'], { encoding: 'utf8', env: { ...process.env, LYITE_ICU_DATA: data } });
   assert.equal(out, '');
 });
