@@ -28,6 +28,7 @@ pub mod ir;
 mod iter;
 mod json_in;
 mod number_format;
+mod plural_rules;
 mod promise;
 mod props;
 mod regexp;

@@ -44,6 +44,7 @@ pub fn is_builtin_object(name: &str) -> bool {
             | "Intl"
             | "Intl.NumberFormat.prototype"
             | "Intl.DateTimeFormat.prototype"
+            | "Intl.PluralRules.prototype"
             | "Intl.Locale.prototype"
             | "console"
     )
@@ -130,6 +131,9 @@ pub fn native_length(name: &str) -> Option<u8> {
         "Intl.DateTimeFormat" | "intl.dtf.resolvedOptions" | "intl.dtf.format.get" => 0,
         "intl.dtf.format" => 1,
         "intl.dtf.formatRange" | "intl.dtf.formatRangeToParts" => 2,
+        "Intl.PluralRules" | "intl.pr.resolvedOptions" => 0,
+        "Intl.PluralRules.supportedLocalesOf" | "intl.pr.select" => 1,
+        "intl.pr.selectRange" => 2,
         "console.log" => 0,
         "o.hasOwnProperty" | "o.isPrototypeOf" | "o.propertyIsEnumerable" => 1,
         "o.toString" | "o.toLocaleString" | "o.valueOf" => 0,
@@ -505,6 +509,25 @@ impl Interp<'_> {
                 put(o, "Locale", self.native("Intl.Locale"), METHOD);
                 put(o, "NumberFormat", self.native("Intl.NumberFormat"), METHOD);
                 put(o, "DateTimeFormat", self.native("Intl.DateTimeFormat"), METHOD);
+                put(o, "PluralRules", self.native("Intl.PluralRules"), METHOD);
+            }
+            "Intl.PluralRules" => self.ctor(
+                o,
+                "Intl.PluralRules.prototype",
+                &["Intl.PluralRules.supportedLocalesOf"],
+            ),
+            "Intl.PluralRules.prototype" => {
+                o.0.borrow_mut().proto = self.native("Object.prototype").obj().cloned();
+                put(o, "constructor", self.native("Intl.PluralRules"), METHOD);
+                put(o, "select", self.native("intl.pr.select"), METHOD);
+                put(o, "selectRange", self.native("intl.pr.selectRange"), METHOD);
+                put(o, "resolvedOptions", self.native("intl.pr.resolvedOptions"), METHOD);
+                put(
+                    o,
+                    "@@Symbol.toStringTag",
+                    V::str("Intl.PluralRules"),
+                    NO_ENUM | NO_WRITE,
+                );
             }
             "Intl.DateTimeFormat" => self.ctor(
                 o,
@@ -1847,6 +1870,7 @@ impl Interp<'_> {
                             | "Intl.Locale"
                             | "Intl.NumberFormat"
                             | "Intl.DateTimeFormat"
+                            | "Intl.PluralRules"
                     )
             }
             Kind::Bound(t, ..) => self.is_constructor(t),
