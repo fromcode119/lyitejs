@@ -11,7 +11,7 @@ use super::icu_fallback_data::{DEFAULT_SCRIPT, PARENT_LOCALES};
 use std::sync::OnceLock;
 
 /// The FNV-1a 64-bit hash of the one data file this build reads.
-pub const HASH: u64 = 0x6f4b1c1a04a53098;
+pub const HASH: u64 = 0x43d358442c9b59b6;
 const MAGIC: &[u8; 8] = b"LYICU078";
 
 /// The data file, or why it could not be used.

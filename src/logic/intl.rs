@@ -404,6 +404,9 @@ impl Interp<'_> {
         if name.starts_with("intl.col.") {
             return self.collator_method(name, this, args);
         }
+        if name.starts_with("intl.seg") {
+            return self.segmenter_method(name, this, args);
+        }
         if name.starts_with("intl.lf.") {
             return self.list_format_method(name, this, args);
         }

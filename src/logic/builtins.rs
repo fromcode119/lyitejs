@@ -1053,6 +1053,8 @@ impl<'p> Interp<'p> {
             ("Intl", "RelativeTimeFormat") => Some("Intl.RelativeTimeFormat"),
             ("Intl.RelativeTimeFormat", "supportedLocalesOf") => Some("Intl.RelativeTimeFormat.supportedLocalesOf"),
             ("Intl", "ListFormat") => Some("Intl.ListFormat"),
+            ("Intl", "Segmenter") => Some("Intl.Segmenter"),
+            ("Intl.Segmenter", "supportedLocalesOf") => Some("Intl.Segmenter.supportedLocalesOf"),
             ("Intl", "Collator") => Some("Intl.Collator"),
             ("Intl.Collator", "supportedLocalesOf") => Some("Intl.Collator.supportedLocalesOf"),
             ("Intl.ListFormat", "supportedLocalesOf") => Some("Intl.ListFormat.supportedLocalesOf"),
@@ -1134,6 +1136,7 @@ impl<'p> Interp<'p> {
             "Intl.PluralRules" => return self.construct_plural_rules(&args),
             "Intl.RelativeTimeFormat" => return self.construct_relative_time_format(&args),
             "Intl.ListFormat" => return self.construct_list_format(&args),
+            "Intl.Segmenter" => return self.construct_segmenter(&args),
             "Intl.Collator" => return self.construct_collator(&args),
             "Object" => match a(0) {
                 V::Undef | V::Null => V::Obj(O::new(Kind::Plain, None)),
@@ -1749,6 +1752,7 @@ impl<'p> Interp<'p> {
             "Intl.PluralRules.supportedLocalesOf" => return self.pr_supported_locales(&a(0), &a(1)),
             "Intl.RelativeTimeFormat.supportedLocalesOf" => return self.rtf_supported_locales(&a(0), &a(1)),
             "Intl.ListFormat.supportedLocalesOf" => return self.lf_supported_locales(&a(0), &a(1)),
+            "Intl.Segmenter.supportedLocalesOf" => return self.segmenter_supported_locales(&a(0), &a(1)),
             // Like `Intl.NumberFormat`, `Intl.Collator()` without `new` makes one too.
             "Intl.Collator" => return self.construct_collator(args),
             "Intl.Collator.supportedLocalesOf" => return self.collator_supported_locales(&a(0), &a(1)),
@@ -1756,7 +1760,8 @@ impl<'p> Interp<'p> {
             | "Intl.Locale"
             | "Intl.PluralRules"
             | "Intl.RelativeTimeFormat"
-            | "Intl.ListFormat" => return self.type_error(format!("Constructor {name} requires 'new'")),
+            | "Intl.ListFormat"
+            | "Intl.Segmenter" => return self.type_error(format!("Constructor {name} requires 'new'")),
             "JSON.stringify" => {
                 // A number or string in an object counts as its value.
                 let space = match a(2) {
