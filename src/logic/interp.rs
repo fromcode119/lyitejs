@@ -2209,7 +2209,11 @@ impl<'p> Interp<'p> {
                     let d = o.0.borrow();
                     match &d.kind {
                         Kind::Array(items) => Err(items.clone()),
-                        Kind::Regex(_, src, flags, _) => Ok(format!("/{src}/{flags}")),
+                        Kind::Regex(_, src, flags, _) => Ok(format!(
+                            "/{}/{}",
+                            super::regexp::escape_source(src),
+                            super::regexp::canonical_flags(flags)
+                        )),
                         Kind::Date(t) => Ok(super::builtins::date_to_string(*t)),
                         Kind::Error => Ok(String::new()),
                         Kind::Func(_) | Kind::Native(..) | Kind::Class(_) | Kind::Bound(..) => {
@@ -2344,13 +2348,24 @@ impl<'p> Interp<'p> {
                         }
                         Kind::Map(m) if key == "size" => return Ok(V::Num(m.len() as f64)),
                         Kind::Set(s) if key == "size" => return Ok(V::Num(s.len() as f64)),
-                        Kind::Regex(_, src, flags, last) => match key {
-                            "source" => return Ok(V::Str(src.clone())),
-                            "flags" => return Ok(V::Str(flags.clone())),
-                            "global" => return Ok(V::Bool(flags.contains('g'))),
-                            "lastIndex" => return Ok(V::Num(*last as f64)),
-                            _ => {}
-                        },
+                        // `lastIndex` is the expression's own, kept in it until `defineProperty` gives it attributes.
+                        // The flags and `source` are `RegExp.prototype`'s accessors: answered here while no built-in
+                        // prototype has been changed, and `flags` through the accessor when the object has own
+                        // properties that could stand for a flag.
+                        Kind::Regex(_, src, flags, last) if !d.props.contains_key(key) => {
+                            if key == "lastIndex" {
+                                return Ok(last.clone());
+                            }
+                            if !self.patched.get() {
+                                if key == "flags" && !d.props.is_empty() {
+                                    drop(d);
+                                    return self.call(&self.native("re.get.flags"), receiver.clone(), vec![]);
+                                }
+                                if let Some(v) = super::regexp::member(src, flags, key) {
+                                    return Ok(v);
+                                }
+                            }
+                        }
                         Kind::Class(c) => {
                             if key == "prototype" {
                                 return Ok(V::Obj(c.prototype.clone()));
@@ -2474,7 +2489,21 @@ impl<'p> Interp<'p> {
         let special = key.as_bytes().first().is_some_and(u8::is_ascii_digit)
             || matches!(
                 key,
-                "length" | "size" | "prototype" | "name" | "source" | "flags" | "global" | "lastIndex"
+                "length"
+                    | "size"
+                    | "prototype"
+                    | "name"
+                    | "source"
+                    | "flags"
+                    | "global"
+                    | "lastIndex"
+                    | "ignoreCase"
+                    | "multiline"
+                    | "dotAll"
+                    | "unicode"
+                    | "unicodeSets"
+                    | "sticky"
+                    | "hasIndices"
             );
         match base {
             V::Str(_) | V::Num(_) | V::Bool(_) if !special && self.prim_fast() => {
@@ -2698,6 +2727,23 @@ impl<'p> Interp<'p> {
                 k => self.touch(k),
             }
             let read_only = d.attrs.is_some() && d.stored_attr(key) & super::value::NO_WRITE != 0;
+            // `lastIndex` lives in the expression until `defineProperty` gives it attributes of its own; the flags
+            // and `source` are accessors of `RegExp.prototype` with no setter.
+            if matches!(d.kind, Kind::Regex(..)) && !d.props.contains_key(key) {
+                if key == "lastIndex" {
+                    if let Kind::Regex(_, _, _, last) = &mut d.kind {
+                        *last = value;
+                    }
+                    return Ok(());
+                }
+                if !self.patched.get() && super::regexp::member("", "", key).is_some() {
+                    drop(d);
+                    return self.type_error(format!(
+                        "Cannot set property {key} of {} which has only a getter",
+                        self.describe(target)
+                    ));
+                }
+            }
             if let Some(slot @ Slot::Data(_)) = d.props.get_mut(key) {
                 if read_only {
                     drop(d);

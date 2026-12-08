@@ -83,6 +83,23 @@ fn regular_expressions_built_from_data_are_bounded() {
     let new_re = json!({ "k": "new", "f": { "k": "global", "n": "RegExp" }, "a": [{ "k": "var", "n": "x" }] });
     let err = run(new_re, json!("(a{1000}){1000}")).unwrap_err();
     assert!(err.contains("not translatable yet"), "{err}");
+    // Short patterns that would translate or compile to something huge, and a long one, are refused quickly.
+    let new_re_u = json!({ "k": "new", "f": { "k": "global", "n": "RegExp" }, "a": [{ "k": "var", "n": "x" }, { "k": "lit", "v": "u" }] });
+    let started = std::time::Instant::now();
+    for pattern in [
+        "[\\p{L}\\p{N}]{1000}".to_string(),
+        "\\p{L}".repeat(4000),
+        "[\\p{L}\\p{N}]".repeat(1000),
+        "a".repeat(1 << 16),
+    ] {
+        let err = run(new_re_u.clone(), json!(pattern)).unwrap_err();
+        assert!(err.contains("not translatable yet"), "{err}");
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[test]

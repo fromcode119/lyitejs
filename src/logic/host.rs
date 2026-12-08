@@ -254,7 +254,7 @@ impl Interp<'_> {
             Kind::Set(items) => Shape::Set(items.clone()),
             Kind::Date(t) => Shape::Done(V::Obj(O::new(Kind::Date(*t), None))),
             Kind::Regex(re, src, flags, _) => Shape::Done(V::Obj(O::new(
-                Kind::Regex(re.clone(), src.clone(), flags.clone(), 0),
+                Kind::Regex(re.clone(), src.clone(), flags.clone(), V::Num(0.0)),
                 None,
             ))),
             Kind::Error => Shape::Error,

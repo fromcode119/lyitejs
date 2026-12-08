@@ -141,7 +141,9 @@ pub fn native_length(name: &str) -> Option<u8> {
         "map.clear" | "map.keys" | "map.values" | "map.entries" | "set.clear" | "set.keys" | "set.values"
         | "set.entries" => 0,
         "re.exec" | "re.test" => 1,
-        "re.toString" => 0,
+        "re.toString" | "re.next" | "re.self" => 0,
+        "re.@@Symbol.replace" | "re.@@Symbol.split" => 2,
+        n if n.starts_with("re.@@Symbol.") => 1,
         "n.toFixed" | "n.toString" | "n.toPrecision" => 1,
         "n.toLocaleString" | "n.valueOf" => 0,
         "d.toJSON" | "d.setDate" | "d.setTime" | "d.setMilliseconds" => 1,
@@ -187,6 +189,12 @@ fn short_name(name: &'static str) -> &'static str {
             _ => "get unicodeSets",
         },
         "sym.description" => "get description",
+        "re.@@Symbol.match" => "[Symbol.match]",
+        "re.@@Symbol.matchAll" => "[Symbol.matchAll]",
+        "re.@@Symbol.replace" => "[Symbol.replace]",
+        "re.@@Symbol.search" => "[Symbol.search]",
+        "re.@@Symbol.split" => "[Symbol.split]",
+        "re.self" => "[Symbol.iterator]",
         _ => name.rsplit('.').next().unwrap_or(name),
     }
 }
@@ -881,7 +889,7 @@ impl Interp<'_> {
                 _ => None,
             },
             Kind::Regex(.., last) if key == "lastIndex" => {
-                Some((Slot::Data(V::Num(*last as f64)), NO_ENUM | NO_CONFIG | frozen))
+                Some((Slot::Data(last.clone()), NO_ENUM | NO_CONFIG | frozen))
             }
             Kind::Native(n, Some(_)) if !gone && matches!(key, "length" | "name") => {
                 let n = *n;
@@ -1509,7 +1517,7 @@ impl Interp<'_> {
                     }
                 };
                 match (regex, key) {
-                    (Some((src, _)), "source") => V::Str(src),
+                    (Some((src, _)), "source") => V::Str(Rc::from(super::regexp::escape_source(&src))),
                     (None, "source") => V::str("(?:)"),
                     (_, "flags") => {
                         // Read through the flag accessors, in the order the language lists them.

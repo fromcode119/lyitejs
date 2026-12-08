@@ -482,6 +482,18 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     return { k: 'untranslated', what: text };
   };
 
+  // A regular expression literal with an early error (an invalid pattern or flags) is an invalid program, as
+  // JavaScript has it: reported here, at translation. The pattern's grammar is JavaScript's own, as Node reads it.
+  const regexLiteral = (n: ts.RegularExpressionLiteral): Expr => {
+    const m = /^\/(.*)\/([^/]*)$/s.exec(n.text)!;
+    try {
+      new RegExp(m[1], m[2]);
+    } catch (e) {
+      return problem(n, `invalid regular expression: ${(e as Error).message}`);
+    }
+    return { k: 'regex', src: m[1], flags: m[2] };
+  };
+
   // ---- built-ins the runtime does not have ----------------------------------------------------------------------
   // A use of a JavaScript built-in that lyite does not implement is a problem named here, at translation, not a
   // render that fails, or worse goes on with `undefined`, when it reaches it. `builtins.json` says what the runtime
@@ -883,7 +895,7 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     // `yield` is a reserved word in strict code, which a module is: never a name.
     if (ts.isIdentifier(n) && n.text === 'yield') return problem(n, 'yield used as a name in strict code');
     if (ts.isIdentifier(n)) return n.text === 'undefined' ? { k: 'undef' } : resolveIdent(n, L);
-    if (ts.isRegularExpressionLiteral(n)) { const m = /^\/(.*)\/([a-z]*)$/s.exec(n.text)!; return { k: 'regex', src: m[1], flags: m[2] }; }
+    if (ts.isRegularExpressionLiteral(n)) return regexLiteral(n);
     if (ts.isTemplateExpression(n)) return { k: 'tpl', parts: [templateText(n.head), ...n.templateSpans.flatMap((s) => [expr(s.expression, L), templateText(s.literal)])] };
     if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) {
       const missing = missingMember(n);

@@ -22,6 +22,7 @@ mod number_format;
 mod promise;
 mod props;
 mod regexp;
+mod regexp_syntax;
 pub mod registry;
 mod render;
 mod resolve;
