@@ -2929,7 +2929,11 @@ impl<'p> Interp<'p> {
     /// A string's `length`: its UTF-16 units, which an ASCII string has one per byte.
     pub(crate) fn utf16_len(&self, s: &Rc<str>) -> usize {
         if s.len() < 64 {
-            return s.encode_utf16().count();
+            // One unit for each character's first byte, and a second for a character of four bytes.
+            return s
+                .bytes()
+                .map(|b| (b & 0xC0 != 0x80) as usize + (b >= 0xF0) as usize)
+                .sum();
         }
         self.units_of(s).len()
     }
