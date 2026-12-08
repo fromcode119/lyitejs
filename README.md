@@ -198,6 +198,9 @@ lyite serve templates --listen unix:/run/site.sock
   requests render one at a time: one that waits longer than `--timeout` for its turn, or finds 64 already
   waiting, is answered 503 and not rendered. A render that runs longer than `--timeout` holds that thread, so the
   process exits, for whoever started it to start it again. `/health` lists the program's entries.
+  A large argument part that rarely changes (a dictionary of translations) is kept with `PUT /shared/<name>`,
+  made into the program's values once, and a render's `"shared": [{"arg": 0, "key": "<key>", "name": "<name>"}]`
+  places it at `key` of that argument; a name not kept answers 409, so the client keeps it and renders again.
 
 Run one process per site under its own user; a process with a small set of templates stays near 3 MB.
 
