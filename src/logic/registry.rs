@@ -121,6 +121,7 @@ impl Interp<'_> {
                 Kind::Promise(_) => "Promise.prototype",
                 Kind::Symbol(_) => "Symbol.prototype",
                 Kind::BigInt(_) => "BigInt.prototype",
+                Kind::Wtf(_) => "String.prototype",
                 // A built-in prototype or namespace (`Math`, `Intl`, `Array.prototype`).
                 Kind::Builtin(n) => n,
                 Kind::Prim(p) => return self.builtin_owner(p),

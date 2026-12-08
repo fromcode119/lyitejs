@@ -533,6 +533,7 @@ pub fn same(x: &O, y: &O) -> bool {
     match (&x.kind, &y.kind) {
         (Kind::BigInt(a), Kind::BigInt(b)) => a == b,
         (Kind::Symbol(a), Kind::Symbol(b)) => a == b,
+        (Kind::Wtf(a), Kind::Wtf(b)) => a == b,
         _ => false,
     }
 }
@@ -710,7 +711,7 @@ impl Interp<'_> {
             V::Obj(_) => match of(other) {
                 Some(o) => *o == *b,
                 None => {
-                    if other.type_of() == "symbol" {
+                    if matches!(other.type_of(), "symbol" | "string") {
                         return Ok(false);
                     }
                     let p = self.to_primitive(other)?;

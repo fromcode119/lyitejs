@@ -227,6 +227,10 @@ pub enum Kind {
     Symbol(Rc<str>),
     /// A BigInt (`123n`): a primitive, held as a frozen object as a symbol is (see `bigint.rs`).
     BigInt(Rc<super::bigint::BigInt>),
+    /// A string holding a lone surrogate, which UTF-8 cannot: its UTF-16 code units. Every other string is
+    /// `V::Str`. Held in an object, as a BigInt is, so that the common value stays as it is; it is a primitive all
+    /// the same (see `wtf_of`).
+    Wtf(Rc<[u16]>),
     Proxy(V, V),
     Context,
     Error,
@@ -643,6 +647,7 @@ impl O {
         let items = match &d.kind {
             Kind::Array(items) => items.len(),
             Kind::Bytes(_) => super::interp::Interp::typed_len(self).unwrap_or(0),
+            Kind::Wtf(u) => u.len(),
             _ => 0,
         };
         for i in 0..items {
@@ -816,6 +821,7 @@ impl V {
                 Kind::Func(_) | Kind::Native(..) | Kind::Bound(..) | Kind::Class(_) => "function",
                 Kind::Symbol(_) => "symbol",
                 Kind::BigInt(_) => "bigint",
+                Kind::Wtf(_) => "string",
                 Kind::Proxy(t, _) => t.type_of(),
                 Kind::Builtin("Function.prototype") => "function",
                 _ => "object",
@@ -884,6 +890,49 @@ pub fn str_to_num(s: &str) -> f64 {
 
 pub fn num_to_str(n: f64) -> String {
     js_number(n)
+}
+
+impl V {
+    /// The string these UTF-16 code units make: `Str` when they are well formed, `Wtf` when one is a lone
+    /// surrogate.
+    pub fn from_units(u: &[u16]) -> V {
+        if !u.iter().any(|c| (0xd800..0xe000).contains(c)) {
+            return V::Str(Rc::from(String::from_utf16_lossy(u)));
+        }
+        match String::from_utf16(u) {
+            Ok(s) => V::Str(Rc::from(s)),
+            Err(_) => {
+                let o = O::new(Kind::Wtf(Rc::from(u)), None);
+                o.0.borrow_mut().frozen = true;
+                V::Obj(o)
+            }
+        }
+    }
+
+    /// The UTF-16 code units of a string value; `None` for any other value.
+    pub fn units(&self) -> Option<Vec<u16>> {
+        match self {
+            V::Str(s) => Some(s.encode_utf16().collect()),
+            v => wtf_of(v).map(|u| u.to_vec()),
+        }
+    }
+}
+
+/// The code units of a string with a lone surrogate on; `None` for any other value.
+#[inline]
+pub fn wtf_of(v: &V) -> Option<Rc<[u16]>> {
+    match v {
+        V::Obj(o) => match &o.0.borrow().kind {
+            Kind::Wtf(u) => Some(u.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The text of a string with lone surrogates, each one given as U+FFFD, as it is written out.
+pub fn lossy(u: &[u16]) -> Rc<str> {
+    Rc::from(String::from_utf16_lossy(u))
 }
 
 /// `===`

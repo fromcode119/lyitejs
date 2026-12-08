@@ -1278,8 +1278,14 @@ impl<'p> Interp<'p> {
                 if this.is_nullish() {
                     return self.type_error("String.prototype[Symbol.iterator] called on null or undefined");
                 }
-                let s = self.to_str(this)?;
-                let chars: Vec<V> = s.chars().map(|c| V::Str(Rc::from(c.to_string()))).collect();
+                let chars = match super::value::wtf_of(this) {
+                    Some(u) => code_points(&u),
+                    None => self
+                        .to_str(this)?
+                        .chars()
+                        .map(|c| V::Str(Rc::from(c.to_string())))
+                        .collect(),
+                };
                 Ok(self.list_iter(ListKind::String, Iter::List(chars.into_iter())))
             }
             "helper.return" => self.step_sync(
@@ -1311,6 +1317,7 @@ impl<'p> Interp<'p> {
                 let kind = match v {
                     V::Str(_) => ListKind::String,
                     V::Obj(o) => match &o.0.borrow().kind {
+                        Kind::Wtf(_) => ListKind::String,
                         Kind::Map(_) => ListKind::Map,
                         Kind::Set(_) => ListKind::Set,
                         _ => ListKind::Array,
@@ -1353,6 +1360,7 @@ impl<'p> Interp<'p> {
             V::Obj(o) => {
                 let part = match &o.0.borrow().kind {
                     Kind::Array(_) => return Some(Iter::Array(o.clone(), 0)),
+                    Kind::Wtf(u) => return Some(Iter::List(code_points(u).into_iter())),
                     Kind::Set(_) => Part::Values,
                     Kind::Map(_) => Part::Entries,
                     _ => return None,
@@ -1737,4 +1745,17 @@ impl<'p> Interp<'p> {
         self.result_object(&r)?;
         completion
     }
+}
+
+/// The code points of a string with a lone surrogate on, each as a string: a lone surrogate is one of its own.
+pub(crate) fn code_points(u: &[u16]) -> Vec<V> {
+    let mut out = Vec::with_capacity(u.len());
+    let mut i = 0;
+    while i < u.len() {
+        let pair = (0xd800..0xdc00).contains(&u[i]) && u.get(i + 1).is_some_and(|l| (0xdc00..0xe000).contains(l));
+        let n = if pair { 2 } else { 1 };
+        out.push(V::from_units(&u[i..i + n]));
+        i += n;
+    }
+    out
 }

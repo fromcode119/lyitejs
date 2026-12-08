@@ -1813,6 +1813,10 @@ impl<'p> Interp<'p> {
                         return Ok(());
                     }
                 }
+                if matches!(s.0.borrow().kind, Kind::Wtf(_)) {
+                    self.spread_units(src, into);
+                    return Ok(());
+                }
                 let keys = self.own_keys(s)?;
                 for k in keys {
                     // An own data property is copied as it is; anything else (a getter, an array item, a proxy) is read.
@@ -1827,14 +1831,19 @@ impl<'p> Interp<'p> {
                     into.set_own_rc(&k, v);
                 }
             }
-            V::Str(s) => {
-                for (i, c) in s.chars().enumerate() {
-                    into.set_own(&i.to_string(), V::str(&c.to_string()));
-                }
-            }
+            V::Str(_) => self.spread_units(src, into),
             _ => {}
         }
         Ok(())
+    }
+
+    /// `{...string}`: one property per code unit, as an index reads it.
+    #[cold]
+    fn spread_units(&self, src: &V, into: &O) {
+        let units = src.units().unwrap_or_default();
+        for (i, c) in units.iter().enumerate() {
+            into.set_own(&i.to_string(), V::from_units(&[*c]));
+        }
     }
 
     pub fn args(&self, list: &[E], cx: &Cx) -> R<Vec<V>> {
@@ -1980,9 +1989,14 @@ impl<'p> Interp<'p> {
                 let lp = self.to_primitive(&l)?;
                 let rp = self.to_primitive(&r)?;
                 if matches!(lp, V::Str(_)) || matches!(rp, V::Str(_)) {
+                    if matches!(lp, V::Obj(_)) || matches!(rp, V::Obj(_)) {
+                        return self.join_units(&lp, &rp);
+                    }
                     let (a, b) = (self.to_str(&lp)?, self.to_str(&rp)?);
                     self.string_size(a.len() + b.len())?;
                     V::Str(super::value::concat(&a, &b))
+                } else if super::value::wtf_of(&lp).is_some() || super::value::wtf_of(&rp).is_some() {
+                    return self.join_units(&lp, &rp);
                 } else {
                     V::Num(lp.num() + rp.num())
                 }
@@ -2031,7 +2045,14 @@ impl<'p> Interp<'p> {
         Ok(match (a, b) {
             (V::Undef | V::Null, V::Undef | V::Null) => true,
             (V::Undef | V::Null, _) | (_, V::Undef | V::Null) => false,
-            (V::Obj(x), V::Obj(y)) => x.ptr_eq(y),
+            (V::Obj(x), V::Obj(y)) if x.ptr_eq(y) || super::bigint::same(x, y) => true,
+            // A string with a lone surrogate is equal only to itself: no other string, and no number, as it is NaN.
+            (V::Obj(_), _) | (_, V::Obj(_))
+                if super::value::wtf_of(a).is_some() || super::value::wtf_of(b).is_some() =>
+            {
+                false
+            }
+            (V::Obj(_), V::Obj(_)) => false,
             (V::Obj(_), _) => self.loose_eq(&self.to_primitive(a)?, b)?,
             (_, V::Obj(_)) => self.loose_eq(a, &self.to_primitive(b)?)?,
             (V::Str(x), V::Str(y)) => x == y,
@@ -2112,7 +2133,7 @@ impl<'p> Interp<'p> {
 
     pub fn to_primitive(&self, v: &V) -> R<V> {
         let V::Obj(o) = v else { return Ok(v.clone()) };
-        if super::bigint::is_bigint(v) {
+        if matches!(o.0.borrow().kind, Kind::BigInt(_) | Kind::Wtf(_)) {
             return Ok(v.clone());
         }
         let is_date = matches!(o.0.borrow().kind, Kind::Date(_));
@@ -2226,6 +2247,9 @@ impl<'p> Interp<'p> {
             V::Obj(o) => {
                 if let Some(b) = super::bigint::of(v) {
                     return Ok(Rc::from(b.to_string_radix(10)));
+                }
+                if let Some(u) = super::value::wtf_of(v) {
+                    return Ok(super::value::lossy(&u));
                 }
                 if let Some(f) = self.user_method(o, "toString") {
                     let r = self.call(&f, v.clone(), vec![])?;
@@ -2384,7 +2408,7 @@ impl<'p> Interp<'p> {
                     return Ok(self
                         .units_of(s)
                         .get(i)
-                        .map(|c| V::Str(Rc::from(String::from_utf16_lossy(&[*c]))))
+                        .map(|c| V::from_units(&[*c]))
                         .unwrap_or(V::Undef));
                 }
                 self.prim_member(target, key)
@@ -2413,6 +2437,16 @@ impl<'p> Interp<'p> {
                                 }
                                 return Ok(items.get(i).cloned().unwrap_or(V::Undef));
                             }
+                        }
+                        Kind::Wtf(u) => {
+                            if key == "length" {
+                                return Ok(V::Num(u.len() as f64));
+                            }
+                            if let Ok(i) = key.parse::<usize>() {
+                                return Ok(u.get(i).map(|c| V::from_units(&[*c])).unwrap_or(V::Undef));
+                            }
+                            drop(d);
+                            return self.prim_member(target, key);
                         }
                         Kind::Proxy(t, h) => {
                             let (t, h) = (t.clone(), h.clone());
@@ -2949,6 +2983,22 @@ impl<'p> Interp<'p> {
         Ok(Some(items[at].clone()))
     }
 
+    /// `a + b` when either is a string with a lone surrogate on: joined by code units, so two halves make a pair.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn join_units(&self, a: &V, b: &V) -> R<V> {
+        let units = |v: &V| -> R<Vec<u16>> {
+            Ok(match super::value::wtf_of(v) {
+                Some(u) => u.to_vec(),
+                None => self.to_str(v)?.encode_utf16().collect(),
+            })
+        };
+        let mut u = units(a)?;
+        u.extend(units(b)?);
+        self.string_size(u.len() * 2)?;
+        Ok(V::from_units(&u))
+    }
+
     /// Everything a `for...of`, a spread or `Array.from` walks.
     pub fn iterate(&self, v: &V) -> R<Vec<V>> {
         match v {
@@ -2956,6 +3006,7 @@ impl<'p> Interp<'p> {
             V::Obj(o) => {
                 let d = o.0.borrow();
                 match &d.kind {
+                    Kind::Wtf(u) => Ok(super::generator::code_points(u)),
                     Kind::Array(_) if d.item_accessors() => {
                         drop(d);
                         self.read_items(o)

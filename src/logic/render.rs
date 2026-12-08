@@ -1271,8 +1271,8 @@ impl<'p> Interp<'p> {
                     let items = self.iterate(node)?;
                     return self.render_children(&items, out);
                 }
-                // A BigInt is text, as a number is.
-                if matches!(o.0.borrow().kind, Kind::BigInt(_)) {
+                // A BigInt is text, as a number is; a string with a lone surrogate is written with U+FFFD for it.
+                if matches!(o.0.borrow().kind, Kind::BigInt(_) | Kind::Wtf(_)) {
                     self.push_text(&self.to_str(node)?, out);
                     return Ok(());
                 }
@@ -1549,7 +1549,7 @@ impl<'p> Interp<'p> {
                     return Ok(Mj::UNDEFINED);
                 }
                 // A BigInt is written as its digits, as `'' + value` writes it.
-                if matches!(o.0.borrow().kind, Kind::BigInt(_)) {
+                if matches!(o.0.borrow().kind, Kind::BigInt(_) | Kind::Wtf(_)) {
                     return Ok(Mj::from(&*self.to_str(v)?));
                 }
                 if o.is_array() {
@@ -1747,7 +1747,7 @@ impl<'p> Interp<'p> {
         Ok(match v {
             V::Str(s) => s.to_string(),
             V::Num(n) => js_number(*n),
-            V::Obj(o) if matches!(o.0.borrow().kind, Kind::BigInt(_)) => self.to_str(v)?.to_string(),
+            V::Obj(o) if matches!(o.0.borrow().kind, Kind::BigInt(_) | Kind::Wtf(_)) => self.to_str(v)?.to_string(),
             V::Obj(o) if o.is_array() => {
                 let mut s = String::new();
                 for i in self.iterate(v)? {

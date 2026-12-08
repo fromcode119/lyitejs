@@ -1639,14 +1639,17 @@ fn other(e: &'static E) -> Ex {
                 .collect();
             Box::new(move |it, cx| {
                 let mut out = String::with_capacity(text);
-                for p in parts.iter() {
+                for (at, p) in parts.iter().enumerate() {
                     match p {
                         Part::Text(t) => out.push_str(t),
                         Part::Expr(e) => {
                             match e.get(it, cx)? {
                                 V::Str(s) => out.push_str(&s),
                                 V::Num(n) => push_num(&mut out, n),
-                                v => out.push_str(&it.to_str(&v)?),
+                                v => match super::value::wtf_of(&v) {
+                                    Some(w) => return tpl_units(it, cx, &out, &w, &parts[at + 1..]),
+                                    None => out.push_str(&it.to_str(&v)?),
+                                },
                             }
                             it.string_size(out.len())?;
                         }
@@ -1782,6 +1785,28 @@ fn not_numbers(it: &Interp<'_>, op: &Op, l: V, r: V) -> R<V> {
         }
     }
     it.binary(op, l, r)
+}
+
+/// The rest of a template literal once a part is a string with a lone surrogate on: joined by code units.
+#[cold]
+#[inline(never)]
+fn tpl_units(it: &Interp<'_>, cx: &Cx, done: &str, wtf: &[u16], rest: &[Part]) -> R<V> {
+    let mut u: Vec<u16> = done.encode_utf16().collect();
+    u.extend_from_slice(wtf);
+    for p in rest {
+        match p {
+            Part::Text(t) => u.extend(t.encode_utf16()),
+            Part::Expr(e) => {
+                let v = e.get(it, cx)?;
+                match super::value::wtf_of(&v) {
+                    Some(w) => u.extend_from_slice(&w),
+                    None => u.extend(it.to_str(&v)?.encode_utf16()),
+                }
+            }
+        }
+        it.string_size(u.len() * 2)?;
+    }
+    Ok(V::from_units(&u))
 }
 
 /// Two strings joined, as `binary` joins them for `+`.

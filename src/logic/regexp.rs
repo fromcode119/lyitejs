@@ -355,7 +355,7 @@ fn advance(s: &[u16], at: f64, unicode: bool) -> f64 {
 }
 
 fn units_str(u: &[u16]) -> V {
-    V::Str(Rc::from(String::from_utf16_lossy(u)))
+    V::from_units(u)
 }
 
 impl Interp<'_> {

@@ -361,6 +361,7 @@ pub fn kind_method(kind: &Kind, key: &str) -> Option<&'static str> {
         Kind::Regex(..) => find(&REGEX, key),
         Kind::Date(_) => find(&DATE, key),
         Kind::BigInt(_) => return super::bigint::method(key),
+        Kind::Wtf(_) => find(&STRING, key).or_else(|| (key == "@@Symbol.iterator").then_some("list.string")),
         _ => None,
     };
     own.or_else(|| find(&OBJECT, key))
@@ -512,7 +513,23 @@ fn units(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 fn from_units(u: &[u16]) -> V {
-    V::Str(Rc::from(String::from_utf16_lossy(u)))
+    V::from_units(u)
+}
+
+/// A string with lone surrogates as JSON text: each lone surrogate as `\uXXXX`.
+fn json_quote_units(u: &[u16]) -> String {
+    let mut out = String::from("\"");
+    for r in char::decode_utf16(u.iter().copied()) {
+        match r {
+            Ok(c) => {
+                let q = json_quote(c.encode_utf8(&mut [0; 4]));
+                out.push_str(&q[1..q.len() - 1]);
+            }
+            Err(e) => out.push_str(&format!("\\u{:04x}", e.unpaired_surrogate())),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// `@emotion/hash`: MurmurHash2 over each UTF-16 unit's low byte, written in base 36. Its JavaScript multiplies in
@@ -1542,11 +1559,23 @@ impl<'p> Interp<'p> {
                 let u: Vec<u16> = args.iter().map(|v| v.num() as u32 as u16).collect();
                 from_units(&u)
             }
-            "String.fromCodePoint" => V::Str(Rc::from(
-                args.iter()
-                    .filter_map(|v| char::from_u32(v.num() as u32))
-                    .collect::<String>(),
-            )),
+            "String.fromCodePoint" => {
+                let mut u: Vec<u16> = Vec::with_capacity(args.len());
+                for v in args {
+                    let n = self.to_num(v)?;
+                    if !(0.0..=1114111.0).contains(&n) || n.fract() != 0.0 {
+                        return Err(Ctl::Throw(
+                            self.error("RangeError", &format!("Invalid code point {}", num_to_str(n))),
+                        ));
+                    }
+                    let c = n as u32;
+                    match char::from_u32(c) {
+                        Some(ch) => u.extend(ch.encode_utf16(&mut [0; 2]).iter()),
+                        None => u.push(c as u16),
+                    }
+                }
+                V::from_units(&u)
+            }
             "Number" => V::Num(if args.is_empty() { 0.0 } else { self.number_of(&a(0))? }),
             "Number.isFinite" => V::Bool(matches!(a(0), V::Num(n) if n.is_finite())),
             "Number.isNaN" => V::Bool(matches!(a(0), V::Num(n) if n.is_nan())),
@@ -1789,6 +1818,9 @@ impl<'p> Interp<'p> {
             "console.log" => V::Undef,
             "ns.export" => return self.namespace_export(&this),
             "encodeURIComponent" | "encodeURI" => {
+                if super::value::wtf_of(&a(0)).is_some() {
+                    return Err(Ctl::Throw(self.error("URIError", "URI malformed")));
+                }
                 let s = self.to_str(&a(0))?;
                 let keep: &[u8] = if name == "encodeURI" {
                     b"-_.!~*'();/?:@&=+$,#"
@@ -1854,6 +1886,10 @@ impl<'p> Interp<'p> {
             V::Num(n) => Some(if n.is_finite() { num_to_str(*n) } else { "null".into() }),
             V::Str(s) => Some(quote(s)),
             V::Obj(o) => {
+                // A lone surrogate is written as its escape, as JSON.stringify writes it.
+                if let Kind::Wtf(u) = &o.0.borrow().kind {
+                    return Ok(Some(json_quote_units(u)));
+                }
                 let to_json = self.get_str(v, "toJSON")?;
                 if to_json.type_of() == "function" {
                     let r = self.call(&to_json, v.clone(), vec![])?;
@@ -1958,7 +1994,98 @@ impl<'p> Interp<'p> {
         self.to_str(this)
     }
 
+    /// The methods of a string with a lone surrogate that read its code units; `None` for the others, which see it
+    /// with each lone surrogate as U+FFFD.
+    #[cold]
+    #[inline(never)]
+    fn wtf_method(&self, name: &str, this: &V, u: &[u16], args: &[V]) -> R<Option<V>> {
+        let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
+        let int = |v: &V, d: f64| -> R<f64> {
+            if matches!(v, V::Undef) {
+                return Ok(d);
+            }
+            let n = self.to_num(v)?;
+            Ok(if n.is_nan() { 0.0 } else { n.trunc() })
+        };
+        let len = u.len();
+        let clamp = |n: f64| -> usize {
+            if n < 0.0 {
+                ((len as f64) + n).max(0.0) as usize
+            } else {
+                n.min(len as f64) as usize
+            }
+        };
+        Ok(Some(match name {
+            "s.toString" | "s.valueOf" => this.clone(),
+            "s.isWellFormed" => V::Bool(false),
+            "s.toWellFormed" => V::Str(super::value::lossy(u)),
+            "s.charCodeAt" => {
+                let i = int(&a(0), 0.0)?;
+                if i < 0.0 || i >= len as f64 {
+                    V::Num(f64::NAN)
+                } else {
+                    V::Num(u[i as usize] as f64)
+                }
+            }
+            "s.codePointAt" => {
+                let i = int(&a(0), 0.0)?;
+                if i < 0.0 || i >= len as f64 {
+                    V::Undef
+                } else {
+                    let i = i as usize;
+                    let (h, l) = (u[i] as u32, u.get(i + 1).copied().unwrap_or(0) as u32);
+                    if (0xd800..0xdc00).contains(&h) && (0xdc00..0xe000).contains(&l) {
+                        V::Num((((h - 0xd800) << 10) + (l - 0xdc00) + 0x10000) as f64)
+                    } else {
+                        V::Num(h as f64)
+                    }
+                }
+            }
+            "s.charAt" | "s.at" => {
+                let i = int(&a(0), 0.0)?;
+                let i = if name == "s.at" && i < 0.0 { i + len as f64 } else { i };
+                if i < 0.0 || i >= len as f64 {
+                    if name == "s.at" {
+                        V::Undef
+                    } else {
+                        V::str("")
+                    }
+                } else {
+                    V::from_units(&u[i as usize..i as usize + 1])
+                }
+            }
+            "s.slice" => {
+                let start = clamp(int(&a(0), 0.0)?);
+                let end = clamp(int(&a(1), len as f64)?);
+                V::from_units(&u[start..end.max(start)])
+            }
+            "s.substring" => {
+                let x = int(&a(0), 0.0)?.clamp(0.0, len as f64) as usize;
+                let y = int(&a(1), len as f64)?.clamp(0.0, len as f64) as usize;
+                V::from_units(&u[x.min(y)..x.max(y)])
+            }
+            "s.concat" => {
+                let mut out = u.to_vec();
+                for v in args {
+                    match super::value::wtf_of(v) {
+                        Some(w) => out.extend_from_slice(&w),
+                        None => out.extend(self.to_str(v)?.encode_utf16()),
+                    }
+                }
+                V::from_units(&out)
+            }
+            _ => return Ok(None),
+        }))
+    }
+
     fn string_method(&self, name: &str, this: &V, args: &[V]) -> R<V> {
+        if let V::Obj(_) = this {
+            if let Some(u) = super::value::wtf_of(this) {
+                if let Some(v) = self.wtf_method(name, this, &u, args)? {
+                    return Ok(v);
+                }
+            }
+        }
         if matches!(
             name,
             "s.match" | "s.matchAll" | "s.replace" | "s.replaceAll" | "s.search" | "s.split"

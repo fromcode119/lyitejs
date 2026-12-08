@@ -248,7 +248,7 @@ impl Desc {
 
 /// Whether `v` is an object in the language's sense: a symbol or a BigInt is a primitive.
 pub fn is_object(v: &V) -> bool {
-    matches!(v, V::Obj(o) if !matches!(o.0.borrow().kind, Kind::Symbol(_) | Kind::BigInt(_)))
+    matches!(v, V::Obj(o) if !matches!(o.0.borrow().kind, Kind::Symbol(_) | Kind::BigInt(_) | Kind::Wtf(_)))
 }
 
 /// An accessor's function, or `None` for `undefined`.
@@ -614,6 +614,7 @@ impl Interp<'_> {
             Kind::Date(_) => "Date.prototype",
             Kind::Symbol(_) => "Symbol.prototype",
             Kind::BigInt(_) => "BigInt.prototype",
+            Kind::Wtf(_) => "String.prototype",
             Kind::Prim(v) if super::bigint::is_bigint(v) => "BigInt.prototype",
             Kind::Prim(V::Str(_)) => "String.prototype",
             Kind::Prim(V::Num(_)) => "Number.prototype",
@@ -883,12 +884,9 @@ impl Interp<'_> {
                 } else {
                     index(key).and_then(|i| {
                         let units: Vec<u16> = s.encode_utf16().collect();
-                        units.get(i).map(|u| {
-                            (
-                                Slot::Data(V::Str(Rc::from(String::from_utf16_lossy(&[*u])))),
-                                NO_WRITE | NO_CONFIG,
-                            )
-                        })
+                        units
+                            .get(i)
+                            .map(|u| (Slot::Data(V::from_units(&[*u])), NO_WRITE | NO_CONFIG))
                     })
                 }
             }
@@ -1483,6 +1481,10 @@ impl Interp<'_> {
             v @ V::Obj(_) if super::bigint::is_bigint(v) => Ok(O::new(
                 Kind::Prim(v.clone()),
                 self.native("BigInt.prototype").obj().cloned(),
+            )),
+            v @ V::Obj(_) if super::value::wtf_of(v).is_some() => Ok(O::new(
+                Kind::Prim(v.clone()),
+                self.native("String.prototype").obj().cloned(),
             )),
             V::Obj(o) => Ok(o.clone()),
             V::Undef | V::Null => self.type_error("Cannot convert undefined or null to object"),

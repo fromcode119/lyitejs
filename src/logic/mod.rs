@@ -365,7 +365,10 @@ fn call_values(interp: &Interp, entry: &str, args: Vec<V>) -> Result<String, Str
         match &node {
             V::Str(s) => Ok(s.to_string()),
             V::Obj(o)
-                if !matches!(o.0.borrow().kind, value::Kind::Element | value::Kind::BigInt(_)) && !o.is_array() =>
+                if !matches!(
+                    o.0.borrow().kind,
+                    value::Kind::Element | value::Kind::BigInt(_) | value::Kind::Wtf(_)
+                ) && !o.is_array() =>
             {
                 interp.json_text(&node)
             }
