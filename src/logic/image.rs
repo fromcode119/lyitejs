@@ -535,12 +535,12 @@ fn name_hash(name: &str) -> u64 {
 /// enough to run on every start (a few milliseconds for a fourteen-megabyte prelude).
 fn fingerprint(text: &[u8]) -> u64 {
     let mut h: u64 = 0x9e37_79b9_7f4a_7c15 ^ text.len() as u64;
-    let mut chunks = text.chunks_exact(8);
-    for c in &mut chunks {
-        let w = u64::from_le_bytes(c.try_into().unwrap_or([0; 8]));
+    let (chunks, rest) = text.as_chunks::<8>();
+    for c in chunks {
+        let w = u64::from_le_bytes(*c);
         h = (h ^ w).wrapping_mul(0xff51_afd7_ed55_8ccd).rotate_left(29);
     }
-    for &b in chunks.remainder() {
+    for &b in rest {
         h = (h ^ b as u64).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
     }
     h ^ (h >> 33)
