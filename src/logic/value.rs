@@ -15,7 +15,6 @@ use crate::js_number;
 
 /// The tag takes a whole word: with a one-byte tag, a value moved right after it was made was read back as one
 /// wide load over several narrow stores, which stalls the processor; the size is the same either way.
-#[derive(Clone)]
 #[repr(u64)]
 pub enum V {
     Undef,
@@ -24,6 +23,21 @@ pub enum V {
     Num(f64),
     Str(Str),
     Obj(O),
+}
+
+impl Clone for V {
+    /// A value without an owner to count is copied as it is; only a string or an object adds an owner. Copying is
+    /// most of what a call does with its arguments, and one test is cheaper than a jump through every variant.
+    #[inline(always)]
+    fn clone(&self) -> V {
+        match self {
+            V::Str(s) => V::Str(s.clone()),
+            V::Obj(o) => V::Obj(o.clone()),
+            // SAFETY: the other variants hold only `bool` and `f64`, which are `Copy`: a bitwise copy of the value
+            // is a valid, independent value, and nothing is owned twice.
+            _ => unsafe { std::ptr::read(self) },
+        }
+    }
 }
 
 #[derive(Clone)]
