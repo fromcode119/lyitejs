@@ -365,6 +365,13 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     const sf = programs.map((p) => p.getSourceFile(file)).find(Boolean);
     if (!sf) return;
     const list: Expr[] = [];
+    // The modules it imports statically are evaluated first, once each, as JavaScript does: a chunk that decorates
+    // its classes at its top level is evaluated even when only another dynamically imported chunk imports it.
+    for (const dep of staticImportsOf(file)) {
+      if (!programs.some((p) => p.getSourceFile(dep))) continue;
+      initOf(dep, at);
+      list.push({ k: 'import', a: [], ns: nsOf(dep, at) });
+    }
     for (const st of sf.statements) {
       if (ts.isClassDeclaration(st) && st.name) list.push({ k: 'ref', id: idOf(st) });
       else if (ts.isEnumDeclaration(st)) list.push({ k: 'ref', id: idOf(st) });
@@ -436,16 +443,23 @@ export function translate(options: { tsconfig: string; projects?: { dir: string;
     const visit = (file: string) => {
       if (seen.has(file)) return;
       seen.add(file);
-      for (const spec of importsOf(file)) {
-        if (isNodeBuiltin(spec) || REACT_MODULES.has(spec) || linked(spec)) continue;
-        const target = moduleFile(spec, file);
-        if (!target || /[\\/]node_modules[\\/]/.test(target) || /\.d\.[mc]?ts$/.test(target) || !/\.(m|c)?[jt]sx?$/.test(target)) continue;
-        visit(target);
-      }
+      for (const target of staticImportsOf(file)) visit(target);
       order.push(file);
     };
     visit(entryFile);
     return order;
+  };
+  // The program's own code modules a file imports statically, in import order. Libraries (a package's own files),
+  // React and the host's modules are left out: libraries run their top level at boot.
+  const staticImportsOf = (file: string): string[] => {
+    const list: string[] = [];
+    for (const spec of importsOf(file)) {
+      if (isNodeBuiltin(spec) || REACT_MODULES.has(spec) || linked(spec)) continue;
+      const target = moduleFile(spec, file);
+      if (!target || /[\\/]node_modules[\\/]/.test(target) || /\.d\.[mc]?ts$/.test(target) || !/\.(m|c)?[jt]sx?$/.test(target)) continue;
+      list.push(target);
+    }
+    return list;
   };
   const moduleFile = (specifier: string, fromFile: string): string | null => {
     const r = ts.resolveModuleName(specifier, fromFile, { ...optionsFor(fromFile), allowJs: true, resolveJsonModule: true }, ts.sys).resolvedModule;
