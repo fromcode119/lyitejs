@@ -26,6 +26,16 @@ regex = { version = "1", default-features = false, features = ["std", "perf", "u
 regress = "0.12.0"
 foldhash = "0.2"
 smallvec = "1.16.6"
+# The translator's parser (MIT). Pinned exactly: the AST changes shape between releases. 0.146.0 is the newest
+# that builds on Rust 1.95; later ones need 1.96 to 1.98.
+oxc_allocator = "=0.146.0"
+oxc_ast = "=0.146.0"
+oxc_ast_visit = "=0.146.0"
+oxc_parser = "=0.146.0"
+oxc_semantic = "=0.146.0"
+oxc_span = "=0.146.0"
+oxc_syntax = "=0.146.0"
+oxc_diagnostics = "=0.146.0"
 
 [profile.release]
 opt-level = 3

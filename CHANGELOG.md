@@ -2,6 +2,12 @@
 
 What changed in each version of lyite.js, newest first.
 
+## Unreleased
+
+- The translator is being ported from TypeScript to Rust, so that `lyite build` needs no Node. First step: the
+  parser (oxc, MIT, pinned) reads TypeScript, TSX and JavaScript, names the early errors an engine refuses, and
+  reads the build file. Nothing is translated by it yet; `compiler/` still builds programs.
+
 ## 0.3.0 · 9 December 2026
 
 - Functions run on the register machine by default: their own names live in registers instead of a scope made for
