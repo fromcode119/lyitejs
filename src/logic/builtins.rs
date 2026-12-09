@@ -3551,19 +3551,30 @@ fn json_quote(s: &str) -> String {
         out.push('"');
         return out;
     }
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
+    // The bytes that need an escape are all ASCII, so the text between them is copied whole.
+    let mut run = 0;
+    for (i, b) in s.bytes().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            8 => "\\b",
+            12 => "\\f",
+            b if b < 0x20 => {
+                out.push_str(&s[run..i]);
+                out.push_str(&format!("\\u{:04x}", b));
+                run = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        out.push_str(&s[run..i]);
+        out.push_str(esc);
+        run = i + 1;
     }
+    out.push_str(&s[run..]);
     out.push('"');
     out
 }
@@ -3743,5 +3754,16 @@ mod date_tests {
         ] {
             assert!(parse_us_date(bad).is_nan(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_json_string_escapes_what_needs_it_and_copies_the_rest() {
+        assert_eq!(super::json_quote("plain"), "\"plain\"");
+        assert_eq!(
+            super::json_quote("a\"b\\c\nd\te\u{8}\u{c}\r\u{1}z"),
+            "\"a\\\"b\\\\c\\nd\\te\\b\\f\\r\\u0001z\""
+        );
+        assert_eq!(super::json_quote("é\"ü\u{1F600}\n"), "\"é\\\"ü\u{1F600}\\n\"");
+        assert_eq!(super::json_quote(""), "\"\"");
     }
 }
