@@ -771,7 +771,7 @@ impl O {
         let Ok(mut d) = self.0.try_borrow_mut() else {
             return false;
         };
-        if d.frozen || d.attrs.is_some() || !matches!(d.kind, Kind::Plain) {
+        if d.frozen() || d.attrs.is_some() || !matches!(d.kind, Kind::Plain) {
             return false;
         }
         match d.props.get_mut(&Hashed::from(key)) {

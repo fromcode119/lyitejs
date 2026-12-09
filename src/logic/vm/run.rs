@@ -151,9 +151,10 @@ pub(crate) fn quick(it: &Interp<'_>, code: &Code, regs: *mut V, pc: usize) -> bo
     let _ = it;
     match code.ins[pc] {
         I::Get(d, o, x) => {
-            let K::Key(_, _, cache) = &code.k[x as usize] else {
+            let K::Key(kc) = &code.k[x as usize] else {
                 unreachable!()
             };
+            let cache = &kc.cache;
             // SAFETY: registers of the frame `code` runs on.
             let v = match unsafe { &*regs.add(o as usize) } {
                 V::Obj(ob) => ob.cached_get(cache),
@@ -168,9 +169,10 @@ pub(crate) fn quick(it: &Interp<'_>, code: &Code, regs: *mut V, pc: usize) -> bo
             }
         }
         I::Set(o, x, s) => {
-            let K::Key(_, name, _) = &code.k[x as usize] else {
+            let K::Key(kc) = &code.k[x as usize] else {
                 unreachable!()
             };
+            let name = &kc.name;
             // SAFETY: as above.
             let (target, value) = unsafe { (&*regs.add(o as usize), (*regs.add(s as usize)).clone()) };
             match target {
