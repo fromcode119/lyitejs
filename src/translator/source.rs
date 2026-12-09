@@ -11,7 +11,7 @@ use oxc_ast::ast::{
 use oxc_ast_visit::{walk, Visit};
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_parser::{ParseOptions, Parser};
-use oxc_semantic::{Semantic, SemanticBuilder};
+use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 use oxc_syntax::scope::ScopeFlags;
 use std::path::Path;
@@ -120,11 +120,12 @@ impl SyntaxError {
 /// A file parsed: the tree, the symbols and scopes of it, and the errors an engine would refuse it for.
 pub struct Parsed<'a> {
     pub program: &'a Program<'a>,
-    pub semantic: Semantic<'a>,
     pub lines: LineIndex,
     /// Every syntax error, and the early errors semantic analysis finds (a name declared twice, `break`
     /// outside a loop). A type error is not among them: a valid program with a type error translates.
     pub errors: Vec<SyntaxError>,
+    /// An `import` or `export` statement, or `import.meta`: what makes a file a module and not a script.
+    pub module_syntax: bool,
 }
 
 /// Parses `text` as the file at `path` is read by TypeScript with `allowJs`: a `.js` file may hold JSX, a file
@@ -143,6 +144,7 @@ pub fn parse<'a>(allocator: &'a Allocator, path: &Path, text: &'a str) -> Parsed
             ret = again;
         }
     }
+    let has_module_syntax = ret.module_record.has_module_syntax;
     let mut errors: Vec<SyntaxError> = ret.diagnostics.errors().map(SyntaxError::of).collect();
     let program: &'a Program<'a> = allocator.alloc(ret.program);
     let built = SemanticBuilder::new_compiler().build(program);
@@ -153,9 +155,9 @@ pub fn parse<'a>(allocator: &'a Allocator, path: &Path, text: &'a str) -> Parsed
     errors.dedup();
     Parsed {
         program,
-        semantic: built.semantic,
         lines: LineIndex::new(text),
         errors,
+        module_syntax: has_module_syntax,
     }
 }
 

@@ -4,4 +4,8 @@
 //! same described in a [`BuildConfig`]) and its output is a [`Built`] program in the format `program.rs` reads.
 
 pub mod config;
+pub mod json;
+pub mod resolve;
 pub mod source;
+pub mod store;
+pub mod tsconfig;
