@@ -4,12 +4,13 @@
 use crate::logic::jstr::Str;
 use std::rc::Rc;
 
-use super::{Code, Pending, I, K, NONE};
+use super::{Code, Exit, Pending, I, K, NONE};
 use crate::logic::compile::{join, push_num, Body};
+use crate::logic::generator::Iter;
 use crate::logic::interp::{num_binary, to_i32, type_name, Callee, Ctl, Cx, Interp, R};
 use crate::logic::ir::{OpCode, Pat};
 use crate::logic::props::Props;
-use crate::logic::value::{strict_eq, wtf_of, Kind, Slot, O, V};
+use crate::logic::value::{strict_eq, wtf_of, Kind, Resolved, Slot, O, V};
 
 /// Takes the value out of a register.
 #[inline(always)]
@@ -69,10 +70,64 @@ fn binop(it: &Interp<'_>, k: &K, l: &V, r: &V) -> R<V> {
     it.binary(text, l.clone(), r.clone())
 }
 
+/// The iterators of the `for…of` loops a call is in, innermost last, each with how many values it gave.
+type Live = Vec<(Iter, u64)>;
+
+/// The same completion again: what an iterator is closed with, while the original goes on.
+fn again(c: &Ctl) -> Ctl {
+    match c {
+        Ctl::Throw(v) => Ctl::Throw(v.clone()),
+        Ctl::Ret(v) => Ctl::Ret(v.clone()),
+        Ctl::Brk(l) => Ctl::Brk(l.clone()),
+        Ctl::Cont(l) => Ctl::Cont(l.clone()),
+        Ctl::Abandon => Ctl::Abandon,
+    }
+}
+
+/// Closes the iterators left above `depth` (a loop that a `return` or an error left), innermost first, as a loop
+/// leaving by that way closes its own. An error from `return()` replaces a normal ending, never an error.
+#[cold]
+#[inline(never)]
+fn unwind(it: &Interp<'_>, live: &mut Live, depth: usize, mut flow: R<Exit>) -> R<Exit> {
+    while live.len() > depth {
+        let Some((iter, _)) = live.pop() else { break };
+        let done = match &flow {
+            Ok(_) => Ok(()),
+            Err(c) => Err(again(c)),
+        };
+        if let (Err(e), true) = (it.iter_close(&iter, done), flow.is_ok()) {
+            flow = Err(e);
+        }
+    }
+    flow
+}
+
 pub(crate) fn run(it: &Interp<'_>, code: &Code, cx: &Cx, regs: *mut V, pend: *mut Pending) -> R<V> {
+    let mut live = Live::new();
+    let mut flow = exec(it, code, cx, regs, pend, 0, &mut live);
+    if !live.is_empty() {
+        flow = unwind(it, &mut live, 0, flow);
+    }
+    match flow {
+        Ok(Exit::Ret(v)) => Ok(v),
+        Ok(Exit::Done) => unreachable!("the end of a guarded part, outside one"),
+        Err(e) => Err(e),
+    }
+}
+
+/// Runs from instruction `start` to a `return`, or to the end of a guarded part of a `try`.
+fn exec(
+    it: &Interp<'_>,
+    code: &Code,
+    cx: &Cx,
+    regs: *mut V,
+    pend: *mut Pending,
+    start: usize,
+    live: &mut Live,
+) -> R<Exit> {
     let ins = &code.ins[..];
     let ks = &code.k[..];
-    let mut pc = 0usize;
+    let mut pc = start;
     // SAFETY: beside the frame's registers; written by a `Lookup` before its `CallM` reads it.
     macro_rules! note {
         ($f:expr, $p:expr) => {
@@ -458,6 +513,103 @@ pub(crate) fn run(it: &Interp<'_>, code: &Code, cx: &Cx, regs: *mut V, pend: *mu
                 let v = template(it, parts, *text, regs, s as usize)?;
                 set!(d, v);
             }
+            I::ForInInit(b, src) => {
+                let target = take(r!(src));
+                let keys: Vec<V> = it.for_in_keys(&target)?.into_iter().map(V::Str).collect();
+                set!(b, target);
+                set!(b + 1, V::Obj(O::new(Kind::Array(keys), None)));
+                set!(b + 2, V::Num(0.0));
+            }
+            I::ForInNext(d, b, exit) => {
+                let V::Num(at) = *r!(b + 2) else { unreachable!() };
+                let mut at = at as usize;
+                let found = {
+                    let V::Obj(keys) = &*r!(b + 1) else { unreachable!() };
+                    let keys = keys.0.borrow();
+                    let Kind::Array(list) = &keys.kind else { unreachable!() };
+                    loop {
+                        match list.get(at) {
+                            None => break None,
+                            Some(V::Str(k)) => {
+                                at += 1;
+                                if it.for_in_has(&*r!(b), k) {
+                                    break Some(k.clone());
+                                }
+                            }
+                            Some(_) => unreachable!(),
+                        }
+                    }
+                };
+                set!(b + 2, V::Num(at as f64));
+                match found {
+                    Some(k) => set!(d, V::Str(k)),
+                    None => {
+                        set!(b + 1, V::Undef);
+                        pc = exit as usize;
+                    }
+                }
+            }
+            I::ForOfInit(src) => {
+                let v = take(r!(src));
+                live.push((it.get_iter(&v)?, 0));
+            }
+            I::ForOfNext(d, exit) => {
+                let Some((iter, n)) = live.last_mut() else {
+                    unreachable!()
+                };
+                *n += 1;
+                if *n > 50_000_000 && !matches!(iter, Iter::Array(..)) {
+                    live.pop();
+                    return it.unsupported("a loop ran more than 50 million times");
+                }
+                match it.iter_step(iter) {
+                    Ok(Some(v)) => set!(d, v),
+                    Ok(None) => {
+                        live.pop();
+                        pc = exit as usize;
+                    }
+                    Err(e) => {
+                        live.pop();
+                        return Err(e);
+                    }
+                }
+            }
+            I::ForOfEnd => {
+                let Some((iter, _)) = live.pop() else { unreachable!() };
+                it.iter_close(&iter, Ok(()))?;
+            }
+            I::Try(x) => {
+                let K::Try(g) = k!(x) else { unreachable!() };
+                let depth = live.len();
+                let mut flow = exec(it, code, cx, regs, pend, pc, live);
+                if live.len() > depth {
+                    flow = unwind(it, live, depth, flow);
+                }
+                if let (Err(Ctl::Throw(err)), Some((at, into))) = (&flow, g.catch) {
+                    // Code the translation cannot run is never swallowed by the app's own `catch`.
+                    if !it.is_unsupported(err) {
+                        let err = err.clone();
+                        if let Some(reg) = into {
+                            set!(reg, err);
+                        }
+                        flow = exec(it, code, cx, regs, pend, at as usize, live);
+                        if live.len() > depth {
+                            flow = unwind(it, live, depth, flow);
+                        }
+                    }
+                }
+                if let (Some(at), false) = (g.fin, matches!(flow, Err(Ctl::Abandon))) {
+                    match exec(it, code, cx, regs, pend, at as usize, live) {
+                        Ok(Exit::Done) => {}
+                        other => flow = unwind(it, live, depth, other),
+                    }
+                }
+                match flow {
+                    Ok(Exit::Done) => pc = g.after as usize,
+                    other => return other,
+                }
+            }
+            I::TryEnd | I::CatchEnd | I::FinallyEnd => return Ok(Exit::Done),
             I::Ex(d, x) => {
                 let K::Ex(f) = k!(x) else { unreachable!() };
                 let v = f(it, cx)?;
@@ -467,7 +619,7 @@ pub(crate) fn run(it: &Interp<'_>, code: &Code, cx: &Cx, regs: *mut V, pend: *mu
                 let K::St(f) = k!(x) else { unreachable!() };
                 match f(it, cx) {
                     Ok(()) => {}
-                    Err(Ctl::Ret(v)) => return Ok(v),
+                    Err(Ctl::Ret(v)) => return Ok(Exit::Ret(v)),
                     Err(e) => return Err(e),
                 }
             }
@@ -475,8 +627,13 @@ pub(crate) fn run(it: &Interp<'_>, code: &Code, cx: &Cx, regs: *mut V, pend: *mu
                 let K::Bind(b) = k!(x) else { unreachable!() };
                 b(it, cx, r!(s).clone())?;
             }
-            I::Ret(s) => return Ok(take(r!(s))),
-            I::RetUndef => return Ok(V::Undef),
+            I::BindRegs(x, s) => {
+                let K::Pat(pat) = k!(x) else { unreachable!() };
+                let v = take(r!(s));
+                bind_regs(it, regs, pat, v)?;
+            }
+            I::Ret(s) => return Ok(Exit::Ret(take(r!(s)))),
+            I::RetUndef => return Ok(Exit::Ret(V::Undef)),
             I::Throw(s) => return Err(Ctl::Throw(take(r!(s)))),
             I::Tdz(x) => {
                 let K::Name(n) = k!(x) else { unreachable!() };
@@ -484,6 +641,71 @@ pub(crate) fn run(it: &Interp<'_>, code: &Code, cx: &Cx, regs: *mut V, pend: *mu
                 return Err(Ctl::Throw(it.error("ReferenceError", &message)));
             }
         }
+    }
+}
+
+/// Binds `v` to a pattern whose names are registers of the frame (`plan::simple`), as the compiled closure binds it.
+fn bind_regs(it: &Interp<'_>, regs: *mut V, pat: &Pat, v: V) -> R<()> {
+    match pat {
+        Pat::Id { r, .. } => {
+            let reg = r
+                .get()
+                .and_then(Resolved::reg)
+                .expect("a name the plan keeps in a register");
+            // SAFETY: a register of this frame.
+            unsafe { *regs.add(reg as usize) = v };
+            Ok(())
+        }
+        Pat::Obj { props, .. } => {
+            if v.is_nullish() {
+                return it.type_error("Cannot destructure undefined or null");
+            }
+            for p in props.iter() {
+                let found = match &v {
+                    V::Obj(o) => o.plain_get(&p.key),
+                    _ => None,
+                };
+                let item = match found {
+                    Some(x) => x,
+                    None => it.get_str(&v, &p.key)?,
+                };
+                bind_regs(it, regs, &p.pat, item)?;
+            }
+            Ok(())
+        }
+        Pat::Arr { items, .. } => {
+            // A short array, as `[key, value]` of `Object.entries`, is read in place.
+            let direct = match &v {
+                V::Obj(o) => o.0.borrow().plain_items().map(|list| {
+                    (0..items.len())
+                        .map(|i| list.get(i).cloned().unwrap_or(V::Undef))
+                        .collect::<smallvec::SmallVec<[V; 4]>>()
+                }),
+                _ => None,
+            };
+            if let Some(values) = direct {
+                for (item, x) in items.iter().zip(values) {
+                    if let Some(item) = item {
+                        bind_regs(it, regs, &item.pat, x)?;
+                    }
+                }
+                return Ok(());
+            }
+            it.destructure(
+                &v,
+                items.len(),
+                false,
+                |i, fetch| {
+                    let x = fetch()?;
+                    match &items[i] {
+                        Some(item) => bind_regs(it, regs, &item.pat, x),
+                        None => Ok(()),
+                    }
+                },
+                |_| Ok(()),
+            )
+        }
+        Pat::Target { .. } => unreachable!("a pattern the plan keeps"),
     }
 }
 

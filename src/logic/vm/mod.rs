@@ -55,8 +55,24 @@ pub(crate) enum K {
     /// The parts of a template literal, a text or a value from the next register, and the length of the texts.
     Tpl(Box<[Option<&'static str>]>, usize),
     Ex(Ex),
+    /// A pattern the machine binds itself, into registers.
+    Pat(&'static Pat),
     St(St),
     Bind(Bind),
+    Try(Guard),
+}
+
+/// Where the parts of a `try` are: the handler with the register its error goes to, the `finally`, and what follows.
+pub(crate) struct Guard {
+    pub catch: Option<(u32, Option<Reg>)>,
+    pub fin: Option<u32>,
+    pub after: u32,
+}
+
+/// How a run of instructions ended: with a `return`, or at the end of the part of a `try` it was made for.
+pub(crate) enum Exit {
+    Ret(V),
+    Done,
 }
 
 pub(crate) struct Method {
@@ -150,6 +166,24 @@ pub(crate) enum I {
     Step(Reg, Reg, bool, bool),
     /// `++`/`--` of a name kept in a scope, with the update's node.
     StepVar(Reg, u32, bool, bool, u32),
+    /// `for (… in v)`: the keys to visit, from `v`, into three registers from the first: the value, its keys (an
+    /// array) and the place of the next one.
+    ForInInit(Reg, Reg),
+    /// The next key of a `for…in` whose registers start at the first, still there to be visited, into the second;
+    /// when there is none, jumps to the third.
+    ForInNext(Reg, Reg, u32),
+    /// `for (… of v)`: the iterator over `v`, kept on the frame's stack of them.
+    ForOfInit(Reg),
+    /// The next value of the innermost iterator into the register; when there is none, the iterator is dropped and
+    /// it jumps.
+    ForOfNext(Reg, u32),
+    /// The innermost iterator, left before it ran out (`break`): closed and dropped.
+    ForOfEnd,
+    /// A `try`: what runs from the next instruction to its `TryEnd` is guarded as the entry says.
+    Try(u32),
+    TryEnd,
+    CatchEnd,
+    FinallyEnd,
     Jmp(u32),
     JmpT(Reg, u32),
     JmpF(Reg, u32),
@@ -170,6 +204,8 @@ pub(crate) enum I {
     Ex(Reg, u32),
     St(u32),
     Bind(u32, Reg),
+    /// The value in the register bound to a pattern whose names are registers.
+    BindRegs(u32, Reg),
     Ret(Reg),
     RetUndef,
     Throw(Reg),
