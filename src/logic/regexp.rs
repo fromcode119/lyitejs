@@ -99,6 +99,31 @@ impl<'h> Caps<'h> {
     }
 }
 
+/// A pattern built from data that needs the backtracking engine may still run there when it is short and no group is
+/// repeated: with no repeated group, no input can make it take more than a polynomial number of steps in the pattern's
+/// size (a router builds `^/docs(?:(?=/|$))` from a route's path, and that is all of it).
+fn small_and_flat(src: &str) -> bool {
+    if src.len() > 256 {
+        return false;
+    }
+    let (mut in_class, mut escaped, mut prev) = (false, false, ' ');
+    for c in src.chars() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if in_class {
+            in_class = c != ']';
+        } else if c == '[' {
+            in_class = true;
+        } else if matches!(c, '*' | '+' | '{') && prev == ')' {
+            return false;
+        }
+        prev = if escaped { ' ' } else { c };
+    }
+    true
+}
+
 impl Re {
     /// A JavaScript pattern with its flags. `trusted`: the pattern is written in the program's own code; only
     /// such a pattern may run on the backtracking engine, so a pattern built from data runs in linear time or is
@@ -126,7 +151,7 @@ impl Re {
             })
         };
         if t.backtracks {
-            if trusted {
+            if trusted || small_and_flat(src) {
                 return full();
             }
             return Err(Refused::Unsupported(format!(
@@ -1139,5 +1164,19 @@ impl Interp<'_> {
         let method = format!("re.{symbol}");
         let method = super::builtins::method_for(&rx, &method[3..]).unwrap_or("re.exec");
         self.regexp_method(method, &rx, &[V::Str(s)]).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod flat_tests {
+    use super::small_and_flat;
+
+    #[test]
+    fn a_data_pattern_with_no_repeated_group_may_backtrack() {
+        assert!(small_and_flat(r"^\/dashboard(?:(?=\/|$))"));
+        assert!(small_and_flat(r"^\/a\/([^\/]+?)\/*$"));
+        assert!(!small_and_flat(r"^(a+)+$"));
+        assert!(!small_and_flat(r"^(?:a|b)*(?=c)"));
+        assert!(!small_and_flat(&format!("^{}", "a".repeat(300))));
     }
 }

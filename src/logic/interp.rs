@@ -127,6 +127,8 @@ pub struct Interp<'p> {
     /// Module values, by `Program::global_index`; `None` until first read.
     pub(crate) globals: RefCell<Vec<Option<V>>>,
     busy: RefCell<HashSet<String, foldhash::fast::RandomState>>,
+    /// How many modules are running their top level (`boot`, `evaluate_module`).
+    booting: Cell<u32>,
     pub(crate) natives: RefCell<HashMap<&'static str, V, foldhash::fast::RandomState>>,
     /// The same built-ins by the address of the name they were asked for with: a built-in is asked for by the
     /// same static name again and again, and an address is found without hashing the text.
@@ -193,6 +195,7 @@ impl<'p> Interp<'p> {
             prog,
             globals: RefCell::new(vec![None; prog.global_count()]),
             busy: RefCell::new(HashSet::default()),
+            booting: Cell::new(0),
             natives: RefCell::new(HashMap::default()),
             natives_at: RefCell::new(HashMap::default()),
             root: Scope::root(),
@@ -239,6 +242,8 @@ impl<'p> Interp<'p> {
     /// module evaluation (which runs again next time, as a failed dynamic import does).
     pub fn end_render(&self) {
         self.jobs.0.borrow_mut().clear();
+        self.jobs.1.borrow_mut().clear();
+        self.jobs.3.set(0.0);
         self.visiting.borrow_mut().clear();
         self.busy.borrow_mut().clear();
         self.react.reset();
@@ -294,6 +299,10 @@ impl<'p> Interp<'p> {
         o.set_own("name", V::str(name));
         o.set_own("message", V::str(message));
         o.set_own("stack", V::str(&format!("{name}: {message}")));
+        // As in JavaScript, none of these shows in `JSON.stringify(error)` or `Object.keys(error)`.
+        for key in ["name", "message", "stack"] {
+            o.hide(key);
+        }
         V::Obj(o)
     }
     pub fn type_error<T>(&self, message: impl AsRef<str>) -> R<T> {
@@ -301,6 +310,12 @@ impl<'p> Interp<'p> {
     }
     pub fn unsupported<T>(&self, what: impl AsRef<str>) -> R<T> {
         Err(Ctl::Throw(self.error("LyiteUnsupported", what.as_ref())))
+    }
+
+    /// Whether a module-level value is being computed (`const prefix = Math.random()`): that runs once for the
+    /// process, as it does under Node, and not once per render.
+    pub fn initialising(&self) -> bool {
+        self.booting.get() > 0 || !self.busy.borrow().is_empty()
     }
 
     // ---- module values ---------------------------------------------------------------------------------------
@@ -2141,6 +2156,7 @@ impl<'p> Interp<'p> {
                         "BigInt" => Some(matches!(&d.kind, Kind::Prim(p) if super::bigint::is_bigint(p))),
                         "URLSearchParams" => Some(d.props.contains_key("@@list")),
                         "Request" => Some(d.props.contains_key("@@request")),
+                        "Response" => Some(d.props.contains_key("@@response")),
                         "Headers" => Some(d.props.contains_key("@@headers")),
                         "Function" => Some(matches!(
                             d.kind,
@@ -3327,9 +3343,16 @@ impl<'p> Interp<'p> {
             let Some(list) = self.prog.effects(id) else {
                 continue;
             };
-            for e in list.map_err(|m| Ctl::Throw(self.error("Error", &m)))? {
-                self.eval(e, &cx)?;
+            self.booting.set(self.booting.get() + 1);
+            let ran = list
+                .map_err(|m| Ctl::Throw(self.error("Error", &m)))
+                .and_then(|list| list.iter().try_for_each(|e| self.eval(e, &cx).map(drop)));
+            self.booting.set(self.booting.get() - 1);
+            if ran.is_err() {
+                // Half a module is not a module: the next render runs it again, from its start.
+                self.evaluated.borrow_mut().remove(id.as_str());
             }
+            ran?;
         }
         Ok(())
     }

@@ -75,11 +75,13 @@ impl Translator {
     }
 
     /// Translates the server build a build file names into its program.
-    pub fn translate(&self, build_file: &Path) -> Result<String, String> {
-        self.node(
-            &["build", &build_file.to_string_lossy()],
-            build_file.parent().unwrap_or(Path::new(".")),
-        )
-        .map(|text| text.lines().next().unwrap_or("").to_string())
+    pub fn translate(&self, build_file: &Path, allow_problems: bool) -> Result<String, String> {
+        let file = build_file.to_string_lossy();
+        let mut args = vec!["build", &*file];
+        if allow_problems {
+            args.push("--allow-problems");
+        }
+        self.node(&args, build_file.parent().unwrap_or(Path::new(".")))
+            .map(|text| text.lines().next().unwrap_or("").to_string())
     }
 }

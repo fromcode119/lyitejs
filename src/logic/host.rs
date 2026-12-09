@@ -195,10 +195,13 @@ impl Interp<'_> {
                 p.hide("@@Symbol.iterator");
             });
         }
+        if n == "Response" {
+            return self.response_prototype();
+        }
         self.cached_proto("Request.prototype", |_| {})
     }
 
-    fn header_list(&self, h: &V) -> R<Vec<(String, String)>> {
+    pub(super) fn header_list(&self, h: &V) -> R<Vec<(String, String)>> {
         let list = match h.obj().and_then(|o| o.own("@@headers")) {
             Some(Slot::Data(l)) => l,
             _ => return self.type_error("Illegal invocation"),
@@ -211,7 +214,7 @@ impl Interp<'_> {
         Ok(out)
     }
 
-    fn set_header_list(&self, h: &V, list: Vec<(String, String)>) {
+    pub(super) fn set_header_list(&self, h: &V, list: Vec<(String, String)>) {
         if let Some(o) = h.obj() {
             let pairs = list
                 .into_iter()

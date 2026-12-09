@@ -841,11 +841,14 @@ impl<'p> Interp<'p> {
     pub fn host_value(&self, n: &str) -> V {
         match n {
             "queueMicrotask" => self.native("queueMicrotask"),
+            "setTimeout" => self.native("setTimeout"),
+            "clearTimeout" => self.native("clearTimeout"),
             "structuredClone" => self.native("structuredClone"),
             "Request" => self.native("Request"),
             "Headers" => self.native("Headers"),
             // For `instanceof Response`, which nothing made here is; a program cannot make one.
             "Response" => self.native("Response"),
+            "fetch" => self.native("fetch"),
             "node:fs#readFileSync" | "fs#readFileSync" => self.native("fs.readFileSync"),
             "atob" => self.native("atob"),
             "btoa" => self.native("btoa"),
@@ -908,7 +911,7 @@ impl<'p> Interp<'p> {
         if n.starts_with("React") {
             return self.react_static(n, key);
         }
-        if matches!(n, "Request" | "Headers") && key == "prototype" {
+        if matches!(n, "Request" | "Headers" | "Response") && key == "prototype" {
             return Ok(Some(V::Obj(self.host_prototype(n))));
         }
         // The prototype of an error type, so a class can extend it (`class ColorError extends Error`); the
@@ -1097,6 +1100,9 @@ impl<'p> Interp<'p> {
                 }
                 if !self.has(inst, "name") {
                     self.define(inst, "name", V::str(n));
+                    if let V::Obj(o) = inst {
+                        o.hide("name");
+                    }
                 }
                 self.define(inst, "stack", V::str(""));
                 if let V::Obj(o) = inst {
@@ -1259,7 +1265,7 @@ impl<'p> Interp<'p> {
             "URL" | "URLSearchParams" => self.construct_url(n, &args)?,
             "Request" => self.construct_request(&args)?,
             "Headers" => self.construct_headers(&a(0))?,
-            "Response" => return self.unsupported("new Response()"),
+            "Response" => self.construct_response(&args)?,
             "Promise" => self.construct_promise(&args)?,
             "Symbol" => return self.type_error("Symbol is not a constructor"),
             "BigInt" => return self.type_error("BigInt is not a constructor"),
@@ -1343,10 +1349,13 @@ impl<'p> Interp<'p> {
             "structuredClone" | "Request" | "Headers" | "Response" | "headers" | "signal" => {
                 return self.host_native(name, &this, args)
             }
+            "fetch" | "response" => return self.fetch_native(name, &this, args),
             "url" | "usp" => return self.url_method(name, &this, args),
             "fs" => return self.fs_native(name, args),
             "intl" => return self.intl_method(name, &this, args),
-            "promise" | "Promise" | "queueMicrotask" => return self.promise_native(name, &this, args),
+            "promise" | "Promise" | "queueMicrotask" | "setTimeout" | "clearTimeout" => {
+                return self.promise_native(name, &this, args)
+            }
             "bigint" | "BigInt" => return self.bigint_native(name, &this, args),
             "Object" | "Reflect" | "o" | "species" | "re" => {
                 if let Some(v) = self.object_native(name, &this, args)? {
@@ -1694,6 +1703,11 @@ impl<'p> Interp<'p> {
                 V::Num(r)
             }
             "Math.round" => V::Num((self.to_num(&a(0))? + 0.5).floor()),
+            "Math.random" if self.initialising() => {
+                use std::hash::{BuildHasher, Hasher};
+                let bits = std::collections::hash_map::RandomState::new().build_hasher().finish() >> 11;
+                V::Num(bits as f64 / (1u64 << 53) as f64)
+            }
             "Math.random" => {
                 return self.unsupported("Math.random while rendering (the output would differ every time)")
             }

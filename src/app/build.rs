@@ -36,7 +36,9 @@ fn vite(app: &Path, config: &str, what: &str) -> Result<(), String> {
     ))
 }
 
-pub fn build(app: &Path) -> Result<Built, String> {
+/// Builds the app. Code the translator cannot translate fails the build unless `allow_problems`: the program is then
+/// written anyway, and a render that reaches such code fails.
+pub fn build(app: &Path, allow_problems: bool) -> Result<Built, String> {
     let app = app.canonicalize().map_err(|e| format!("{}: {e}", app.display()))?;
     let translator = Translator::find()?;
     let found = translator.prepare(&app)?;
@@ -53,7 +55,7 @@ pub fn build(app: &Path) -> Result<Built, String> {
     say("browser build done");
     vite(&app, &format!("{OUT}/vite.ssr.ts"), "server")?;
     say("server build done");
-    let summary = translator.translate(&out.join("build.json"))?;
+    let summary = translator.translate(&out.join("build.json"), allow_problems)?;
     say(summary
         .trim_start_matches(&*out.to_string_lossy())
         .trim_start_matches('/'));
