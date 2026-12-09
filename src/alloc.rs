@@ -12,9 +12,11 @@
 //! A keeping thread cuts its small blocks from memory of its own, one region reserved for all of them, instead of
 //! asking the system for each: a block then costs its class's size and nothing more, where the system's allocator
 //! adds a header and a minimum size to every one. A server holds a hundred thousand of them, a program's whole
-//! parsed form among them, so that is a tenth of its memory. A block cut from the region is never given back to the
-//! system, only reused: freed on a thread that keeps blocks it goes on that thread's list, on any other thread on a
-//! list shared by all, which a keeping thread takes from when its own is empty. A block the system made (on a thread
+//! parsed form among them, so that is a tenth of its memory. A block cut from the region is reused: freed on a
+//! thread that keeps blocks it goes on that thread's list, on any other thread on a list shared by all, which a
+//! keeping thread takes from when its own is empty. After a collection, [`release_free_pages`] gives the system
+//! back the whole pages that only free blocks of a thread's lists cover, so the region does not stay at the most a
+//! render ever held. A block the system made (on a thread
 //! that does not keep, or once the region is used up) is given back past [`KEEP`] free blocks per class, as before.
 //!
 //! Opt in from a binary: `#[global_allocator] static A: lyite::alloc::Small = lyite::alloc::Small;`, then
@@ -57,12 +59,28 @@ struct Local {
     /// Where the next block is cut, and where the thread's chunk of the region ends.
     next: Cell<usize>,
     end: Cell<usize>,
+    /// Runs of the region this thread gave back to the system ([`release_free_pages`]), start and end: blocks are
+    /// cut from them again before a new chunk is taken.
+    spare: UnsafeCell<[(usize, usize); SPARE]>,
+    spares: Cell<usize>,
 }
+
+/// The most runs a thread keeps given back at once; past it, free blocks stay on their lists.
+const SPARE: usize = 512;
+/// The system's page, the smallest piece the system takes back.
+const PAGE: usize = 4096;
 
 thread_local! {
     // No destructor, so it can be used at any moment, even while the thread ends.
     static LOCAL: Local = const {
-        Local { on: Cell::new(false), lists: UnsafeCell::new([EMPTY; CLASSES]), next: Cell::new(0), end: Cell::new(0) }
+        Local {
+            on: Cell::new(false),
+            lists: UnsafeCell::new([EMPTY; CLASSES]),
+            next: Cell::new(0),
+            end: Cell::new(0),
+            spare: UnsafeCell::new([(0, 0); SPARE]),
+            spares: Cell::new(0),
+        }
     };
     // Registered by `keep_freed_blocks`: when the thread ends it returns the kept blocks to the system.
     static END: EndOfThread = const { EndOfThread };
@@ -217,6 +235,16 @@ fn cut(l: &Local, c: usize) -> Option<*mut u8> {
 
 #[cold]
 fn cut_slow(l: &Local, size: usize) -> Option<*mut u8> {
+    // A run given back to the system comes first: its pages are memory again only once a block is cut from them.
+    let n = l.spares.get();
+    if n > 0 {
+        let (start, end) = unsafe { (*l.spare.get())[n - 1] };
+        l.spares.set(n - 1);
+        // Every run is longer than a page, so longer than any block.
+        l.next.set(start + size);
+        l.end.set(end);
+        return Some(start as *mut u8);
+    }
     let base = reserve();
     if base <= 1 {
         return None;
@@ -249,6 +277,134 @@ pub fn return_memory_to_system() {
             mallopt(M_TRIM_THRESHOLD, 256 << 10);
         }
     }
+}
+
+/// Gives the system back every whole page of the region that only free blocks of this thread's lists cover, and
+/// keeps each such run of free blocks to cut new blocks from, instead of on the lists. For a thread that keeps
+/// freed blocks, after a collection: the region otherwise stays at the most a render ever held, though most of it
+/// may be free again. Allocates nothing through this allocator, so the lists hold still while it runs.
+pub fn release_free_pages() {
+    let _ = LOCAL.try_with(|l| {
+        if !l.on.get() || BASE.load(Ordering::Relaxed) <= 1 {
+            return;
+        }
+        // SAFETY: only this thread touches its lists, and nothing below allocates through them.
+        unsafe { release_from(l) }
+    });
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+unsafe fn give_back(start: usize, len: usize) {
+    extern "C" {
+        fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
+    }
+    // Linux: the pages go at once and read as zeros when next touched. Apple's systems take them back only with
+    // this advice, which also takes them off the process's footprint.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const ADVICE: i32 = 4; // MADV_DONTNEED
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const ADVICE: i32 = 7; // MADV_FREE_REUSABLE
+                           // SAFETY: whole pages of the region that no live block is on; what they held is never read again.
+    unsafe { madvise(start as *mut u8, len, ADVICE) };
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
+unsafe fn give_back(_: usize, _: usize) {}
+
+unsafe fn release_from(l: &Local) {
+    let lists = unsafe { &mut *l.lists.get() };
+    let mut count = 0usize;
+    for list in lists.iter() {
+        let mut p = list.head;
+        while !p.is_null() {
+            count += in_region(p) as usize;
+            p = unsafe { *(p as *mut *mut u8) };
+        }
+    }
+    if count == 0 || l.spares.get() == SPARE {
+        return;
+    }
+    // Each free block of the region: where it starts and its size, a size of 0 once it is given back.
+    let Ok(layout) = Layout::array::<(usize, usize)>(count) else {
+        return;
+    };
+    let table = unsafe { System.alloc(layout) } as *mut (usize, usize);
+    if table.is_null() {
+        return;
+    }
+    // SAFETY: `count` slots, each written below before it is read.
+    let blocks = unsafe { std::slice::from_raw_parts_mut(table, count) };
+    let mut n = 0;
+    for (c, list) in lists.iter().enumerate() {
+        let mut p = list.head;
+        while !p.is_null() {
+            if in_region(p) {
+                blocks[n] = (p as usize, (c + 1) * STEP);
+                n += 1;
+            }
+            p = unsafe { *(p as *mut *mut u8) };
+        }
+    }
+    blocks.sort_unstable();
+    // Each run of free blocks one after another that covers a whole page: its pages go back, and the run is kept
+    // to cut from, so the blocks in it leave their lists.
+    let before = l.spares.get();
+    let mut i = 0;
+    while i < count && l.spares.get() < SPARE {
+        let start = blocks[i].0;
+        let mut end = start + blocks[i].1;
+        let mut j = i + 1;
+        while j < count && blocks[j].0 == end {
+            end += blocks[j].1;
+            j += 1;
+        }
+        let first = (start + PAGE - 1) & !(PAGE - 1);
+        let last = end & !(PAGE - 1);
+        if last > first {
+            for block in &mut blocks[i..j] {
+                block.1 = 0;
+            }
+            let k = l.spares.get();
+            unsafe { (*l.spare.get())[k] = (start, end) };
+            l.spares.set(k + 1);
+        }
+        i = j;
+    }
+    if l.spares.get() > before {
+        // The lists again, without the blocks of the runs kept; their links are read here, so their pages go back
+        // only after.
+        for list in lists.iter_mut() {
+            let mut kept: *mut u8 = null_mut();
+            let mut tail: *mut u8 = null_mut();
+            let mut p = list.head;
+            while !p.is_null() {
+                let next = unsafe { *(p as *mut *mut u8) };
+                let gone = in_region(p)
+                    && blocks
+                        .binary_search_by(|b| b.0.cmp(&(p as usize)))
+                        .is_ok_and(|at| blocks[at].1 == 0);
+                if !gone {
+                    if tail.is_null() {
+                        kept = p;
+                    } else {
+                        unsafe { *(tail as *mut *mut u8) = p };
+                    }
+                    tail = p;
+                }
+                p = next;
+            }
+            if !tail.is_null() {
+                unsafe { *(tail as *mut *mut u8) = null_mut() };
+            }
+            list.head = kept;
+        }
+        for k in before..l.spares.get() {
+            let (start, end) = unsafe { (*l.spare.get())[k] };
+            let first = (start + PAGE - 1) & !(PAGE - 1);
+            unsafe { give_back(first, (end & !(PAGE - 1)) - first) };
+        }
+    }
+    unsafe { System.dealloc(table as *mut u8, layout) };
 }
 
 /// Makes this thread keep small freed blocks for reuse, for the rest of its life. For a thread that renders;

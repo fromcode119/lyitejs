@@ -90,3 +90,33 @@ fn blocks_of_a_keeping_thread_are_freed_by_one_that_does_not() {
         check(&freed, 1);
     }
 }
+
+#[test]
+fn pages_given_back_are_cut_again_without_harm() {
+    thread::spawn(|| {
+        lyite::alloc::keep_freed_blocks();
+        for round in 0..30u8 {
+            // Many blocks, one in a hundred kept: most pages end up covered by free blocks only.
+            let mut all = fill(40_000, round);
+            let kept: Vec<Vec<u8>> = all.iter().step_by(100).cloned().collect();
+            all.clear();
+            drop(all);
+            lyite::alloc::release_free_pages();
+            for (i, b) in kept.iter().enumerate() {
+                let n = i * 100;
+                assert_eq!(b.len(), 1 + (n * 7) % 300);
+                assert!(
+                    b.iter().all(|&x| x == round.wrapping_add(n as u8)),
+                    "kept block {i} was overwritten"
+                );
+            }
+            // Blocks cut from the runs given back hold what is written to them.
+            let again = fill(20_000, round.wrapping_add(3));
+            check(&again, round.wrapping_add(3));
+            lyite::alloc::release_free_pages();
+            check(&again, round.wrapping_add(3));
+        }
+    })
+    .join()
+    .unwrap();
+}

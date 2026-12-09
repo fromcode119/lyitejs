@@ -4,6 +4,9 @@ What changed in each version of lyite.js, newest first.
 
 ## Unreleased
 
+- A server gives back the memory a render no longer holds: after a collection, the whole pages of its small-block
+  region that only free blocks cover go back to the system, and new blocks are cut from them again. A translated
+  app's server no longer stays at the most its first render held.
 - `fetch` over https: the server's certificate chain and name are checked against the system's trusted certificates
   (rustls); `--fetch-ca <file.pem>` adds a private authority.
 - A class made the ES5 way (a function whose prototype inherits `React.Component`, calling `Component.call(this, props,
