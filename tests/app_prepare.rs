@@ -101,7 +101,7 @@ fn rust_prepare_matches_the_typescript_one() {
             .unwrap();
         assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
         lyite::app::prepare::prepare(&b).unwrap_or_else(|e| panic!("{name}: {e}"));
-                let (sa, sb) = (snapshot(&a), snapshot(&b));
+        let (sa, sb) = (snapshot(&a), snapshot(&b));
         let names: Vec<_> = sa.iter().map(|x| &x.0).collect();
         assert_eq!(names, sb.iter().map(|x| &x.0).collect::<Vec<_>>(), "{name}: files");
         for ((n, x), (_, y)) in sa.iter().zip(sb.iter()) {

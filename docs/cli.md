@@ -44,7 +44,7 @@ $ lyite builtins <candidates.json|->                               # which of th
 
 ## The compiler
 
-Compiling pages and translating apps happens before the server runs, in the compiler in `compiler/` (Node 22.18 or newer):
+Compiling pages happens before the server runs, in the compiler in `compiler/` (Node 22.18 or newer). `lyite build` translates an app without it; the compiler's `build` and `app` commands stay as the reference the Rust translator is tested against:
 
 ```terminal
 $ node compiler/src/cli.ts build   <build.json> [--allow-problems]

@@ -407,8 +407,7 @@ fn find_arg_and_visit<'a>(e: &Expression<'a>, arg: Span, v: &mut Routers) {
 
 /// Writes `<app>/.lyite/` for the app and says what it found.
 pub fn prepare(app_dir: &Path) -> Result<Prepared, String> {
-    let dir = std::path::absolute(app_dir)
-        .map_err(|e| format!("{}: {e}", app_dir.display()))?;
+    let dir = std::path::absolute(app_dir).map_err(|e| format!("{}: {e}", app_dir.display()))?;
     let index = dir.join("index.html");
     if !index.exists() {
         return Err(format!(
