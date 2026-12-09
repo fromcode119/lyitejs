@@ -510,6 +510,16 @@ fn exec(
                 let v = !strict_eq(r!(a), r!(b));
                 set!(d, V::Bool(v));
             }
+            I::StrictEqK(d, a, x) => {
+                let K::Val(c) = k!(x) else { unreachable!() };
+                let v = strict_eq(r!(a), c);
+                set!(d, V::Bool(v));
+            }
+            I::StrictNeK(d, a, x) => {
+                let K::Val(c) = k!(x) else { unreachable!() };
+                let v = !strict_eq(r!(a), c);
+                set!(d, V::Bool(v));
+            }
             I::Not(d, a) => {
                 let v = !r!(a).truthy();
                 set!(d, V::Bool(v));
@@ -593,6 +603,28 @@ fn exec(
             }
             I::JmpF(c, l) => {
                 if !r!(c).truthy() {
+                    pc = l as usize;
+                }
+            }
+            I::JmpEq(a, b, l) => {
+                if strict_eq(r!(a), r!(b)) {
+                    pc = l as usize;
+                }
+            }
+            I::JmpNe(a, b, l) => {
+                if !strict_eq(r!(a), r!(b)) {
+                    pc = l as usize;
+                }
+            }
+            I::JmpEqK(a, x, l) => {
+                let K::Val(c) = k!(x) else { unreachable!() };
+                if strict_eq(r!(a), c) {
+                    pc = l as usize;
+                }
+            }
+            I::JmpNeK(a, x, l) => {
+                let K::Val(c) = k!(x) else { unreachable!() };
+                if !strict_eq(r!(a), c) {
                     pc = l as usize;
                 }
             }
