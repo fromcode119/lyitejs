@@ -1,0 +1,5 @@
+lyite: server entry: written from the client entry
+lyite: browser build done
+lyite: server build done
+lyite: program.json: 266 declarations, 0 modules, entries renderPage; 42 ms
+lyite: serving 0 templates, 0 pages and 1 program entries on 127.0.0.1:3000

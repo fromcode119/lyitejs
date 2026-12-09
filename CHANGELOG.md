@@ -18,6 +18,10 @@ What changed in each version of lyite.js, newest first.
   (it runs once per process, as under Node), and a module whose top level failed runs again on the next render.
 - A data pattern that needs the backtracking engine but is short and has no repeated group (a router's route
   matcher) is accepted.
+- The translator is ported from TypeScript to Rust, so that `lyite build` needs no Node: the parser (oxc, MIT,
+  pinned) reads TypeScript, TSX and JavaScript, and the translation of a build file writes `program.json` and
+  `program.data` byte for byte as the TypeScript translator did, in about a third of the time and a sixth to a
+  third of the memory.
 
 ## 0.3.0 · 9 December 2026
 

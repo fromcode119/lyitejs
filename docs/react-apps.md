@@ -23,8 +23,9 @@ Required:
 - `package.json` and `index.html` with `<script type="module" src="...">` for the client entry, as `npm create vite`
   makes them. `vite` is installed in the app (`npm install`).
 - The client entry calls `root.render(<Tree />)` at its top level, as the Vite templates do.
-- Node 22.18 or newer on the machine that builds. The server itself runs no JavaScript. The translator is written
-  in TypeScript today and is being rewritten in Rust; `lyite build` is the only command that calls it.
+- Node 22.18 or newer on the machine that builds. The server itself runs no JavaScript. Vite, which bundles the app,
+  is Node; so is the step that reads `index.html` and the client entry and writes the Vite configs. The translation
+  of the server bundle into the program is Rust, in the `lyite` binary: it needs no Node and no npm.
 
 Optional: `lyite.json`, only for an app that keeps its server render somewhere else:
 

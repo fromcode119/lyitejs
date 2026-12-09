@@ -20,6 +20,7 @@ pub mod react;
 pub mod report;
 pub mod server;
 pub mod text;
+pub mod translator;
 
 use minijinja::value::{Kwargs, Rest, Value, ValueKind};
 use minijinja::{AutoEscape, Environment, ErrorKind, Output, State};
