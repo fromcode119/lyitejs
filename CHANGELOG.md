@@ -4,6 +4,9 @@ What changed in each version of lyite.js, newest first.
 
 ## Unreleased
 
+- `Intl.Locale.prototype.maximize` and the locale canonicalisation that uses it find a language in the packed
+  likely-subtags table by halving its sorted text, instead of building a map of its 7,000 lines on first use. That
+  map stayed for the life of the process: a server whose app calls it holds about 1 MB less.
 - A shape takes 48 bytes, not 72. A shape that leads to one other holds it in place, and a list or map is boxed
   only for a shape that leads to several.
 - A long-lived world seals what its first render left reachable: module values, kept values, their scopes and
