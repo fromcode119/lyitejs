@@ -1317,6 +1317,17 @@ impl<'p> Interp<'p> {
     /// A built-in found by its name: the family from the start of it, then the built-in.
     fn call_native_by_name(&self, name: &'static str, this: V, args: &[V]) -> R<V> {
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
+        // The few the render calls most, ahead of the long match below, which tests its names one after another.
+        match name {
+            "Array.isArray" => return Ok(V::Bool(args.first().and_then(V::obj).is_some_and(|o| o.is_array()))),
+            "Boolean" => return Ok(V::Bool(args.first().is_some_and(V::truthy))),
+            "String" => match args.first() {
+                Some(V::Str(s)) => return Ok(V::Str(s.clone())),
+                Some(V::Num(_) | V::Bool(_) | V::Null | V::Undef) => return Ok(V::Str(self.to_str(&args[0])?)),
+                _ => {}
+            },
+            _ => {}
+        }
         let prefix = match name.as_bytes().iter().position(|&b| b == b'.') {
             Some(dot) => &name[..dot],
             None => name,
