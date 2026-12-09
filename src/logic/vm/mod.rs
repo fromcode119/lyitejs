@@ -75,6 +75,8 @@ pub(crate) struct Guard {
 pub(crate) enum Exit {
     Ret(V),
     Done,
+    /// One instruction was run (see `run::step`): where the next is.
+    Next(usize),
 }
 
 pub(crate) struct Method {

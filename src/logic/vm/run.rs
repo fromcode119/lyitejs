@@ -82,7 +82,7 @@ fn binop(it: &Interp<'_>, k: &K, l: &V, r: &V) -> R<V> {
 }
 
 /// The iterators of the `for…of` loops a call is in, innermost last, each with how many values it gave.
-type Live = Vec<(Iter, u64)>;
+pub(crate) type Live = Vec<(Iter, u64)>;
 
 /// The same completion again: what an iterator is closed with, while the original goes on.
 fn again(c: &Ctl) -> Ctl {
@@ -115,19 +115,35 @@ fn unwind(it: &Interp<'_>, live: &mut Live, depth: usize, mut flow: R<Exit>) -> 
 
 pub(crate) fn run(it: &Interp<'_>, code: &Code, cx: &Cx, regs: *mut V, pend: *mut Pending) -> R<V> {
     let mut live = Live::new();
-    let mut flow = exec(it, code, cx, regs, pend, 0, &mut live);
+    let mut flow = exec::<false>(it, code, cx, regs, pend, 0, &mut live);
     if !live.is_empty() {
         flow = unwind(it, &mut live, 0, flow);
     }
     match flow {
         Ok(Exit::Ret(v)) => Ok(v),
-        Ok(Exit::Done) => unreachable!("the end of a guarded part, outside one"),
+        Ok(Exit::Done | Exit::Next(_)) => unreachable!("the end of a guarded part, outside one"),
         Err(e) => Err(e),
     }
 }
 
-/// Runs from instruction `start` to a `return`, or to the end of a guarded part of a `try`.
-fn exec(
+/// Runs one instruction of `code` from `pc` (for the machine-code tier, which leaves to the machine what it does not
+/// compile) and gives the place of the next one.
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+pub(crate) fn step(
+    it: &Interp<'_>,
+    code: &Code,
+    cx: &Cx,
+    regs: *mut V,
+    pend: *mut Pending,
+    pc: usize,
+    live: &mut Live,
+) -> R<Exit> {
+    exec::<true>(it, code, cx, regs, pend, pc, live)
+}
+
+/// Runs from instruction `start` to a `return`, or to the end of a guarded part of a `try`; with `ONE`, only the
+/// instruction at `start`.
+fn exec<const ONE: bool>(
     it: &Interp<'_>,
     code: &Code,
     cx: &Cx,
@@ -172,7 +188,14 @@ fn exec(
             set!($d, v);
         }};
     }
+    let mut stepped = false;
     loop {
+        if ONE {
+            if stepped {
+                return Ok(Exit::Next(pc));
+            }
+            stepped = true;
+        }
         let i = unsafe { *ins.get_unchecked(pc) };
         pc += 1;
         match i {
@@ -577,11 +600,19 @@ fn exec(
             }
             I::Jmp(l) => pc = l as usize,
             I::Back(l, id) => {
-                pc = super::jit::back(code, id, l, regs).map_or(l as usize, |n| n as usize);
+                let n = super::jit::back(it, code, cx, regs, pend, live, id, l);
+                if n == super::jit::FINISH {
+                    return super::jit::finish();
+                }
+                pc = n as usize;
             }
             I::BackT(c, l, id) => {
                 if r!(c).truthy() {
-                    pc = super::jit::back(code, id, l, regs).map_or(l as usize, |n| n as usize);
+                    let n = super::jit::back(it, code, cx, regs, pend, live, id, l);
+                    if n == super::jit::FINISH {
+                        return super::jit::finish();
+                    }
+                    pc = n as usize;
                 }
             }
             I::JmpT(c, l) => {
@@ -718,7 +749,7 @@ fn exec(
             I::Try(x) => {
                 let K::Try(g) = k!(x) else { unreachable!() };
                 let depth = live.len();
-                let mut flow = exec(it, code, cx, regs, pend, pc, live);
+                let mut flow = exec::<false>(it, code, cx, regs, pend, pc, live);
                 if live.len() > depth {
                     flow = unwind(it, live, depth, flow);
                 }
@@ -729,14 +760,14 @@ fn exec(
                         if let Some(reg) = into {
                             set!(reg, err);
                         }
-                        flow = exec(it, code, cx, regs, pend, at as usize, live);
+                        flow = exec::<false>(it, code, cx, regs, pend, at as usize, live);
                         if live.len() > depth {
                             flow = unwind(it, live, depth, flow);
                         }
                     }
                 }
                 if let (Some(at), false) = (g.fin, matches!(flow, Err(Ctl::Abandon))) {
-                    match exec(it, code, cx, regs, pend, at as usize, live) {
+                    match exec::<false>(it, code, cx, regs, pend, at as usize, live) {
                         Ok(Exit::Done) => {}
                         other => flow = unwind(it, live, depth, other),
                     }

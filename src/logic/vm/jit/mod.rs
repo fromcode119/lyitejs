@@ -18,15 +18,42 @@ use std::cell::Cell;
 mod analysis;
 #[cfg(feature = "jit")]
 mod lower;
+#[cfg(feature = "jit")]
+mod tmpl;
 
-use super::Code;
+use super::{Code, Exit, Pending};
+use crate::logic::interp::{Cx, Interp, R};
 use crate::logic::value::V;
 
-/// A compiled loop: given the frame's registers, runs it from its header and returns the instruction to go on at,
-/// or [`NO_ENTRY`] when a register did not hold what the loop was compiled for (nothing was run).
-pub(crate) type Entry = unsafe extern "C" fn(*mut V) -> u32;
+/// A compiled loop: given the frame's registers and the way back into the machine (see [`Env`]), runs it from its
+/// header and returns the instruction to go on at, or [`NO_ENTRY`] when a register did not hold what the loop was
+/// compiled for (nothing was run), or [`FINISH`] or [`PANIC`] when the machine ended the call from inside it.
+pub(crate) type Entry = unsafe extern "C" fn(*mut V, *mut Env<'static>) -> u32;
 
 pub(crate) const NO_ENTRY: u32 = u32::MAX;
+
+/// The loop's last instruction run by the machine ended the call (a `return`, an error): see [`finish`].
+pub(crate) const FINISH: u32 = u32::MAX - 1;
+
+/// The machine panicked inside an instruction the loop handed to it; the panic goes on once the loop has left.
+pub(crate) const PANIC: u32 = u32::MAX - 2;
+
+/// What compiled code calls to have the machine run one instruction it does not compile: the instruction's place
+/// in, the place of the next one (or [`FINISH`], [`PANIC`]) out.
+pub(crate) struct Env<'a> {
+    pub step: &'a mut dyn FnMut(u32) -> u32,
+}
+
+thread_local! {
+    /// How the call ended, when a loop returned [`FINISH`].
+    static OUT: std::cell::RefCell<Option<R<Exit>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// How the call ended, after a loop returned [`FINISH`].
+pub(crate) fn finish() -> R<Exit> {
+    OUT.with(|o| o.borrow_mut().take())
+        .expect("a call that ended inside a loop")
+}
 
 /// How many times a loop goes round before it is compiled, unless `LYITE_JIT` says.
 const AFTER: u32 = 64;
@@ -47,6 +74,8 @@ pub(crate) struct Slot {
     n: Cell<u32>,
     entry: Cell<Option<Entry>>,
     misses: Cell<u32>,
+    /// Whether the loop calls back into the machine, which then has to be given the way.
+    calls: Cell<bool>,
 }
 
 impl Slot {
@@ -56,6 +85,7 @@ impl Slot {
             n: Cell::new(0),
             entry: Cell::new(None),
             misses: Cell::new(0),
+            calls: Cell::new(false),
         }
     }
 }
@@ -85,15 +115,25 @@ fn mode() -> &'static Mode {
 }
 
 /// A back edge of `code`, number `id`, whose loop starts at instruction `head`, was just taken, with the frame's
-/// registers at `regs`. Returns where to go on if the loop ran in machine code.
+/// registers at `regs`. Returns where to go on: `head` when the loop did not run in machine code, [`FINISH`] when
+/// the call ended in it.
 #[inline]
-pub(crate) fn back(code: &Code, id: u32, head: u32, regs: *mut V) -> Option<u32> {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn back(
+    it: &Interp<'_>,
+    code: &Code,
+    cx: &Cx,
+    regs: *mut V,
+    pend: *mut Pending,
+    live: &mut super::run::Live,
+    id: u32,
+    head: u32,
+) -> u32 {
     let slot = unsafe { code.loops.get_unchecked(id as usize) };
     if let Some(f) = slot.entry.get() {
-        // SAFETY: compiled for this code's registers, which `regs` are.
-        let next = unsafe { f(regs) };
+        let next = run(slot, f, it, code, cx, regs, pend, live);
         if next != NO_ENTRY {
-            return Some(next);
+            return next;
         }
         let m = slot.misses.get() + 1;
         slot.misses.set(m);
@@ -101,28 +141,44 @@ pub(crate) fn back(code: &Code, id: u32, head: u32, regs: *mut V) -> Option<u32>
             slot.entry.set(None);
             slot.n.set(u32::MAX);
         }
-        return None;
+        return head;
     }
     let n = slot.n.get();
     if n == u32::MAX {
-        return None;
+        return head;
     }
     let limit = match mode() {
         Mode::After(limit) => limit,
         Mode::Fault => &0,
         Mode::Off => {
             slot.n.set(u32::MAX);
-            return None;
+            return head;
         }
     };
     if n < *limit {
         slot.n.set(n + 1);
-        return None;
+        return head;
     }
+    compile_and_run(slot, code, it, cx, regs, pend, live, head)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn compile_and_run(
+    slot: &Slot,
+    code: &Code,
+    it: &Interp<'_>,
+    cx: &Cx,
+    regs: *mut V,
+    pend: *mut Pending,
+    live: &mut super::run::Live,
+    head: u32,
+) -> u32 {
     slot.n.set(u32::MAX);
     #[cfg(feature = "jit")]
     {
-        if let Some(f) = lower::compile(
+        if let Some((f, calls)) = lower::compile(
             code,
             head as usize,
             slot.at as usize,
@@ -130,16 +186,64 @@ pub(crate) fn back(code: &Code, id: u32, head: u32, regs: *mut V) -> Option<u32>
             matches!(mode(), Mode::Fault),
         ) {
             slot.entry.set(Some(f));
+            slot.calls.set(calls);
             slot.n.set(0);
-            // SAFETY: as above.
-            let next = unsafe { f(regs) };
+            let next = run(slot, f, it, code, cx, regs, pend, live);
             if next != NO_ENTRY {
-                return Some(next);
+                return next;
             }
         }
     }
-    let _ = head;
-    None
+    let _ = (it, cx, pend, live, code, regs);
+    head
+}
+
+/// Runs the compiled loop `f` on the frame at `regs`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn run(
+    slot: &Slot,
+    f: Entry,
+    it: &Interp<'_>,
+    code: &Code,
+    cx: &Cx,
+    regs: *mut V,
+    pend: *mut Pending,
+    live: &mut super::run::Live,
+) -> u32 {
+    if !slot.calls.get() {
+        // SAFETY: compiled for this code's registers, which `regs` are; it never calls back.
+        return unsafe { f(regs, std::ptr::null_mut()) };
+    }
+    let mut result: Option<R<Exit>> = None;
+    let mut panicked: Option<Box<dyn std::any::Any + Send>> = None;
+    let mut step = |pc: u32| -> u32 {
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::run::step(it, code, cx, regs, pend, pc as usize, live)
+        }));
+        match ran {
+            Ok(Ok(Exit::Next(n))) => n as u32,
+            Ok(other) => {
+                result = Some(other);
+                FINISH
+            }
+            Err(p) => {
+                panicked = Some(p);
+                PANIC
+            }
+        }
+    };
+    let mut env = Env { step: &mut step };
+    // SAFETY: as above; `env` outlives the call.
+    let next = unsafe { f(regs, &mut env as *mut Env<'_> as *mut Env<'static>) };
+    match next {
+        FINISH => {
+            OUT.with(|o| *o.borrow_mut() = result.take());
+            FINISH
+        }
+        PANIC => std::panic::resume_unwind(panicked.take().expect("a panic")),
+        n => n,
+    }
 }
 
 /// What the tier holds on this thread: loops compiled, loops refused, bytes of machine code.

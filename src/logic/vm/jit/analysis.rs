@@ -78,7 +78,7 @@ pub(super) enum Bk {
 }
 
 impl Bk {
-    fn of(code: OpCode) -> Option<Bk> {
+    pub(super) fn of(code: OpCode) -> Option<Bk> {
         Some(match code {
             OpCode::Add => Bk::Add,
             OpCode::Sub => Bk::Sub,

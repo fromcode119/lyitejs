@@ -20,7 +20,7 @@ const _: () = assert!(std::mem::size_of::<V>() == 16);
 const SLOT: i32 = 16;
 const PAYLOAD: i32 = 8;
 
-struct Jit {
+pub(super) struct Jit {
     module: JITModule,
     ctx: Context,
     fctx: FunctionBuilderContext,
@@ -69,7 +69,7 @@ pub(super) fn stats() -> Stats {
 }
 
 /// Compiles the loop of `code` that starts at instruction `head` and ends at `back`, for the types `regs` hold.
-pub(super) fn compile(code: &Code, head: usize, back: usize, regs: *mut V, fault: bool) -> Option<Entry> {
+pub(super) fn compile(code: &Code, head: usize, back: usize, regs: *mut V, fault: bool) -> Option<(Entry, bool)> {
     JIT.with(|cell| {
         // SAFETY: the registers named by instructions of `code` are inside its frame.
         let tag = |r: Reg| unsafe { *(regs.add(r as usize) as *const u64) };
@@ -77,7 +77,10 @@ pub(super) fn compile(code: &Code, head: usize, back: usize, regs: *mut V, fault
             if fault {
                 panic!("a fault injected into the code generator");
             }
-            region(&code.ins, &code.k, head, back, tag).and_then(|r| jit.build(&r))
+            match region(&code.ins, &code.k, head, back, tag) {
+                Some(r) => jit.build(&r).map(|f| (f, false)),
+                None => jit.build_tmpl(code, head, back).map(|f| (f, true)),
+            }
         })
     })
 }
@@ -85,7 +88,7 @@ pub(super) fn compile(code: &Code, head: usize, back: usize, regs: *mut V, fault
 /// Runs `build` on the thread's compiler. A loop it cannot compile, or that the code generator or its verifier
 /// reports an error for, is refused: the machine runs it. A fault inside the code generator (a panic) refuses it
 /// too and turns the tier off for the thread; the process, and the loop's result, go on.
-fn attempt(slot: &mut Option<Option<Jit>>, build: impl FnOnce(&mut Jit) -> Option<Entry>) -> Option<Entry> {
+fn attempt<T>(slot: &mut Option<Option<Jit>>, build: impl FnOnce(&mut Jit) -> Option<T>) -> Option<T> {
     if slot.is_none() {
         *slot = Some(make());
     }
@@ -106,13 +109,36 @@ fn attempt(slot: &mut Option<Option<Jit>>, build: impl FnOnce(&mut Jit) -> Optio
     }
 }
 
-extern "C" fn rem(x: f64, y: f64) -> f64 {
+extern "C" fn fmod(x: f64, y: f64) -> f64 {
     x % y
 }
 
 impl Jit {
     fn build(&mut self, r: &Region) -> Option<Entry> {
+        self.define(|func, fctx, aux, cfg| {
+            let mut l = Lower::new(func, fctx, r, aux);
+            if l.run() {
+                l.b.seal_all_blocks();
+                l.b.finalize(cfg);
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    /// Makes a function of the entry's signature, filled in by `fill`, which says whether it made one.
+    pub(super) fn define(
+        &mut self,
+        fill: impl FnOnce(
+            &mut cranelift_codegen::ir::Function,
+            &mut FunctionBuilderContext,
+            Signature,
+            cranelift_codegen::isa::TargetFrontendConfig,
+        ) -> bool,
+    ) -> Option<Entry> {
         let mut sig = self.module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
         sig.params.push(AbiParam::new(types::I64));
         sig.returns.push(AbiParam::new(types::I32));
         self.serial += 1;
@@ -121,21 +147,12 @@ impl Jit {
             .declare_function(&format!("loop{}", self.serial), Linkage::Export, &sig)
             .ok()?;
         self.ctx.func.signature = sig;
-        let ok = {
-            let cfg = self.module.isa().frontend_config();
-            let mut l = Lower::new(&mut self.ctx.func, &mut self.fctx, r, self.module.make_signature());
-            if l.run() {
-                l.b.seal_all_blocks();
-                l.b.finalize(cfg);
-                true
-            } else {
-                // Part-way: the half-built function is dropped without finishing it.
-                drop(l);
-                self.fctx = FunctionBuilderContext::new();
-                false
-            }
-        };
+        let cfg = self.module.isa().frontend_config();
+        let aux = self.module.make_signature();
+        let ok = fill(&mut self.ctx.func, &mut self.fctx, aux, cfg);
         if !ok {
+            // Part-way: the half-built function is dropped without finishing it.
+            self.fctx = FunctionBuilderContext::new();
             self.module.clear_context(&mut self.ctx);
             return None;
         }
@@ -219,29 +236,8 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
     }
 
-    /// `ToInt32` of a floating-point number, as `to_i32` computes it. A number that is a 32-bit integer already (the
-    /// usual one) takes a short way; any other is cut to its integer modulo 2^32, which is exact in floating point,
-    /// and a value that is not finite makes that `NaN`, which converts to 0.
     fn int32(&mut self, x: Value) -> Value {
-        let quick = self.b.ins().fcvt_to_sint_sat(types::I32, x);
-        let back = self.b.ins().fcvt_from_sint(types::F64, quick);
-        let exact = self.b.ins().fcmp(FloatCC::Equal, back, x);
-        let (slow, done) = (self.b.create_block(), self.b.create_block());
-        self.b.append_block_param(done, types::I32);
-        self.b.set_cold_block(slow);
-        self.b.ins().brif(exact, done, &[quick.into()], slow, &[]);
-        self.b.switch_to_block(slow);
-        let scale = self.b.ins().f64const(4_294_967_296.0);
-        let inv = self.b.ins().f64const(1.0 / 4_294_967_296.0);
-        let hi = self.b.ins().fmul(x, inv);
-        let hi = self.b.ins().trunc(hi);
-        let hi = self.b.ins().fmul(hi, scale);
-        let low = self.b.ins().fsub(x, hi);
-        let wide = self.b.ins().fcvt_to_sint_sat(types::I64, low);
-        let cut = self.b.ins().ireduce(types::I32, wide);
-        self.b.ins().jump(done, &[cut.into()]);
-        self.b.switch_to_block(done);
-        self.b.block_params(done)[0]
+        int32(&mut self.b, x)
     }
 
     /// Register `k`, of type `t`, as a 32-bit integer.
@@ -615,46 +611,72 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
     }
 
-    /// `x % y`: two positive integers (the usual case) by the integer remainder; anything else, including a zero
-    /// or a negative number, whose sign and `-0` the integer remainder does not give, by the library's.
     fn rem(&mut self, x: Value, y: Value) -> Value {
-        let (xi, yi) = (
-            self.b.ins().fcvt_to_sint_sat(types::I32, x),
-            self.b.ins().fcvt_to_sint_sat(types::I32, y),
-        );
-        let (xb, yb) = (
-            self.b.ins().fcvt_from_sint(types::F64, xi),
-            self.b.ins().fcvt_from_sint(types::F64, yi),
-        );
-        let (ex, ey) = (
-            self.b.ins().fcmp(FloatCC::Equal, xb, x),
-            self.b.ins().fcmp(FloatCC::Equal, yb, y),
-        );
-        let (px, py) = (
-            self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, xi, 0),
-            self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, yi, 0),
-        );
-        let ok = self.b.ins().band(ex, ey);
-        let ok = self.b.ins().band(ok, px);
-        let ok = self.b.ins().band(ok, py);
-        let (fast, slow, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
-        self.b.append_block_param(done, types::F64);
-        self.b.set_cold_block(slow);
-        self.b.ins().brif(ok, fast, &[], slow, &[]);
-        self.b.switch_to_block(fast);
-        let r = self.b.ins().srem(xi, yi);
-        let w = self.b.ins().sextend(types::I64, r);
-        let f = self.b.ins().fcvt_from_sint(types::F64, w);
-        self.b.ins().jump(done, &[f.into()]);
-        self.b.switch_to_block(slow);
-        let sig = self.b.import_signature(self.rem_sig.clone());
-        let callee = self.iconst(types::I64, rem as *const () as usize as i64);
-        let call = self.b.ins().call_indirect(sig, callee, &[x, y]);
-        let v = self.b.inst_results(call)[0];
-        self.b.ins().jump(done, &[v.into()]);
-        self.b.switch_to_block(done);
-        self.b.block_params(done)[0]
+        rem(&mut self.b, &self.rem_sig, x, y)
     }
+}
+
+/// `ToInt32` of a floating-point number, as `to_i32` computes it. A number that is a 32-bit integer already (the
+/// usual one) takes a short way; any other is cut to its integer modulo 2^32, which is exact in floating point,
+/// and a value that is not finite makes that `NaN`, which converts to 0.
+pub(super) fn int32(b: &mut FunctionBuilder<'_>, x: Value) -> Value {
+    let quick = b.ins().fcvt_to_sint_sat(types::I32, x);
+    let back = b.ins().fcvt_from_sint(types::F64, quick);
+    let exact = b.ins().fcmp(FloatCC::Equal, back, x);
+    let (slow, done) = (b.create_block(), b.create_block());
+    b.append_block_param(done, types::I32);
+    b.set_cold_block(slow);
+    b.ins().brif(exact, done, &[quick.into()], slow, &[]);
+    b.switch_to_block(slow);
+    let scale = b.ins().f64const(4_294_967_296.0);
+    let inv = b.ins().f64const(1.0 / 4_294_967_296.0);
+    let hi = b.ins().fmul(x, inv);
+    let hi = b.ins().trunc(hi);
+    let hi = b.ins().fmul(hi, scale);
+    let low = b.ins().fsub(x, hi);
+    let wide = b.ins().fcvt_to_sint_sat(types::I64, low);
+    let cut = b.ins().ireduce(types::I32, wide);
+    b.ins().jump(done, &[cut.into()]);
+    b.switch_to_block(done);
+    b.block_params(done)[0]
+}
+
+/// `x % y`: two positive integers (the usual case) by the integer remainder; anything else, including a zero
+/// or a negative number, whose sign and `-0` the integer remainder does not give, by the library's.
+pub(super) fn rem(b: &mut FunctionBuilder<'_>, rem_sig: &Signature, x: Value, y: Value) -> Value {
+    let (xi, yi) = (
+        b.ins().fcvt_to_sint_sat(types::I32, x),
+        b.ins().fcvt_to_sint_sat(types::I32, y),
+    );
+    let (xb, yb) = (
+        b.ins().fcvt_from_sint(types::F64, xi),
+        b.ins().fcvt_from_sint(types::F64, yi),
+    );
+    let (ex, ey) = (b.ins().fcmp(FloatCC::Equal, xb, x), b.ins().fcmp(FloatCC::Equal, yb, y));
+    let (px, py) = (
+        b.ins().icmp_imm_s(IntCC::SignedGreaterThan, xi, 0),
+        b.ins().icmp_imm_s(IntCC::SignedGreaterThan, yi, 0),
+    );
+    let ok = b.ins().band(ex, ey);
+    let ok = b.ins().band(ok, px);
+    let ok = b.ins().band(ok, py);
+    let (fast, slow, done) = (b.create_block(), b.create_block(), b.create_block());
+    b.append_block_param(done, types::F64);
+    b.set_cold_block(slow);
+    b.ins().brif(ok, fast, &[], slow, &[]);
+    b.switch_to_block(fast);
+    let r = b.ins().srem(xi, yi);
+    let w = b.ins().sextend(types::I64, r);
+    let f = b.ins().fcvt_from_sint(types::F64, w);
+    b.ins().jump(done, &[f.into()]);
+    b.switch_to_block(slow);
+    let sig = b.import_signature(rem_sig.clone());
+    let callee = b.ins().iconst(types::I64, fmod as *const () as usize as i64);
+    let call = b.ins().call_indirect(sig, callee, &[x, y]);
+    let v = b.inst_results(call)[0];
+    b.ins().jump(done, &[v.into()]);
+    b.switch_to_block(done);
+    b.block_params(done)[0]
 }
 
 #[cfg(test)]
@@ -664,7 +686,7 @@ mod tests {
     #[test]
     fn an_error_from_the_compiler_refuses_the_loop() {
         let mut slot = None;
-        assert!(attempt(&mut slot, |_| None).is_none());
+        assert!(attempt(&mut slot, |_| None::<()>).is_none());
         assert_eq!(stats_of(&slot).refused, 1);
     }
 
@@ -673,11 +695,11 @@ mod tests {
         let mut slot = None;
         let hush = std::panic::take_hook();
         std::panic::set_hook(Box::new(|_| {}));
-        let made = attempt(&mut slot, |_| panic!("a fault in the code generator"));
+        let made: Option<()> = attempt(&mut slot, |_| panic!("a fault in the code generator"));
         std::panic::set_hook(hush);
         assert!(made.is_none());
         assert!(matches!(slot, Some(None)));
-        assert!(attempt(&mut slot, |_| unreachable!("the tier is off")).is_none());
+        assert!(attempt(&mut slot, |_| -> Option<()> { unreachable!("the tier is off") }).is_none());
     }
 
     fn stats_of(slot: &Option<Option<Jit>>) -> Stats {
