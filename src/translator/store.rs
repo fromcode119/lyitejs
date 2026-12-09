@@ -221,7 +221,7 @@ impl Store {
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
         let text: &'static str = Box::leak(text.into_boxed_str());
         let lang = Language::of(path);
-        let allocator: &'static Allocator = Box::leak(Box::new(Allocator::default()));
+        let allocator: &'static Allocator = Box::leak(Box::new(arena_for(path, text, lang)));
         let parsed = if lang.is_code() {
             parse(allocator, path, text)
         } else {
@@ -262,6 +262,25 @@ impl Store {
         self.by_path.insert(path.to_path_buf(), id);
         Some(file)
     }
+}
+
+/// The arena a file's syntax tree is built in. A tree grows its arena in chunks, and the last chunk is left mostly
+/// empty: for a large file that is a third of what it holds, kept for the whole translation. A file whose tree is
+/// large is parsed once to learn its size, and again into an arena of exactly that.
+fn arena_for(path: &Path, text: &'static str, lang: Language) -> Allocator {
+    const WORTH_SIZING: usize = 64 * 1024;
+    if !lang.is_code() || text.len() * 4 < WORTH_SIZING {
+        return Allocator::default();
+    }
+    let used = {
+        let scratch = Allocator::default();
+        drop(parse(&scratch, path, text));
+        scratch.used_bytes()
+    };
+    if used < WORTH_SIZING {
+        return Allocator::default();
+    }
+    Allocator::with_capacity(used + used / 64 + 4096)
 }
 
 /// `path.relative(root, file)`, with `/`.

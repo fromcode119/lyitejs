@@ -11,6 +11,7 @@ pub mod expr;
 pub mod json;
 pub mod library;
 pub mod modules;
+pub mod packed;
 pub mod resolve;
 pub mod source;
 pub mod stmt;

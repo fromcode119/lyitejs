@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::config::{read_build_file, BuildConfig};
-use super::ctx::{Link, Out, Translator};
+use super::ctx::{Link, Out, Packed, Translator};
 use super::json;
 use super::modules::Sym;
+use super::packed;
 use super::resolve::{is_declaration, resolve_module};
 use super::store::{File, Store};
 use super::tsconfig;
@@ -61,6 +62,11 @@ pub fn build(config: &BuildConfig) -> Result<Built, BuildError> {
         Some(f) => Some(read_link(f)?),
         None => None,
     };
+    // What is translated is kept beside the output as it is made, and read back as the program is written.
+    if let Some(parent) = config.out.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _spill = packed::SpillGuard::begin(&config.out.with_extension("spill"));
     let t = translate(config, link)?;
     write_program(config, &t.out)?;
     Ok(Built {
@@ -420,6 +426,32 @@ impl Data {
 }
 
 /// `JSON.stringify` with each large data literal moved to a file of its own, numbered in the order the text reaches it.
+/// A map of finished pieces as one JSON object, each piece read back and written before the next is read.
+fn emit_packed(
+    map: &indexmap::IndexMap<String, Packed>,
+    out: &mut String,
+    data: &mut Data,
+    w: &mut std::io::BufWriter<std::fs::File>,
+) -> Result<(), BuildError> {
+    let io = |e: std::io::Error| BuildError(format!("program: {e}"));
+    let keys: Map<String, Value> = map.keys().map(|k| (k.clone(), Value::Null)).collect();
+    out.push('{');
+    for (i, k) in json::js_key_order(&keys).into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        json::string(k, out);
+        out.push(':');
+        emit(&map[k.as_str()].value(), out, data)?;
+        if out.len() >= 1 << 17 {
+            w.write_all(out.as_bytes()).map_err(io)?;
+            out.clear();
+        }
+    }
+    out.push('}');
+    Ok(())
+}
+
 fn emit(v: &Value, out: &mut String, data: &mut Data) -> Result<(), BuildError> {
     match v {
         Value::Array(a) => {
@@ -505,10 +537,10 @@ fn write_program(config: &BuildConfig, out: &Out) -> Result<(), BuildError> {
     }
 
     let file = std::fs::File::create(&config.out).map_err(io)?;
-    let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
+    let mut w = std::io::BufWriter::with_capacity(1 << 17, file);
     let mut buf = String::new();
     let flush = |buf: &mut String, w: &mut std::io::BufWriter<std::fs::File>, force: bool| -> Result<(), BuildError> {
-        if force || buf.len() >= 1 << 20 {
+        if force || buf.len() >= 1 << 17 {
             w.write_all(buf.as_bytes()).map_err(io)?;
             buf.clear();
         }
@@ -541,17 +573,11 @@ fn write_program(config: &BuildConfig, out: &Out) -> Result<(), BuildError> {
     }
     buf.push('}');
     field(&mut buf, &mut first, "modules");
-    let modules: Map<String, Value> = out.modules.iter().map(|(k, v)| (k.clone(), v.value())).collect();
-    emit(&Value::Object(modules), &mut buf, &mut data)?;
-    flush(&mut buf, &mut w, false)?;
+    emit_packed(&out.modules, &mut buf, &mut data, &mut w)?;
     field(&mut buf, &mut first, "inits");
-    let inits: Map<String, Value> = out.inits.iter().map(|(k, v)| (k.clone(), v.value())).collect();
-    emit(&Value::Object(inits), &mut buf, &mut data)?;
-    flush(&mut buf, &mut w, false)?;
+    emit_packed(&out.inits, &mut buf, &mut data, &mut w)?;
     field(&mut buf, &mut first, "effects");
-    let effects: Map<String, Value> = out.effects.iter().map(|(k, v)| (k.clone(), v.value())).collect();
-    emit(&Value::Object(effects), &mut buf, &mut data)?;
-    flush(&mut buf, &mut w, false)?;
+    emit_packed(&out.effects, &mut buf, &mut data, &mut w)?;
     field(&mut buf, &mut first, "boot");
     let boot: Map<String, Value> = out
         .boot
