@@ -128,16 +128,17 @@ import { createStaticHandler, createStaticRouter, StaticRouterProvider } from '$
 export * from '${pkg}';
 
 type Handler = ReturnType<typeof createStaticHandler>;
-export const state: { status: number; redirect?: string; seen: boolean; warmed?: boolean; handler?: Handler; router?: unknown; context?: unknown } = { status: 200, seen: false };
+export const state: { status: number; redirect?: string; warmed?: boolean; handler?: Handler; router?: unknown; context?: unknown } = { status: 200 };
 
 export function Routes(props: React.ComponentProps<typeof RealRoutes>) {
-  const route = React.useContext(UNSAFE_RouteContext);
+  const parent = React.useContext(UNSAFE_RouteContext);
   const location = useLocation();
-  if (route.matches.length === 0 && !state.seen) {
-    state.seen = true;
-    const found = matchRoutes(createRoutesFromChildren(props.children), props.location ?? location);
-    if (!found || found[found.length - 1].route.path === '*') state.status = 404;
-  }
+  // The part of the path this \`Routes\` matches: what is left after the route it sits inside took its share.
+  const taken = parent.matches.length ? parent.matches[parent.matches.length - 1].pathnameBase : '';
+  const here = props.location ?? location;
+  const pathname = (typeof here === 'string' ? here : here.pathname ?? '/').slice(taken.length) || '/';
+  const found = matchRoutes(createRoutesFromChildren(props.children), { pathname });
+  if (!found || found[found.length - 1].route.path === '*') state.status = 404;
   return React.createElement(RealRoutes, props);
 }
 
@@ -164,7 +165,6 @@ export async function prepare(url: string, origin: string, draw: () => string) {
   }
   state.status = 200;
   state.redirect = undefined;
-  state.seen = false;
   state.router = undefined;
   state.context = undefined;
   if (!state.handler) return;

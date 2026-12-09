@@ -904,6 +904,11 @@ impl<'p> Interp<'p> {
                 }
                 V::Undef
             }
+            // The older way to extend it, which libraries compiled to ES5 use: `Component.call(this, props, context)`.
+            "React.Component" | "React.PureComponent" if matches!(this, V::Obj(_)) => {
+                self.init_react_instance(name, this, args)?;
+                V::Undef
+            }
             "React" | "React.Children" | "React.Component" | "React.PureComponent" => {
                 return self.type_error(format!("{name} is not a function"))
             }
@@ -1400,7 +1405,19 @@ impl<'p> Interp<'p> {
                         r
                     }
                     2 => self.render_class(ty, props, out),
-                    3 => self.render_function(ty, vec![props.clone(), V::Undef], out),
+                    3 => {
+                        // React's own test for a class component: a function whose prototype says it is one
+                        // (`isReactComponent`, inherited from `React.Component`), as ES5-compiled classes are.
+                        let is_class = matches!(o.0.borrow().kind, Kind::Func(_) | Kind::Bound(..)) && {
+                            let prototype = self.get_str(ty, "prototype")?;
+                            matches!(prototype, V::Obj(_)) && self.get_str(&prototype, "isReactComponent")?.truthy()
+                        };
+                        if is_class {
+                            self.render_class(ty, props, out)
+                        } else {
+                            self.render_function(ty, vec![props.clone(), V::Undef], out)
+                        }
+                    }
                     _ => {
                         let tag = self.get_str(ty, "$$typeof")?;
                         match Self::symbol_name(&tag).as_deref() {

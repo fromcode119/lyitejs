@@ -4,6 +4,12 @@ What changed in each version of lyite.js, newest first.
 
 ## Unreleased
 
+- `fetch` over https: the server's certificate chain and name are checked against the system's trusted certificates
+  (rustls); `--fetch-ca <file.pem>` adds a private authority.
+- A class made the ES5 way (a function whose prototype inherits `React.Component`, calling `Component.call(this, props,
+  context)`) renders as a class component, as React decides it; `Date.parse` reads `MM/DD/YYYY` (and with a time) as
+  UTC, the local zone here; the 404 of a `*` route is found in a nested `<Routes>` too.
+
 - `lyite serve <app>`, `lyite dev <app>` and `lyite build <app>` serve an ordinary Vite + React app: the app's own
   routes (`BrowserRouter` at the request's URL), its own `index.html` with the page written into it, the files of its
   Vite build, and hydration with no change to the app. `examples/notes` is one; see `docs/react-apps.md`.

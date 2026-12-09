@@ -252,3 +252,21 @@ test('Date: the UTC getters and setters, with their optional arguments and on an
     '  return jsx("pre", { children: out.join("\\n") });',
     '}',
   ]));
+
+test('a class made the ES5 way, with React.Component called on the instance, renders as React renders it', () =>
+  rendersAsReact('es5-component', [
+    "import * as React from 'react';",
+    'function inherits(child, parent) { child.prototype = Object.create(parent.prototype); child.prototype.constructor = child; Object.setPrototypeOf(child, parent); }',
+    'var Legacy = (function (_Component) {',
+    '  inherits(Legacy, _Component);',
+    '  function Legacy(props, context) {',
+    '    var _this;',
+    '    _this = _Component.call(this, props, context) || this;',
+    '    _this.state = { n: props.start };',
+    '    return _this;',
+    '  }',
+    '  Legacy.prototype.render = function () { return React.createElement("i", { title: this.props.label }, this.state.n); };',
+    '  return Legacy;',
+    '})(React.Component);',
+    'export function page() { return React.createElement("div", null, React.createElement(Legacy, { label: "a", start: 3 })); }',
+  ]));

@@ -36,6 +36,9 @@ oxc_semantic = "=0.146.0"
 oxc_span = "=0.146.0"
 oxc_syntax = "=0.146.0"
 oxc_diagnostics = "=0.146.0"
+# TLS for a program's https fetch (Apache-2.0/ISC/MIT; ring is ISC-style, webpki ISC). The system's own trusted certificates.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 
 [profile.release]
 opt-level = 3

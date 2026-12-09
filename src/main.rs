@@ -23,7 +23,7 @@ const USAGE: &str = "usage:
   lyite builtins <candidates.json|->
   lyite build [app dir | build.json] [--allow-problems]
   lyite dev   [app dir] [--listen host:port]
-  lyite serve <app dir> [--allow-problems] [--listen host:port] [--timeout seconds] [--origin url] [--fetch-base url] [--fetch-allow host[:port],...] [--fetch-timeout seconds]
+  lyite serve <app dir> [--allow-problems] [--listen host:port] [--timeout seconds] [--origin url] [--fetch-base url] [--fetch-allow host[:port],...] [--fetch-timeout seconds] [--fetch-ca file.pem]
   lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--max-shared-bytes n] [--write-token-file path] [--program program.json] [--program-env env.json]";
 
 fn render(dir: &str, template: &str, data_path: &str) -> Result<(lyite::Renderer, serde_json::Value, String), String> {
@@ -336,11 +336,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 templates: dir.into(),
                 ..ServeOptions::default()
             };
-            let mut fetch = lyite::fetch::Policy {
-                timeout: std::time::Duration::from_secs(5),
-                max_body: 8 << 20,
-                ..Default::default()
-            };
+            let mut fetch = lyite::fetch::Policy::new(std::time::Duration::from_secs(5), 8 << 20);
             if is_app {
                 if lyite::app::is_stale(app) {
                     lyite::app::build(app, rest.iter().any(|a| a == "--allow-problems"))?;
@@ -399,6 +395,13 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                             .parse()
                             .map_err(|_| "--fetch-timeout must be a number of seconds")?;
                         fetch.timeout = std::time::Duration::from_secs_f64(seconds.max(0.1));
+                    }
+                    "--fetch-ca" => {
+                        let file = value()?;
+                        let text = std::fs::read(&file).map_err(|e| format!("{file}: {e}"))?;
+                        fetch
+                            .ca
+                            .extend(lyite::fetch::read_pem_certificates(&text).map_err(|e| format!("{file}: {e}"))?);
                     }
                     "--origin" => options.origin = Some(value()?),
                     "--program" => options.program = Some(value()?.into()),

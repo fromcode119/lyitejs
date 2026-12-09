@@ -101,6 +101,13 @@ test('the router shim hands back the status and the redirect of the data router 
   assert.match(text, /state\.redirect = result\.headers\.get\('Location'\)/);
 });
 
+test('the router shim looks at every Routes, a nested one by what is left of the path', () => {
+  const text = routerShim('react-router', 'react-router');
+  assert.match(text, /parent\.matches\[parent\.matches\.length - 1\]\.pathnameBase/);
+  assert.match(text, /\.slice\(taken\.length\) \|\| '\/'/);
+  assert.doesNotMatch(text, /state\.seen/);
+});
+
 test('a hash router cannot be rendered for a request, and the build says so', () => {
   const dir = app({
     'index.html': INDEX,

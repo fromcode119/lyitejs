@@ -1,4 +1,4 @@
-//! What a translated program's `fetch` does on a server: plain HTTP to the places the person running the server
+//! What a translated program's `fetch` does on a server: HTTP and HTTPS to the places the person running the server
 //! named, within a time limit. Nothing is reachable by default: a server that is not told where its program may
 //! fetch from answers every `fetch` with an error that says which flag to set.
 
@@ -18,6 +18,23 @@ pub struct Policy {
     pub timeout: Duration,
     /// The largest answer body read, in bytes.
     pub max_body: usize,
+    /// Certificates (DER) of authorities to trust besides the system's, for an API behind a private one.
+    pub ca: Vec<Vec<u8>>,
+    /// The TLS settings, made the first time a secure fetch needs them.
+    tls: OnceLock<Result<std::sync::Arc<rustls::ClientConfig>, String>>,
+}
+
+/// The certificates in a PEM file, each as DER.
+pub fn read_pem_certificates(text: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+    let found: Result<Vec<Vec<u8>>, _> = CertificateDer::pem_slice_iter(text)
+        .map(|c| c.map(|c| c.to_vec()))
+        .collect();
+    let found = found.map_err(|e| format!("not a PEM certificate file: {e}"))?;
+    if found.is_empty() {
+        return Err("no certificate in the file".into());
+    }
+    Ok(found)
 }
 
 static POLICY: OnceLock<Policy> = OnceLock::new();
@@ -31,9 +48,10 @@ pub fn policy() -> Option<&'static Policy> {
     POLICY.get()
 }
 
-/// An `http://` URL taken apart.
+/// An `http://` or `https://` URL taken apart.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Url {
+    pub https: bool,
     pub host: String,
     pub port: u16,
     /// Path and query, starting with `/`.
@@ -45,14 +63,10 @@ impl Url {
         if text.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
             return Err("fetch: a URL cannot hold a line break or a NUL".into());
         }
-        let rest = match text.split_once("://") {
-            Some(("http", rest)) => rest,
-            Some(("https", _)) => {
-                return Err(format!(
-                    "{text}: https is not available to a program's fetch; reach the API over http (for example through a local proxy)"
-                ))
-            }
-            _ => return Err(format!("{text}: not an http URL")),
+        let (https, rest) = match text.split_once("://") {
+            Some(("http", rest)) => (false, rest),
+            Some(("https", rest)) => (true, rest),
+            _ => return Err(format!("{text}: not an http or https URL")),
         };
         let (authority, target) = match rest.find(['/', '?', '#']) {
             Some(at) => (&rest[..at], &rest[at..]),
@@ -70,7 +84,7 @@ impl Url {
             Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
                 (host, port.parse::<u16>().map_err(|_| format!("{text}: bad port"))?)
             }
-            _ => (authority, 80),
+            _ => (authority, if https { 443 } else { 80 }),
         };
         if host.is_empty() {
             return Err(format!("{text}: no host"));
@@ -82,17 +96,27 @@ impl Url {
             return Err(format!("{text}: the host holds a character a host name cannot"));
         }
         Ok(Url {
+            https,
             host: host.to_ascii_lowercase(),
             port,
             target,
         })
     }
 
-    pub fn href(&self) -> String {
-        if self.port == 80 {
-            format!("http://{}{}", self.host, self.target)
+    fn default_port(&self) -> u16 {
+        if self.https {
+            443
         } else {
-            format!("http://{}:{}{}", self.host, self.port, self.target)
+            80
+        }
+    }
+
+    pub fn href(&self) -> String {
+        let scheme = if self.https { "https" } else { "http" };
+        if self.port == self.default_port() {
+            format!("{scheme}://{}{}", self.host, self.target)
+        } else {
+            format!("{scheme}://{}:{}{}", self.host, self.port, self.target)
         }
     }
 
@@ -223,6 +247,15 @@ fn is_public(ip: std::net::IpAddr) -> bool {
 }
 
 impl Policy {
+    /// A policy that reaches nothing yet: `timeout` for one fetch, `max_body` for an answer.
+    pub fn new(timeout: Duration, max_body: usize) -> Policy {
+        Policy {
+            timeout,
+            max_body,
+            ..Default::default()
+        }
+    }
+
     /// The URL a program asked to fetch, as a place this policy lets it reach.
     pub fn resolve(&self, url: &str) -> Result<Url, String> {
         let parsed = if url.contains("://") {
@@ -272,6 +305,72 @@ impl Policy {
             ))
         }
     }
+}
+
+/// One connection, plain or through TLS.
+enum Connection {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Read for Connection {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Connection::Plain(s) => s.read(buf),
+            Connection::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Connection {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Connection::Plain(s) => s.write(buf),
+            Connection::Tls(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Connection::Plain(s) => s.flush(),
+            Connection::Tls(s) => s.flush(),
+        }
+    }
+}
+
+/// The cryptography TLS runs on: `ring`'s, with the key exchanges and ciphers rustls ships for it. That provider has no
+/// post-quantum key exchange (which is why rustls marks it deprecated); the one that has needs a C toolchain to build.
+#[allow(deprecated)]
+fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    std::sync::Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// The TLS settings every secure fetch uses: the certificates the operating system trusts and any the person named
+/// (`--fetch-ca`), the server's name checked against its certificate, TLS 1.2 and 1.3. Nothing turns the checks off.
+fn tls_config(policy: &Policy) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+    policy
+        .tls
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            let found = rustls_native_certs::load_native_certs();
+            roots.add_parsable_certificates(found.certs);
+            for der in &policy.ca {
+                roots
+                    .add(rustls::pki_types::CertificateDer::from(der.clone()))
+                    .map_err(|e| format!("fetch over https: a certificate given with --fetch-ca is not usable: {e}"))?;
+            }
+            if roots.is_empty() {
+                return Err(
+                    "fetch over https: the system has no trusted certificates to check a server against".into(),
+                );
+            }
+            let config = rustls::ClientConfig::builder_with_provider(crypto_provider())
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("fetch over https: {e}"))?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Ok(std::sync::Arc::new(config))
+        })
+        .clone()
 }
 
 /// What came back.
@@ -378,11 +477,22 @@ fn once(
             Err(e) => last = e.to_string(),
         }
     }
-    let mut stream = stream.ok_or_else(|| format!("fetch {}: {last}", url.href()))?;
+    let tcp = stream.ok_or_else(|| format!("fetch {}: {last}", url.href()))?;
+    // The timeouts are set on the socket, and the secure connection reads and writes through it.
+    let control = tcp.try_clone().map_err(|e| format!("fetch {}: {e}", url.href()))?;
+    let mut stream = if url.https {
+        let name = rustls::pki_types::ServerName::try_from(url.host.clone())
+            .map_err(|e| format!("fetch {}: {e}", url.href()))?;
+        let connection = rustls::ClientConnection::new(tls_config(policy)?, name)
+            .map_err(|e| format!("fetch {}: {e}", url.href()))?;
+        Connection::Tls(Box::new(rustls::StreamOwned::new(connection, tcp)))
+    } else {
+        Connection::Plain(tcp)
+    };
     let mut head = format!(
         "{method} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept-Encoding: identity\r\n",
         url.target,
-        if url.port == 80 {
+        if url.port == url.default_port() {
             url.host.clone()
         } else {
             format!("{}:{}", url.host, url.port)
@@ -400,7 +510,7 @@ fn once(
         head.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     head.push_str("\r\n");
-    stream.set_write_timeout(Some(left()?)).map_err(|e| e.to_string())?;
+    control.set_write_timeout(Some(left()?)).map_err(|e| e.to_string())?;
     stream
         .write_all(head.as_bytes())
         .and_then(|()| body.map_or(Ok(()), |b| stream.write_all(b)))
@@ -408,7 +518,7 @@ fn once(
     let mut raw = Vec::new();
     let mut chunk = [0u8; 16 << 10];
     loop {
-        stream.set_read_timeout(Some(left()?)).map_err(|e| e.to_string())?;
+        control.set_read_timeout(Some(left()?)).map_err(|e| e.to_string())?;
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -421,6 +531,9 @@ fn once(
                     ));
                 }
             }
+            // A server that closes the connection to end the answer without the TLS goodbye: what it sent is whole
+            // when its length says so, and `parse` checks that.
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && url.https && !raw.is_empty() => break,
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
                 return Err(format!("fetch {}: timed out after {:?}", url.href(), policy.timeout))
             }
@@ -507,6 +620,7 @@ mod tests {
             allow: vec!["cdn.test".into(), "edge.test:81".into()],
             timeout: Duration::from_secs(1),
             max_body: 1 << 20,
+            ..Default::default()
         }
     }
 
@@ -520,7 +634,14 @@ mod tests {
         assert_eq!(u.join("/c").unwrap().target, "/c");
         assert_eq!(u.join("d").unwrap().target, "/a/d");
         assert_eq!(Url::parse("http://h").unwrap().target, "/");
-        assert!(Url::parse("https://h/").unwrap_err().contains("https"));
+        let secure = Url::parse("https://H:8443/a?b=1").unwrap();
+        assert_eq!(
+            (secure.https, secure.port, secure.href().as_str()),
+            (true, 8443, "https://h:8443/a?b=1")
+        );
+        assert_eq!(Url::parse("https://h/").unwrap().port, 443);
+        assert_eq!(Url::parse("https://h/").unwrap().href(), "https://h/");
+        assert!(Url::parse("ftp://h/").is_err());
     }
 
     #[test]
@@ -691,5 +812,126 @@ mod tests {
         };
         let ok = request(&policy, "GET", &format!("http://localhost:{port}/"), &[], None).unwrap();
         assert_eq!(ok.body, b"ok");
+    }
+
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/tls")
+                .join(name),
+        )
+        .unwrap()
+    }
+
+    /// An https server on this machine, with the certificate and key of the fixture named, that answers one request.
+    fn serve_tls(cert: &str, key: &str, answer: &'static str) -> u16 {
+        use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+        let certs = vec![CertificateDer::from_pem_slice(&fixture(cert)).unwrap()];
+        let key = PrivateKeyDer::from_pem_slice(&fixture(key)).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let connection = rustls::ServerConnection::new(std::sync::Arc::new(config)).unwrap();
+            let mut stream = rustls::StreamOwned::new(connection, tcp);
+            let mut buf = [0u8; 2048];
+            // A client that refuses the certificate never sends a request: both ends just stop.
+            if stream.read(&mut buf).is_ok() {
+                let _ = stream.write_all(answer.as_bytes());
+                stream.conn.send_close_notify();
+                let _ = stream.flush();
+            }
+        });
+        port
+    }
+
+    fn secure_policy(port: u16, ca: Vec<Vec<u8>>) -> Policy {
+        Policy {
+            allow: vec![format!("localhost:{port}")],
+            timeout: Duration::from_secs(5),
+            max_body: 1 << 20,
+            ca,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn https_reads_the_answer_of_a_server_whose_certificate_is_trusted() {
+        let port = serve_tls(
+            "cert.pem",
+            "key.pem",
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecure",
+        );
+        let ca = read_pem_certificates(&fixture("ca.pem")).unwrap();
+        let answer = request(
+            &secure_policy(port, ca),
+            "GET",
+            &format!("https://localhost:{port}/x"),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!((answer.status, answer.body.as_slice()), (200, &b"secure"[..]));
+        assert_eq!(answer.url, format!("https://localhost:{port}/x"));
+    }
+
+    #[test]
+    fn https_refuses_a_certificate_nobody_trusts_and_one_for_another_name() {
+        // Not trusted: the system does not know the fixture's authority.
+        let port = serve_tls("cert.pem", "key.pem", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let err = request(
+            &secure_policy(port, vec![]),
+            "GET",
+            &format!("https://localhost:{port}/"),
+            &[],
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_lowercase().contains("certificate") || err.contains("UnknownIssuer"),
+            "{err}"
+        );
+        // Trusted, but made for another name than the one asked for.
+        let port = serve_tls(
+            "other.pem",
+            "other-key.pem",
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+        );
+        let ca = read_pem_certificates(&fixture("ca.pem")).unwrap();
+        let err = request(
+            &secure_policy(port, ca),
+            "GET",
+            &format!("https://localhost:{port}/"),
+            &[],
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_lowercase().contains("certificate") || err.contains("NotValidForName"),
+            "{err}"
+        );
+        // Plain text to a secure port is not an answer.
+        assert!(read_pem_certificates(b"not a certificate").is_err());
+    }
+
+    /// Needs the internet: a real server, checked against the system's own certificates. Run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn https_reaches_a_public_server_with_the_systems_certificates() {
+        let policy = Policy {
+            allow: vec!["example.com".into()],
+            timeout: Duration::from_secs(10),
+            max_body: 1 << 20,
+            ..Default::default()
+        };
+        let answer = request(&policy, "GET", "https://example.com/", &[], None).unwrap();
+        assert_eq!(answer.status, 200);
+        assert!(String::from_utf8_lossy(&answer.body).contains("Example Domain"));
     }
 }
