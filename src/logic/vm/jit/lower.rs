@@ -79,25 +79,21 @@ pub(super) fn compile(code: &Code, head: usize, back: usize, regs: *mut V) -> Op
     })
 }
 
-/// Runs `build` on the thread's compiler. A loop it cannot compile is refused, and a fault inside the code
-/// generator (a panic) refuses it too and turns the tier off for the thread: the machine runs the loop either way,
-/// the process goes on.
+/// Runs `build` on the thread's compiler. A loop it cannot compile, or that the code generator or its verifier
+/// reports an error for, is refused: the machine runs it. Nothing here relies on catching a panic, which the build
+/// does not do.
 fn attempt(slot: &mut Option<Option<Jit>>, build: impl FnOnce(&mut Jit) -> Option<Entry>) -> Option<Entry> {
     if slot.is_none() {
         *slot = Some(make());
     }
     let jit = slot.as_mut()?.as_mut()?;
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(jit))) {
-        Ok(Some(f)) => {
+    match build(jit) {
+        Some(f) => {
             jit.stats.compiled += 1;
             Some(f)
         }
-        Ok(None) => {
+        None => {
             jit.stats.refused += 1;
-            None
-        }
-        Err(_) => {
-            *slot = Some(None);
             None
         }
     }
@@ -360,7 +356,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             }
         }
         let blocks: Vec<Option<Block>> = lead.iter().take(n).map(|&l| l.then(|| self.b.create_block())).collect();
-        let first = blocks[0].expect("the head is a leader");
+        let Some(first) = blocks[0] else { return false };
         self.b.ins().jump(first, &[]);
         let mut exits: Vec<(Block, u32, Vec<Ty>)> = Vec::new();
         let mut live = false;
@@ -381,24 +377,28 @@ impl<'a, 'b> Lower<'a, 'b> {
                 continue;
             };
             let op = self.r.ops[i];
-            let dest = |this: &mut Self, l: u32, exits: &mut Vec<(Block, u32, Vec<Ty>)>| -> Block {
+            let dest = |this: &mut Self, l: u32, exits: &mut Vec<(Block, u32, Vec<Ty>)>| -> Option<Block> {
                 match target(l, this.r.head, n) {
-                    Some(t) => blocks[t].expect("a jump target is a leader"),
+                    Some(t) => blocks[t],
                     None => {
                         let e = this.b.create_block();
                         exits.push((e, l, st.clone()));
-                        e
+                        Some(e)
                     }
                 }
             };
             match op {
                 Op::Jmp(l) => {
-                    let to = dest(self, l, &mut exits);
+                    let Some(to) = dest(self, l, &mut exits) else {
+                        return false;
+                    };
                     self.b.ins().jump(to, &[]);
                     live = false;
                 }
                 Op::Jump(c, l, when) => {
-                    let to = dest(self, l, &mut exits);
+                    let Some(to) = dest(self, l, &mut exits) else {
+                        return false;
+                    };
                     let after = match blocks.get(i + 1).copied().flatten() {
                         Some(b) => b,
                         None => {
@@ -546,7 +546,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 self.num_var(kt, new);
                 self.num_var(kd, if prefix { new } else { x });
             }
-            Op::Jmp(_) | Op::Jump(..) => unreachable!("a jump ends its block"),
+            Op::Jmp(_) | Op::Jump(..) => return false,
         }
         true
     }
@@ -598,7 +598,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             Bk::Ge => fcc(self, FloatCC::GreaterThanOrEqual),
             Bk::Eq => fcc(self, FloatCC::Equal),
             Bk::Ne => fcc(self, FloatCC::NotEqual),
-            _ => unreachable!("the integer operations are above"),
+            _ => {}
         }
     }
 
@@ -649,12 +649,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_fault_in_the_compiler_refuses_the_loop_and_the_process_goes_on() {
+    fn an_error_from_the_compiler_refuses_the_loop() {
         let mut slot = None;
-        assert!(attempt(&mut slot, |_| panic!("a fault in the code generator")).is_none());
-        // The thread does not compile again, and asking is safe.
-        assert!(matches!(slot, Some(None)));
-        assert!(attempt(&mut slot, |_| unreachable!("the tier is off")).is_none());
+        assert!(attempt(&mut slot, |_| None).is_none());
+        assert_eq!(stats_of(&slot).refused, 1);
+    }
+
+    fn stats_of(slot: &Option<Option<Jit>>) -> Stats {
+        slot.as_ref()
+            .and_then(|j| j.as_ref())
+            .map(|j| j.stats)
+            .unwrap_or_default()
     }
 
     /// The tier reads a register as a tag word and the payload 8 bytes on: this is the layout it relies on.
