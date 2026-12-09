@@ -21,6 +21,9 @@ const USAGE: &str = "usage:
   lyite logic  <program.json> <entry> <call.json> [expected.html]
   lyite image  <program.json>...
   lyite builtins <candidates.json|->
+  lyite build [app dir]
+  lyite dev   [app dir] [--listen host:port]
+  lyite serve <app dir> [--listen host:port] [--timeout seconds]
   lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--max-shared-bytes n] [--write-token-file path] [--program program.json] [--program-env env.json]";
 
 fn render(dir: &str, template: &str, data_path: &str) -> Result<(lyite::Renderer, serde_json::Value, String), String> {
@@ -285,12 +288,37 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             );
             Ok(ExitCode::SUCCESS)
         }
+        ("build", rest) if rest.len() <= 1 => {
+            let dir = rest.first().map_or(".", String::as_str);
+            let built = lyite::app::build(std::path::Path::new(dir))?;
+            eprintln!("lyite: built {}", built.out.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        ("dev", rest) => {
+            let (dir, flags) = match rest.first() {
+                Some(first) if !first.starts_with("--") => (first.as_str(), &rest[1..]),
+                _ => (".", rest),
+            };
+            lyite::app::dev(std::path::Path::new(dir), flags)?;
+            Ok(ExitCode::SUCCESS)
+        }
         ("serve", [dir, rest @ ..]) => {
             lyite::alloc::return_memory_to_system();
+            let app = std::path::Path::new(dir);
+            let is_app = lyite::app::is_app(app);
             let mut options = ServeOptions {
                 templates: dir.into(),
                 ..ServeOptions::default()
             };
+            if is_app {
+                if lyite::app::is_stale(app) {
+                    lyite::app::build(app)?;
+                }
+                options.templates = app.join(lyite::app::OUT).join("no-templates");
+                options.program = Some(app.join(lyite::app::OUT).join("program.json"));
+                options.app = Some(lyite::app::site::Site::load(app)?);
+                options.listen = "127.0.0.1:3000".into();
+            }
             let mut flags = rest.iter();
             while let Some(flag) = flags.next() {
                 let mut value = || flags.next().cloned().ok_or(format!("{flag} needs a value"));

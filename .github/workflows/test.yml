@@ -50,3 +50,14 @@ jobs:
       - name: Compiler
         working-directory: compiler
         run: npm ci && npm test
+
+      # An ordinary Vite + React Router app, served by the release binary: the HTML for each page must be the
+      # HTML React writes, byte for byte.
+      - name: Example app
+        working-directory: examples/notes
+        run: |
+          npm ci
+          ../../target/release/lyite build .
+          ../../target/release/lyite serve . > serve.log 2>&1 &
+          for i in $(seq 1 50); do curl -sf http://127.0.0.1:3000/health > /dev/null && break; sleep 0.2; done
+          node ../../compiler/src/cli.ts compare . --server http://127.0.0.1:3000 --runs 20 / /notes/hydration /notes/missing /about /nowhere

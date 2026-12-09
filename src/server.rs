@@ -51,6 +51,9 @@ pub struct ServeOptions {
     pub program: Option<PathBuf>,
     /// What the program reads as `process.env`.
     pub program_env: serde_json::Value,
+    /// A React app built by `lyite build`: its pages are rendered by the program and answered inside the app's own
+    /// `index.html`, and its built files are served. `program` must be the app's program.
+    pub app: Option<crate::app::site::Site>,
 }
 
 /// See [`ServeOptions::finish`].
@@ -74,6 +77,7 @@ impl Default for ServeOptions {
             max_shared_bytes: DEFAULT_MAX_SHARED_BYTES,
             program: None,
             program_env: serde_json::json!({}),
+            app: None,
         }
     }
 }
@@ -306,6 +310,7 @@ fn route_logic(request: &Request, entry: &str, program: Option<&Program>, option
             kind: "text/plain; charset=utf-8",
             body,
             timing: Some(format!("{:.3}", started.elapsed().as_secs_f64() * 1e3)),
+            ..Response::text(200, "")
         },
         // What went wrong goes to the log of whoever runs the process, not to the client.
         Ok(Progress::Done(Err(message))) => {
@@ -423,7 +428,7 @@ fn json(status: u16, value: serde_json::Value) -> Response {
         status,
         kind: "application/json",
         body: value.to_string(),
-        timing: None,
+        ..Response::text(status, "")
     }
 }
 
@@ -537,6 +542,7 @@ fn route_page(request: &Request, rest: &str, pages: &Pages, options: &ServeOptio
         kind,
         body,
         timing: Some(format!("{:.3}", started.elapsed().as_secs_f64() * 1e3)),
+        ..Response::text(200, "")
     }
 }
 
@@ -565,6 +571,12 @@ struct Response {
     kind: &'static str,
     body: String,
     timing: Option<String>,
+    /// A body that is not text (a font, an image): written instead of `body`.
+    raw: Option<Vec<u8>>,
+    /// Headers beyond the ones every answer has.
+    headers: Vec<(&'static str, String)>,
+    /// A HEAD request: the headers a GET would have, and no body.
+    head_only: bool,
 }
 
 impl Response {
@@ -574,6 +586,9 @@ impl Response {
             kind: "text/plain; charset=utf-8",
             body: body.into(),
             timing: None,
+            raw: None,
+            headers: Vec::new(),
+            head_only: false,
         }
     }
 }
@@ -604,13 +619,18 @@ fn write_response(stream: &mut dyn Connection, response: &Response, deadline: In
         response.status,
         reason(response.status),
         response.kind,
-        response.body.len()
+        response.raw.as_ref().map_or(response.body.len(), Vec::len)
     );
     if let Some(timing) = &response.timing {
         head.push_str(&format!("Server-Timing: render;dur={timing}\r\n"));
     }
+    for (name, value) in &response.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
     head.push_str("\r\n");
-    for part in [head.as_bytes(), response.body.as_bytes()] {
+    let body = response.raw.as_deref().unwrap_or(response.body.as_bytes());
+    let body = if response.head_only { &[][..] } else { body };
+    for part in [head.as_bytes(), body] {
         let mut rest = part;
         while !rest.is_empty() {
             // Each single write may wait only for what is left of the deadline.
@@ -666,6 +686,8 @@ fn read_until(
 struct Request {
     method: String,
     path: String,
+    /// What follows `?` in the request line, as sent.
+    query: String,
     body: Vec<u8>,
     authorization: Option<String>,
 }
@@ -690,7 +712,9 @@ fn read_request(stream: &mut dyn Connection, options: &ServeOptions) -> Result<R
     let mut lines = head.split("\r\n");
     let mut first = lines.next().unwrap_or("").split(' ');
     let method = first.next().unwrap_or("").to_string();
-    let path = first.next().unwrap_or("").split('?').next().unwrap_or("").to_string();
+    let target = first.next().unwrap_or("");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let (path, query) = (path.to_string(), query.to_string());
     let mut length = 0usize;
     let mut authorization = None;
     for line in lines {
@@ -722,6 +746,7 @@ fn read_request(stream: &mut dyn Connection, options: &ServeOptions) -> Result<R
     Ok(Request {
         method,
         path,
+        query,
         body,
         authorization,
     })
@@ -783,7 +808,7 @@ fn route(
                     "{{\"status\":\"ok\",\"templates\":{count}{pages_field},\"pid\":{}}}",
                     std::process::id()
                 ),
-                timing: None,
+                ..Response::text(200, "")
             }
         }
         ("POST", "/render") => {
@@ -858,14 +883,74 @@ fn route(
                     kind,
                     body,
                     timing: Some(format!("{:.3}", started.elapsed().as_secs_f64() * 1e3)),
+                    ..Response::text(200, "")
                 },
                 Err((true, message)) => Response::text(404, message),
                 Err((false, message)) => Response::text(500, message),
             }
         }
         (_, "/health") | (_, "/render") => Response::text(405, "method not allowed"),
-        _ => Response::text(404, "not found"),
+        _ => route_app(&request, program, options),
     }
+}
+
+/// What is left once the server's own paths are taken: a file the app's build wrote, or a page of the app.
+fn route_app(request: &Request, program: Option<&Program>, options: &ServeOptions) -> Response {
+    let (Some(site), Some(program)) = (&options.app, program) else {
+        return Response::text(404, "not found");
+    };
+    let head_only = request.method == "HEAD";
+    if request.method != "GET" && !head_only {
+        return Response::text(405, "method not allowed");
+    }
+    let mut response = match site.file(&request.path) {
+        Some(file) => Response {
+            status: 200,
+            kind: file.kind,
+            raw: Some(file.bytes),
+            headers: vec![("Cache-Control", file.cache.into())],
+            ..Response::text(200, "")
+        },
+        None if site.is_file_path(&request.path) => Response::text(404, "not found"),
+        None => {
+            let url = if request.query.is_empty() {
+                request.path.clone()
+            } else {
+                format!("{}?{}", request.path, request.query)
+            };
+            let work = Work::Render {
+                entry: site.entry().to_string(),
+                body: serde_json::json!({ "args": [url] }).to_string().into_bytes(),
+            };
+            let started = Instant::now();
+            // A page that does not render is answered with the app's own document, empty, so the browser renders it
+            // as it would without lyite; what went wrong is on this process's standard error.
+            let (html, how) = match run_job(program, work, options, &request.path) {
+                Ok(Progress::Done(Ok(html))) => (Some(html), None),
+                Ok(Progress::Done(Err(message))) => {
+                    eprintln!("lyite: {}: {message}", request.path);
+                    (None, Some("render-failed"))
+                }
+                Ok(_) => (None, Some("render-failed")),
+                Err(busy) => return busy,
+            };
+            Response {
+                status: 200,
+                kind: "text/html; charset=utf-8",
+                body: site.document(html.as_deref()),
+                timing: html
+                    .is_some()
+                    .then(|| format!("{:.3}", started.elapsed().as_secs_f64() * 1e3)),
+                headers: vec![("Cache-Control", "no-cache".into())]
+                    .into_iter()
+                    .chain(how.map(|h| ("X-Lyite", h.to_string())))
+                    .collect(),
+                ..Response::text(200, "")
+            }
+        }
+    };
+    response.head_only = head_only;
+    response
 }
 
 fn serve_connection(

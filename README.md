@@ -2,9 +2,40 @@
 
 React-compatible server rendering in Rust. Zero JavaScript on the server.
 
-Lyite renders your pages from templates and writes the same HTML, byte for byte, that React's
-`renderToString` writes. React in the browser hydrates it as if Node had rendered it, but the server is a
-small native process instead of a JavaScript runtime.
+Lyite serves your React app with the HTML already in the page, from a small native process instead of a
+JavaScript runtime. What it writes is the same HTML, byte for byte, that React's `renderToString` writes, so React in
+the browser hydrates it as if Node had rendered it.
+
+## Your React app
+
+A Vite + React app, with React Router or without, is served by lyite as it is: no code changes, no templates, no
+Node on the server.
+
+```bash
+git clone https://github.com/fromcode119/lyitejs && cd lyitejs
+cargo build --release
+(cd compiler && npm install)                  # the translator, until it is rewritten in Rust; needs Node 22.18+
+
+cd examples/notes && npm install              # an ordinary Vite + React Router app
+../../target/release/lyite serve .            # builds it, then serves http://127.0.0.1:3000
+```
+
+Open `http://127.0.0.1:3000/notes/routes`: the HTML in the first response is the page, the app's own bundle
+attaches to it (hydrates), and links navigate in the browser as before. Your own app is the same two commands
+from its directory: `npm install`, then `lyite serve .`.
+
+- `lyite serve <app>` builds when the app changed, then serves each page inside your own `index.html`, plus the files
+  of your Vite build. `lyite dev <app>` does the same and builds again when you save a file.
+- It reads your `index.html`, your client entry (`root.render(<App />)`) and your routes; there is nothing to
+  configure. The server renders what the client entry renders, with `BrowserRouter` at the request's URL.
+- It builds with your Vite config, so aliases, CSS, CSS modules, images and `import.meta.env` work as in your own
+  build.
+- A page that cannot be rendered on the server is answered with your plain `index.html`, and the browser renders it
+  as it would without lyite; the reason is on the server's standard error.
+
+How it picks the routes, what it needs and what it does not do yet: [Your React app](docs/react-apps.md). To check
+your app against React itself, byte for byte, and measure it:
+`node compiler/src/cli.ts compare <app> --server http://127.0.0.1:3000 / /about`.
 
 ## Install
 
