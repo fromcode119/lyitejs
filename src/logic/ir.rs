@@ -222,6 +222,20 @@ impl Program {
             .map_err(Clone::clone)
     }
 
+    /// The initialiser of global `id`, read from the program again and laid out: what a world runs when another
+    /// world of the program has already run the one read with the declaration, and let it go.
+    pub fn initialiser(&self, id: &str) -> Result<Option<E>, String> {
+        let Some(i) = self.global_place(id) else {
+            return Ok(None);
+        };
+        let (set, image, j) = self.places.at(Table::Globals, i);
+        let (at, len) = image.place(Table::Globals, j);
+        let global: Global =
+            in_set(set, || image.source().parse(at, len)).map_err(|e| format!("a declaration of the program: {e}"))?;
+        super::resolve::global(self, &global);
+        Ok(global.init.into_inner())
+    }
+
     /// A module's namespace: each export and the value it stands for, read and laid out the first time it is used.
     pub fn module(&self, id: &str) -> Option<Result<&IndexMap<String, E>, String>> {
         let i = self.places.find(Table::Modules, id)?;
@@ -332,7 +346,13 @@ impl Program {
 
 #[derive(Deserialize)]
 pub struct Global {
-    pub init: Option<E>,
+    /// The initialiser, until it has run: a module value is made once per world, so its expression is not kept
+    /// after that. Another world of the same program reads it from the program again ([`Program::initialiser`]).
+    #[serde(default, deserialize_with = "initialiser")]
+    pub init: RefCell<Option<E>>,
+    /// Whether `init` was there and has run.
+    #[serde(skip)]
+    pub ran: std::cell::Cell<bool>,
     #[serde(rename = "fn")]
     pub func: Option<Rc<Func>>,
     pub cls: Option<Rc<Cls>>,
@@ -420,6 +440,10 @@ impl Func {
     pub fn set_context(&self, ctx: Option<Rc<Context>>) {
         self.context.set(ctx);
     }
+}
+
+fn initialiser<'de, D: serde::Deserializer<'de>>(d: D) -> Result<RefCell<Option<E>>, D::Error> {
+    Ok(RefCell::new(Option::<E>::deserialize(d)?))
 }
 
 #[derive(Deserialize)]
@@ -887,13 +911,16 @@ pub struct RegexLit {
 #[serde(from = "LitText")]
 pub enum Lit {
     Prim(V),
-    Data(Box<serde_json::Value>),
+    // Data is shared (`Rc`) so a world's cache of what it made from it can hold it: the cache finds it by its
+    // address, which nothing else can take while the cache holds it, though the expression it was written in is
+    // let go (see `Global::init`).
+    Data(Rc<serde_json::Value>),
     /// Data kept as its JSON text and parsed when first read: a program may carry large data, every language of
     /// a dictionary, that a render never touches.
-    Text(Box<str>),
+    Text(Rc<str>),
     /// Data the build wrote to a file of its own beside the program, read when first used, so that it takes no
     /// memory until then. The path is relative to the program file.
-    File(Box<str>),
+    File(Rc<str>),
 }
 
 /// A literal as the program file writes it.
@@ -912,7 +939,7 @@ impl From<LitText> for Lit {
         match (l.j, l.file) {
             (Some(j), _) => Lit::Text(j.into()),
             (None, Some(f)) => Lit::File(f.into()),
-            (None, None) if l.v.is_object() || l.v.is_array() => Lit::Data(Box::new(l.v)),
+            (None, None) if l.v.is_object() || l.v.is_array() => Lit::Data(Rc::new(l.v)),
             // A string written in the code is shared with every other place that writes the same text, so a
             // property name read here and stored there is the same memory (see `props::intern`).
             (None, None) => Lit::Prim(match &l.v {

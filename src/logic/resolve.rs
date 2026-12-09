@@ -16,7 +16,7 @@ use super::value::{Layout, Resolved};
 /// Lays out one declaration, when it is first used (`LazyGlobal::get`).
 pub fn global(p: &Program, g: &Global) {
     let mut r = Resolver::new(Vec::new(), p.places.clone());
-    if let Some(e) = &g.init {
+    if let Some(e) = &*g.init.borrow() {
         r.expr(e);
     }
     if let Some(f) = &g.func {
