@@ -155,7 +155,16 @@ fn exec(
     macro_rules! set {
         ($x:expr, $v:expr) => {{
             let v = $v;
-            unsafe { *regs.add($x as usize) = v };
+            unsafe {
+                // A register that held a number, a boolean or nothing has nothing to drop: only a string or an
+                // object takes the drop of the old value.
+                let slot = regs.add($x as usize);
+                if matches!(*slot, V::Str(_) | V::Obj(_)) {
+                    *slot = v;
+                } else {
+                    std::ptr::write(slot, v);
+                }
+            };
         }};
     }
     macro_rules! k {
