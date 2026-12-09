@@ -6,6 +6,7 @@
 //! a `for` head, a `catch`, a `switch`, a class's static block. Whatever is not laid out (or is laid out wrongly)
 //! falls back to the lookup by name, which the interpreter checks before trusting a position.
 
+use super::sealed::Shared;
 use crate::logic::jstr::Str;
 use std::rc::Rc;
 
@@ -39,7 +40,7 @@ struct Resolver {
     index: Rc<super::image::Places>,
     /// The layouts of the scopes around the code being walked, outermost first; only those that declare names,
     /// because only those become scopes.
-    stack: Vec<Rc<Layout>>,
+    stack: Vec<Shared<Layout>>,
     /// The scopes as they are now, for the functions found here (shared by those in the same scopes); `None` when
     /// they have changed since it was made.
     context: Option<Rc<Context>>,
@@ -125,7 +126,7 @@ fn body_names(body: &[S], out: &mut Vec<Str>) {
 }
 
 impl Resolver {
-    fn new(stack: Vec<Rc<Layout>>, index: Rc<super::image::Places>) -> Resolver {
+    fn new(stack: Vec<Shared<Layout>>, index: Rc<super::image::Places>) -> Resolver {
         Resolver {
             stack,
             index,
@@ -159,7 +160,7 @@ impl Resolver {
             }
             _ => names,
         };
-        let layout = Rc::new(Layout {
+        let layout = Shared::new(Layout {
             names: names.into_boxed_slice(),
         });
         let _ = lay.set(layout.clone());

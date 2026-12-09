@@ -601,6 +601,96 @@ fn a_sealed_world_keeps_what_its_sealed_values_are_given_later() {
 }
 
 #[test]
+fn a_sealed_world_writes_and_reads_its_sealed_objects() {
+    // const state = { n: 0 };
+    // function f() { state.n = state.n + 1; const o = { a: state.n }; o.b = 1; const g = () => o.a + o.b; return `${g()}`; }
+    let get = |o: Value, p: &str| json!({ "k": "get", "o": o, "p": { "k": "lit", "v": p } });
+    let state = json!({ "k": "ref", "id": "m#state@0" });
+    let o = json!({ "k": "var", "n": "o" });
+    let p = json!({
+        "version": 1,
+        "entries": { "f": "m#f@1" },
+        "globals": {
+            "m#state@0": { "init": { "k": "obj", "props": [{ "k": "prop", "key": { "k": "lit", "v": "n" }, "v": { "k": "lit", "v": 0 } }] } },
+            "m#f@1": { "fn": { "params": [], "body": [
+                { "k": "expr", "v": { "k": "assign", "op": "=", "t": get(state.clone(), "n"),
+                    "v": { "k": "bin", "op": "+", "a": get(state.clone(), "n"), "b": { "k": "lit", "v": 1 } } } },
+                { "k": "let", "pat": { "k": "id", "n": "o" }, "v": { "k": "obj", "props": [
+                    { "k": "prop", "key": { "k": "lit", "v": "a" }, "v": get(state.clone(), "n") }] } },
+                { "k": "expr", "v": { "k": "assign", "op": "=", "t": get(o.clone(), "b"), "v": { "k": "lit", "v": 1 } } },
+                { "k": "let", "pat": { "k": "id", "n": "g" }, "v": { "k": "fn", "fn": { "params": [], "arrow": true, "name": "g",
+                    "body": [{ "k": "ret", "v": { "k": "bin", "op": "+", "a": get(o.clone(), "a"), "b": get(o, "b") } }] } } },
+                { "k": "ret", "v": { "k": "tpl", "parts": ["", { "k": "call", "f": { "k": "var", "n": "g" }, "a": [] }, ""] } }
+            ] } }
+        }
+    });
+    let logic = Logic::from_json(&p.to_string()).unwrap();
+    let world = logic.world(&json!({}));
+    assert_eq!(world.render("f", &[], 0.0).unwrap(), "2");
+    world.collect();
+    assert!(world.seal() > 0, "the module's values are sealed");
+    // The sealed object is written, its shapes and the function are shared, and every render reads what it wrote.
+    for i in 2..=30 {
+        assert_eq!(world.render("f", &[], 0.0).unwrap(), (i + 1).to_string());
+        world.collect();
+    }
+}
+
+#[test]
+fn a_sealed_object_written_by_its_own_getter_while_it_is_read() {
+    // const o = { a: 1, get b() { o.a = o.a + 1; o.n = o.a; return o.a; } };
+    // function f() { const c = { ...o }; const d = Object.assign({}, o); return `${JSON.stringify(o)}|${c.b}|${d.b}|${o.n}`; }
+    let get = |o: Value, p: &str| json!({ "k": "get", "o": o, "p": { "k": "lit", "v": p } });
+    let o = json!({ "k": "ref", "id": "m#o@0" });
+    let var = |n: &str| json!({ "k": "var", "n": n });
+    let global = |n: &str| json!({ "k": "global", "n": n });
+    let call = |f: Value, a: Value| json!({ "k": "call", "f": f, "a": a });
+    let getter = json!({ "params": [], "name": "b", "body": [
+        { "k": "expr", "v": { "k": "assign", "op": "=", "t": get(o.clone(), "a"),
+            "v": { "k": "bin", "op": "+", "a": get(o.clone(), "a"), "b": { "k": "lit", "v": 1 } } } },
+        { "k": "expr", "v": { "k": "assign", "op": "=", "t": get(o.clone(), "n"), "v": get(o.clone(), "a") } },
+        { "k": "ret", "v": get(o.clone(), "a") }
+    ] });
+    let p = json!({
+        "version": 1,
+        "entries": { "f": "m#f@1" },
+        "globals": {
+            "m#o@0": { "init": { "k": "obj", "props": [
+                { "k": "prop", "key": { "k": "lit", "v": "a" }, "v": { "k": "lit", "v": 1 } },
+                { "k": "getter", "key": { "k": "lit", "v": "b" }, "fn": getter }
+            ] } },
+            "m#f@1": { "fn": { "params": [], "body": [
+                { "k": "let", "pat": { "k": "id", "n": "c" }, "v": { "k": "obj", "props": [{ "k": "spread", "v": o.clone() }] } },
+                { "k": "let", "pat": { "k": "id", "n": "d" },
+                    "v": call(get(global("Object"), "assign"), json!([{ "k": "obj", "props": [] }, o.clone()])) },
+                { "k": "ret", "v": { "k": "tpl", "parts": [
+                    "", call(get(global("JSON"), "stringify"), json!([o.clone()])),
+                    "|", get(var("c"), "b"), "|", get(var("d"), "b"), "|", get(o, "n"), ""
+                ] } }
+            ] } }
+        }
+    });
+    let logic = Logic::from_json(&p.to_string()).unwrap();
+    let unsealed = logic.world(&json!({}));
+    let sealed = logic.world(&json!({}));
+    assert_eq!(
+        sealed.render("f", &[], 0.0).unwrap(),
+        unsealed.render("f", &[], 0.0).unwrap()
+    );
+    sealed.collect();
+    assert!(sealed.seal() > 0, "the module's values are sealed");
+    // Reading the sealed object runs its getter, which writes it: each render reads what the getter wrote, as an
+    // unsealed world does.
+    for _ in 0..5 {
+        assert_eq!(
+            sealed.render("f", &[], 0.0).unwrap(),
+            unsealed.render("f", &[], 0.0).unwrap()
+        );
+        sealed.collect();
+    }
+}
+
+#[test]
 fn a_kept_value_replaced_after_sealing_is_the_one_read() {
     // function f(x) { return x.words.hello; }
     let x = json!({ "k": "var", "n": "x" });
@@ -628,4 +718,19 @@ fn a_kept_value_replaced_after_sealing_is_the_one_read() {
         );
         world.collect();
     }
+}
+
+#[test]
+fn a_symbol_whose_description_makes_a_symbol() {
+    // String(Symbol({ toString: () => { Symbol(); return "x"; } }))
+    let symbol = |a: Value| json!({ "k": "call", "f": { "k": "global", "n": "Symbol" }, "a": a });
+    let to_string = json!({ "k": "fn", "fn": { "params": [], "arrow": true, "name": "toString", "body": [
+        { "k": "expr", "v": symbol(json!([])) },
+        { "k": "ret", "v": { "k": "lit", "v": "x" } }
+    ] } });
+    let described = symbol(json!([{ "k": "obj", "props": [
+        { "k": "prop", "key": { "k": "lit", "v": "toString" }, "v": to_string }
+    ] }]));
+    let text = json!({ "k": "call", "f": { "k": "global", "n": "String" }, "a": [described] });
+    assert_eq!(run(text, json!(null)).unwrap(), "Symbol(x)");
 }

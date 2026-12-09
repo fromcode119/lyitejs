@@ -386,7 +386,7 @@ impl World<'_> {
     /// many objects and scopes were sealed.
     pub fn seal(&self) -> usize {
         let _current = Heap::enter(&self.heap);
-        self.interp.seal()
+        self.interp.seal(&self.heap)
     }
 
     /// Objects and scopes the world currently tracks.

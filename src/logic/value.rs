@@ -2,7 +2,7 @@
 //! `typeof`, and objects with prototypes, getters and insertion order.
 
 use super::regexp::Re;
-use super::sealed::{Shared, SharedWeak};
+use super::sealed::{SealCell, Shared, SharedWeak};
 use crate::logic::jstr::Str;
 use serde_json::Value as J;
 use std::cell::{Cell, RefCell};
@@ -42,7 +42,7 @@ impl Clone for V {
 }
 
 #[derive(Clone)]
-pub struct O(pub Shared<RefCell<Data>>);
+pub struct O(pub Shared<SealCell<Data>>);
 
 pub struct Data {
     pub kind: Kind,
@@ -245,7 +245,7 @@ pub enum Slot {
 }
 
 pub struct Closure {
-    pub func: Rc<Func>,
+    pub func: Shared<Func>,
     pub env: Shared<Scope>,
     /// An arrow function's `this`, fixed where it was created.
     pub this: Option<V>,
@@ -254,7 +254,7 @@ pub struct Closure {
 }
 
 pub struct ClassData {
-    pub cls: Rc<Cls>,
+    pub cls: Shared<Cls>,
     pub env: Shared<Scope>,
     pub parent: Option<V>,
     pub prototype: O,
@@ -312,8 +312,8 @@ impl LastIndex {
 pub enum Kind {
     Plain,
     Array(Vec<V>),
-    Func(Rc<Closure>),
-    Class(Rc<ClassData>),
+    Func(Shared<Closure>),
+    Class(Shared<ClassData>),
     /// A built-in function, with the value it was read from when it is a method.
     Native(&'static str, Option<V>),
     /// A bound function: what it calls, the `this` and the arguments it was bound with.
@@ -387,15 +387,15 @@ impl Layout {
 
 thread_local! {
     /// The layout of a scope nothing was worked out for: every name it gets is kept by name.
-    static DYNAMIC: Rc<Layout> = Rc::new(Layout { names: Box::new([]) });
+    static DYNAMIC: Shared<Layout> = Shared::new(Layout { names: Box::new([]) });
 }
 
 pub struct Scope {
-    pub layout: Rc<Layout>,
+    pub layout: Shared<Layout>,
     /// One value per name of the layout; `None` until its declaration has run.
-    pub slots: RefCell<SmallVec<[Option<V>; 4]>>,
+    pub slots: SealCell<SmallVec<[Option<V>; 4]>>,
     /// Names the layout does not have, kept by name.
-    pub extra: RefCell<Vec<(Str, V)>>,
+    pub extra: SealCell<Vec<(Str, V)>>,
     /// Whether `extra` holds anything: read on every variable access that passes this scope.
     pub has_extra: Cell<bool>,
     pub parent: Option<Shared<Scope>>,
@@ -421,12 +421,12 @@ impl Drop for Scope {
 pub struct Resolved {
     pub hops: u32,
     pub slot: u32,
-    pub layout: Rc<Layout>,
+    pub layout: Shared<Layout>,
 }
 
 thread_local! {
     /// What a reference to a register points at: no scope has this layout.
-    static REGISTERS: Rc<Layout> = Rc::new(Layout { names: Box::new([]) });
+    static REGISTERS: Shared<Layout> = Shared::new(Layout { names: Box::new([]) });
 }
 
 impl Resolved {
@@ -438,7 +438,7 @@ impl Resolved {
         Resolved {
             hops: Resolved::REGISTER,
             slot: reg,
-            layout: REGISTERS.with(Rc::clone),
+            layout: REGISTERS.with(Shared::clone),
         }
     }
 
@@ -450,12 +450,13 @@ impl Resolved {
 }
 
 impl Scope {
-    fn make(layout: Rc<Layout>, parent: Option<Shared<Scope>>) -> Shared<Scope> {
+    fn make(layout: Shared<Layout>, parent: Option<Shared<Scope>>) -> Shared<Scope> {
+        Heap::seal_late(&layout);
         let n = layout.names.len();
         let scope = Shared::new(Scope {
             layout,
-            slots: RefCell::new(SmallVec::new()),
-            extra: RefCell::new(Vec::new()),
+            slots: SealCell::new(SmallVec::new()),
+            extra: SealCell::new(Vec::new()),
             has_extra: Cell::new(false),
             parent,
             mark: Cell::new(0),
@@ -517,13 +518,13 @@ impl Scope {
         scope
     }
     pub fn root() -> Shared<Scope> {
-        Scope::make(DYNAMIC.with(Rc::clone), None)
+        Scope::make(DYNAMIC.with(Shared::clone), None)
     }
     /// A scope whose names were not worked out: everything declared in it is kept by name.
     pub fn child(parent: &Shared<Scope>) -> Shared<Scope> {
-        Scope::make(DYNAMIC.with(Rc::clone), Some(parent.clone()))
+        Scope::make(DYNAMIC.with(Shared::clone), Some(parent.clone()))
     }
-    pub fn with_layout(parent: &Shared<Scope>, layout: &Rc<Layout>) -> Shared<Scope> {
+    pub fn with_layout(parent: &Shared<Scope>, layout: &Shared<Layout>) -> Shared<Scope> {
         Scope::make(layout.clone(), Some(parent.clone()))
     }
     pub fn declare(&self, name: &Str, value: V) {
@@ -622,7 +623,7 @@ impl Scope {
             }
             scope = scope.parent.as_deref()?;
         }
-        Rc::ptr_eq(&scope.layout, &r.layout).then_some(scope)
+        Shared::ptr_eq(&scope.layout, &r.layout).then_some(scope)
     }
     /// The value of a resolved reference: its slot, which is `None` before its declaration has run.
     #[inline(always)]
@@ -663,7 +664,7 @@ impl Scope {
 
 impl O {
     pub fn new(kind: Kind, proto: Option<O>) -> O {
-        Heap::object(O(Shared::new(RefCell::new(Data {
+        Heap::object(O(Shared::new(SealCell::new(Data {
             kind,
             props: Default::default(),
             proto,
@@ -678,7 +679,7 @@ impl O {
     }
     /// A plain object with these properties and this prototype.
     pub fn plain(props: Props, proto: Option<O>) -> O {
-        Heap::object(O(Shared::new(RefCell::new(Data {
+        Heap::object(O(Shared::new(SealCell::new(Data {
             kind: Kind::Plain,
             props,
             proto,
@@ -692,8 +693,9 @@ impl O {
     #[inline]
     pub fn plain_get<'k>(&self, key: impl Into<Hashed<'k>>) -> Option<V> {
         let key = &key.into();
+        // SAFETY (each `peek` here): reads keys and clones a value or a prototype; runs nothing while it lives.
         let mut next = {
-            let d = self.0.borrow();
+            let d = unsafe { self.0.peek() };
             if !matches!(d.kind, Kind::Plain) {
                 return None;
             }
@@ -704,7 +706,7 @@ impl O {
             }
         };
         loop {
-            let d = next.0.borrow();
+            let d = unsafe { next.0.peek() };
             if !matches!(d.kind, Kind::Plain) {
                 return None;
             }
@@ -723,7 +725,8 @@ impl O {
     /// apply; the caller then reads through [`PropCache::get_and_fill`].
     #[inline]
     pub fn cached_get(&self, cache: &PropCache) -> Option<V> {
-        let d = self.0.borrow();
+        // SAFETY (each `peek` here): compares shapes and clones a value; runs nothing while it lives.
+        let d = unsafe { self.0.peek() };
         if d.props.shape_ptr() != cache.shape.get() || !cache.kind_ok(&d.kind) {
             return None;
         }
@@ -739,7 +742,7 @@ impl O {
         if Shared::as_ptr(&p.0) != holder {
             return None;
         }
-        let pd = p.0.borrow();
+        let pd = unsafe { p.0.peek() };
         if pd.props.shape_ptr() != cache.holder_shape.get() {
             return None;
         }
@@ -775,18 +778,21 @@ impl O {
         }
     }
     pub fn is_array(&self) -> bool {
-        matches!(self.0.borrow().kind, Kind::Array(_))
+        // SAFETY: reads the kind; runs nothing while the borrow lives.
+        matches!(unsafe { self.0.peek() }.kind, Kind::Array(_))
     }
     pub fn is_callable(&self) -> bool {
         matches!(
-            self.0.borrow().kind,
+            // SAFETY: reads the kind; runs nothing while the borrow lives.
+            unsafe { self.0.peek() }.kind,
             Kind::Func(_) | Kind::Native(..) | Kind::Bound(..) | Kind::Class(_)
         )
     }
     /// Own enumerable keys in JavaScript's order: integer keys ascending, then the rest as inserted.
     pub fn keys(&self) -> Vec<Str> {
         let mut keys = self.all_keys();
-        let d = self.0.borrow();
+        // SAFETY: reads which keys are hidden; runs nothing while the borrow lives.
+        let d = unsafe { self.0.peek() };
         if d.attrs.is_some() {
             keys.retain(|k| !d.is_hidden(k));
         }
@@ -798,7 +804,8 @@ impl O {
     }
     /// Own keys, enumerable or not, in JavaScript's order: integer keys ascending, then the rest as inserted.
     pub fn all_keys(&self) -> Vec<Str> {
-        let d = self.0.borrow();
+        // SAFETY: copies keys; runs nothing while the borrow lives.
+        let d = unsafe { self.0.peek() };
         // No items and no key that reads as a number: the keys are already in order, and are copied once.
         let plain = !matches!(d.kind, Kind::Array(_) | Kind::Bytes(_) | Kind::Wtf(_))
             && !d
@@ -848,7 +855,7 @@ impl O {
 /// address always has the same keys.
 pub struct PropCache {
     shape: Cell<*const Shape>,
-    holder: Cell<*const RefCell<Data>>,
+    holder: Cell<*const SealCell<Data>>,
     holder_shape: Cell<*const Shape>,
     index: Cell<u32>,
     fills: Cell<u32>,
@@ -860,7 +867,11 @@ pub struct PropCache {
 
 /// What a [`PropCache`] names, held so its address stays what it was; only ever dropped, never read.
 #[allow(dead_code)]
-struct Kept(Option<Rc<Shape>>, Option<Rc<Shape>>, Option<SharedWeak<RefCell<Data>>>);
+struct Kept(
+    Option<Shared<Shape>>,
+    Option<Shared<Shape>>,
+    Option<SharedWeak<SealCell<Data>>>,
+);
 
 /// How many times a cache is filled before its place in the code counts as seeing too many shapes to be worth it.
 const MAX_FILLS: u32 = 256;
@@ -898,7 +909,8 @@ impl PropCache {
         if fills >= MAX_FILLS {
             return o.plain_get(key);
         }
-        let d = o.0.borrow();
+        // SAFETY (each `peek` here): finds a key, clones a value and fills this cache; runs nothing while it lives.
+        let d = unsafe { o.0.peek() };
         if !matches!(d.kind, Kind::Plain) {
             return None;
         }
@@ -916,7 +928,7 @@ impl PropCache {
         }
         let p = d.proto.clone()?;
         drop(d);
-        let pd = p.0.borrow();
+        let pd = unsafe { p.0.peek() };
         if !matches!(pd.kind, Kind::Plain) {
             return None;
         }
@@ -925,7 +937,7 @@ impl PropCache {
                 Slot::Data(v) => {
                     let v = v.clone();
                     // The receiver may have no keys (a null shape) but must not have keys of its own.
-                    let d = o.0.borrow();
+                    let d = unsafe { o.0.peek() };
                     if let (Props::Shaped(own, _), Some(held)) = (&d.props, pd.props.shape()) {
                         self.fills.set(fills + 1);
                         self.set(own.as_ref(), i, Some((&p, Some(held))));
@@ -941,8 +953,8 @@ impl PropCache {
         }
     }
 
-    fn set(&self, shape: Option<&Rc<Shape>>, index: usize, holder: Option<(&O, Option<&Rc<Shape>>)>) {
-        let ptr = |s: Option<&Rc<Shape>>| s.map_or(std::ptr::null(), Rc::as_ptr);
+    fn set(&self, shape: Option<&Shared<Shape>>, index: usize, holder: Option<(&O, Option<&Shared<Shape>>)>) {
+        let ptr = |s: Option<&Shared<Shape>>| s.map_or(std::ptr::null(), Shared::as_ptr);
         self.shape.set(ptr(shape));
         self.index.set(index as u32);
         self.holder
@@ -970,7 +982,8 @@ impl V {
             V::Num(n) => *n != 0.0 && !n.is_nan(),
             V::Str(s) => !s.is_empty(),
             // Every object is truthy but `0n`, which is a primitive here held as one.
-            V::Obj(o) => !matches!(&o.0.borrow().kind, Kind::BigInt(b) if b.is_zero()),
+            // SAFETY: reads the kind; runs nothing while the borrow lives.
+            V::Obj(o) => !matches!(&unsafe { o.0.peek() }.kind, Kind::BigInt(b) if b.is_zero()),
         }
     }
     pub fn obj(&self) -> Option<&O> {
@@ -986,7 +999,8 @@ impl V {
             V::Bool(_) => "boolean",
             V::Num(_) => "number",
             V::Str(_) => "string",
-            V::Obj(o) => match &o.0.borrow().kind {
+            // SAFETY: reads the kind; runs nothing while the borrow lives.
+            V::Obj(o) => match &unsafe { o.0.peek() }.kind {
                 Kind::Func(_) | Kind::Native(..) | Kind::Bound(..) | Kind::Class(_) => "function",
                 Kind::Symbol(_) => "symbol",
                 Kind::BigInt(_) => "bigint",
@@ -1133,12 +1147,15 @@ pub fn same_value_zero(a: &V, b: &V) -> bool {
 /// refers to itself in a cycle (a closure and the scope it closes over), which reference counting alone never frees.
 #[derive(Default)]
 pub struct Heap {
-    pub objects: RefCell<Registry<RefCell<Data>>>,
+    pub objects: RefCell<Registry<SealCell<Data>>>,
     pub scopes: RefCell<Registry<Scope>>,
     /// The `WeakMap`s and `WeakSet`s: an entry stays only while its key is reachable some other way.
-    pub weak: RefCell<Vec<SharedWeak<RefCell<Data>>>>,
+    pub weak: RefCell<Vec<SharedWeak<SealCell<Data>>>>,
     /// The number of the current collection; what carries it in `mark` was reached by it.
     pub epoch: Cell<u32>,
+    /// Whether the world has sealed its values ([`super::World::seal`]): the program's functions, classes and
+    /// layouts a render then starts using are sealed as it does.
+    pub sealed: Cell<bool>,
 }
 
 /// What a heap tracks of one kind, each at a place of its own. An object or scope gives its place back when
@@ -1247,6 +1264,14 @@ impl Heap {
                 r.release(slot);
             }
         });
+    }
+
+    /// Seals `x` when the current heap's world is sealed: for a part of the program first used after that.
+    #[inline]
+    pub fn seal_late<T>(x: &Shared<T>) {
+        if !Shared::is_sealed(x) && Heap::active(|h| h.sealed.get()).unwrap_or(false) {
+            Shared::seal(x);
+        }
     }
 
     /// Marks `o`, a `WeakMap` or `WeakSet`, as holding its keys weakly.

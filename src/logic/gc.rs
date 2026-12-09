@@ -1,5 +1,8 @@
 //! Frees what renders leave behind in a long-lived world.
 //!
+//! Collecting runs no script and borrows no object mutably while it reads one, so it reads objects with
+//! [`SealCell::peek`].
+//!
 //! Values are reference counted, which frees most garbage at once, but not a cycle: a closure keeps the scope it
 //! was created in, and that scope keeps the closure. Between renders everything still reachable from the world
 //! (module values, natives, the root scope, React's caches) is marked; every other registered object and scope is
@@ -9,11 +12,11 @@
 //! other way, and the entries whose keys were not are dropped, as JavaScript does. A library that caches per object
 //! in one (a theme processed once per theme object) would otherwise keep every render's objects.
 
-use super::sealed::Shared;
+use super::sealed::{SealCell, Shared};
 use std::rc::Rc;
 
 use super::interp::Interp;
-use super::value::{Heap, Kind, Scope, Slot, O, V};
+use super::value::{Data, Heap, Kind, Scope, Slot, NO_SLOT, O, V};
 
 impl Interp<'_> {
     /// Marks from the world's roots and empties the rest of `heap`. Returns how many objects and scopes were freed.
@@ -26,6 +29,7 @@ impl Interp<'_> {
         // A new number for this collection: whatever carries it in `mark` has been reached.
         let epoch = heap.epoch.get().wrapping_add(1).max(1);
         heap.epoch.set(epoch);
+        let epoch = &Marks::new(epoch);
         let weak: Vec<O> = heap.weak.borrow().iter().filter_map(|w| w.upgrade()).map(O).collect();
         let is_weak = |o: &O| weak.iter().any(|w| w.ptr_eq(o));
         // The weak containers reached so far, and how many of each one's entries have been reached.
@@ -33,8 +37,8 @@ impl Interp<'_> {
         loop {
             if let Some(v) = values.pop() {
                 let V::Obj(o) = v else { continue };
-                let d = o.0.borrow();
-                if d.mark.replace(epoch) == epoch {
+                let d = unsafe { o.0.peek() };
+                if epoch.mark(&o.0, &*d) {
                     continue;
                 }
                 if !weak.is_empty() && matches!(d.kind, Kind::Map(_) | Kind::Set(_)) && is_weak(&o) {
@@ -105,7 +109,7 @@ impl Interp<'_> {
                 continue;
             }
             if let Some(s) = scopes.pop() {
-                if s.mark.replace(epoch) == epoch {
+                if epoch.mark(&s, &*s) {
                     continue;
                 }
                 s.slots
@@ -160,9 +164,9 @@ impl Interp<'_> {
             .entries()
             .filter_map(|(_, w)| {
                 let o = w.upgrade()?;
-                let d = o.borrow();
+                let d = unsafe { o.peek() };
                 match &d.kind {
-                    Kind::Generator(g) if d.mark.get() != epoch => Some(g.clone()),
+                    Kind::Generator(g) if !epoch.reached(&o, &*d) => Some(g.clone()),
                     _ => None,
                 }
             })
@@ -188,10 +192,10 @@ impl Interp<'_> {
                     dead.push(i);
                     continue;
                 };
-                let mut d = o.borrow_mut();
-                if d.mark.get() == epoch {
+                if epoch.reached(&o, &*unsafe { o.peek() }) {
                     continue;
                 }
+                let mut d = o.borrow_mut();
                 garbage.push((
                     std::mem::replace(&mut d.kind, Kind::Plain),
                     std::mem::take(&mut d.props),
@@ -210,7 +214,7 @@ impl Interp<'_> {
                     dead.push(i);
                     continue;
                 };
-                if s.mark.get() == epoch {
+                if epoch.reached(&s, &*s) {
                     continue;
                 }
                 scope_garbage.push((
@@ -232,7 +236,7 @@ impl Interp<'_> {
     /// renders after this one take and let go of them without writing their memory. Called once the world has
     /// evaluated its modules: what is reachable then is what every render reads. Returns how many objects and
     /// scopes were sealed.
-    pub fn seal(&self) -> usize {
+    pub fn seal(&self, heap: &Heap) -> usize {
         let mut values: Vec<V> = Vec::new();
         let mut scopes: Vec<Shared<Scope>> = vec![self.root.clone()];
         self.roots(&mut values);
@@ -248,6 +252,7 @@ impl Interp<'_> {
                     _ => continue,
                 };
                 Shared::seal(&o.0);
+                SealCell::seal(&o.0);
                 sealed += 1;
                 let d = o.0.borrow();
                 for (k, slot) in d.props.iter() {
@@ -263,11 +268,16 @@ impl Interp<'_> {
                     Kind::Set(items) => values.extend(items.iter().cloned()),
                     Kind::Map(pairs) => pairs.iter().for_each(|(k, v)| values.extend([k.clone(), v.clone()])),
                     Kind::Func(c) => {
+                        Shared::seal(c);
+                        Shared::seal(&c.func);
                         scopes.push(c.env.clone());
                         values.extend(c.this.iter().cloned());
                         values.extend(c.home.iter().map(|h| V::Obj(h.clone())));
                     }
                     Kind::Class(c) => {
+                        Shared::seal(c);
+                        Shared::seal(&c.cls);
+                        c.name.seal();
                         scopes.push(c.env.clone());
                         values.extend(c.parent.iter().cloned());
                         values.push(V::Obj(c.prototype.clone()));
@@ -306,6 +316,9 @@ impl Interp<'_> {
                     continue;
                 }
                 Shared::seal(&s);
+                Shared::seal(&s.layout);
+                s.slots.seal();
+                s.extra.seal();
                 sealed += 1;
                 values.extend(s.slots.borrow().iter().flatten().cloned());
                 for (name, v) in s.extra.borrow().iter() {
@@ -317,36 +330,127 @@ impl Interp<'_> {
             }
             break;
         }
+        super::props::seal_shapes_and_keys();
+        heap.sealed.set(true);
         sealed
     }
 }
 
 /// Pushes `v` to be marked when it is an object not reached yet.
 #[inline]
-fn push(values: &mut Vec<V>, v: &V, epoch: u32) {
+fn push(values: &mut Vec<V>, v: &V, epoch: &Marks) {
     if let V::Obj(o) = v {
         push_object(values, o, epoch);
     }
 }
 
 #[inline]
-fn push_object(values: &mut Vec<V>, o: &O, epoch: u32) {
-    if o.0.borrow().mark.get() != epoch {
+fn push_object(values: &mut Vec<V>, o: &O, epoch: &Marks) {
+    if !epoch.reached(&o.0, &*unsafe { o.0.peek() }) {
         values.push(V::Obj(o.clone()));
     }
 }
 
 #[inline]
-fn push_scope(scopes: &mut Vec<Shared<Scope>>, s: &Shared<Scope>, epoch: u32) {
-    if s.mark.get() != epoch {
+fn push_scope(scopes: &mut Vec<Shared<Scope>>, s: &Shared<Scope>, epoch: &Marks) {
+    if !epoch.reached(s, &**s) {
         scopes.push(s.clone());
     }
 }
 
 /// Whether a collection has reached `v`: a value that is not an object is never collected.
-fn reached(v: &V, epoch: u32) -> bool {
+fn reached(v: &V, epoch: &Marks) -> bool {
     match v {
-        V::Obj(o) => o.0.borrow().mark.get() == epoch,
+        V::Obj(o) => epoch.reached(&o.0, &*unsafe { o.0.peek() }),
         _ => true,
+    }
+}
+
+/// What one collection has reached. An unsealed object or scope carries the collection's number in its `mark`; a
+/// sealed one is remembered here instead, by its place in the heap (or its address, when it has no place), so that
+/// collecting writes nothing to it either.
+struct Marks {
+    epoch: u32,
+    /// One bit per heap place: objects', then scopes'.
+    places: [std::cell::RefCell<Vec<u64>>; 2],
+    unplaced: std::cell::RefCell<std::collections::HashSet<usize, foldhash::fast::FixedState>>,
+}
+
+/// An object's data or a scope: what the collector marks.
+trait Marked {
+    /// Which of [`Marks::places`] holds its place.
+    const WHICH: usize;
+    fn mark(&self) -> &std::cell::Cell<u32>;
+    fn place(&self) -> u32;
+}
+
+impl Marked for Data {
+    const WHICH: usize = 0;
+    #[inline]
+    fn mark(&self) -> &std::cell::Cell<u32> {
+        &self.mark
+    }
+    #[inline]
+    fn place(&self) -> u32 {
+        self.slot()
+    }
+}
+
+impl Marked for Scope {
+    const WHICH: usize = 1;
+    #[inline]
+    fn mark(&self) -> &std::cell::Cell<u32> {
+        &self.mark
+    }
+    #[inline]
+    fn place(&self) -> u32 {
+        self.slot.get()
+    }
+}
+
+impl Marks {
+    fn new(epoch: u32) -> Marks {
+        Marks {
+            epoch,
+            places: Default::default(),
+            unplaced: Default::default(),
+        }
+    }
+
+    /// Whether `x`, holding `m`, has been reached.
+    #[inline]
+    fn reached<T, M: Marked>(&self, x: &Shared<T>, m: &M) -> bool {
+        if !Shared::is_sealed(x) {
+            return m.mark().get() == self.epoch;
+        }
+        match m.place() {
+            NO_SLOT => self.unplaced.borrow().contains(&(Shared::as_ptr(x) as usize)),
+            p => {
+                let bits = self.places[M::WHICH].borrow();
+                bits.get(p as usize / 64).is_some_and(|w| w & (1 << (p % 64)) != 0)
+            }
+        }
+    }
+
+    /// Marks `x`, holding `m`, reached; whether it already was.
+    #[inline]
+    fn mark<T, M: Marked>(&self, x: &Shared<T>, m: &M) -> bool {
+        if !Shared::is_sealed(x) {
+            return m.mark().replace(self.epoch) == self.epoch;
+        }
+        match m.place() {
+            NO_SLOT => !self.unplaced.borrow_mut().insert(Shared::as_ptr(x) as usize),
+            p => {
+                let mut bits = self.places[M::WHICH].borrow_mut();
+                let at = p as usize / 64;
+                if bits.len() <= at {
+                    bits.resize(at + 1, 0);
+                }
+                let bit = 1 << (p % 64);
+                let was = bits[at] & bit != 0;
+                bits[at] |= bit;
+                was
+            }
+        }
     }
 }

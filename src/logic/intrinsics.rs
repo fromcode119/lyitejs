@@ -838,7 +838,8 @@ impl Interp<'_> {
     #[inline]
     pub(crate) fn inherited_callee(&self, last: &O, key: &str, receiver: &V) -> R<Callee> {
         let name = {
-            let d = last.0.borrow();
+            // SAFETY: reads the kind and the prototype; runs nothing while the borrow lives.
+            let d = unsafe { last.0.peek() };
             if d.bare() || d.proto.is_some() {
                 return Ok(Callee::Value(V::Undef));
             }
@@ -877,7 +878,8 @@ impl Interp<'_> {
     /// Whether an object whose own prototype chain ends at `last` inherits `key` from a built-in prototype.
     pub(crate) fn inherits(&self, last: &O, key: &str) -> bool {
         let name = {
-            let d = last.0.borrow();
+            // SAFETY: reads the kind and the prototype; runs nothing while the borrow lives.
+            let d = unsafe { last.0.peek() };
             if d.bare() || d.proto.is_some() {
                 return false;
             }
@@ -911,7 +913,8 @@ impl Interp<'_> {
     #[inline(never)]
     fn inherited_setter_slow(&self, last: &O, key: &str) -> Option<Option<V>> {
         let name = {
-            let d = last.0.borrow();
+            // SAFETY: reads the kind and the prototype; runs nothing while the borrow lives.
+            let d = unsafe { last.0.peek() };
             if d.bare() || d.proto.is_some() {
                 return None;
             }

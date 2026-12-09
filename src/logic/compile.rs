@@ -96,7 +96,7 @@ impl Params {
 
 /// A body: the function declarations it hoists, then its statements.
 pub struct Body {
-    hoisted: Box<[(Str, Rc<Func>)]>,
+    hoisted: Box<[(Str, Shared<Func>)]>,
     statements: Box<[St]>,
     /// A last statement `return v`: its value, which a call takes as it is instead of through `Ctl::Ret`.
     tail: Option<Ex>,
@@ -244,7 +244,10 @@ fn plain_params(func: &Func) -> Option<Params> {
     let mut tdz = false;
     for (i, p) in func.params().iter().enumerate() {
         let Pat::Id { r, .. } = &p.pat else { return None };
-        let slot = r.get().filter(|r| r.hops == 0 && Rc::ptr_eq(&r.layout, layout))?.slot;
+        let slot = r
+            .get()
+            .filter(|r| r.hops == 0 && Shared::ptr_eq(&r.layout, layout))?
+            .slot;
         if p.rest {
             // Only the last parameter can be a rest one, and it has no default.
             if i + 1 != func.params().len() || p.def.is_some() {
@@ -289,7 +292,7 @@ fn may_read(e: &E, names: &[&str]) -> bool {
 
 /// What a call from compiled code calls, read from the function object before anything runs.
 enum Target {
-    Closure(Rc<Closure>),
+    Closure(Shared<Closure>),
     Native(&'static str, Option<V>),
     Other,
 }
@@ -299,7 +302,8 @@ enum Target {
 #[inline]
 fn call(it: &Interp<'_>, cx: &Cx, f: &V, this: V, list: &[Opd]) -> R<V> {
     let target = match f {
-        V::Obj(o) => match &o.0.borrow().kind {
+        // SAFETY: reads the kind and clones out of it; runs nothing while the borrow lives.
+        V::Obj(o) => match &unsafe { o.0.peek() }.kind {
             Kind::Func(c) => Target::Closure(c.clone()),
             Kind::Native(n, bound) => Target::Native(n, bound.clone()),
             _ => Target::Other,
@@ -456,7 +460,7 @@ fn statement_at(s: &S, label: Option<&'static str>) -> St {
                 return Box::new(move |it, cx| {
                     let v = value(it, cx)?;
                     match r.get() {
-                        Some(r) if r.hops == 0 && Rc::ptr_eq(&cx.scope.layout, &r.layout) => {
+                        Some(r) if r.hops == 0 && Shared::ptr_eq(&cx.scope.layout, &r.layout) => {
                             cx.scope.slots.borrow_mut()[r.slot as usize] = Some(v);
                             Ok(())
                         }
@@ -730,7 +734,7 @@ pub(crate) fn pattern(p: &Pat, declare: bool) -> Bind {
         Pat::Id { n, r } if declare => Box::new(move |_, cx, v| {
             // The loader found the slot in this very scope: write it without searching the names.
             match r.get() {
-                Some(r) if r.hops == 0 && Rc::ptr_eq(&cx.scope.layout, &r.layout) => {
+                Some(r) if r.hops == 0 && Shared::ptr_eq(&cx.scope.layout, &r.layout) => {
                     cx.scope.slots.borrow_mut()[r.slot as usize] = Some(v);
                 }
                 _ => cx.scope.declare(n, v),
@@ -1131,7 +1135,8 @@ impl NativeSite {
             V::Num(_) => Some(2),
             V::Bool(_) => Some(3),
             V::Obj(o) => {
-                let d = o.0.borrow();
+                // SAFETY: reads the kind and the prototype; runs nothing while the borrow lives.
+                let d = unsafe { o.0.peek() };
                 if d.proto.is_some() || d.bare() || !d.props.is_empty() {
                     return None;
                 }
@@ -1174,7 +1179,8 @@ impl StaticSite {
     pub(crate) fn get<K: super::props::KeyRef + ?Sized>(&self, receiver: &V, key: &K) -> Option<(Group, &'static str)> {
         let (owner, group, name) = self.0.get()?;
         let V::Obj(o) = receiver else { return None };
-        let d = o.0.borrow();
+        // SAFETY: compares kinds and names; runs nothing while the borrows live.
+        let d = unsafe { o.0.peek() };
         match d.kind {
             Kind::Native(n, _) if std::ptr::eq(n, owner) || n == owner => {}
             _ => return None,
@@ -1183,7 +1189,7 @@ impl StaticSite {
             // A key it has none of, unless it was deleted: read from the names, as `get_from` reads it.
             None if d.attrs.is_none() || d.stored_attr(key.text()) == 0 => Some((group, name)),
             None => None,
-            Some(Slot::Data(V::Obj(f))) => match f.0.borrow().kind {
+            Some(Slot::Data(V::Obj(f))) => match unsafe { f.0.peek() }.kind {
                 Kind::Native(n, None) if std::ptr::eq(n, name) || n == name => Some((group, name)),
                 _ => None,
             },
@@ -1196,10 +1202,12 @@ impl StaticSite {
         let (V::Obj(r), V::Obj(f)) = (receiver, value) else {
             return;
         };
-        let Kind::Native(owner, _) = r.0.borrow().kind else {
+        // SAFETY: reads two kinds; runs nothing while the borrows live.
+        let Kind::Native(owner, _) = unsafe { r.0.peek() }.kind else {
             return;
         };
-        let Kind::Native(name, None) = f.0.borrow().kind else {
+        // SAFETY: as above.
+        let Kind::Native(name, None) = unsafe { f.0.peek() }.kind else {
             return;
         };
         let named = name.len() == owner.len() + 1 + key.len()

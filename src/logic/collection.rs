@@ -8,7 +8,7 @@
 //! ([`Interp::collection_moved`]), so a cursor never falls further behind than the one move the table can always
 //! follow, however many moves happen before it is resumed.
 
-use super::sealed::{Shared, SharedWeak};
+use super::sealed::{SealCell, Shared, SharedWeak};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -38,7 +38,7 @@ pub struct Cursor {
 }
 
 /// A collection and one cursor walking it, both held weakly.
-type Watch = (SharedWeak<RefCell<Data>>, Weak<Place>);
+type Watch = (SharedWeak<SealCell<Data>>, Weak<Place>);
 
 /// The cursors open on collections, so a move of a table's places can move them too.
 #[derive(Default)]

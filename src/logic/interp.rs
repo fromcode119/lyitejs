@@ -397,9 +397,10 @@ impl<'p> Interp<'p> {
         v
     }
 
-    pub fn closure(&self, func: &Rc<Func>, cx: &Cx) -> V {
+    pub fn closure(&self, func: &Shared<Func>, cx: &Cx) -> V {
         let this = if func.arrow { Some(cx.this.clone()) } else { None };
         Scope::capture(&cx.scope);
+        super::value::Heap::seal_late(func);
         self.func_object(Closure {
             func: func.clone(),
             env: cx.scope.clone(),
@@ -409,7 +410,7 @@ impl<'p> Interp<'p> {
     }
 
     // ---- classes ---------------------------------------------------------------------------------------------
-    pub fn class(&self, c: &Rc<Cls>, cx: &Cx, name: &str, register: Option<&str>) -> R<V> {
+    pub fn class(&self, c: &Shared<Cls>, cx: &Cx, name: &str, register: Option<&str>) -> R<V> {
         let parent = match &c.ext {
             Some(e) => Some(self.eval(e, cx)?),
             None => None,
@@ -424,7 +425,8 @@ impl<'p> Interp<'p> {
         };
         let prototype = O::new(Kind::Plain, parent_proto);
         Scope::capture(&cx.scope);
-        let data = Rc::new(ClassData {
+        super::value::Heap::seal_late(c);
+        let data = Shared::new(ClassData {
             cls: c.clone(),
             env: cx.scope.clone(),
             parent: parent.clone(),
@@ -458,7 +460,7 @@ impl<'p> Interp<'p> {
             };
             prototype.0.borrow_mut().props.insert(
                 super::props::intern(g),
-                Slot::Accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None),
+                Slot::Accessor(Some(V::Obj(O::new(Kind::Func(Shared::new(clo)), None))), None),
             );
         }
         for (m, f) in &c.statics {
@@ -479,7 +481,7 @@ impl<'p> Interp<'p> {
             };
             class_obj.0.borrow_mut().props.insert(
                 super::props::intern(g),
-                Slot::Accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None),
+                Slot::Accessor(Some(V::Obj(O::new(Kind::Func(Shared::new(clo)), None))), None),
             );
         }
         // A setter joins the getter of the same name, if there is one.
@@ -491,7 +493,7 @@ impl<'p> Interp<'p> {
                     this: None,
                     home: Some(home.clone()),
                 };
-                let set = V::Obj(O::new(Kind::Func(Rc::new(clo)), None));
+                let set = V::Obj(O::new(Kind::Func(Shared::new(clo)), None));
                 let get = match home.own(n) {
                     Some(Slot::Accessor(g, _)) => g,
                     _ => None,
@@ -516,7 +518,7 @@ impl<'p> Interp<'p> {
             let slot = match &*m.kind {
                 "m" => Slot::Data(self.func_object(clo)),
                 kind => {
-                    let f = V::Obj(O::new(Kind::Func(Rc::new(clo)), None));
+                    let f = V::Obj(O::new(Kind::Func(Shared::new(clo)), None));
                     let (get, set) = match home.own(&key) {
                         Some(Slot::Accessor(g, s)) => (g, s),
                         _ => (None, None),
@@ -768,7 +770,8 @@ impl<'p> Interp<'p> {
         let Some(o) = f.obj() else {
             return self.type_error(format!("{} is not a function", self.describe(f)));
         };
-        let d = o.0.borrow();
+        // SAFETY: every arm clones what it needs and drops the borrow before it calls anything.
+        let d = unsafe { o.0.peek() };
         match &d.kind {
             Kind::Func(c) => {
                 let c = c.clone();
@@ -898,7 +901,7 @@ impl<'p> Interp<'p> {
             // A plain name the loader placed in this very scope: its slot, as `bind` would write it.
             if let Pat::Id { r, .. } = &p.pat {
                 if let Some(r) = r.get() {
-                    if r.hops == 0 && Rc::ptr_eq(&cx.scope.layout, &r.layout) {
+                    if r.hops == 0 && Shared::ptr_eq(&cx.scope.layout, &r.layout) {
                         cx.scope.slots.borrow_mut()[r.slot as usize] = Some(v);
                         continue;
                     }
@@ -917,7 +920,7 @@ impl<'p> Interp<'p> {
                 if declare {
                     // The loader found the slot in this very scope: write it without searching the names.
                     match r.get() {
-                        Some(r) if r.hops == 0 && Rc::ptr_eq(&cx.scope.layout, &r.layout) => {
+                        Some(r) if r.hops == 0 && Shared::ptr_eq(&cx.scope.layout, &r.layout) => {
                             cx.scope.slots.borrow_mut()[r.slot as usize] = Some(v);
                         }
                         _ => cx.scope.declare(n, v),
@@ -1657,7 +1660,7 @@ impl<'p> Interp<'p> {
                                 this: None,
                                 home: None,
                             };
-                            let f = V::Obj(O::new(Kind::Func(Rc::new(clo)), None));
+                            let f = V::Obj(O::new(Kind::Func(Shared::new(clo)), None));
                             // `get x()` and `set x(v)` of one literal make one property with both.
                             let (mut get, mut set) = match o.0.borrow().props.get(&k) {
                                 Some(Slot::Accessor(g, s)) => (g.clone(), s.clone()),
@@ -2591,7 +2594,8 @@ impl<'p> Interp<'p> {
             V::Obj(o) => {
                 // Built-in kinds first: an array's length and items, a proxy's trap, a map's size.
                 {
-                    let d = o.0.borrow();
+                    // SAFETY: every arm clones what it needs and drops the borrow before it calls anything.
+                    let d = unsafe { o.0.peek() };
                     match &d.kind {
                         Kind::Array(items) => {
                             if key == "length" {
@@ -2758,8 +2762,9 @@ impl<'p> Interp<'p> {
         let mut c = o.clone();
         loop {
             // One borrow per object on the chain; only what is found is cloned.
+            // SAFETY: a getter is cloned and the borrow dropped before it is called; nothing else runs.
             let next = {
-                let d = c.0.borrow();
+                let d = unsafe { c.0.peek() };
                 match d.props.get(key) {
                     Some(Slot::Data(v)) => return Ok(v.clone()),
                     Some(Slot::Accessor(Some(g), _)) => {
@@ -2813,12 +2818,14 @@ impl<'p> Interp<'p> {
             V::Str(_) | V::Num(_) | V::Bool(_) if !special && self.prim_fast() => {
                 Ok(super::builtins::method_for(base, key).map_or(Callee::Value(V::Undef), Callee::Native))
             }
-            V::Obj(o) if !special && !matches!(o.0.borrow().kind, Kind::Proxy(..) | Kind::Native(..)) => {
+            // SAFETY: reads the kind; runs nothing while the borrow lives.
+            V::Obj(o) if !special && !matches!(unsafe { o.0.peek() }.kind, Kind::Proxy(..) | Kind::Native(..)) => {
                 let mut cur = o.clone();
                 loop {
                     // One borrow per object on the chain; only what is found is cloned.
+                    // SAFETY: a getter is cloned and the borrow dropped before it is called; nothing else runs.
                     let next = {
-                        let d = cur.0.borrow();
+                        let d = unsafe { cur.0.peek() };
                         match d.props.get(hk) {
                             Some(Slot::Data(v)) => return Ok(Callee::Value(v.clone())),
                             Some(Slot::Accessor(Some(g), _)) => {
@@ -2860,7 +2867,8 @@ impl<'p> Interp<'p> {
     /// A Proxy's target and handler, when the value is one.
     pub fn proxy_parts(&self, v: &V) -> Option<(V, V)> {
         match v {
-            V::Obj(o) => match &o.0.borrow().kind {
+            // SAFETY: reads the kind and clones; runs nothing while the borrow lives.
+            V::Obj(o) => match &unsafe { o.0.peek() }.kind {
                 Kind::Proxy(p) => Some((p.0.clone(), p.1.clone())),
                 _ => None,
             },
@@ -2932,8 +2940,9 @@ impl<'p> Interp<'p> {
         }
         let mut cur = o.clone();
         loop {
+            // SAFETY: looks a key up; runs nothing while the borrow lives.
             let next = {
-                let d = cur.0.borrow();
+                let d = unsafe { cur.0.peek() };
                 if d.props.contains_key(hk) {
                     return true;
                 }
@@ -3100,8 +3109,9 @@ impl<'p> Interp<'p> {
         // A setter on the prototype chain.
         let mut cur = o.clone();
         loop {
+            // SAFETY: a setter is cloned and the borrow dropped before it is called; nothing else runs.
             let next = {
-                let d = cur.0.borrow();
+                let d = unsafe { cur.0.peek() };
                 if let Some(Slot::Accessor(_, set)) = d.props.get(hk) {
                     let set = set.clone();
                     drop(d);

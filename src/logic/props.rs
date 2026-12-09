@@ -20,6 +20,7 @@ use std::mem::MaybeUninit;
 use std::rc::Rc;
 
 use super::jstr::{text_hash, KeptHash, Str};
+use super::sealed::{SealCell, Shared};
 use super::value::Slot;
 
 /// Up to this many keys an object is searched without an index.
@@ -287,7 +288,7 @@ pub struct Shape {
     len: usize,
     /// One bit per key, chosen by its hash: a key whose bit is not set is not among these keys.
     bloom: u64,
-    next: RefCell<Next>,
+    next: SealCell<Next>,
 }
 
 /// The keys of a run of shapes, each the one before with a key added. Keys are only ever added at the end, after
@@ -382,7 +383,7 @@ impl Eq for Key {}
 /// Two variants, not three, so that the one held in place fits in the space of its key and shape: `Rest(None)` is
 /// a shape that leads to none.
 enum Next {
-    One(Str, Rc<Shape>),
+    One(Str, Shared<Shape>),
     // Boxed: kept in place, every shape would carry what only a shape that leads to several needs.
     Rest(Option<Box<Many>>),
 }
@@ -394,15 +395,15 @@ impl Default for Next {
 }
 
 struct Many {
-    list: Vec<(Str, Rc<Shape>)>,
+    list: Vec<(Str, Shared<Shape>)>,
     // Boxed so a shape that leads to few others (nearly all) carries one pointer, not a whole map.
     #[allow(clippy::box_collection)]
-    map: Option<Box<HashMap<Key, Rc<Shape>, KeptHash>>>,
+    map: Option<Box<HashMap<Key, Shared<Shape>, KeptHash>>>,
     last: u32,
 }
 
 impl Many {
-    fn find(&mut self, key: &Str) -> Option<Rc<Shape>> {
+    fn find(&mut self, key: &Str) -> Option<Shared<Shape>> {
         if let Some((k, s)) = self.list.get(self.last as usize) {
             if Str::ptr_eq(k, key) {
                 return Some(s.clone());
@@ -424,11 +425,29 @@ impl Many {
         }
     }
 
+    /// `find`, without remembering what was taken: for a sealed shape, whose memory a lookup must not write.
+    fn peek(&self, key: &Str) -> Option<Shared<Shape>> {
+        if let Some((k, s)) = self.list.get(self.last as usize) {
+            if Str::ptr_eq(k, key) {
+                return Some(s.clone());
+            }
+        }
+        match &self.map {
+            Some(map) => map.get(&Key(key.clone())).cloned(),
+            None => self
+                .list
+                .iter()
+                .find(|(k, _)| Str::ptr_eq(k, key))
+                .or_else(|| self.list.iter().find(|(k, _)| k == key))
+                .map(|(_, s)| s.clone()),
+        }
+    }
+
     fn count(&self) -> usize {
         self.map.as_ref().map_or(self.list.len(), |m| m.len())
     }
 
-    fn add(&mut self, key: &Str, s: &Rc<Shape>) {
+    fn add(&mut self, key: &Str, s: &Shared<Shape>) {
         match &mut self.map {
             Some(map) => {
                 map.insert(Key(key.clone()), s.clone());
@@ -449,11 +468,11 @@ impl Many {
 
 thread_local! {
     /// The shape of an object with no keys, where every shape starts.
-    static EMPTY: Rc<Shape> = Rc::new(Shape {
+    static EMPTY: Shared<Shape> = Shared::new(Shape {
         chain: Rc::new(Chain::new(0)),
         len: 0,
         bloom: 0,
-        next: RefCell::new(Next::default()),
+        next: SealCell::new(Next::default()),
     });
     static SHARED: Cell<usize> = const { Cell::new(0) };
 }
@@ -479,10 +498,11 @@ impl Shape {
         if self.len > SMALL {
             // The index holds the whole list; a key past this shape's own is another shape's.
             let keys = self.chain.keys(self.chain.len.get());
-            return self
-                .chain
-                .index
-                .borrow()
+            // SAFETY: the index is read for one lookup, which compares keys and runs nothing else, so it cannot be
+            // written (only `Chain::push` writes it) while the reference is held; read without counting a reader,
+            // so looking up a sealed shape writes nothing.
+            let index = unsafe { self.chain.index.try_borrow_unguarded() }.expect("a chain being written");
+            return index
                 .as_ref()
                 .and_then(|index| index.find(h, |i| i < self.len && same(&keys[i], key)));
         }
@@ -492,7 +512,19 @@ impl Shape {
     }
 
     /// The shape with `key` added after these keys; `None` when no more shapes are shared this way.
-    fn with(&self, key: &Str) -> Option<Rc<Shape>> {
+    fn with(&self, key: &Str) -> Option<Shared<Shape>> {
+        if self.next.is_sealed() {
+            // SAFETY: a lookup that compares keys and clones a shape; runs nothing while the borrow lives.
+            let next = unsafe { self.next.peek() };
+            let found = match &*next {
+                Next::Rest(None) => None,
+                Next::One(k, s) => (Str::ptr_eq(k, key) || k == key).then(|| s.clone()),
+                Next::Rest(Some(many)) => many.peek(key),
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
         let mut next = self.next.borrow_mut();
         let found = match &mut *next {
             Next::Rest(None) => None,
@@ -526,11 +558,11 @@ impl Shape {
             chain
         };
         chain.push(key.clone());
-        let s = Rc::new(Shape {
+        let s = Shared::new(Shape {
             chain,
             len: self.len + 1,
             bloom: self.bloom | bit(key.hash32()),
-            next: RefCell::new(Next::default()),
+            next: SealCell::new(Next::default()),
         });
         match std::mem::take(&mut *next) {
             Next::Rest(None) => *next = Next::One(key.clone(), s.clone()),
@@ -554,8 +586,8 @@ impl Shape {
 }
 
 /// The shared shape of an object given `keys`, distinct, in this order; `None` when no more shapes are shared.
-pub fn shape_of(keys: &[Str]) -> Option<Rc<Shape>> {
-    let mut shape = EMPTY.with(Rc::clone);
+pub fn shape_of(keys: &[Str]) -> Option<Shared<Shape>> {
+    let mut shape = EMPTY.with(Shared::clone);
     for k in keys {
         shape = shape.with(k)?;
     }
@@ -625,6 +657,38 @@ thread_local! {
     static KEYS: RefCell<Interned> = RefCell::new(Interned::default());
 }
 
+/// Seals ([`super::sealed`]) every shape made so far and every key interned so far: they are kept for the life of
+/// the thread anyway, and renders then read and take them without writing their memory.
+pub fn seal_shapes_and_keys() {
+    KEYS.with(|k| k.borrow().strs.iter().for_each(Str::seal));
+    let mut todo: Vec<Shared<Shape>> = vec![EMPTY.with(Shared::clone)];
+    while let Some(s) = todo.pop() {
+        if Shared::is_sealed(&s) {
+            continue;
+        }
+        Shared::seal(&s);
+        s.keys().iter().for_each(Str::seal);
+        match &*s.next.borrow() {
+            Next::Rest(None) => {}
+            Next::One(k, n) => {
+                k.seal();
+                todo.push(n.clone());
+            }
+            Next::Rest(Some(many)) => {
+                for (k, n) in &many.list {
+                    k.seal();
+                    todo.push(n.clone());
+                }
+                for (k, n) in many.map.iter().flat_map(|m| m.iter()) {
+                    k.0.seal();
+                    todo.push(n.clone());
+                }
+            }
+        }
+        s.next.seal();
+    }
+}
+
 /// One shared string per key text: the property names a program writes (literals, patterns, class members) and
 /// the keys it stores. An object's key and the key a read asks for are then the same memory, and [`Props`] finds
 /// it by comparing pointers instead of text.
@@ -675,7 +739,7 @@ pub struct Entry {
 #[derive(Clone)]
 pub enum Props {
     /// Keys from a shared shape (`None` for no keys yet), values in its order.
-    Shaped(Option<Rc<Shape>>, Vec<Slot>),
+    Shaped(Option<Shared<Shape>>, Vec<Slot>),
     /// Keys of this object's own, each beside its value; the bit of each key's hash, as a shape keeps them
     /// ([`Shape::bloom`]); the index past [`SMALL_OWN`] keys.
     // Boxed whole: an object whose keys are its own is rare, and in place they made every object 8 bytes larger.
@@ -751,14 +815,14 @@ impl Props {
     }
 
     /// Values for the keys of `shape`, in its order.
-    pub fn with_shape(shape: Rc<Shape>, values: Vec<Slot>) -> Props {
+    pub fn with_shape(shape: Shared<Shape>, values: Vec<Slot>) -> Props {
         debug_assert_eq!(shape.len, values.len());
         Props::Shaped(Some(shape), values)
     }
 
     /// The shared shape, when the object has one and keys.
     #[inline]
-    pub fn shape(&self) -> Option<&Rc<Shape>> {
+    pub fn shape(&self) -> Option<&Shared<Shape>> {
         match self {
             Props::Shaped(s, _) => s.as_ref(),
             Props::Own(..) => None,
@@ -770,7 +834,7 @@ impl Props {
     #[inline]
     pub fn shape_ptr(&self) -> *const Shape {
         match self {
-            Props::Shaped(s, _) => s.as_ref().map_or(std::ptr::null(), Rc::as_ptr),
+            Props::Shaped(s, _) => s.as_ref().map_or(std::ptr::null(), Shared::as_ptr),
             Props::Own(..) => OWN,
         }
     }

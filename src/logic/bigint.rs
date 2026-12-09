@@ -540,7 +540,8 @@ pub fn same(x: &O, y: &O) -> bool {
 }
 
 pub fn is_bigint(v: &V) -> bool {
-    matches!(v, V::Obj(o) if matches!(o.0.borrow().kind, Kind::BigInt(_)))
+    // SAFETY: reads the kind; runs nothing while the borrow lives.
+    matches!(v, V::Obj(o) if matches!(unsafe { o.0.peek() }.kind, Kind::BigInt(_)))
 }
 
 /// A BigInt value: frozen, as a primitive cannot be given properties.
@@ -576,7 +577,8 @@ impl Interp<'_> {
     pub(crate) fn bigint_binary(&self, op: &str, l: &V, r: &V) -> R<Option<V>> {
         // `Object(1n)` takes part as the BigInt it holds.
         let held = |v: &V| match v {
-            V::Obj(o) => matches!(&o.0.borrow().kind, Kind::Prim(p) if is_bigint(p)),
+            // SAFETY: reads kinds; runs nothing while the borrow lives.
+            V::Obj(o) => matches!(&unsafe { o.0.peek() }.kind, Kind::Prim(p) if is_bigint(p)),
             _ => false,
         };
         if !(is_bigint(l) || is_bigint(r) || held(l) || held(r)) {

@@ -2,7 +2,7 @@
 //! helpers.
 
 use crate::logic::jstr::Str;
-use std::rc::Rc;
+use crate::logic::sealed::Shared;
 
 use super::{Code, Exit, Pending, I, K, NONE};
 use crate::logic::compile::{join, push_num, Body};
@@ -32,12 +32,13 @@ fn items_of(list: &V) -> Vec<V> {
 
 pub(crate) fn call(it: &Interp<'_>, f: &V, this: V, args: &mut [V]) -> R<V> {
     enum Target {
-        Closure(Rc<crate::logic::value::Closure>),
+        Closure(Shared<crate::logic::value::Closure>),
         Native(&'static str, Option<V>),
         Other,
     }
     let target = match f {
-        V::Obj(o) => match &o.0.borrow().kind {
+        // SAFETY: reads the kind and clones out of it; runs nothing while the borrow lives.
+        V::Obj(o) => match &unsafe { o.0.peek() }.kind {
             Kind::Func(c) => Target::Closure(c.clone()),
             Kind::Native(n, bound) => Target::Native(n, bound.clone()),
             _ => Target::Other,
@@ -215,7 +216,7 @@ fn exec(
                 let v = r!(s).clone();
                 match pat {
                     Pat::Id { r: res, .. } => match res.get() {
-                        Some(rr) if rr.hops == 0 && Rc::ptr_eq(&cx.scope.layout, &rr.layout) => {
+                        Some(rr) if rr.hops == 0 && Shared::ptr_eq(&cx.scope.layout, &rr.layout) => {
                             cx.scope.slots.borrow_mut()[rr.slot as usize] = Some(v);
                         }
                         _ => it.bind(pat, v, cx, true)?,

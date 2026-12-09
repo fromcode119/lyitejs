@@ -4,6 +4,11 @@ What changed in each version of lyite.js, newest first.
 
 ## Unreleased
 
+- A render reads a sealed world's values without writing them. Sealed objects and scopes take a borrow without
+  counting it, the shapes, functions, classes and scope layouts the program had made are sealed too (and what it
+  first uses later is sealed as it starts), a lookup in a sealed shape does not remember its last hit, and the
+  collector keeps the marks of sealed values beside them, not in them. A large app's render writes about 420
+  pages of its sealed values, not about 3,000; it used to write some 6,000 more on every collection.
 - A shape takes 48 bytes, not 72. A shape that leads to one other holds it in place, and a list or map is boxed
   only for a shape that leads to several.
 - A long-lived world seals what its first render left reachable: module values, kept values, their scopes and

@@ -16,7 +16,6 @@ mod run;
 use crate::logic::jstr::Str;
 use crate::logic::sealed::Shared;
 use std::cell::{Cell, OnceCell};
-use std::rc::Rc;
 
 pub use plan::{enabled, plan, Plan};
 
@@ -48,7 +47,7 @@ pub(crate) enum K {
     Name(&'static Str),
     /// A name asked about with `typeof`, and where the loader found it, if it did.
     TypeName(&'static Str, &'static OnceCell<Resolved>),
-    Func(&'static Rc<Func>),
+    Func(&'static Shared<Func>),
     /// A binary operator: what it computes, and its text for the general case.
     BinOp(OpCode, &'static str),
     /// A node for an error message, or the place an assignment writes.
@@ -80,7 +79,7 @@ pub(crate) enum Exit {
 }
 
 /// The keys of an object literal, and the shape every object made there has, once worked out.
-pub(crate) type ShapeK = (Box<[Str]>, OnceCell<Option<Rc<super::props::Shape>>>);
+pub(crate) type ShapeK = (Box<[Str]>, OnceCell<Option<super::sealed::Shared<super::props::Shape>>>);
 
 /// A property name written in the code and the cache of the place that reads it.
 pub(crate) struct KeyCache {
@@ -294,7 +293,7 @@ pub(crate) struct Code {
     /// The register of the rest parameter's array.
     pub rest: Option<u32>,
     /// The layout of the scope a call makes for the names kept in one; `None` when the function keeps none.
-    pub layout: Option<Rc<Layout>>,
+    pub layout: Option<Shared<Layout>>,
     /// The scope of a call that returned with nothing keeping it, for the next call.
     pub spare: Cell<Option<Shared<Scope>>>,
 }

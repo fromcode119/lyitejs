@@ -9,6 +9,7 @@
 //! `[...]` become `{"at":<offset in the file>,"len":<bytes>}`. A program that was not read from a file has no such places, and
 //! its bodies are read as they are.
 
+use super::sealed::Shared;
 use serde::Deserialize;
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
@@ -21,7 +22,7 @@ const MIN_LAZY: usize = 12;
 /// What lays a function out when it is used: the scopes around it, outermost first, and the places of the
 /// program's globals.
 pub struct Context {
-    pub stack: Vec<Rc<Layout>>,
+    pub stack: Vec<Shared<Layout>>,
     pub index: Rc<super::image::Places>,
 }
 

@@ -755,7 +755,8 @@ impl<'p> Interp<'p> {
     /// A built-in method without the value it was read from, so the `this` it is called with is the one used.
     fn unbound(&self, f: &V) -> V {
         if let V::Obj(o) = f {
-            if let Kind::Native(n, Some(_)) = &o.0.borrow().kind {
+            // SAFETY: reads the kind; runs nothing while the borrow lives.
+            if let Kind::Native(n, Some(_)) = &unsafe { o.0.peek() }.kind {
                 if is_method(n) {
                     return V::Obj(O::new(Kind::Native(n, None), None));
                 }
@@ -1563,8 +1564,9 @@ impl<'p> Interp<'p> {
                 for k in keys.into_iter().filter(|k| !k.starts_with("@@")) {
                     // An own data property is taken as it is; a getter, an item or a proxy is read.
                     let own = match &src {
-                        V::Obj(o) if !matches!(o.0.borrow().kind, Kind::Proxy(..)) => {
-                            match o.0.borrow().props.get(&k) {
+                        // SAFETY: reads the kind and clones a value; runs nothing while the borrows live.
+                        V::Obj(o) if !matches!(unsafe { o.0.peek() }.kind, Kind::Proxy(..)) => {
+                            match unsafe { o.0.peek() }.props.get(&k) {
                                 Some(Slot::Data(v)) => Some(v.clone()),
                                 _ => None,
                             }
@@ -1861,12 +1863,13 @@ impl<'p> Interp<'p> {
                 ))
             }
             "Symbol" => {
-                let mut c = self.symbols.borrow_mut();
-                *c += 1;
+                // The description first: turning it into text may run script that makes symbols too.
                 let desc = match a(0) {
                     V::Undef => String::new(),
                     d => self.to_str(&d)?.to_string(),
                 };
+                let mut c = self.symbols.borrow_mut();
+                *c += 1;
                 V::Obj(O::new(Kind::Symbol(Str::from(format!("{desc}#{}", *c))), None))
             }
             "URL.canParse" => return self.url_can_parse(args),
@@ -3215,8 +3218,10 @@ impl<'p> Interp<'p> {
             return self.type_error("not a collection");
         };
         let a = |i: usize| args.get(i).cloned().unwrap_or(V::Undef);
-        let is_map = matches!(o.0.borrow().kind, Kind::Map(_));
-        let is_set = matches!(o.0.borrow().kind, Kind::Set(_));
+        // SAFETY: reads the kind; runs nothing while the borrows live.
+        let is_map = matches!(unsafe { o.0.peek() }.kind, Kind::Map(_));
+        // SAFETY: as above.
+        let is_set = matches!(unsafe { o.0.peek() }.kind, Kind::Set(_));
         if (name.starts_with("map.") && !is_map) || (name.starts_with("set.") && !is_set) {
             return self.type_error(format!(
                 "Method {}.prototype.{} called on incompatible receiver {}",
@@ -3255,7 +3260,8 @@ impl<'p> Interp<'p> {
             }
             "map.has" | "set.has" => {
                 let key = key();
-                V::Bool(match &o.0.borrow().kind {
+                // SAFETY: compares keys by SameValueZero, which runs no script.
+                V::Bool(match &unsafe { o.0.peek() }.kind {
                     Kind::Map(m) => m.has(&key),
                     Kind::Set(s) => s.has(&key),
                     _ => false,

@@ -12,7 +12,7 @@
 //! [`super::jstr::Str`] seals the same way.
 
 use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
-use std::cell::Cell;
+use std::cell::{Cell, UnsafeCell};
 use std::ops::Deref;
 use std::ptr::NonNull;
 
@@ -162,6 +162,12 @@ impl<T> Drop for Shared<T> {
     }
 }
 
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Shared<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        T::deserialize(d).map(Shared::new)
+    }
+}
+
 impl<T> Deref for Shared<T> {
     type Target = T;
     #[inline(always)]
@@ -216,6 +222,309 @@ impl<T> Drop for SharedWeak<T> {
     }
 }
 
+/// `RefCell` that can be sealed: from then on a shared borrow writes nothing to it.
+///
+/// An unsealed cell counts its readers in its flag, as `RefCell` does. A sealed one does not, so reading the values a
+/// world sealed (its module values and scopes), which is most of what a render does with them, writes nothing.
+/// A sealed cell being written still refuses a reader, and a writer while it is written.
+///
+/// A sealed cell's readers are kept beside it instead, on a short list of this thread ([`READS`]), which a mutable
+/// borrow of a sealed cell reads to refuse one while the cell is being read, as `RefCell` would, in every build.
+#[repr(C)]
+pub struct SealCell<T> {
+    flag: Cell<isize>,
+    value: UnsafeCell<T>,
+}
+
+/// The flag of a sealed cell nobody is writing, and of one being written.
+const SEALED_FREE: isize = isize::MIN;
+const SEALED_WRITING: isize = isize::MIN + 1;
+
+/// How many sealed cells one thread can be reading at once by address; past that, a writer of any sealed cell is
+/// refused until the reads beyond it end. Reads nest only as deep as the interpreter's own calls into itself.
+const READS_KEPT: usize = 64;
+
+/// The sealed cells being read on a thread: their addresses, newest last.
+struct Reads {
+    at: [Cell<usize>; READS_KEPT],
+    len: Cell<usize>,
+    /// Reads past the `READS_KEPT` kept: while there are any, no sealed cell may be written.
+    beyond: Cell<usize>,
+}
+
+thread_local! {
+    static READS: Reads = const {
+        Reads {
+            at: [const { Cell::new(0) }; READS_KEPT],
+            len: Cell::new(0),
+            beyond: Cell::new(0),
+        }
+    };
+}
+
+/// Notes that the sealed cell at `me` is being read.
+#[inline(never)]
+fn read_starts(me: usize) {
+    READS.with(|r| {
+        let n = r.len.get();
+        if n < READS_KEPT {
+            r.at[n].set(me);
+            r.len.set(n + 1);
+        } else {
+            r.beyond.set(r.beyond.get() + 1);
+        }
+    })
+}
+
+/// Notes that one read of the sealed cell at `me` has ended.
+#[inline(never)]
+fn read_ends(me: usize) {
+    READS.with(|r| {
+        let n = r.len.get();
+        if n > 0 && r.at[n - 1].get() == me {
+            r.len.set(n - 1);
+        } else if let Some(at) = r.at[..n].iter().rposition(|p| p.get() == me) {
+            // Not the newest: the newest takes its place. Some read of `me` is still kept while one lives.
+            r.at[at].set(r.at[n - 1].get());
+            r.len.set(n - 1);
+        } else {
+            // A read past the kept ones.
+            r.beyond.set(r.beyond.get() - 1);
+        }
+    })
+}
+
+/// Whether the sealed cell at `me` may be being read on this thread.
+#[inline]
+fn being_read(me: usize) -> bool {
+    READS.with(|r| r.beyond.get() > 0 || r.at[..r.len.get()].iter().any(|p| p.get() == me))
+}
+
+/// The error of [`SealCell::try_borrow`] and [`SealCell::try_borrow_mut`].
+#[derive(Debug)]
+pub struct BorrowError;
+
+impl<T> SealCell<T> {
+    pub const fn new(value: T) -> SealCell<T> {
+        SealCell {
+            flag: Cell::new(0),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    /// Stops counting readers in the cell. Does nothing while it is borrowed.
+    pub fn seal(&self) {
+        if self.flag.get() == 0 {
+            self.flag.set(SEALED_FREE);
+        }
+    }
+
+    #[inline]
+    pub fn is_sealed(&self) -> bool {
+        self.flag.get() < 0 && self.flag.get() != -1
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn borrow(&self) -> Ref<'_, T> {
+        match self.try_borrow() {
+            Ok(r) => r,
+            Err(_) => panic!("already mutably borrowed"),
+        }
+    }
+
+    #[inline(always)]
+    pub fn try_borrow(&self) -> Result<Ref<'_, T>, BorrowError> {
+        let f = self.flag.get();
+        if f >= 0 {
+            if f == isize::MAX {
+                std::process::abort();
+            }
+            self.flag.set(f + 1);
+            return Ok(Ref {
+                cell: self,
+                read: Read::Counted,
+            });
+        }
+        if f == SEALED_FREE {
+            read_starts(self as *const SealCell<T> as usize);
+            return Ok(Ref {
+                cell: self,
+                read: Read::Listed,
+            });
+        }
+        Err(BorrowError)
+    }
+
+    /// A shared borrow for a read that runs nothing: on a sealed cell it is not put on the list of cells being read
+    /// (in a release build), which is what most reads of the values a world sealed cost. An unsealed cell counts it
+    /// as [`SealCell::borrow`] does.
+    ///
+    /// # Safety
+    ///
+    /// While the borrow lives, no script may run and nothing may borrow the cell mutably: the caller takes what it
+    /// needs (clones a value, reads a kind) and drops the borrow before it calls anything that could.
+    #[inline(always)]
+    #[track_caller]
+    pub unsafe fn peek(&self) -> Ref<'_, T> {
+        let f = self.flag.get();
+        if (0..isize::MAX).contains(&f) {
+            self.flag.set(f + 1);
+            return Ref {
+                cell: self,
+                read: Read::Counted,
+            };
+        }
+        if f == SEALED_FREE && !cfg!(debug_assertions) {
+            return Ref {
+                cell: self,
+                read: Read::Unlisted,
+            };
+        }
+        self.peek_slow()
+    }
+
+    /// [`SealCell::peek`] of a cell being written, or of a sealed one in a debug build, which lists its reads.
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    fn peek_slow(&self) -> Ref<'_, T> {
+        self.borrow()
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn borrow_mut(&self) -> RefMut<'_, T> {
+        match self.try_borrow_mut() {
+            Ok(r) => r,
+            Err(_) => panic!("already borrowed"),
+        }
+    }
+
+    #[inline]
+    pub fn try_borrow_mut(&self) -> Result<RefMut<'_, T>, BorrowError> {
+        match self.flag.get() {
+            0 => {
+                self.flag.set(-1);
+                Ok(RefMut {
+                    cell: self,
+                    sealed: false,
+                })
+            }
+            SEALED_FREE if !being_read(self as *const SealCell<T> as usize) => {
+                self.flag.set(SEALED_WRITING);
+                Ok(RefMut {
+                    cell: self,
+                    sealed: true,
+                })
+            }
+            _ => Err(BorrowError),
+        }
+    }
+
+    /// What the cell holds, without counting a reader, as `RefCell::try_borrow_unguarded`.
+    ///
+    /// # Safety
+    ///
+    /// No mutable borrow of the cell may start while the reference lives.
+    #[inline]
+    pub unsafe fn try_borrow_unguarded(&self) -> Result<&T, BorrowError> {
+        let f = self.flag.get();
+        if f >= 0 || f == SEALED_FREE {
+            // SAFETY: nobody writes it now, and the caller promises nobody will while the reference lives.
+            Ok(unsafe { &*self.value.get() })
+        } else {
+            Err(BorrowError)
+        }
+    }
+
+    pub fn get_mut(&mut self) -> &mut T {
+        self.value.get_mut()
+    }
+
+    pub fn as_ptr(&self) -> *mut T {
+        self.value.get()
+    }
+
+    pub fn into_inner(self) -> T {
+        self.value.into_inner()
+    }
+}
+
+impl<T: Default> Default for SealCell<T> {
+    fn default() -> SealCell<T> {
+        SealCell::new(T::default())
+    }
+}
+
+/// A shared borrow of a [`SealCell`].
+pub struct Ref<'a, T> {
+    cell: &'a SealCell<T>,
+    read: Read,
+}
+
+/// How a [`Ref`] was taken, and so what ending it undoes.
+#[derive(Clone, Copy, PartialEq)]
+enum Read {
+    /// Counted in an unsealed cell's flag.
+    Counted,
+    /// Of a sealed cell, on the list of cells being read.
+    Listed,
+    /// Of a sealed cell, by [`SealCell::peek`]: nothing to undo.
+    Unlisted,
+}
+
+impl<T> Deref for Ref<'_, T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        // SAFETY: while this borrow lives, no mutable borrow of the cell can be taken: its flag refuses one, for a
+        // sealed cell the list of cells being read does, and a `peek` runs nothing that could take one.
+        unsafe { &*self.cell.value.get() }
+    }
+}
+
+impl<T> Drop for Ref<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        match self.read {
+            Read::Counted => self.cell.flag.set(self.cell.flag.get() - 1),
+            Read::Listed => read_ends(self.cell as *const SealCell<T> as usize),
+            Read::Unlisted => {}
+        }
+    }
+}
+
+/// A mutable borrow of a [`SealCell`].
+pub struct RefMut<'a, T> {
+    cell: &'a SealCell<T>,
+    sealed: bool,
+}
+
+impl<T> Deref for RefMut<'_, T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        // SAFETY: the only borrow of the cell while it lives.
+        unsafe { &*self.cell.value.get() }
+    }
+}
+
+impl<T> std::ops::DerefMut for RefMut<'_, T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: the only borrow of the cell while it lives.
+        unsafe { &mut *self.cell.value.get() }
+    }
+}
+
+impl<T> Drop for RefMut<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.cell.flag.set(if self.sealed { SEALED_FREE } else { 0 });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,6 +548,59 @@ mod tests {
         assert_eq!(held.strong_count(), SEALED, "taking and letting go wrote nothing");
         assert!(!dropped.get());
         assert!(held.upgrade().is_some());
+    }
+
+    #[test]
+    fn a_sealed_cell_is_read_without_writing_it_and_refuses_a_write_while_read() {
+        let c = SealCell::new(5);
+        c.seal();
+        let before = c.flag.get();
+        {
+            let a = c.borrow();
+            let b = c.borrow();
+            assert_eq!(*a + *b, 10);
+            assert_eq!(c.flag.get(), before);
+            assert!(c.try_borrow_mut().is_err());
+        }
+        *c.borrow_mut() = 6;
+        assert!(c.try_borrow().is_ok());
+        assert_eq!(*c.borrow(), 6);
+        assert_eq!(c.flag.get(), before);
+        let m = c.borrow_mut();
+        assert!(c.try_borrow().is_err());
+        drop(m);
+    }
+
+    #[test]
+    fn a_sealed_cell_read_past_the_kept_reads_refuses_every_sealed_writer() {
+        let cells: Vec<SealCell<u8>> = (0..READS_KEPT + 2).map(|_| SealCell::new(0)).collect();
+        cells.iter().for_each(SealCell::seal);
+        let other = SealCell::new(0);
+        other.seal();
+        {
+            let reads: Vec<_> = cells.iter().map(SealCell::borrow).collect();
+            assert!(cells[0].try_borrow_mut().is_err());
+            assert!(cells[READS_KEPT + 1].try_borrow_mut().is_err());
+            assert!(
+                other.try_borrow_mut().is_err(),
+                "past the kept reads, no sealed cell may be written"
+            );
+            drop(reads);
+        }
+        for c in &cells {
+            *c.borrow_mut() = 1;
+        }
+        *other.borrow_mut() = 1;
+        // Reads ending out of order still leave each cell refused while some read of it lives.
+        let a = cells[0].borrow();
+        let b = cells[1].borrow();
+        let a2 = cells[0].borrow();
+        drop(a);
+        assert!(cells[0].try_borrow_mut().is_err());
+        drop(b);
+        assert!(cells[1].try_borrow_mut().is_ok());
+        drop(a2);
+        assert!(cells[0].try_borrow_mut().is_ok());
     }
 
     #[test]

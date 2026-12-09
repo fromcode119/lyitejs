@@ -40,6 +40,11 @@ jobs:
       - name: Test without the register machine
         run: LYITE_VM=0 cargo test --release --locked
 
+      # In a debug build every read of a sealed value is checked, the ones `SealCell::peek` takes unchecked in a
+      # release build included: a peek that a script call, a write or a collection could overlap fails here.
+      - name: Test in a debug build
+        run: cargo test --locked
+
       - name: Release build
         run: cargo build --release --locked
 

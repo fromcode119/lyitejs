@@ -1,6 +1,7 @@
 //! The translated program, as the compiler writes it (`compiler/src/translate.ts`): every function, class
 //! and module value the entry components reach, as trees of expressions and statements.
 
+use super::sealed::Shared;
 use crate::logic::jstr::Str;
 use indexmap::IndexMap;
 use serde::Deserialize;
@@ -13,7 +14,7 @@ use super::lazy::{Context, Lazy};
 use super::value::{Layout, Resolved, V};
 
 /// The layout of a scope, filled in by the loader (`resolve.rs`); empty means no scope is made there.
-pub type Lay = OnceCell<Rc<Layout>>;
+pub type Lay = OnceCell<Shared<Layout>>;
 
 pub struct Program {
     pub version: u32,
@@ -334,8 +335,8 @@ impl Program {
 pub struct Global {
     pub init: Option<E>,
     #[serde(rename = "fn")]
-    pub func: Option<Rc<Func>>,
-    pub cls: Option<Rc<Cls>>,
+    pub func: Option<Shared<Func>>,
+    pub cls: Option<Shared<Cls>>,
     /// A module-level `var`: read while its own initialiser runs (`var E = f(E || {})`), it is `undefined`, as a
     /// hoisted `var` is, where a `let` or `const` is not initialised yet.
     #[serde(default, rename = "var")]
@@ -429,7 +430,7 @@ pub struct Computed {
     pub kind: Str,
     #[serde(rename = "static")]
     pub is_static: bool,
-    pub f: Rc<Func>,
+    pub f: Shared<Func>,
 }
 
 #[derive(Deserialize)]
@@ -461,9 +462,9 @@ pub struct Cls {
     #[serde(default)]
     pub computed: Box<[Computed]>,
     pub ext: Option<E>,
-    pub ctor: Option<Rc<Func>>,
+    pub ctor: Option<Shared<Func>>,
     pub fields: Box<[Field]>,
-    pub methods: IndexMap<String, Rc<Func>>,
+    pub methods: IndexMap<String, Shared<Func>>,
     pub getters: Members,
     pub statics: Members,
     #[serde(rename = "staticGetters")]
@@ -496,17 +497,17 @@ pub struct Cls {
 /// The members of a class of one kind (getters, statics, setters): most classes have none of a kind, so an empty
 /// list is one pointer, not a table.
 #[derive(Default)]
-pub struct Members(Option<Box<IndexMap<String, Rc<Func>>>>);
+pub struct Members(Option<Box<IndexMap<String, Shared<Func>>>>);
 
 impl Members {
-    pub fn values(&self) -> impl Iterator<Item = &Rc<Func>> {
+    pub fn values(&self) -> impl Iterator<Item = &Shared<Func>> {
         self.0.iter().flat_map(|m| m.values())
     }
 }
 
 impl<'a> IntoIterator for &'a Members {
-    type Item = (&'a String, &'a Rc<Func>);
-    type IntoIter = Box<dyn Iterator<Item = (&'a String, &'a Rc<Func>)> + 'a>;
+    type Item = (&'a String, &'a Shared<Func>);
+    type IntoIter = Box<dyn Iterator<Item = (&'a String, &'a Shared<Func>)> + 'a>;
     fn into_iter(self) -> Self::IntoIter {
         Box::new(self.0.iter().flat_map(|m| m.iter()))
     }
@@ -514,7 +515,7 @@ impl<'a> IntoIterator for &'a Members {
 
 impl<'de> Deserialize<'de> for Members {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let members = IndexMap::<String, Rc<Func>>::deserialize(d)?;
+        let members = IndexMap::<String, Shared<Func>>::deserialize(d)?;
         Ok(Members((!members.is_empty()).then(|| Box::new(members))))
     }
 }
@@ -815,23 +816,23 @@ pub enum E {
     Getter {
         key: Box<E>,
         #[serde(rename = "fn")]
-        func: Rc<Func>,
+        func: Shared<Func>,
     },
     #[serde(rename = "setter")]
     Setter {
         key: Box<E>,
         #[serde(rename = "fn")]
-        func: Rc<Func>,
+        func: Shared<Func>,
     },
     #[serde(rename = "spread")]
     Spread { v: Box<E> },
     #[serde(rename = "fn")]
     Fn {
         #[serde(rename = "fn")]
-        func: Rc<Func>,
+        func: Shared<Func>,
     },
     #[serde(rename = "class")]
-    Class { cls: Rc<Cls> },
+    Class { cls: Shared<Cls> },
     #[serde(rename = "el")]
     El(Box<El>),
     #[serde(rename = "regex")]
