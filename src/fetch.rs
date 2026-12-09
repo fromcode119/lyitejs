@@ -185,18 +185,40 @@ fn is_public(ip: std::net::IpAddr) -> bool {
                 || (o[0] == 203 && o[1] == 0 && o[2] == 113)
                 || o[0] >= 240)
         }
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => is_public(IpAddr::V4(v4)),
-            None => {
-                let s = v6.segments();
-                !(v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || s[0] & 0xfe00 == 0xfc00
-                    || s[0] & 0xffc0 == 0xfe80
-                    || (s[0] == 0x2001 && s[1] == 0x0db8))
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let embedded = |hi: u16, lo: u16| {
+                IpAddr::V4(std::net::Ipv4Addr::new(
+                    (hi >> 8) as u8,
+                    hi as u8,
+                    (lo >> 8) as u8,
+                    lo as u8,
+                ))
+            };
+            if s[..5] == [0; 5] && s[5] == 0xffff {
+                // IPv4-mapped (::ffff:a.b.c.d).
+                return is_public(embedded(s[6], s[7]));
             }
-        },
+            if s[..6] == [0; 6] {
+                // IPv4-compatible (::a.b.c.d), which also holds `::` and `::1`.
+                return is_public(embedded(s[6], s[7]));
+            }
+            if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0; 4] {
+                // NAT64 (64:ff9b::/96): the address it reaches.
+                return is_public(embedded(s[6], s[7]));
+            }
+            // Only global unicast (2000::/3) is public, less what carries or reserves another address: the local-use
+            // NAT64 prefix (64:ff9b:1::/48) and site-local (fec0::/10) are outside it already; 6to4 (2002::/16)
+            // is public only when the IPv4 it holds is; Teredo (2001::/32), the protocol assignments (2001::/23) and
+            // documentation (2001:db8::/32) are not.
+            if s[0] & 0xe000 != 0x2000 {
+                return false;
+            }
+            if s[0] == 0x2002 {
+                return is_public(embedded(s[1], s[2]));
+            }
+            !(s[0] == 0x2001 && (s[1] < 0x200 || s[1] == 0x0db8))
+        }
     }
 }
 
