@@ -375,12 +375,25 @@ impl PartialEq for Key {
 }
 impl Eq for Key {}
 
-/// The shapes one shape leads to, by the key added: a list while there are few, a map past [`SMALL`]. The one
-/// taken last is checked first, by the key's address: objects made in a loop add the same keys again and again.
+/// The shapes one shape leads to, by the key added. Most shapes lead to one shape or none, so those are held in
+/// place; past one, a list, and a map past [`SMALL`]. In the list the one taken last is checked first, by the key's
+/// address: objects made in a loop add the same keys again and again.
 ///
-/// Every shared shape has one, and most lead to one shape or none: so the list holds exactly what it has, the map
-/// is boxed, and the last one taken is its place in the list rather than a second copy of the entry.
-struct Next {
+/// Two variants, not three, so that the one held in place fits in the space of its key and shape: `Rest(None)` is
+/// a shape that leads to none.
+enum Next {
+    One(Str, Rc<Shape>),
+    // Boxed: kept in place, every shape would carry what only a shape that leads to several needs.
+    Rest(Option<Box<Many>>),
+}
+
+impl Default for Next {
+    fn default() -> Next {
+        Next::Rest(None)
+    }
+}
+
+struct Many {
     list: Vec<(Str, Rc<Shape>)>,
     // Boxed so a shape that leads to few others (nearly all) carries one pointer, not a whole map.
     #[allow(clippy::box_collection)]
@@ -388,12 +401,48 @@ struct Next {
     last: u32,
 }
 
-impl Default for Next {
-    fn default() -> Next {
-        Next {
-            list: Vec::new(),
-            map: None,
-            last: u32::MAX,
+impl Many {
+    fn find(&mut self, key: &Str) -> Option<Rc<Shape>> {
+        if let Some((k, s)) = self.list.get(self.last as usize) {
+            if Str::ptr_eq(k, key) {
+                return Some(s.clone());
+            }
+        }
+        match &self.map {
+            Some(map) => map.get(&Key(key.clone())).cloned(),
+            None => {
+                let at = self
+                    .list
+                    .iter()
+                    .position(|(k, _)| Str::ptr_eq(k, key))
+                    .or_else(|| self.list.iter().position(|(k, _)| k == key));
+                at.map(|i| {
+                    self.last = i as u32;
+                    self.list[i].1.clone()
+                })
+            }
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.map.as_ref().map_or(self.list.len(), |m| m.len())
+    }
+
+    fn add(&mut self, key: &Str, s: &Rc<Shape>) {
+        match &mut self.map {
+            Some(map) => {
+                map.insert(Key(key.clone()), s.clone());
+            }
+            None => {
+                self.list.reserve_exact(1);
+                self.list.push((key.clone(), s.clone()));
+                self.last = (self.list.len() - 1) as u32;
+                if self.list.len() > SMALL {
+                    let list = std::mem::take(&mut self.list);
+                    self.map = Some(Box::new(list.into_iter().map(|(k, s)| (Key(k), s)).collect()));
+                    self.last = u32::MAX;
+                }
+            }
         }
     }
 }
@@ -445,29 +494,19 @@ impl Shape {
     /// The shape with `key` added after these keys; `None` when no more shapes are shared this way.
     fn with(&self, key: &Str) -> Option<Rc<Shape>> {
         let mut next = self.next.borrow_mut();
-        if let Some((k, s)) = next.list.get(next.last as usize) {
-            if Str::ptr_eq(k, key) {
-                return Some(s.clone());
-            }
-        }
-        let found = match &next.map {
-            Some(map) => map.get(&Key(key.clone())).cloned(),
-            None => {
-                let at = next
-                    .list
-                    .iter()
-                    .position(|(k, _)| Str::ptr_eq(k, key))
-                    .or_else(|| next.list.iter().position(|(k, _)| k == key));
-                at.map(|i| {
-                    next.last = i as u32;
-                    next.list[i].1.clone()
-                })
-            }
+        let found = match &mut *next {
+            Next::Rest(None) => None,
+            Next::One(k, s) => (Str::ptr_eq(k, key) || k == key).then(|| s.clone()),
+            Next::Rest(Some(many)) => many.find(key),
         };
         if let Some(s) = found {
             return Some(s);
         }
-        let count = next.map.as_ref().map_or(next.list.len(), |m| m.len());
+        let count = match &*next {
+            Next::Rest(None) => 0,
+            Next::One(..) => 1,
+            Next::Rest(Some(many)) => many.count(),
+        };
         if self.len >= SHARED_KEYS
             || count >= if self.len == 0 { SHARED_ROOT } else { SHARED_NEXT }
             || SHARED.with(|n| n.get()) >= SHARED_MAX
@@ -493,19 +532,21 @@ impl Shape {
             bloom: self.bloom | bit(key.hash32()),
             next: RefCell::new(Next::default()),
         });
-        match &mut next.map {
-            Some(map) => {
-                map.insert(Key(key.clone()), s.clone());
+        match std::mem::take(&mut *next) {
+            Next::Rest(None) => *next = Next::One(key.clone(), s.clone()),
+            Next::One(k, first) => {
+                let mut many = Many {
+                    list: Vec::with_capacity(2),
+                    map: None,
+                    last: u32::MAX,
+                };
+                many.add(&k, &first);
+                many.add(key, &s);
+                *next = Next::Rest(Some(Box::new(many)));
             }
-            None => {
-                next.list.reserve_exact(1);
-                next.list.push((key.clone(), s.clone()));
-                next.last = (next.list.len() - 1) as u32;
-                if next.list.len() > SMALL {
-                    let list = std::mem::take(&mut next.list);
-                    next.map = Some(Box::new(list.into_iter().map(|(k, s)| (Key(k), s)).collect()));
-                    next.last = u32::MAX;
-                }
+            Next::Rest(Some(mut many)) => {
+                many.add(key, &s);
+                *next = Next::Rest(Some(many));
             }
         }
         Some(s)
@@ -938,5 +979,18 @@ impl Props {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+#[cfg(test)]
+mod size {
+    #[test]
+    fn a_shape_is_small() {
+        // Every shape a program's objects go through: one that leads to a single other holds it in place.
+        assert!(
+            std::mem::size_of::<super::Shape>() <= 48,
+            "{}",
+            std::mem::size_of::<super::Shape>()
+        );
     }
 }

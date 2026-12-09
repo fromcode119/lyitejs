@@ -4,6 +4,8 @@ What changed in each version of lyite.js, newest first.
 
 ## Unreleased
 
+- A shape takes 48 bytes, not 72. A shape that leads to one other holds it in place, and a list or map is boxed
+  only for a shape that leads to several.
 - The register machine keeps each property name's read cache in a box of its own. Before, every constant of every
   function was the size of that cache: 96 bytes instead of 32. A large app's server holds about 1 MB less, and a
   small one about 0.3 MB less.
