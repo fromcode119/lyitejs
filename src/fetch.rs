@@ -279,11 +279,23 @@ impl Policy {
             .as_deref()
             .and_then(|b| Url::parse(b).ok())
             .is_some_and(|b| b.host == url.host && b.port == url.port);
-        let listed = self.allow.iter().any(|entry| {
-            let entry = entry.to_ascii_lowercase();
-            entry == url.host || entry == format!("{}:{}", url.host, url.port)
-        });
+        let listed = self.allow.iter().any(|entry| self.entry_names(entry, url));
         literal && (base || listed)
+    }
+
+    /// Whether an `--fetch-allow` entry names this place: `host`, `host:port`, or either with `http://` or `https://`
+    /// in front, which then names that scheme only.
+    fn entry_names(&self, entry: &str, url: &Url) -> bool {
+        let entry = entry.to_ascii_lowercase();
+        let (scheme, rest) = match entry.split_once("://") {
+            Some((scheme, rest)) => (Some(scheme.to_string()), rest.trim_end_matches('/').to_string()),
+            None => (None, entry.clone()),
+        };
+        if scheme.is_some_and(|scheme| (scheme == "https") != url.https || !matches!(scheme.as_str(), "http" | "https"))
+        {
+            return false;
+        }
+        rest == url.host || rest == format!("{}:{}", url.host, url.port)
     }
 
     fn check(&self, url: &Url) -> Result<(), String> {
@@ -291,11 +303,8 @@ impl Policy {
             .base
             .as_deref()
             .and_then(|b| Url::parse(b).ok())
-            .is_some_and(|b| b.host == url.host && b.port == url.port);
-        let listed = self.allow.iter().any(|entry| {
-            let entry = entry.to_ascii_lowercase();
-            entry == url.host || entry == format!("{}:{}", url.host, url.port)
-        });
+            .is_some_and(|b| b.https == url.https && b.host == url.host && b.port == url.port);
+        let listed = self.allow.iter().any(|entry| self.entry_names(entry, url));
         if is_base || listed {
             Ok(())
         } else {
@@ -395,9 +404,10 @@ pub fn request(
     let deadline = Instant::now() + policy.timeout;
     let mut url = policy.resolve(url)?;
     let (mut method, mut body) = (method.to_string(), body);
+    let mut headers = headers.to_vec();
     let mut redirected = false;
     for _ in 0..6 {
-        let answer = once(policy, &method, &url, headers, body, deadline)?;
+        let answer = once(policy, &method, &url, &headers, body, deadline)?;
         let location = answer
             .headers
             .iter()
@@ -405,12 +415,38 @@ pub fn request(
             .map(|(_, v)| v.clone());
         match (answer.status, location) {
             (301 | 302 | 303 | 307 | 308, Some(location)) => {
-                url = url.join(&location)?;
-                policy.check(&url)?;
-                if answer.status == 303 || (matches!(answer.status, 301 | 302) && method == "POST") {
+                let next = url.join(&location)?;
+                if url.https && !next.https {
+                    return Err(format!(
+                        "fetch {}: redirected from https to {}, which is not followed",
+                        url.href(),
+                        next.href()
+                    ));
+                }
+                policy.check(&next)?;
+                // As the Fetch standard has it: to another origin the credentials do not go along, and a 303, or a
+                // 301 or 302 after a POST, asks again with GET and no body.
+                if (next.https, &next.host, next.port) != (url.https, &url.host, url.port) {
+                    headers.retain(|(k, _)| {
+                        !matches!(
+                            k.to_ascii_lowercase().as_str(),
+                            "authorization" | "cookie" | "proxy-authorization"
+                        )
+                    });
+                }
+                if (answer.status == 303 && method != "HEAD")
+                    || (matches!(answer.status, 301 | 302) && method == "POST")
+                {
                     method = "GET".into();
                     body = None;
+                    headers.retain(|(k, _)| {
+                        !matches!(
+                            k.to_ascii_lowercase().as_str(),
+                            "content-type" | "content-encoding" | "content-language" | "content-location"
+                        )
+                    });
                 }
+                url = next;
                 redirected = true;
             }
             _ => {
@@ -480,11 +516,27 @@ fn once(
     let tcp = stream.ok_or_else(|| format!("fetch {}: {last}", url.href()))?;
     // The timeouts are set on the socket, and the secure connection reads and writes through it.
     let control = tcp.try_clone().map_err(|e| format!("fetch {}: {e}", url.href()))?;
+    let timed_out = || format!("fetch {}: timed out after {:?}", url.href(), policy.timeout);
     let mut stream = if url.https {
         let name = rustls::pki_types::ServerName::try_from(url.host.clone())
             .map_err(|e| format!("fetch {}: {e}", url.href()))?;
-        let connection = rustls::ClientConnection::new(tls_config(policy)?, name)
+        let mut connection = rustls::ClientConnection::new(tls_config(policy)?, name)
             .map_err(|e| format!("fetch {}: {e}", url.href()))?;
+        // The handshake is driven here, a step at a time, so that each step waits only for what is left of the
+        // deadline: a server that accepts the connection and then says nothing times out like any other.
+        let mut tcp = tcp;
+        while connection.is_handshaking() {
+            let left = left()?;
+            control.set_read_timeout(Some(left)).map_err(|e| e.to_string())?;
+            control.set_write_timeout(Some(left)).map_err(|e| e.to_string())?;
+            match connection.complete_io(&mut tcp) {
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    return Err(timed_out())
+                }
+                Err(e) => return Err(format!("fetch {}: {e}", url.href())),
+            }
+        }
         Connection::Tls(Box::new(rustls::StreamOwned::new(connection, tcp)))
     } else {
         Connection::Plain(tcp)
@@ -516,6 +568,7 @@ fn once(
         .and_then(|()| body.map_or(Ok(()), |b| stream.write_all(b)))
         .map_err(|e| format!("fetch {}: {e}", url.href()))?;
     let mut raw = Vec::new();
+    let mut unclean = false;
     let mut chunk = [0u8; 16 << 10];
     loop {
         control.set_read_timeout(Some(left()?)).map_err(|e| e.to_string())?;
@@ -531,16 +584,30 @@ fn once(
                     ));
                 }
             }
-            // A server that closes the connection to end the answer without the TLS goodbye: what it sent is whole
-            // when its length says so, and `parse` checks that.
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && url.https && !raw.is_empty() => break,
+            // A server that closes the connection without the TLS goodbye. That ends the answer only when the answer
+            // says where it ends (a length, or the last chunk): checked below, once it is read.
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && url.https && !raw.is_empty() => {
+                unclean = true;
+                break;
+            }
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
                 return Err(format!("fetch {}: timed out after {:?}", url.href(), policy.timeout))
             }
             Err(e) => return Err(format!("fetch {}: {e}", url.href())),
         }
     }
-    parse(&raw, url, policy.max_body)
+    let answer = parse(&raw, url, policy.max_body)?;
+    // Without the goodbye, a body that ran to the end of the connection could be cut anywhere.
+    let framed = answer.headers.iter().any(|(k, v)| {
+        k == "content-length" || (k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"))
+    }) || matches!(answer.status, 204 | 304);
+    if unclean && !framed {
+        return Err(format!(
+            "fetch {}: the connection ended without closing TLS, and the answer does not say how long it is",
+            url.href()
+        ));
+    }
+    Ok(answer)
 }
 
 fn parse(raw: &[u8], url: &Url, max_body: usize) -> Result<Answer, String> {
@@ -825,6 +892,11 @@ mod tests {
 
     /// An https server on this machine, with the certificate and key of the fixture named, that answers one request.
     fn serve_tls(cert: &str, key: &str, answer: &'static str) -> u16 {
+        serve_tls_closing(cert, key, answer, true)
+    }
+
+    /// As [serve_tls]; `goodbye` false drops the connection without TLS's close_notify.
+    fn serve_tls_closing(cert: &str, key: &str, answer: &'static str, goodbye: bool) -> u16 {
         use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
         let certs = vec![CertificateDer::from_pem_slice(&fixture(cert)).unwrap()];
         let key = PrivateKeyDer::from_pem_slice(&fixture(key)).unwrap();
@@ -844,8 +916,14 @@ mod tests {
             // A client that refuses the certificate never sends a request: both ends just stop.
             if stream.read(&mut buf).is_ok() {
                 let _ = stream.write_all(answer.as_bytes());
-                stream.conn.send_close_notify();
+                if goodbye {
+                    stream.conn.send_close_notify();
+                }
                 let _ = stream.flush();
+                if !goodbye {
+                    // The socket goes away as it is: no close_notify.
+                    let _ = stream.sock.shutdown(std::net::Shutdown::Both);
+                }
             }
         });
         port
@@ -933,5 +1011,272 @@ mod tests {
         let answer = request(&policy, "GET", "https://example.com/", &[], None).unwrap();
         assert_eq!(answer.status, 200);
         assert!(String::from_utf8_lossy(&answer.body).contains("Example Domain"));
+    }
+
+    #[test]
+    fn a_secure_answer_cut_off_without_the_goodbye_is_an_error_unless_its_framing_is_whole() {
+        let ca = read_pem_certificates(&fixture("ca.pem")).unwrap();
+        let get = |port: u16| {
+            request(
+                &secure_policy(port, ca.clone()),
+                "GET",
+                &format!("https://localhost:{port}/"),
+                &[],
+                None,
+            )
+        };
+        // Says ten bytes, sends three, drops the connection: cut short.
+        let port = serve_tls_closing(
+            "cert.pem",
+            "key.pem",
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc",
+            false,
+        );
+        assert!(get(port).unwrap_err().contains("cut short"));
+        // No length and no goodbye: the end could be anywhere.
+        let port = serve_tls_closing(
+            "cert.pem",
+            "key.pem",
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc",
+            false,
+        );
+        assert!(get(port).unwrap_err().contains("without closing TLS"));
+        // A chunked answer whose last chunk never came.
+        let port = serve_tls_closing(
+            "cert.pem",
+            "key.pem",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n",
+            false,
+        );
+        assert!(get(port).is_err());
+        // The length is met: the goodbye is not needed. And a goodbye ends an answer that has no length.
+        let port = serve_tls_closing(
+            "cert.pem",
+            "key.pem",
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc",
+            false,
+        );
+        assert_eq!(get(port).unwrap().body, b"abc");
+        let port = serve_tls("cert.pem", "key.pem", "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc");
+        assert_eq!(get(port).unwrap().body, b"abc");
+    }
+
+    #[test]
+    fn a_secure_server_that_never_answers_times_out_at_the_fetch_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Accepts the connection and holds it open, saying nothing.
+        let holder = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(4));
+            drop(stream);
+        });
+        let policy = Policy {
+            timeout: Duration::from_millis(600),
+            ..secure_policy(port, read_pem_certificates(&fixture("ca.pem")).unwrap())
+        };
+        let started = Instant::now();
+        let err = request(&policy, "GET", &format!("https://localhost:{port}/"), &[], None).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        drop(holder);
+    }
+
+    fn redirecting(status: u16, to: &str) -> String {
+        format!("HTTP/1.1 {status} Moved\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n")
+    }
+
+    const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+    #[test]
+    fn a_redirect_to_another_origin_leaves_the_credentials_behind() {
+        // The second server is `localhost` and the first `127.0.0.1`: another host, so another origin.
+        let (ports, seen) = {
+            let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let ports = vec![first.local_addr().unwrap().port(), second.local_addr().unwrap().port()];
+            let answers = [
+                redirecting(302, &format!("http://localhost:{}/b", ports[1])),
+                OK.to_string(),
+            ];
+            let handle = std::thread::spawn(move || {
+                let mut seen = Vec::new();
+                for (listener, answer) in [first, second].into_iter().zip(answers) {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap();
+                    seen.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                    stream.write_all(answer.as_bytes()).unwrap();
+                }
+                seen
+            });
+            (ports, handle)
+        };
+        let policy = Policy {
+            allow: vec![format!("127.0.0.1:{}", ports[0]), format!("localhost:{}", ports[1])],
+            timeout: Duration::from_secs(5),
+            max_body: 1024,
+            ..Default::default()
+        };
+        let headers: Vec<(String, String)> = [
+            ("Authorization", "Bearer secret"),
+            ("cookie", "s=1"),
+            ("Proxy-Authorization", "x"),
+            ("x-keep", "yes"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let answer = request(
+            &policy,
+            "GET",
+            &format!("http://127.0.0.1:{}/a", ports[0]),
+            &headers,
+            None,
+        )
+        .unwrap();
+        assert_eq!(answer.body, b"ok");
+        let seen = seen.join().unwrap();
+        let (first, second) = (seen[0].to_lowercase(), seen[1].to_lowercase());
+        assert!(
+            first.contains("authorization: bearer secret") && first.contains("cookie: s=1"),
+            "{first}"
+        );
+        assert!(second.contains("x-keep: yes"), "{second}");
+        for dropped in ["authorization", "cookie", "proxy-authorization"] {
+            assert!(
+                !second.contains(dropped),
+                "{dropped} went to the other origin: {second}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_redirect_to_the_same_origin_keeps_the_credentials() {
+        let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = first.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for answer in [redirecting(302, "/next"), OK.to_string()] {
+                let (mut stream, _) = first.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                seen.push(String::from_utf8_lossy(&buf[..n]).to_lowercase());
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+            seen
+        });
+        let policy = Policy::new(Duration::from_secs(5), 1024);
+        let policy = Policy {
+            base: Some(format!("http://127.0.0.1:{port}")),
+            ..policy
+        };
+        request(
+            &policy,
+            "GET",
+            "/a",
+            &[("Authorization".into(), "Bearer t".into())],
+            None,
+        )
+        .unwrap();
+        let seen = handle.join().unwrap();
+        assert!(
+            seen[1].starts_with("get /next ") && seen[1].contains("authorization: bearer t"),
+            "{}",
+            seen[1]
+        );
+    }
+
+    #[test]
+    fn a_303_and_a_post_redirected_by_301_or_302_ask_again_with_get_and_no_body() {
+        for (status, method, becomes_get) in [
+            (303, "POST", true),
+            (303, "PUT", true),
+            (301, "POST", true),
+            (302, "POST", true),
+            (307, "POST", false),
+            (308, "POST", false),
+            (302, "PUT", false),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = std::thread::spawn(move || {
+                let mut seen = Vec::new();
+                for answer in [redirecting(status, "/next"), OK.to_string()] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    // The head and the body arrive apart: read until the client has said all it will.
+                    stream.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
+                    let (mut buf, mut got) = ([0u8; 4096], Vec::new());
+                    while let Ok(n) = stream.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        got.extend_from_slice(&buf[..n]);
+                    }
+                    seen.push(String::from_utf8_lossy(&got).to_lowercase());
+                    stream.write_all(answer.as_bytes()).unwrap();
+                }
+                seen
+            });
+            let policy = Policy {
+                base: Some(format!("http://127.0.0.1:{port}")),
+                ..Policy::new(Duration::from_secs(5), 1024)
+            };
+            let headers = [("Content-Type".to_string(), "text/plain".to_string())];
+            request(&policy, method, "/a", &headers, Some(b"payload")).unwrap();
+            let again = handle.join().unwrap().remove(1);
+            if becomes_get {
+                assert!(again.starts_with("get /next "), "{status} {method}: {again}");
+                assert!(
+                    !again.contains("payload") && !again.contains("content-length") && !again.contains("content-type"),
+                    "{status} {method}: {again}"
+                );
+            } else {
+                assert!(
+                    again.starts_with(&format!("{} /next ", method.to_lowercase())),
+                    "{status} {method}: {again}"
+                );
+                assert!(again.contains("payload"), "{status} {method}: {again}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_redirect_from_https_to_http_is_not_followed_and_the_scheme_is_part_of_what_is_allowed() {
+        let port = serve_tls(
+            "cert.pem",
+            "key.pem",
+            &*Box::leak(redirecting(302, "http://localhost:1/x").into_boxed_str()),
+        );
+        let ca = read_pem_certificates(&fixture("ca.pem")).unwrap();
+        let policy = Policy {
+            allow: vec![format!("localhost:{port}"), "localhost:1".into()],
+            ..secure_policy(port, ca)
+        };
+        let err = request(&policy, "GET", &format!("https://localhost:{port}/"), &[], None).unwrap_err();
+        assert!(err.contains("https to http://localhost:1/x"), "{err}");
+        // The scheme is matched along with the host and the port.
+        let base = Policy {
+            base: Some("https://api.test:8443".into()),
+            ..Policy::default()
+        };
+        assert!(base.resolve("/a").is_ok());
+        assert!(base
+            .resolve("http://api.test:8443/a")
+            .unwrap_err()
+            .contains("not allowed"));
+        let listed = Policy {
+            allow: vec![
+                "https://only.test".into(),
+                "http://plain.test:81".into(),
+                "both.test".into(),
+            ],
+            ..Policy::default()
+        };
+        assert!(listed.resolve("https://only.test/").is_ok());
+        assert!(listed.resolve("http://only.test:443/").is_err());
+        assert!(listed.resolve("http://plain.test:81/").is_ok());
+        assert!(listed.resolve("https://plain.test:81/").is_err());
+        assert!(listed.resolve("http://both.test/").is_ok() && listed.resolve("https://both.test/").is_ok());
     }
 }
