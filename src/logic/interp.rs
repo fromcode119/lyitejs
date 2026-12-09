@@ -1998,8 +1998,7 @@ impl<'p> Interp<'p> {
         match t {
             // A name or `this` and a key written in the code have nothing to evaluate twice.
             E::Get { o, p, .. }
-                if !matches!(**o, E::Super)
-                    && !(matches!(**o, E::Var { .. } | E::This) && matches!(**p, E::Lit(_))) =>
+                if !(matches!(**o, E::Super) || matches!(**o, E::Var { .. } | E::This) && matches!(**p, E::Lit(_))) =>
             {
                 let obj = self.eval(o, cx)?;
                 let key = self.key(&self.eval(p, cx)?)?;
