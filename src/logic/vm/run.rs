@@ -5,7 +5,7 @@ use crate::logic::jstr::Str;
 use std::rc::Rc;
 
 use super::{Code, Exit, Pending, I, K, NONE};
-use crate::logic::compile::{join, push_num, Body};
+use crate::logic::compile::{join, push_num, whole_text, Body};
 use crate::logic::generator::Iter;
 use crate::logic::interp::{num_binary, to_i32, type_name, Callee, Ctl, Cx, Interp, R};
 use crate::logic::ir::{OpCode, Pat};
@@ -73,9 +73,22 @@ fn binop(it: &Interp<'_>, k: &K, l: &V, r: &V) -> R<V> {
             return Ok(v);
         }
     }
-    if let (V::Str(x), V::Str(y)) = (l, r) {
-        if *code == OpCode::Add {
-            return join(it, x, y);
+    if *code == OpCode::Add {
+        let mut buf = [0u8; 20];
+        match (l, r) {
+            (V::Str(x), V::Str(y)) => return join(it, x, y),
+            // A string and a whole number: the number is written on the stack and joined, with no string of its own.
+            (V::Str(x), V::Num(n)) => {
+                if let Some(t) = whole_text(*n, &mut buf) {
+                    return join(it, x, t);
+                }
+            }
+            (V::Num(n), V::Str(y)) => {
+                if let Some(t) = whole_text(*n, &mut buf) {
+                    return join(it, t, y);
+                }
+            }
+            _ => {}
         }
     }
     it.binary(text, l.clone(), r.clone())

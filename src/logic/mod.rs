@@ -8,6 +8,7 @@ mod collation;
 mod collator;
 mod collection;
 mod compile;
+pub(crate) use compile::whole_text;
 mod date_format;
 mod fetch;
 mod fiber;

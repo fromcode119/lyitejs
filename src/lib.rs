@@ -102,6 +102,10 @@ pub fn js_number(value: f64) -> String {
     if value == 0.0 {
         return "0".into();
     }
+    let mut buf = [0u8; 20];
+    if let Some(t) = crate::logic::whole_text(value, &mut buf) {
+        return t.into();
+    }
     let magnitude = value.abs();
     if !(1e-6..1e21).contains(&magnitude) {
         let text = format!("{value:e}");
