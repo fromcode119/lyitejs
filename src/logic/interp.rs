@@ -1521,10 +1521,13 @@ impl<'p> Interp<'p> {
                     "!" => V::Bool(!v.truthy()),
                     "-" => self.negate(&v)?,
                     "+" => V::Num(self.to_num(&v)?),
-                    "~" => match self.bigint_not(&v) {
-                        Some(b) => b,
-                        None => V::Num(!(to_i32(self.to_num(&v)?)) as f64),
-                    },
+                    "~" => {
+                        let v = self.to_primitive_number(&v)?;
+                        match self.bigint_not(&v) {
+                            Some(b) => b,
+                            None => V::Num(!(to_i32(self.to_num(&v)?)) as f64),
+                        }
+                    }
                     _ => return self.unsupported(format!("operator {op}")),
                 })
             }

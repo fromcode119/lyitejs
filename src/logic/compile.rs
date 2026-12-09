@@ -1288,7 +1288,7 @@ pub fn expr(e: &E) -> Ex {
                     }))
                 }),
                 _ => Box::new(move |it, cx| {
-                    let v = a.get(it, cx)?;
+                    let v = it.to_primitive_number(&a.get(it, cx)?)?;
                     match it.bigint_not(&v) {
                         Some(b) => Ok(b),
                         None => Ok(V::Num(!(to_i32(it.to_num(&v)?)) as f64)),
