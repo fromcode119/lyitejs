@@ -90,9 +90,10 @@ told to. It is off until the server is started with one of:
 - `--fetch-allow host[:port],...`: other hosts that may be reached;
 - `--fetch-timeout <seconds>`: how long one `fetch` may take (5 by default; keep it under `--timeout`).
 
-Anything else is refused with a message that names the flag. Only `http` is supported: there is no TLS in lyite, so
-an `https` address is refused with that said; point `--fetch-base` at the API's address inside your network, or
-at a local proxy. `--origin <url>` is the address the app is known by (what a loader's `request.url` starts with);
+Anything else is refused with a message that names the flag. `http` and `https` both work. A secure fetch checks the server's certificate chain and its name against the
+certificates the operating system trusts; nothing turns that off. An API behind a private authority is reached by
+giving its certificate: `--fetch-ca <file.pem>` (more than once, or a file with several). Private, loopback and
+link-local addresses are reached only when `--fetch-base` or `--fetch-allow` names them by their address. `--origin <url>` is the address the app is known by (what a loader's `request.url` starts with);
 it defaults to the address lyite listens on. `setTimeout` runs its callback at once when something awaits, so
 a `lazy()` route or a loader that waits does not stall a render.
 
@@ -108,9 +109,6 @@ at build.
 - Apps built with something other than Vite (webpack, Create React App): lyite builds with Vite.
 - `HashRouter` and `createHashRouter`: the page is in the part of the URL a server never receives, so the build
   refuses them; give the app a server entry (`render(url)`).
-- `fetch` over `https`, and `fetch` bodies other than text and JSON.
-- A nested `<Routes>` is not looked at for the 404 of a `*` route; the outermost `<Routes>` and the data routers are.
+- `fetch` bodies other than text and JSON.
 - `useEffect` and event handlers do not run on a server, as in any React server render, so a page that loads its
   data in an effect is served in its loading state; load it in a route loader.
-- Libraries compiled to ES5 classes that call `React.Component.call(this, ...)` (for example `react-transition-group`
-  as bundled by some builds) fail the render that reaches them.

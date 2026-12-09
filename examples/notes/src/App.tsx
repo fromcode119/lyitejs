@@ -2,6 +2,7 @@ import { Link, NavLink, Route, Routes } from "react-router";
 import Home from "./pages/Home";
 import NoteView from "./pages/NoteView";
 import About from "./pages/About";
+import Help from "./pages/Help";
 
 export default function App() {
   return (
@@ -18,6 +19,7 @@ export default function App() {
           <Route index element={<Home />} />
           <Route path="notes/:id" element={<NoteView />} />
           <Route path="about" element={<About />} />
+          <Route path="help/*" element={<Help />} />
           <Route path="*" element={<p>Nothing here. <Link to="/">Back to the notes</Link></p>} />
         </Routes>
       </main>

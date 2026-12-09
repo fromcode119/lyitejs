@@ -440,7 +440,7 @@ fn parse_date(s: &str) -> f64 {
     static DATE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = DATE.get_or_init(|| regex::Regex::new(r"^([+-]?\d{4,6})(?:-(\d{2})(?:-(\d{2}))?)?(?:([T ])(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?)?\s*(Z|[+-]\d{2}(?::?\d{2})?)?$").unwrap());
     let Some(c) = re.captures(s.trim()) else {
-        return f64::NAN;
+        return parse_us_date(s.trim());
     };
     // The year zero has one form: `-000000` is not a date.
     if c.get(1).is_some_and(|y| y.as_str() == "-000000") {
@@ -477,6 +477,30 @@ fn parse_date(s: &str) -> f64 {
             let mm: f64 = digits.get(2..).and_then(|m| m.parse().ok()).unwrap_or(0.0);
             t -= sign * (hh * 3_600_000.0 + mm * 60_000.0);
         }
+    }
+    t
+}
+
+/// The legacy forms engines read when the text is not ISO: `11/08/2023` and `11/08/2023 14:30[:05]`, month first, in the
+/// local zone (which is UTC here).
+fn parse_us_date(s: &str) -> f64 {
+    static US: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = US.get_or_init(|| {
+        regex::Regex::new(r"^(\d{1,2})/(\d{1,2})/(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$").unwrap()
+    });
+    let Some(c) = re.captures(s) else {
+        return f64::NAN;
+    };
+    let n = |i: usize| c.get(i).map_or(0.0, |m| m.as_str().parse::<f64>().unwrap_or(0.0));
+    let (month, day, hour, minute, second) = (n(1), n(2), n(4), n(5), n(6));
+    if !(1.0..=12.0).contains(&month) || !(1.0..=31.0).contains(&day) || hour > 24.0 || minute > 59.0 || second > 59.0 {
+        return f64::NAN;
+    }
+    let t = make_time(n(3), month - 1.0, day, hour, minute, second, 0.0);
+    // A day the month does not have (`02/30/2024`) rolls over in some engines and is invalid in others; it is invalid.
+    let (_, mo, d, ..) = civil(t);
+    if mo != month as i64 - 1 || d != day as i64 {
+        return f64::NAN;
     }
     t
 }
@@ -3705,5 +3729,27 @@ impl Interp<'_> {
         }
         self.set(&out, "length", V::Num(len as f64))?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod date_tests {
+    use super::{parse_date, parse_us_date};
+
+    #[test]
+    fn month_first_dates_are_read_when_the_text_is_not_iso() {
+        assert_eq!(parse_date("11/08/2023"), parse_date("2023-11-08T00:00:00Z"));
+        assert_eq!(parse_date("4/9/2024 14:30:05"), parse_date("2024-04-09T14:30:05Z"));
+        assert_eq!(parse_date("02/29/2024"), parse_date("2024-02-29"));
+        for bad in [
+            "13/01/2024",
+            "02/30/2024",
+            "02/29/2023",
+            "1/1/24",
+            "11/08/2023 25:00",
+            "x/1/2024",
+        ] {
+            assert!(parse_us_date(bad).is_nan(), "{bad}");
+        }
     }
 }
