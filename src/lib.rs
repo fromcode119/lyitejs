@@ -11,6 +11,8 @@
 //! ```
 
 pub mod alloc;
+pub mod app;
+pub mod fetch;
 pub mod frozen;
 pub mod logic;
 pub mod program;

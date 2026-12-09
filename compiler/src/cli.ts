@@ -1,4 +1,6 @@
 // lyite-compile build <build.json> [--allow-problems]
+// lyite-compile app <app dir>
+// lyite-compile compare <app dir> --server <url> [--runs n] <path>...
 // lyite-compile compile <host module> <data.json> <out dir> [--check <lyite binary>]
 // lyite-compile publish <host module> --pages <dir> --lyite <binary> --token-file <path> [--server http://host:port] [--port n]
 // lyite-compile builtins <lyite binary> [--check]
@@ -11,9 +13,13 @@ import { Compiler } from './compile.ts';
 import { Referee } from './referee.ts';
 import { Publisher } from './publish.ts';
 import { build, readBuildFile } from './build.ts';
+import { prepare } from './app.ts';
+import { compare } from './compare.ts';
 import { format, generate, REGISTRY_FILE } from './builtins.ts';
 
 const USAGE = `usage:
+  lyite-compile compare <app dir> --server <url> [--runs n] <path>...
+  lyite-compile app <app dir>
   lyite-compile build <build.json> [--allow-problems]
   lyite-compile compile <host module> <data.json> <out dir> [--check <lyite binary>]
   lyite-compile publish <host module> --pages <dir> --lyite <binary> --token-file <path> [--server http://host:port] [--port n]
@@ -35,6 +41,15 @@ function buildCommand(args: string[]): number {
   console.log(`${program.problems.length} part(s) could not be translated:`);
   for (const p of program.problems) console.log('  ' + p);
   return args.includes('--allow-problems') ? 0 : 1;
+}
+
+/** Finds what an ordinary React app says about itself and writes what the build needs under `<app>/.lyite/`. */
+function appCommand(args: string[]): number {
+  const [dir] = args;
+  if (!dir || dir.startsWith('--')) { console.error(USAGE); return 2; }
+  const p = prepare(dir);
+  console.log(JSON.stringify({ lyite: p.lyite, buildFile: p.buildFile, ...p.app }));
+  return 0;
 }
 
 /** Writes builtins.json: the standard library's built-ins, and which of them the runtime provides. With `--check`,
@@ -101,5 +116,14 @@ async function publish(args: string[]): Promise<number> {
 }
 
 const [command, ...rest] = process.argv.slice(2);
-const run = command === 'build' ? Promise.resolve().then(() => buildCommand(rest)) : command === 'builtins' ? Promise.resolve().then(() => builtinsCommand(rest)) : command === 'compile' ? compile(rest) : command === 'publish' ? publish(rest) : Promise.resolve((console.error(USAGE), 2));
+async function compareCommand(args: string[]): Promise<number> {
+  const [dir] = args;
+  const server = flag(args, '--server');
+  const runs = Number(flag(args, '--runs') ?? 200);
+  const paths = args.slice(1).filter((a, i, all) => !a.startsWith('--') && !['--server', '--runs'].includes(all[i - 1] ?? ''));
+  if (!dir || !server || !paths.length) { console.error(USAGE); return 2; }
+  return compare(dir, server.replace(/\/$/, ''), paths, runs);
+}
+
+const run = command === 'compare' ? compareCommand(rest) : command === 'app' ? Promise.resolve().then(() => appCommand(rest)) : command === 'build' ? Promise.resolve().then(() => buildCommand(rest)) : command === 'builtins' ? Promise.resolve().then(() => builtinsCommand(rest)) : command === 'compile' ? compile(rest) : command === 'publish' ? publish(rest) : Promise.resolve((console.error(USAGE), 2));
 run.then((code) => process.exit(code), (e) => { console.error(e?.stack ?? e); process.exit(1); });

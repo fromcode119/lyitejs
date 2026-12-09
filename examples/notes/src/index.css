@@ -1,0 +1,9 @@
+body { font-family: system-ui, sans-serif; margin: 0; color: #1d2433; }
+.shell { max-width: 40rem; margin: 0 auto; padding: 1rem; }
+header { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 1px solid #dde2ea; padding-bottom: .5rem; }
+header nav a { margin-left: 1rem; }
+header nav a.active { font-weight: 600; }
+.brand { font-weight: 700; text-decoration: none; }
+.notes { list-style: none; padding: 0; }
+.notes li { display: flex; justify-content: space-between; padding: .4rem 0; }
+.tags { color: #6b7385; font-size: .85rem; }

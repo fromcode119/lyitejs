@@ -79,6 +79,16 @@ struct Emitter<'p> {
     loops: Vec<(usize, usize)>,
 }
 
+/// The registers of the names a pattern binds.
+fn collect_regs(p: &Pat, out: &mut Vec<u32>) {
+    match p {
+        Pat::Id { r, .. } => out.extend(r.get().and_then(Resolved::reg)),
+        Pat::Obj { props, .. } => props.iter().for_each(|x| collect_regs(&x.pat, out)),
+        Pat::Arr { items, .. } => items.iter().flatten().for_each(|i| collect_regs(&i.pat, out)),
+        Pat::Target { .. } => {}
+    }
+}
+
 /// A property name written in the code.
 fn literal_key(p: &E) -> Option<&Str> {
     match p {
@@ -166,6 +176,17 @@ impl Emitter<'_> {
                 *l = labels[*l as usize];
             }
         };
+        for k in self.k.iter_mut() {
+            if let K::Try(g) = k {
+                if let Some((l, _)) = &mut g.catch {
+                    at(l);
+                }
+                if let Some(l) = &mut g.fin {
+                    at(l);
+                }
+                at(&mut g.after);
+            }
+        }
         for i in self.ins.iter_mut() {
             match i {
                 I::Jmp(l)
@@ -174,6 +195,8 @@ impl Emitter<'_> {
                 | I::JmpNullish(_, l)
                 | I::JmpNotNullish(_, l)
                 | I::JmpDef(_, l)
+                | I::ForInNext(_, _, l)
+                | I::ForOfNext(_, l)
                 | I::Lookup { exit: l, .. }
                 | I::LookupIdx { exit: l, .. } => at(l),
                 _ => {}
@@ -249,7 +272,12 @@ impl Emitter<'_> {
                     return;
                 }
                 let Pat::Id { r, .. } = pat else {
-                    unreachable!("a pattern the plan keeps")
+                    let t = self.tmp();
+                    self.expr(v, t);
+                    let k = self.k(K::Pat(keep(pat)));
+                    self.ins.push(I::BindRegs(k, t));
+                    self.declare(pat);
+                    return;
                 };
                 match r.get().and_then(Resolved::reg) {
                     Some(x) => {
@@ -333,6 +361,87 @@ impl Emitter<'_> {
                 self.jump_true(c, start);
                 self.place(exit);
             }
+            S::ForOf { pat, of, body, .. } => {
+                let target = self.tmp();
+                self.expr(of, target);
+                self.ins.push(I::ForOfInit(target));
+                let (next, brk, done) = (self.label(), self.label(), self.label());
+                self.place(next);
+                let var = self.loop_var(pat);
+                self.ins.push(I::ForOfNext(var, done as u32));
+                self.bind_loop_var(pat, var);
+                self.loops.push((brk, next));
+                self.block(body);
+                self.loops.pop();
+                self.ins.push(I::Jmp(next as u32));
+                self.place(brk);
+                self.ins.push(I::ForOfEnd);
+                self.place(done);
+            }
+            S::Try {
+                body,
+                param,
+                handler,
+                fin,
+                ..
+            } => {
+                let g = self.k(K::Try(super::Guard {
+                    catch: None,
+                    fin: None,
+                    after: 0,
+                }));
+                self.ins.push(I::Try(g));
+                self.block(body);
+                self.ins.push(I::TryEnd);
+                let catch = handler.as_deref().map(|h| {
+                    let at = self.label();
+                    self.place(at);
+                    let into = param.as_deref().map(|p| {
+                        let Pat::Id { r, .. } = p else {
+                            unreachable!("a parameter the plan keeps")
+                        };
+                        let reg = r
+                            .get()
+                            .and_then(Resolved::reg)
+                            .expect("a parameter the plan keeps in a register");
+                        self.declared[reg as usize] = true;
+                        reg as Reg
+                    });
+                    self.block(h);
+                    self.ins.push(I::CatchEnd);
+                    (at as u32, into)
+                });
+                let fin = fin.as_deref().map(|f| {
+                    let at = self.label();
+                    self.place(at);
+                    self.block(f);
+                    self.ins.push(I::FinallyEnd);
+                    at as u32
+                });
+                let after = self.label();
+                self.place(after);
+                self.k[g as usize] = K::Try(super::Guard {
+                    catch,
+                    fin,
+                    after: after as u32,
+                });
+            }
+            S::ForIn { pat, of, body, .. } => {
+                let base = self.tmps(3);
+                let target = self.tmp();
+                self.expr(of, target);
+                self.ins.push(I::ForInInit(base, target));
+                let (next, exit) = (self.label(), self.label());
+                self.place(next);
+                let var = self.loop_var(pat);
+                self.ins.push(I::ForInNext(var, base, exit as u32));
+                self.bind_loop_var(pat, var);
+                self.loops.push((exit, next));
+                self.block(body);
+                self.loops.pop();
+                self.ins.push(I::Jmp(next as u32));
+                self.place(exit);
+            }
             S::Switch { v, cases, .. } => {
                 let value = self.tmp();
                 self.expr(v, value);
@@ -369,6 +478,37 @@ impl Emitter<'_> {
                 self.ins.push(I::Jmp(next as u32));
             }
             _ => unreachable!("a statement the plan keeps"),
+        }
+    }
+
+    /// The register a loop's next value goes to: a name's own, or a new one for a pattern to bind from.
+    fn loop_var(&mut self, pat: &Pat) -> Reg {
+        match pat {
+            Pat::Id { r, .. } => r
+                .get()
+                .and_then(Resolved::reg)
+                .expect("a loop variable the plan keeps in a register") as Reg,
+            _ => self.tmp(),
+        }
+    }
+
+    /// What a loop does with the value in `var` once it is there: the name takes it, or the pattern binds from it.
+    fn bind_loop_var(&mut self, pat: &Pat, var: Reg) {
+        if matches!(pat, Pat::Id { .. }) {
+            self.declared[var as usize] = true;
+        } else {
+            let k = self.k(K::Pat(keep(pat)));
+            self.ins.push(I::BindRegs(k, var));
+            self.declare(pat);
+        }
+    }
+
+    /// Notes that the names of a pattern have their values.
+    fn declare(&mut self, pat: &Pat) {
+        let mut names = Vec::new();
+        collect_regs(pat, &mut names);
+        for x in names {
+            self.declared[x as usize] = true;
         }
     }
 

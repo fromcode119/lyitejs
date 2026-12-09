@@ -467,3 +467,91 @@ test('normalize of a string that expands past the longest string a render may ma
 `);
   assert.match(lyite, /^FAILED .*a string longer than 32 MB/s);
 });
+
+test('for…of, for…in, try and destructuring, run by the register machine as Node runs them', async () => {
+  await sameAsNode(checks(`
+  const log = [];
+  const iter = (n, tag) => ({ [Symbol.iterator]() { let i = 0; return { next() { log.push(tag + 'n' + i); return i < n ? { value: i++, done: false } : { value: undefined, done: true }; }, return() { log.push(tag + 'r'); return {}; } }; } });
+  T(() => { log.length = 0; let s = 0; for (const x of iter(5, 'a')) { if (x === 2) break; s += x; } return s + log.join(); });
+  T(() => { log.length = 0; const f = () => { for (const x of iter(5, 'b')) { if (x === 1) return 'ret' + x; } }; return f() + log.join(); });
+  T(() => { log.length = 0; try { for (const x of iter(5, 'c')) { if (x === 1) throw new Error('boom'); } } catch (e) { return e.message + log.join(); } });
+  T(() => { log.length = 0; let c = 0; for (const x of iter(4, 'd')) { if (x % 2) continue; c++; } return c + log.join(); });
+  T(() => { log.length = 0; for (const x of iter(3, 'e')) { for (const y of iter(2, 'f')) { if (y === 1) break; } } return log.join(); });
+  T(() => { log.length = 0; const f = () => { for (const x of iter(3, 'g')) { try { return 'r'; } finally { log.push('fin'); } } }; return f() + log.join(); });
+  T(() => { let s = ''; for (const [k, v] of Object.entries({ a: 1, b: 2 })) s += k + v; return s; });
+  T(() => { let s = ''; for (const { x, y: [z] } of [{ x: 1, y: [2] }, { x: 3, y: [4] }]) s += x + z; return s; });
+  T(() => { for (const [a] of [null]) return a; });
+  T(() => { for (const { a } of [undefined]) return a; });
+  T(() => { const [a, b] = 'xy'; return a + b; });
+  T(() => { const [a, , c] = new Set([1, 2, 3]); return a + c; });
+  T(() => { const { length, 0: first } = 'abc'; return length + first; });
+  T(() => { const { a } = null; return a; });
+  T(() => { const o = { a: 1, b: 2, c: 3 }; const r = []; for (const k in o) { r.push(k); delete o.b; } return r.join(); });
+  T(() => { const r = []; for (const k in 'ab') r.push(k); return r.join(); });
+  T(() => { const o = Object.create({ inherited: 1 }); o.own = 2; const r = []; for (const k in o) r.push(k); return r.join(); });
+  T(() => { const r = []; for (const k in null) r.push(k); for (const k in undefined) r.push(k); return r.length; });
+  T(() => { const r = []; for (const [i, c] of 'ab') r.push(i); return r.join(); });
+  T(() => { const f = () => { try { return 'try'; } finally { log.push('fin'); } }; log.length = 0; return f() + log.join(); });
+  T(() => { const f = () => { try { throw 1; } catch (e) { return 'c' + e; } finally { return 'f'; } }; return f(); });
+  T(() => { const f = () => { try { try { throw 1; } finally { log.push('in'); } } catch (e) { return 'out' + e; } }; log.length = 0; return f() + log.join(); });
+  T(() => { const f = () => { try { throw 1; } finally { return 'swallowed'; } }; return f(); });
+  T(() => { const f = () => { try { return 1; } finally { throw 2; } }; return f(); });
+  T(() => { let n = 0; for (let i = 0; i < 3; i++) { try { if (i === 1) continue; n++; } finally { n += 10; } } return n; });
+  T(() => { try { null.x; } catch { return 'caught'; } });
+  T(() => { let e = 'outer'; try { throw 'inner'; } catch (e) { e += '!'; } return e; });
+  T(() => { let r = ''; for (const x of new Set([1, 2])) for (const y of 'ab') r += x + y; return r; });
+  T(() => { let r = ''; for (const x of new Map([[1, 'a']])) r += x; return r; });
+  T(() => { for (const c of 5) {} });
+  T(() => { const a = [1, 2, 3]; let s = 0; for (const x of a) { if (x === 1) a.push(4); s += x; } return s; });
+  T(() => { let r = 0; for (const x of [1, 2]) { const [a, , b = 5] = [x, 0]; r += a + b; } return r; });
+  T(() => { function* g() { try { yield 1; yield 2; } finally { log.push('gen-fin'); } } log.length = 0; for (const x of g()) { if (x === 1) break; } return log.join(); });
+  T(() => { const fns = []; for (const x of [1, 2, 3]) fns.push(() => x); return fns.map((f) => f()).join(); });
+  T(() => { const r = []; for (const k in { a: 1, b: 2 }) r.push(() => k); return r.map((f) => f()).join(); });
+`));
+});
+
+/** What lyite alone answers for `page()`: for a program Node would never finish. */
+function lyiteOnly(source: string): string {
+  const dir = fs.mkdtempSync(path.join(here, '.runtime-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'app.mjs'), source);
+    fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { allowJs: true, module: 'esnext', moduleResolution: 'bundler', target: 'esnext' }, include: ['*.mjs'] }));
+    const program = translate({ tsconfig: path.join(dir, 'tsconfig.json'), entries: [{ file: path.join(dir, 'app.mjs'), name: 'page' }] });
+    fs.writeFileSync(path.join(dir, 'program.json'), JSON.stringify(program));
+    fs.writeFileSync(path.join(dir, 'call.json'), JSON.stringify({ args: [], env: {}, now: 0 }));
+    try {
+      return execFileSync(LYITE, ['logic', path.join(dir, 'program.json'), 'page', path.join(dir, 'call.json')], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e: any) {
+      return `FAILED ${String(e.stderr || e.message).trim()}`;
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('timers run in order of their delay while something awaits, as under Node', async () => {
+  await sameAsNode(`
+const log = [];
+export async function page() {
+  await new Promise((resolve) => {
+    setTimeout(() => log.push('b'), 20);
+    setTimeout(() => log.push('a'), 5);
+    const gone = setTimeout(() => log.push('never'), 1);
+    clearTimeout(gone);
+    setTimeout(() => { log.push('c'); resolve(); }, 30);
+  });
+  return log.join(',');
+}`);
+});
+
+test('a page that sets timers without end stops at the cap on jobs', () => {
+  const out = lyiteOnly(`
+export async function page() {
+  await new Promise(() => {
+    const again = () => setTimeout(again, 1);
+    again();
+  });
+  return 'done';
+}`);
+  assert.match(out, /FAILED[\s\S]*more than a million promise jobs and timers/);
+});

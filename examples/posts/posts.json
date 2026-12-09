@@ -1,0 +1,5 @@
+[
+  { "id": 1, "title": "Loaders run on the server", "body": "A route's loader fetches from the API before the page is drawn, so the HTML already has the data." },
+  { "id": 2, "title": "The same loader runs in the browser", "body": "After hydration, links call the same loader in the browser; nothing is written twice." },
+  { "id": 3, "title": "Missing things are 404", "body": "A loader that throws a 404 response gives the page that status." }
+]

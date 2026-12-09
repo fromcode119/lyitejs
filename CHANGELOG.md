@@ -4,9 +4,24 @@ What changed in each version of lyite.js, newest first.
 
 ## Unreleased
 
-- The translator is being ported from TypeScript to Rust, so that `lyite build` needs no Node. First step: the
-  parser (oxc, MIT, pinned) reads TypeScript, TSX and JavaScript, names the early errors an engine refuses, and
-  reads the build file. Nothing is translated by it yet; `compiler/` still builds programs.
+- `lyite serve <app>`, `lyite dev <app>` and `lyite build <app>` serve an ordinary Vite + React app: the app's own
+  routes (`BrowserRouter` at the request's URL), its own `index.html` with the page written into it, the files of its
+  Vite build, and hydration with no change to the app. `examples/notes` is one; see `docs/react-apps.md`.
+- `lyite-compile compare` renders an app's pages with its own React and with a running `lyite serve`, and says whether
+  the HTML is identical, the time per render and the memory of each.
+
+- React apps: data routers (`createBrowserRouter`, loaders, lazy routes) render on the server; `fetch` on the server
+  with `--fetch-base`, `--fetch-allow`, `--fetch-timeout` (http only, refused unless allowed); the status of a page
+  (404 for a `*` route, a loader's response, redirects); `<title>`/`<meta>`/`<link>` moved into `<head>`; a Vite
+  `base` other than `/`; `useId` ids in the format of the app's React (19.0, 19.1, 19.2 and later); `setTimeout`
+  while a render awaits; `lyite build --allow-problems`. `Math.random` while a module's top level runs is allowed
+  (it runs once per process, as under Node), and a module whose top level failed runs again on the next render.
+- A data pattern that needs the backtracking engine but is short and has no repeated group (a router's route
+  matcher) is accepted.
+- The translator is ported from TypeScript to Rust, so that `lyite build` needs no Node: the parser (oxc, MIT,
+  pinned) reads TypeScript, TSX and JavaScript, and the translation of a build file writes `program.json` and
+  `program.data` byte for byte as the TypeScript translator did, in about a third of the time and a sixth to a
+  third of the memory.
 
 ## 0.3.0 · 9 December 2026
 

@@ -99,6 +99,50 @@ impl<'h> Caps<'h> {
     }
 }
 
+/// A pattern built from data that needs the backtracking engine may still run there when it is short and has no
+/// quantifier that can nest or sit next to another: with no group repeated and no two unbounded repeats in a row,
+/// no input makes it take more than polynomial time in the input with a small degree (a router builds
+/// `^/docs(?:(?=/|$))` from a route's path, and that is all of it). Anything with a quantifier after a group, a
+/// back-reference, or two quantified atoms in a row is refused, and so is a pattern with more than two quantifiers
+/// in all.
+fn small_and_flat(src: &str) -> bool {
+    if src.len() > 256 {
+        return false;
+    }
+    let (mut in_class, mut escaped) = (false, false);
+    let mut quantifiers = 0;
+    let mut previous_was_quantifier = false;
+    let mut previous = ' ';
+    for c in src.chars() {
+        let mut quantifier = false;
+        if escaped {
+            escaped = false;
+            // A back-reference (`\1`, `\k<name>`) makes matching exponential on its own.
+            if c.is_ascii_digit() && c != '0' || c == 'k' {
+                return false;
+            }
+        } else if c == '\\' {
+            escaped = true;
+        } else if in_class {
+            in_class = c != ']';
+        } else if c == '[' {
+            in_class = true;
+        } else if matches!(c, '*' | '+' | '{') || (c == '?' && !matches!(previous, '(' | '*' | '+' | '?' | '}')) {
+            if previous == ')' || previous_was_quantifier && c != '?' {
+                return false;
+            }
+            quantifier = true;
+            quantifiers += 1;
+            if quantifiers > 2 {
+                return false;
+            }
+        }
+        previous_was_quantifier = quantifier || (previous_was_quantifier && c == '?');
+        previous = if escaped { ' ' } else { c };
+    }
+    true
+}
+
 impl Re {
     /// A JavaScript pattern with its flags. `trusted`: the pattern is written in the program's own code; only
     /// such a pattern may run on the backtracking engine, so a pattern built from data runs in linear time or is
@@ -126,7 +170,7 @@ impl Re {
             })
         };
         if t.backtracks {
-            if trusted {
+            if trusted || small_and_flat(src) {
                 return full();
             }
             return Err(Refused::Unsupported(format!(
@@ -1139,5 +1183,27 @@ impl Interp<'_> {
         let method = format!("re.{symbol}");
         let method = super::builtins::method_for(&rx, &method[3..]).unwrap_or("re.exec");
         self.regexp_method(method, &rx, &[V::Str(s)]).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod flat_tests {
+    use super::small_and_flat;
+
+    #[test]
+    fn a_data_pattern_with_no_nested_or_adjacent_repeats_may_backtrack() {
+        assert!(small_and_flat(r"^\/dashboard(?:(?=\/|$))"));
+        assert!(small_and_flat(r"^\/a\/([^\/]+?)\/*$"));
+        assert!(!small_and_flat(r"^(a+)+$"));
+        assert!(!small_and_flat(r"^(?:a|b)*(?=c)"));
+        assert!(!small_and_flat(&format!("^{}", "a".repeat(300))));
+        // A repeated group, a back-reference and more than two repeats are refused.
+        assert!(!small_and_flat(r"^a*a*a*$"));
+        assert!(!small_and_flat(r"^a+a+a+(?=b)"));
+        assert!(!small_and_flat(r"^(a*)*$"));
+        assert!(!small_and_flat(r"^(a)\1+"));
+        assert!(!small_and_flat(r"^(?<x>a)\k<x>"));
+        assert!(!small_and_flat(r"^a*b*c*(?=d)"));
+        assert!(!small_and_flat(r"^(a|a)+(?=b)"));
     }
 }
