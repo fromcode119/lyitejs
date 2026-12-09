@@ -272,7 +272,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 .ins()
                 .store(MemFlagsData::trusted(), tag, self.regs, Self::off(*r));
             match t {
-                Ty::Num => {
+                Ty::Num | Ty::Int => {
                     let v = self.num(k);
                     self.b
                         .ins()

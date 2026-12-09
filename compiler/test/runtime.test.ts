@@ -632,6 +632,10 @@ test('loops of numbers and booleans, compiled to machine code on their first rou
   T(() => { let s = 0; for (let i = 0; i < 5; i++) { s = s + i; if (s > 100) throw new Error('x'); } return s; });
   T(() => { let s = 0; for (let i = 0; i < 3; i++) { s += i; } return s + 'a'; });
   T(() => { let i = 0; for (; i < 10; i += 3); return i; });
+  // The loop leaves right after a bit operation gave an integer: what it wrote back must be that value.
+  T(() => { let x = 0.5, k = 0, y = 0.25; for (;;) { x = (k * 7) & 12; y = (k + 1) | 0; if (k > 4) break; k++; } return [x, y, k].join(); });
+  T(() => { let x = 0.5, k = 0; while (k < 9) { x = ~k; if (k === 6) break; k++; } return x + ':' + k; });
+  T(() => { let x = 1.5, k = 0; do { x = (k << 2) >>> 1; k++; } while (k < 5); return x + ':' + k; });
   const edge = [0, -0, 1, -1, 5, -5, 7, 2147483647, -2147483648, 2147483648, 4294967296, 4294967297, 0.5, -0.5, 3.7, -3.7, 1e19, 1e300, -1e300, NaN, Infinity, -Infinity];
   const rem = (a, b) => { let r = 0; for (let k = 0; k < 2; k++) r = a % b; return r; };
   const ops = (a, b) => { let r = 0; for (let k = 0; k < 2; k++) r = (a | b) + (a & b) * 3 + (a ^ b) * 5 + (a << b) * 7 + (a >> b) * 11 + (a >>> b) * 13 + ~a; return r; };

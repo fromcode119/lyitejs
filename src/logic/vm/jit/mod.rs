@@ -41,6 +41,7 @@ const MAX_CODE: usize = 4 << 20;
 /// What the machine knows about one back edge of a function.
 pub(crate) struct Slot {
     /// The instruction the back edge is.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     at: u32,
     /// Round trips so far, or `u32::MAX` once the loop is given up.
     n: Cell<u32>,
