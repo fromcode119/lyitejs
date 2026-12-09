@@ -1651,8 +1651,8 @@ impl<'p> Interp<'p> {
             }
             E::Fn { func } => Ok(self.closure(func, cx)),
             E::Class { cls } => self.class(cls, cx, cls.name.as_deref().unwrap_or(""), None),
-            E::El { ty, props, children } => self.element(ty, props, children, cx),
-            E::Regex { src, flags } => self.regex_from(src, flags, true),
+            E::El(el) => self.element(&el.ty, &el.props, &el.children, cx),
+            E::Regex(re) => self.regex_from(&re.src, &re.flags, true),
             E::BigInt { v, parsed } => {
                 let b = match parsed.get() {
                     Some(b) => b.clone(),

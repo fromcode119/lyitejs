@@ -123,7 +123,7 @@ fn writes(e: &E, reg: u32) -> bool {
         E::Prop { key, v } => writes(key, reg) || writes(v, reg),
         E::Tpl { parts } => parts.iter().any(|p| matches!(p, TplPart::Expr(x) if writes(x, reg))),
         E::Yield { v, .. } => v.as_deref().is_some_and(|v| writes(v, reg)),
-        E::El { ty, props, children } => writes(ty, reg) || any(props) || any(children),
+        E::El(el) => writes(&el.ty, reg) || any(&el.props) || any(&el.children),
         _ => false,
     }
 }

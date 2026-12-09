@@ -932,7 +932,7 @@ fn suspends(e: &E) -> bool {
         | E::Global { .. }
         | E::Host { .. }
         | E::React { .. }
-        | E::Regex { .. }
+        | E::Regex(_)
         | E::BigInt { .. }
         | E::Ns { .. }
         | E::Var { .. }
@@ -950,7 +950,7 @@ fn suspends(e: &E) -> bool {
         E::Prop { key, v } => suspends(key) || suspends(v),
         E::Getter { key, .. } | E::Setter { key, .. } => suspends(key),
         E::Spread { v } => suspends(v),
-        E::El { ty, props, children } => suspends(ty) || any(props) || any(children),
+        E::El(el) => suspends(&el.ty) || any(&el.props) || any(&el.children),
         E::Tpl { parts } => parts.iter().any(|p| matches!(p, TplPart::Expr(e) if suspends(e))),
         E::Import { a, ns } => any(a) || ns.as_deref().is_some_and(suspends),
         E::Pattern { pat } => pat_suspends(pat),
@@ -1610,7 +1610,8 @@ fn other(e: &'static E) -> Ex {
         E::Fn { func } => Box::new(move |it, cx| Ok(it.closure(func, cx))),
         // A literal makes a new object each time it runs, around the same compiled pattern: the pattern is kept here
         // after the first, so later runs neither look it up nor copy its text.
-        E::Regex { src, flags } => {
+        E::Regex(re) => {
+            let (src, flags) = (&re.src, &re.flags);
             let made: OnceCell<(Rc<Re>, Str, Str)> = OnceCell::new();
             Box::new(move |it, _| {
                 if let Some((re, s, f)) = made.get() {
