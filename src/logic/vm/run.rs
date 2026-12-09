@@ -520,7 +520,7 @@ fn exec(
                 set!(d, V::Num(v));
             }
             I::BitNot(d, a) => {
-                let v = &*r!(a);
+                let v = &it.to_primitive_number(&*r!(a))?;
                 let v = match it.bigint_not(v) {
                     Some(b) => b,
                     None => V::Num(!(to_i32(it.to_num(v)?)) as f64),
