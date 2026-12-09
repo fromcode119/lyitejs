@@ -1835,11 +1835,34 @@ pub(crate) fn join(it: &Interp<'_>, x: &str, y: &str) -> R<V> {
     Ok(V::Str(super::value::concat(x, y)))
 }
 
+/// A whole number below 1e15 written in `buf`, as `to_str` writes it; `None` for any other number.
+pub(crate) fn whole_text(n: f64, buf: &mut [u8; 20]) -> Option<&str> {
+    if !(n.fract() == 0.0 && n.abs() < 1e15) {
+        return None;
+    }
+    let mut v = (n as i64).unsigned_abs();
+    let mut at = buf.len();
+    loop {
+        at -= 1;
+        buf[at] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if n < 0.0 {
+        at -= 1;
+        buf[at] = b'-';
+    }
+    // SAFETY: ASCII digits and a sign.
+    Some(unsafe { std::str::from_utf8_unchecked(&buf[at..]) })
+}
+
 /// A number written into a string as `to_str` writes it; a whole number directly, without a string of its own.
 pub(crate) fn push_num(out: &mut String, n: f64) {
-    if n.fract() == 0.0 && n.abs() < 1e15 {
-        use std::fmt::Write;
-        let _ = write!(out, "{}", n as i64);
+    let mut buf = [0u8; 20];
+    if let Some(t) = whole_text(n, &mut buf) {
+        out.push_str(t);
     } else {
         out.push_str(&num_to_str(n));
     }
