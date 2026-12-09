@@ -61,3 +61,13 @@ jobs:
           ../../target/release/lyite serve . > serve.log 2>&1 &
           for i in $(seq 1 50); do curl -sf http://127.0.0.1:3000/health > /dev/null && break; sleep 0.2; done
           node ../../compiler/src/cli.ts compare . --server http://127.0.0.1:3000 --runs 20 / /notes/hydration /notes/missing /about /nowhere
+          pkill -f "lyite serve" || true
+      - name: Example app with a data router and fetch
+        working-directory: examples/posts
+        run: |
+          npm ci
+          node api.ts > api.log 2>&1 &
+          ../../target/release/lyite build .
+          ../../target/release/lyite serve . --fetch-allow 127.0.0.1:4000 > serve.log 2>&1 &
+          for i in $(seq 1 50); do curl -sf http://127.0.0.1:3000/health > /dev/null && break; sleep 0.2; done
+          node ../../compiler/src/cli.ts compare . --server http://127.0.0.1:3000 --runs 20 / /posts/1 /posts/99

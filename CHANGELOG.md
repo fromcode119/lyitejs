@@ -10,6 +10,15 @@ What changed in each version of lyite.js, newest first.
 - `lyite-compile compare` renders an app's pages with its own React and with a running `lyite serve`, and says whether
   the HTML is identical, the time per render and the memory of each.
 
+- React apps: data routers (`createBrowserRouter`, loaders, lazy routes) render on the server; `fetch` on the server
+  with `--fetch-base`, `--fetch-allow`, `--fetch-timeout` (http only, refused unless allowed); the status of a page
+  (404 for a `*` route, a loader's response, redirects); `<title>`/`<meta>`/`<link>` moved into `<head>`; a Vite
+  `base` other than `/`; `useId` ids in the format of the app's React (19.0, 19.1, 19.2 and later); `setTimeout`
+  while a render awaits; `lyite build --allow-problems`. `Math.random` while a module's top level runs is allowed
+  (it runs once per process, as under Node), and a module whose top level failed runs again on the next render.
+- A data pattern that needs the backtracking engine but is short and has no repeated group (a router's route
+  matcher) is accepted.
+
 ## 0.3.0 · 9 December 2026
 
 - Functions run on the register machine by default: their own names live in registers instead of a scope made for

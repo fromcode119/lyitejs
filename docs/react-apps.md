@@ -65,14 +65,51 @@ $ node compiler/src/cli.ts compare my-app --server http://127.0.0.1:3000 / /abou
 renders each path with the app's own React in Node (`renderToString` of the same server entry), compares the HTML
 byte for byte with what lyite answered, and prints the time per render and the memory of each process.
 
+## Data, status and the head
+
+**Data routers.** `createBrowserRouter` and `RouterProvider` work. On the server the app's own router is the one that
+loads the data: its loaders run before the page is drawn (they may be `async`, lazy routes included), the page is
+written with the router's hydration data, and the browser build hydrates it with no change to the app.
+
+**Status.** A page is answered 200, except: the page a `*` route draws (or no route at all) is 404; what a data
+router answers (a loader that throws `new Response(..., { status: 404 })`, an error boundary) is its status; a
+loader that returns `redirect(...)` is answered as that redirect, with a `Location` header.
+
+**The head.** React 19 writes the `<title>`, `<meta>` and `<link>` a component renders in the page before everything
+else. lyite moves them into the document's `<head>` (a `<title>` replaces the one in `index.html`), so the browser
+never holds a second copy.
+
+**`base`.** The Vite `base` of the app (`/docs/`, or `./`) is where the app is served: its files and its pages live
+under that path, and anything outside it is 404.
+
+**`fetch`.** A loader or a render that calls `fetch(url)` reaches the network from the server, and only where it is
+told to. It is off until the server is started with one of:
+
+- `--fetch-base <url>`: a path (`fetch('/api/posts')`) is read against it, and its host is allowed;
+- `--fetch-allow host[:port],...`: other hosts that may be reached;
+- `--fetch-timeout <seconds>`: how long one `fetch` may take (5 by default; keep it under `--timeout`).
+
+Anything else is refused with a message that names the flag. Only `http` is supported: there is no TLS in lyite, so
+an `https` address is refused with that said; point `--fetch-base` at the API's address inside your network, or
+at a local proxy. `--origin <url>` is the address the app is known by (what a loader's `request.url` starts with);
+it defaults to the address lyite listens on. `setTimeout` runs its callback at once when something awaits, so
+a `lazy()` route or a loader that waits does not stall a render.
+
+`lyite build` stops when part of the app's code cannot be translated (the message names the file and line). Code the
+render does not reach is harmless; `lyite build --allow-problems` (or `lyite serve --allow-problems`) builds anyway,
+and a render that reaches such code fails with a message, as the page parity tests do.
+
+`useId` writes ids the way the React the app has installed does (`:R1:`, `«R1»`, `_R_1_`); lyite reads the version
+at build.
+
 ## Not yet
 
 - Apps built with something other than Vite (webpack, Create React App): lyite builds with Vite.
-- `createBrowserRouter` and `RouterProvider`: refused at build with a message; use `BrowserRouter` or give the app a
-  server entry.
-- Data loaded on the server: `useEffect` and event handlers do not run on a server, as in any React server
-  render, so a page that loads its data in an effect is served in its loading state.
-- A `base` other than `/`, and the status code of a page: every page is answered 200, including the one a `*`
-  route draws.
-- React 19 hoists `<title>` and `<meta>` rendered in components into the head in the browser; the server writes them
-  where they are, as `renderToString` does.
+- `HashRouter` and `createHashRouter`: the page is in the part of the URL a server never receives, so the build
+  refuses them; give the app a server entry (`render(url)`).
+- `fetch` over `https`, and `fetch` bodies other than text and JSON.
+- A nested `<Routes>` is not looked at for the 404 of a `*` route; the outermost `<Routes>` and the data routers are.
+- `useEffect` and event handlers do not run on a server, as in any React server render, so a page that loads its
+  data in an effect is served in its loading state; load it in a route loader.
+- Libraries compiled to ES5 classes that call `React.Component.call(this, ...)` (for example `react-transition-group`
+  as bundled by some builds) fail the render that reaches them.

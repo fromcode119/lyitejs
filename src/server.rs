@@ -54,6 +54,22 @@ pub struct ServeOptions {
     /// A React app built by `lyite build`: its pages are rendered by the program and answered inside the app's own
     /// `index.html`, and its built files are served. `program` must be the app's program.
     pub app: Option<crate::app::site::Site>,
+    /// Where a program's `fetch` may go. `None` leaves `fetch` off: every call is refused with the flag to set.
+    pub fetch: Option<crate::fetch::Policy>,
+    /// The address visitors reach this server at, given to an app's render as the origin of its request URL.
+    /// Without it, the address the server listens on.
+    pub origin: Option<String>,
+}
+
+impl ServeOptions {
+    /// The origin a render's request URL has.
+    pub fn origin(&self) -> String {
+        match (&self.origin, self.listen.strip_prefix("unix:")) {
+            (Some(origin), _) => origin.trim_end_matches('/').to_string(),
+            (None, None) => format!("http://{}", self.listen),
+            (None, Some(_)) => "http://localhost".to_string(),
+        }
+    }
 }
 
 /// See [`ServeOptions::finish`].
@@ -78,6 +94,8 @@ impl Default for ServeOptions {
             program: None,
             program_env: serde_json::json!({}),
             app: None,
+            fetch: None,
+            origin: None,
         }
     }
 }
@@ -597,6 +615,11 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -609,6 +632,12 @@ fn reason(status: u16) -> &'static str {
         503 => "Service Unavailable",
         _ => "",
     }
+}
+
+/// Whether `value` can be a header's value: no CR, LF or NUL (which would end the line or the head), and no other
+/// control character but a tab.
+fn header_value_ok(value: &str) -> bool {
+    value.chars().all(|c| c == '\t' || !(c.is_control()))
 }
 
 /// Writes the response within one deadline for the whole write, so a client that reads slowly is
@@ -625,7 +654,10 @@ fn write_response(stream: &mut dyn Connection, response: &Response, deadline: In
         head.push_str(&format!("Server-Timing: render;dur={timing}\r\n"));
     }
     for (name, value) in &response.headers {
-        head.push_str(&format!("{name}: {value}\r\n"));
+        // A value that could end its line and start another is never written.
+        if header_value_ok(value) {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
     }
     head.push_str("\r\n");
     let body = response.raw.as_deref().unwrap_or(response.body.as_bytes());
@@ -911,7 +943,9 @@ fn route_app(request: &Request, program: Option<&Program>, options: &ServeOption
             headers: vec![("Cache-Control", file.cache.into())],
             ..Response::text(200, "")
         },
-        None if site.is_file_path(&request.path) => Response::text(404, "not found"),
+        None if site.inside(&request.path).is_none() || site.is_file_path(&request.path) => {
+            Response::text(404, "not found")
+        }
         None => {
             let url = if request.query.is_empty() {
                 request.path.clone()
@@ -920,32 +954,55 @@ fn route_app(request: &Request, program: Option<&Program>, options: &ServeOption
             };
             let work = Work::Render {
                 entry: site.entry().to_string(),
-                body: serde_json::json!({ "args": [url] }).to_string().into_bytes(),
+                body: serde_json::json!({ "args": [url, options.origin()] })
+                    .to_string()
+                    .into_bytes(),
             };
             let started = Instant::now();
             // A page that does not render is answered with the app's own document, empty, so the browser renders it
             // as it would without lyite; what went wrong is on this process's standard error.
-            let (html, how) = match run_job(program, work, options, &request.path) {
-                Ok(Progress::Done(Ok(html))) => (Some(html), None),
-                Ok(Progress::Done(Err(message))) => {
-                    eprintln!("lyite: {}: {message}", request.path);
-                    (None, Some("render-failed"))
+            let failed = |what: &str| {
+                eprintln!("lyite: {}: {what}", request.path);
+                Response {
+                    status: 200,
+                    kind: "text/html; charset=utf-8",
+                    body: site.document(None),
+                    headers: vec![
+                        ("Cache-Control", "no-cache".into()),
+                        ("X-Lyite", "render-failed".into()),
+                    ],
+                    ..Response::text(200, "")
                 }
-                Ok(_) => (None, Some("render-failed")),
-                Err(busy) => return busy,
             };
-            Response {
-                status: 200,
-                kind: "text/html; charset=utf-8",
-                body: site.document(html.as_deref()),
-                timing: html
-                    .is_some()
-                    .then(|| format!("{:.3}", started.elapsed().as_secs_f64() * 1e3)),
-                headers: vec![("Cache-Control", "no-cache".into())]
-                    .into_iter()
-                    .chain(how.map(|h| ("X-Lyite", h.to_string())))
-                    .collect(),
-                ..Response::text(200, "")
+            match run_job(program, work, options, &request.path) {
+                Ok(Progress::Done(Ok(answer))) => match site.rendered(answer) {
+                    Ok(page) => match page.redirect {
+                        Some(location) if !header_value_ok(&location) => {
+                            failed("the redirect's Location holds a line break or a control character")
+                        }
+                        Some(location) => Response {
+                            status: if (300..400).contains(&page.status) {
+                                page.status
+                            } else {
+                                302
+                            },
+                            headers: vec![("Location", location), ("Cache-Control", "no-cache".into())],
+                            ..Response::text(302, "")
+                        },
+                        None => Response {
+                            status: page.status,
+                            kind: "text/html; charset=utf-8",
+                            body: site.document(Some(&page.html)),
+                            timing: Some(format!("{:.3}", started.elapsed().as_secs_f64() * 1e3)),
+                            headers: vec![("Cache-Control", "no-cache".into())],
+                            ..Response::text(200, "")
+                        },
+                    },
+                    Err(message) => failed(&message),
+                },
+                Ok(Progress::Done(Err(message))) => failed(&message),
+                Ok(_) => failed("unexpected answer"),
+                Err(busy) => return busy,
             }
         }
     };
@@ -1013,6 +1070,9 @@ impl Listener {
 
 /// Serves until the process is stopped.
 pub fn serve(options: ServeOptions) -> Result<(), String> {
+    if let Some(policy) = &options.fetch {
+        crate::fetch::set_policy(policy.clone());
+    }
     let state = Arc::new(RwLock::new(load(&options)?));
     let shared = Arc::new(RwLock::new(Shared::default()));
     let pages: Arc<Pages> = Arc::new(RwLock::new(load_pages(&options)?));
@@ -1074,6 +1134,20 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
         });
         if spawned.is_err() {
             open.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::header_value_ok;
+
+    #[test]
+    fn a_header_value_cannot_end_its_line() {
+        assert!(header_value_ok("/docs/about?x=1"));
+        assert!(header_value_ok("/caf\u{e9}\tx"));
+        for bad in ["/a\r\nSet-Cookie: x=1", "/a\nX: y", "/a\rX", "/a\0b", "/a\u{7f}"] {
+            assert!(!header_value_ok(bad), "{bad:?}");
         }
     }
 }

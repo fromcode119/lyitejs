@@ -23,7 +23,7 @@ const USAGE: &str = "usage:
   lyite builtins <candidates.json|->
   lyite build [app dir]
   lyite dev   [app dir] [--listen host:port]
-  lyite serve <app dir> [--listen host:port] [--timeout seconds]
+  lyite serve <app dir> [--allow-problems] [--listen host:port] [--timeout seconds] [--origin url] [--fetch-base url] [--fetch-allow host[:port],...] [--fetch-timeout seconds]
   lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--max-shared-bytes n] [--write-token-file path] [--program program.json] [--program-env env.json]";
 
 fn render(dir: &str, template: &str, data_path: &str) -> Result<(lyite::Renderer, serde_json::Value, String), String> {
@@ -288,9 +288,13 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             );
             Ok(ExitCode::SUCCESS)
         }
-        ("build", rest) if rest.len() <= 1 => {
-            let dir = rest.first().map_or(".", String::as_str);
-            let built = lyite::app::build(std::path::Path::new(dir))?;
+        ("build", rest) if rest.iter().filter(|a| *a != "--allow-problems").count() <= 1 => {
+            let allow = rest.iter().any(|a| a == "--allow-problems");
+            let dir = rest
+                .iter()
+                .find(|a| *a != "--allow-problems")
+                .map_or(".", String::as_str);
+            let built = lyite::app::build(std::path::Path::new(dir), allow)?;
             eprintln!("lyite: built {}", built.out.display());
             Ok(ExitCode::SUCCESS)
         }
@@ -310,9 +314,14 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 templates: dir.into(),
                 ..ServeOptions::default()
             };
+            let mut fetch = lyite::fetch::Policy {
+                timeout: std::time::Duration::from_secs(5),
+                max_body: 8 << 20,
+                ..Default::default()
+            };
             if is_app {
                 if lyite::app::is_stale(app) {
-                    lyite::app::build(app)?;
+                    lyite::app::build(app, rest.iter().any(|a| a == "--allow-problems"))?;
                 }
                 options.templates = app.join(lyite::app::OUT).join("no-templates");
                 options.program = Some(app.join(lyite::app::OUT).join("program.json"));
@@ -323,6 +332,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             while let Some(flag) = flags.next() {
                 let mut value = || flags.next().cloned().ok_or(format!("{flag} needs a value"));
                 match flag.as_str() {
+                    "--allow-problems" => {}
                     "--listen" => options.listen = value()?,
                     "--max-connections" => {
                         options.max_connections = value()?.parse().map_err(|_| "--max-connections must be a number")?
@@ -355,6 +365,20 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                                 .ok_or("--socket-mode takes octal permission bits, like 666")?,
                         )
                     }
+                    "--fetch-base" => fetch.base = Some(value()?),
+                    "--fetch-allow" => fetch.allow.extend(
+                        value()?
+                            .split(',')
+                            .map(|h| h.trim().to_string())
+                            .filter(|h| !h.is_empty()),
+                    ),
+                    "--fetch-timeout" => {
+                        let seconds: f64 = value()?
+                            .parse()
+                            .map_err(|_| "--fetch-timeout must be a number of seconds")?;
+                        fetch.timeout = std::time::Duration::from_secs_f64(seconds.max(0.1));
+                    }
+                    "--origin" => options.origin = Some(value()?),
                     "--program" => options.program = Some(value()?.into()),
                     "--program-env" => {
                         let file = value()?;
@@ -368,6 +392,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     }
                     other => return Err(format!("unknown flag {other}\n{USAGE}")),
                 }
+            }
+            if fetch.base.is_some() || !fetch.allow.is_empty() {
+                options.fetch = Some(fetch);
             }
             serve(options)?;
             Ok(ExitCode::SUCCESS)

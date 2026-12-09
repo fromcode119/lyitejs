@@ -509,3 +509,49 @@ test('for…of, for…in, try and destructuring, run by the register machine as 
   T(() => { const r = []; for (const k in { a: 1, b: 2 }) r.push(() => k); return r.map((f) => f()).join(); });
 `));
 });
+
+/** What lyite alone answers for `page()`: for a program Node would never finish. */
+function lyiteOnly(source: string): string {
+  const dir = fs.mkdtempSync(path.join(here, '.runtime-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'app.mjs'), source);
+    fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { allowJs: true, module: 'esnext', moduleResolution: 'bundler', target: 'esnext' }, include: ['*.mjs'] }));
+    const program = translate({ tsconfig: path.join(dir, 'tsconfig.json'), entries: [{ file: path.join(dir, 'app.mjs'), name: 'page' }] });
+    fs.writeFileSync(path.join(dir, 'program.json'), JSON.stringify(program));
+    fs.writeFileSync(path.join(dir, 'call.json'), JSON.stringify({ args: [], env: {}, now: 0 }));
+    try {
+      return execFileSync(LYITE, ['logic', path.join(dir, 'program.json'), 'page', path.join(dir, 'call.json')], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e: any) {
+      return `FAILED ${String(e.stderr || e.message).trim()}`;
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('timers run in order of their delay while something awaits, as under Node', async () => {
+  await sameAsNode(`
+const log = [];
+export async function page() {
+  await new Promise((resolve) => {
+    setTimeout(() => log.push('b'), 20);
+    setTimeout(() => log.push('a'), 5);
+    const gone = setTimeout(() => log.push('never'), 1);
+    clearTimeout(gone);
+    setTimeout(() => { log.push('c'); resolve(); }, 30);
+  });
+  return log.join(',');
+}`);
+});
+
+test('a page that sets timers without end stops at the cap on jobs', () => {
+  const out = lyiteOnly(`
+export async function page() {
+  await new Promise(() => {
+    const again = () => setTimeout(again, 1);
+    again();
+  });
+  return 'done';
+}`);
+  assert.match(out, /FAILED[\s\S]*more than a million promise jobs and timers/);
+});

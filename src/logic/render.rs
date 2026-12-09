@@ -185,6 +185,23 @@ impl TreeContext {
     }
 }
 
+/// How `useId` writes an id: 0 is React 19.0's (`:R1:`), 1 is 19.1's (`«R1»`), 2 is 19.2's and later (`_R_1_`).
+static ID_STYLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets how `useId` writes ids to the way the React the app was built with does (`"19.1.0"`). A version that is not
+/// read leaves it as it was.
+pub fn set_react_version(version: &str) {
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().ok());
+    if let (Some(Some(major)), Some(Some(minor))) = (parts.next(), parts.next()) {
+        let style = match (major, minor) {
+            (19, 0) | (..=18, _) => 0,
+            (19, 1) => 1,
+            _ => 2,
+        };
+        ID_STYLE.store(style, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// `n.toString(32)`.
 fn radix32(mut n: u32) -> String {
     const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuv";
@@ -840,12 +857,17 @@ impl<'p> Interp<'p> {
                 // React 19.0: `:R<position>:`, and `H<n>` after it for the component's second and later ids.
                 let n = self.react.local_ids.get();
                 self.react.local_ids.set(n + 1);
-                let mut id = format!(":R{}", self.react.tree.borrow().tree_id());
+                let (open, close) = match ID_STYLE.load(std::sync::atomic::Ordering::Relaxed) {
+                    1 => ("«R", "»"),
+                    2 => ("_R_", "_"),
+                    _ => (":R", ":"),
+                };
+                let mut id = format!("{open}{}", self.react.tree.borrow().tree_id());
                 if n > 0 {
                     id.push('H');
                     id.push_str(&radix32(n));
                 }
-                id.push(':');
+                id.push_str(close);
                 V::Str(Str::from(id))
             }
             "React.useSyncExternalStore" => {

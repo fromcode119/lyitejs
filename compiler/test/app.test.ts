@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { generateEntry, prepare } from '../src/app.ts';
+import { routerShim, generateEntry, prepare } from '../src/app.ts';
 
 function app(files: Record<string, string>): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lyite-app-'));
@@ -41,7 +41,8 @@ createRoot(document.getElementById('root')!).render(
   assert.match(text, /<StaticRouter location=\{url\} basename="\/x">/);
   assert.match(text, /<\/StaticRouter>/);
   assert.match(text, /const flag = 1;/);
-  assert.match(text, /export function render\(url: string\)/);
+  assert.match(text, /export async function renderPage\(url: string, origin: string\)/);
+  assert.match(text, /return \{ html, status: 200 \};/);
   // The entry lives under .lyite, so what was relative points at the app's own files.
   assert.ok(text.includes(`'${dir}/src/App'`), text);
 });
@@ -90,4 +91,24 @@ test('index.html without the element the entry mounts into is refused by name', 
     'src/main.tsx': `import { createRoot } from 'react-dom/client';\ncreateRoot(document.getElementById('elsewhere')!).render(<div />);\n`,
   });
   assert.throws(() => prepare(dir), /no element with id="elsewhere"/);
+});
+
+test('the router shim hands back the status and the redirect of the data router the app builds', () => {
+  const text = routerShim('react-router', 'react-router');
+  assert.match(text, /createStaticHandler\(routes/);
+  assert.match(text, /state\.status = result\.statusCode/);
+  assert.match(text, /matched\.route\.path === '\*'\) state\.status = 404/);
+  assert.match(text, /state\.redirect = result\.headers\.get\('Location'\)/);
+});
+
+test('a hash router cannot be rendered for a request, and the build says so', () => {
+  const dir = app({
+    'index.html': INDEX,
+    'src/main.tsx': `import { createRoot } from 'react-dom/client';
+import { HashRouter } from 'react-router';
+import App from './App';
+createRoot(document.getElementById('root')!).render(<HashRouter><App /></HashRouter>);
+`,
+  });
+  assert.throws(() => generateEntry(dir, path.join(dir, 'src/main.tsx')), /hash router/);
 });

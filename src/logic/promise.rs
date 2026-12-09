@@ -30,6 +30,10 @@ impl Jobs {
                 Job::Call(v) => out.push(v.clone()),
             }
         }
+        for (_, _, f, args) in self.1.borrow().iter() {
+            out.push(f.clone());
+            out.extend(args.iter().cloned());
+        }
     }
 }
 
@@ -74,8 +78,19 @@ pub enum Job {
     Call(V),
 }
 
+/// A `setTimeout` not yet run: when it is due, its id, the function and its arguments.
+pub type Timer = (f64, u64, V, Vec<V>);
+
 #[derive(Default)]
-pub struct Jobs(pub RefCell<std::collections::VecDeque<Job>>);
+pub struct Jobs(
+    pub RefCell<std::collections::VecDeque<Job>>,
+    /// `setTimeout` callbacks not yet run: when they are due, the order they were set in, the id, the function and
+    /// its arguments. They run when something awaits and nothing else is queued, earliest first, without waiting.
+    pub RefCell<Vec<Timer>>,
+    /// The next timer id, and the time of the last timer that ran.
+    pub std::cell::Cell<u64>,
+    pub std::cell::Cell<f64>,
+);
 
 /// Jobs one render may run, so a promise loop cannot spin forever.
 const MAX_JOBS: usize = 1_000_000;
@@ -206,7 +221,32 @@ impl<'p> Interp<'p> {
                 }
             }
             let job = self.jobs.0.borrow_mut().pop_front();
-            let Some(job) = job else { return Ok(()) };
+            let Some(job) = job else {
+                // Something awaits and nothing is queued: the earliest timer is what it waits for. A server has
+                // nobody to make wait, so the timer runs now, and the clock of the timers moves to its time.
+                if until.is_some() {
+                    let next = {
+                        let mut timers = self.jobs.1.borrow_mut();
+                        let at = (0..timers.len()).min_by(|&a, &b| {
+                            (timers[a].0, timers[a].1)
+                                .partial_cmp(&(timers[b].0, timers[b].1))
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        at.map(|i| timers.remove(i))
+                    };
+                    if let Some((due, _, f, args)) = next {
+                        // A timer is a job like any other: a page that sets timers without end stops at the cap.
+                        ran += 1;
+                        if ran > MAX_JOBS {
+                            return self.unsupported("more than a million promise jobs and timers in one render");
+                        }
+                        self.jobs.3.set(due);
+                        self.call(&f, V::Undef, args)?;
+                        continue;
+                    }
+                }
+                return Ok(());
+            };
             ran += 1;
             if ran > MAX_JOBS {
                 return self.unsupported("more than a million promise jobs in one render");
@@ -491,6 +531,34 @@ impl<'p> Interp<'p> {
             }
             "queueMicrotask" => {
                 self.jobs.0.borrow_mut().push_back(Job::Call(a(0)));
+                Ok(V::Undef)
+            }
+            "setTimeout" => {
+                if a(0).type_of() != "function" {
+                    return self.type_error("The \"callback\" argument must be of type function.");
+                }
+                let delay = match a(1) {
+                    V::Undef => 0.0,
+                    d => d.num(),
+                };
+                let delay = if delay.is_finite() && delay >= 1.0 {
+                    delay.min(2147483647.0)
+                } else {
+                    1.0
+                };
+                let id = self.jobs.2.get() + 1;
+                self.jobs.2.set(id);
+                let due = self.jobs.3.get() + delay;
+                self.jobs
+                    .1
+                    .borrow_mut()
+                    .push((due, id, a(0), args.iter().skip(2).cloned().collect()));
+                Ok(V::Num(id as f64))
+            }
+            "clearTimeout" => {
+                if let V::Num(id) = a(0) {
+                    self.jobs.1.borrow_mut().retain(|t| t.1 as f64 != id);
+                }
                 Ok(V::Undef)
             }
             _ => self.unsupported(name),
