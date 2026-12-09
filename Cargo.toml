@@ -56,4 +56,6 @@ jit = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "
 opt-level = 3
 lto = true
 codegen-units = 1
-panic = "abort"
+# Unwinding: a fault in the machine-code tier's compiler is caught and the tier is switched off for the thread, and a
+# request that panics answers 500 (src/server.rs) instead of ending the process.
+panic = "unwind"

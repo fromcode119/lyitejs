@@ -63,6 +63,9 @@ impl Slot {
 enum Mode {
     Off,
     After(u32),
+    /// `LYITE_JIT=fault`: every compile panics inside the code generator, which the tests use to see that the
+    /// process, the output and the machine go on.
+    Fault,
 }
 
 fn mode() -> &'static Mode {
@@ -74,6 +77,7 @@ fn mode() -> &'static Mode {
         match std::env::var("LYITE_JIT").as_deref() {
             Ok("0") => Mode::Off,
             Ok("all") => Mode::After(0),
+            Ok("fault") => Mode::Fault,
             Ok(n) => Mode::After(n.parse().unwrap_or(AFTER)),
             Err(_) => Mode::After(AFTER),
         }
@@ -103,9 +107,13 @@ pub(crate) fn back(code: &Code, id: u32, head: u32, regs: *mut V) -> Option<u32>
     if n == u32::MAX {
         return None;
     }
-    let Mode::After(limit) = mode() else {
-        slot.n.set(u32::MAX);
-        return None;
+    let limit = match mode() {
+        Mode::After(limit) => limit,
+        Mode::Fault => &0,
+        Mode::Off => {
+            slot.n.set(u32::MAX);
+            return None;
+        }
     };
     if n < *limit {
         slot.n.set(n + 1);
@@ -114,7 +122,13 @@ pub(crate) fn back(code: &Code, id: u32, head: u32, regs: *mut V) -> Option<u32>
     slot.n.set(u32::MAX);
     #[cfg(feature = "jit")]
     {
-        if let Some(f) = lower::compile(code, head as usize, slot.at as usize, regs) {
+        if let Some(f) = lower::compile(
+            code,
+            head as usize,
+            slot.at as usize,
+            regs,
+            matches!(mode(), Mode::Fault),
+        ) {
             slot.entry.set(Some(f));
             slot.n.set(0);
             // SAFETY: as above.

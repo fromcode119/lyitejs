@@ -69,31 +69,38 @@ pub(super) fn stats() -> Stats {
 }
 
 /// Compiles the loop of `code` that starts at instruction `head` and ends at `back`, for the types `regs` hold.
-pub(super) fn compile(code: &Code, head: usize, back: usize, regs: *mut V) -> Option<Entry> {
+pub(super) fn compile(code: &Code, head: usize, back: usize, regs: *mut V, fault: bool) -> Option<Entry> {
     JIT.with(|cell| {
         // SAFETY: the registers named by instructions of `code` are inside its frame.
         let tag = |r: Reg| unsafe { *(regs.add(r as usize) as *const u64) };
         attempt(&mut cell.borrow_mut(), |jit| {
+            if fault {
+                panic!("a fault injected into the code generator");
+            }
             region(&code.ins, &code.k, head, back, tag).and_then(|r| jit.build(&r))
         })
     })
 }
 
 /// Runs `build` on the thread's compiler. A loop it cannot compile, or that the code generator or its verifier
-/// reports an error for, is refused: the machine runs it. Nothing here relies on catching a panic, which the build
-/// does not do.
+/// reports an error for, is refused: the machine runs it. A fault inside the code generator (a panic) refuses it
+/// too and turns the tier off for the thread; the process, and the loop's result, go on.
 fn attempt(slot: &mut Option<Option<Jit>>, build: impl FnOnce(&mut Jit) -> Option<Entry>) -> Option<Entry> {
     if slot.is_none() {
         *slot = Some(make());
     }
     let jit = slot.as_mut()?.as_mut()?;
-    match build(jit) {
-        Some(f) => {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(jit))) {
+        Ok(Some(f)) => {
             jit.stats.compiled += 1;
             Some(f)
         }
-        None => {
+        Ok(None) => {
             jit.stats.refused += 1;
+            None
+        }
+        Err(_) => {
+            *slot = Some(None);
             None
         }
     }
@@ -117,10 +124,16 @@ impl Jit {
         let ok = {
             let cfg = self.module.isa().frontend_config();
             let mut l = Lower::new(&mut self.ctx.func, &mut self.fctx, r, self.module.make_signature());
-            let ok = l.run();
-            l.b.seal_all_blocks();
-            l.b.finalize(cfg);
-            ok
+            if l.run() {
+                l.b.seal_all_blocks();
+                l.b.finalize(cfg);
+                true
+            } else {
+                // Part-way: the half-built function is dropped without finishing it.
+                drop(l);
+                self.fctx = FunctionBuilderContext::new();
+                false
+            }
         };
         if !ok {
             self.module.clear_context(&mut self.ctx);
@@ -653,6 +666,18 @@ mod tests {
         let mut slot = None;
         assert!(attempt(&mut slot, |_| None).is_none());
         assert_eq!(stats_of(&slot).refused, 1);
+    }
+
+    #[test]
+    fn a_fault_in_the_compiler_refuses_the_loop_and_switches_the_tier_off_for_the_thread() {
+        let mut slot = None;
+        let hush = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let made = attempt(&mut slot, |_| panic!("a fault in the code generator"));
+        std::panic::set_hook(hush);
+        assert!(made.is_none());
+        assert!(matches!(slot, Some(None)));
+        assert!(attempt(&mut slot, |_| unreachable!("the tier is off")).is_none());
     }
 
     fn stats_of(slot: &Option<Option<Jit>>) -> Stats {

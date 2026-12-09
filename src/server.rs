@@ -13,8 +13,41 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, RwLock};
+use std::sync::{mpsc, Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime};
+
+/// The locks of the server's shared state, taken even after a thread panicked while holding one: a request that
+/// panics answers 500 (see `guarded`), and the next one must still find the state.
+trait Healed<T> {
+    fn read_healed(&self) -> RwLockReadGuard<'_, T>;
+    fn write_healed(&self) -> RwLockWriteGuard<'_, T>;
+}
+
+impl<T> Healed<T> for RwLock<T> {
+    fn read_healed(&self) -> RwLockReadGuard<'_, T> {
+        self.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write_healed(&self) -> RwLockWriteGuard<'_, T> {
+        self.write().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A connection's place among the open ones: given back when it is dropped, however the connection's thread ends.
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The response `route` gives, or a 500 when handling the request panics: the thread, the slot and the shared
+/// state go on.
+fn guarded(handle: impl FnOnce() -> Response) -> Response {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(handle))
+        .unwrap_or_else(|_| Response::text(500, "internal error"))
+}
 
 pub struct ServeOptions {
     /// The templates directory; its files are named by their path inside it.
@@ -464,25 +497,25 @@ fn route_page(request: &Request, rest: &str, pages: &Pages, options: &ServeOptio
             return refused;
         }
         return match load_page(options, name) {
-            Ok(page) => match pages.write() {
-                Ok(mut all) => {
-                    all.insert(name.to_string(), Arc::new(RwLock::new(page)));
-                    Response::text(204, "")
-                }
-                Err(_) => Response::text(500, "pages unavailable"),
-            },
+            Ok(page) => {
+                pages
+                    .write_healed()
+                    .insert(name.to_string(), Arc::new(RwLock::new(page)));
+                Response::text(204, "")
+            }
             Err(message) => Response::text(404, message),
         };
     }
-    let found = pages.read().ok().and_then(|all| all.get(name).cloned());
+    let found = pages.read_healed().get(name).cloned();
     let page = match found {
         Some(page) => page,
         None => match load_page(options, name) {
             Ok(page) => {
                 let page = Arc::new(RwLock::new(page));
-                if let Ok(mut all) = pages.write() {
-                    all.entry(name.to_string()).or_insert_with(|| page.clone());
-                }
+                pages
+                    .write_healed()
+                    .entry(name.to_string())
+                    .or_insert_with(|| page.clone());
                 page
             }
             Err(_) => return Response::text(404, format!("no page {name}")),
@@ -510,16 +543,15 @@ fn route_page(request: &Request, rest: &str, pages: &Pages, options: &ServeOptio
             return Response::text(400, "\"key\" is the JSON of the values");
         };
         let key = key.as_str();
-        return match page.write() {
-            Ok(mut page) if part < page.computed_parts() => {
-                if page.store(part, key.to_string(), tree) {
-                    Response::text(204, "")
-                } else {
-                    Response::text(409, "the page was published with this output; it is not replaced")
-                }
+        let mut page = page.write_healed();
+        return if part < page.computed_parts() {
+            if page.store(part, key.to_string(), tree) {
+                Response::text(204, "")
+            } else {
+                Response::text(409, "the page was published with this output; it is not replaced")
             }
-            Ok(_) => Response::text(404, format!("no computed part {part}")),
-            Err(_) => Response::text(500, "page unavailable"),
+        } else {
+            Response::text(404, format!("no computed part {part}"))
         };
     }
     if !action.is_empty() {
@@ -534,9 +566,7 @@ fn route_page(request: &Request, rest: &str, pages: &Pages, options: &ServeOptio
         _ => return Response::text(405, "method not allowed"),
     };
     let started = Instant::now();
-    let Ok(page) = page.read() else {
-        return Response::text(500, "page unavailable");
-    };
+    let page = page.read_healed();
     let data = posted.as_ref().unwrap_or(&page.data);
     let html = match page.render(data) {
         Ok(html) => html,
@@ -815,19 +845,16 @@ fn route(
             Ok(value) => value,
             Err(error) => return Response::text(400, format!("body is not JSON: {error}")),
         };
-        return match shared.write() {
-            Ok(mut stored) => {
-                stored.put(name.to_string(), value, request.body.len(), options.max_shared_bytes);
-                Response::text(204, "")
-            }
-            Err(_) => Response::text(500, "shared values unavailable"),
-        };
+        shared
+            .write_healed()
+            .put(name.to_string(), value, request.body.len(), options.max_shared_bytes);
+        return Response::text(204, "");
     }
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/health") => {
-            let count = state.read().map(|loaded| loaded.renderer.template_count()).unwrap_or(0);
+            let count = state.read_healed().renderer.template_count();
             let mut pages_field = match options.pages {
-                Some(_) => format!(",\"pages\":{}", pages.read().map(|all| all.len()).unwrap_or(0)),
+                Some(_) => format!(",\"pages\":{}", pages.read_healed().len()),
                 None => String::new(),
             };
             if let Some(program) = program {
@@ -845,16 +872,11 @@ fn route(
         }
         ("POST", "/render") => {
             if options.watch {
-                let changed = state
-                    .read()
-                    .map(|loaded| newest_stamp(options) > loaded.stamp)
-                    .unwrap_or(false);
+                let changed = newest_stamp(options) > state.read_healed().stamp;
                 if changed {
                     match load(options) {
                         Ok(fresh) => {
-                            if let Ok(mut loaded) = state.write() {
-                                *loaded = fresh;
-                            }
+                            *state.write_healed() = fresh;
                         }
                         Err(message) => return Response::text(500, message),
                     }
@@ -872,9 +894,7 @@ fn route(
             // (never sent, or forgotten to make room) is 409, so the client stores it and renders again.
             let mut values = Vec::new();
             if let Some(names) = input.get("shared").and_then(|s| s.as_object()) {
-                let Ok(mut stored) = shared.write() else {
-                    return Response::text(500, "shared values unavailable");
-                };
+                let mut stored = shared.write_healed();
                 for (key, name) in names {
                     let name = name.as_str().unwrap_or("");
                     match stored.use_value(name) {
@@ -895,19 +915,20 @@ fn route(
             // A template the render needs that does not exist — the entry or any include — is 404, so a
             // caller can tell "not converted yet" from a broken template.
             let failed = |e: minijinja::Error| (crate::is_missing_template(&e), crate::describe(&e));
-            let result: Result<(String, &'static str), (bool, String)> = match state.read() {
-                Ok(loaded) if wants_report => loaded
+            let loaded = state.read_healed();
+            let result: Result<(String, &'static str), (bool, String)> = if wants_report {
+                loaded
                     .renderer
                     .render_report_frozen(template, data, values, &track)
                     .map_err(failed)
                     .and_then(|report| serde_json::to_string(&report).map_err(|e| (false, e.to_string())))
-                    .map(|body| (body, "application/json")),
-                Ok(loaded) => loaded
+                    .map(|body| (body, "application/json"))
+            } else {
+                loaded
                     .renderer
                     .render(template, &data)
                     .map_err(failed)
-                    .map(|body| (body, "text/html; charset=utf-8")),
-                Err(_) => Err((false, "renderer unavailable".into())),
+                    .map(|body| (body, "text/html; charset=utf-8"))
             };
             match result {
                 Ok((body, kind)) => Response {
@@ -1019,7 +1040,7 @@ fn serve_connection(
     options: &ServeOptions,
 ) {
     let response = match read_request(stream.as_mut(), options) {
-        Ok(request) => route(request, state, shared, pages, program, options),
+        Ok(request) => guarded(|| route(request, state, shared, pages, program, options)),
         Err(status) => Response::text(status, reason(status)),
     };
     write_response(stream.as_mut(), &response, Instant::now() + options.request_timeout);
@@ -1085,8 +1106,8 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
     let open = Arc::new(AtomicUsize::new(0));
     eprintln!(
         "lyite: serving {} templates, {} pages and {} program entries on {}",
-        state.read().map(|l| l.renderer.template_count()).unwrap_or(0),
-        pages.read().map(|p| p.len()).unwrap_or(0),
+        state.read_healed().renderer.template_count(),
+        pages.read_healed().len(),
         program.as_ref().map_or(0, |p| p.entries.len()),
         options.listen
     );
@@ -1111,8 +1132,9 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
                 continue;
             }
         };
+        let slot = Slot(open.clone());
         if open.fetch_add(1, Ordering::SeqCst) >= options.max_connections.max(1) {
-            open.fetch_sub(1, Ordering::SeqCst);
+            drop(slot);
             write_response(
                 stream.as_mut(),
                 &Response::text(503, "busy"),
@@ -1126,15 +1148,51 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
             pages.clone(),
             program.clone(),
             options.clone(),
-            open.clone(),
+            slot,
         );
-        let spawned = std::thread::Builder::new().spawn(move || {
+        // Spawning can fail; the closure is dropped with the slot, which gives the place back.
+        let _ = std::thread::Builder::new().spawn(move || {
             serve_connection(stream, &state, &shared, &pages, program.as_deref(), &options);
-            counter.fetch_sub(1, Ordering::SeqCst);
+            drop(counter);
         });
-        if spawned.is_err() {
-            open.fetch_sub(1, Ordering::SeqCst);
-        }
+    }
+}
+
+#[cfg(test)]
+mod panic_tests {
+    use super::*;
+
+    #[test]
+    fn a_request_that_panics_answers_500_and_the_next_is_served() {
+        let hush = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let first = guarded(|| panic!("a render that panics"));
+        let next = guarded(|| Response::text(200, "ok"));
+        std::panic::set_hook(hush);
+        assert_eq!(first.status, 500);
+        assert_eq!(next.status, 200);
+    }
+
+    #[test]
+    fn a_connection_thread_that_panics_gives_its_place_back_and_the_state_is_still_there() {
+        let open = Arc::new(AtomicUsize::new(1));
+        let lock = Arc::new(RwLock::new(7));
+        let (taken, held) = (Slot(open.clone()), lock.clone());
+        let hush = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let ended = std::thread::spawn(move || {
+            let _slot = taken;
+            let _held = held.write().unwrap();
+            panic!("a handler that panics");
+        })
+        .join();
+        std::panic::set_hook(hush);
+        assert!(ended.is_err());
+        assert_eq!(open.load(Ordering::SeqCst), 0);
+        assert!(lock.is_poisoned());
+        assert_eq!(*lock.read_healed(), 7);
+        *lock.write_healed() = 8;
+        assert_eq!(*lock.read_healed(), 8);
     }
 }
 

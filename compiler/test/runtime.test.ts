@@ -654,3 +654,18 @@ test('loops of numbers and booleans, compiled to machine code on their first rou
     else process.env.LYITE_JIT = before;
   }
 });
+
+test('a fault inside the machine-code compiler leaves the process and the result as they were (LYITE_JIT=fault)', async () => {
+  const before = process.env.LYITE_JIT;
+  process.env.LYITE_JIT = 'fault';
+  try {
+    const { node, lyite } = await both(checks(`
+  T(() => { let s = 0; for (let i = 0; i < 50; i++) s += i % 7 + (i & 5); return s; });
+  T(() => { let s = 0; for (let i = 0; i < 5; i++) for (let j = 0; j < 5; j++) s += i * j; return s; });
+`));
+    assert.equal(lyite, node);
+  } finally {
+    if (before === undefined) delete process.env.LYITE_JIT;
+    else process.env.LYITE_JIT = before;
+  }
+});
