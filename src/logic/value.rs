@@ -719,6 +719,17 @@ impl O {
     /// Own keys, enumerable or not, in JavaScript's order: integer keys ascending, then the rest as inserted.
     pub fn all_keys(&self) -> Vec<Str> {
         let d = self.0.borrow();
+        // No items and no key that reads as a number: the keys are already in order, and are copied once.
+        let plain = !matches!(d.kind, Kind::Array(_) | Kind::Bytes(_) | Kind::Wtf(_))
+            && !d
+                .props
+                .keys()
+                .any(|k| k.as_bytes().first().is_some_and(u8::is_ascii_digit));
+        if plain {
+            let mut out = Vec::with_capacity(d.props.len());
+            out.extend(d.props.keys().cloned());
+            return out;
+        }
         let mut ints: Vec<(u64, Str)> = Vec::new();
         let mut rest = Vec::new();
         let items = match &d.kind {
