@@ -37,6 +37,9 @@ const SHARED_KEYS: usize = 32;
 /// The most shapes one shape leads to by adding a key; past it, an object that adds another key gets keys of its
 /// own. Keys made from data (`o[id] = ...`) would otherwise grow the shared shapes without bound.
 const SHARED_NEXT: usize = 256;
+/// The same for the shape of an object with no keys yet: the first keys of the objects a program makes are many
+/// (every style property, every attribute), and past the limit each such object would keep keys of its own.
+const SHARED_ROOT: usize = 4096;
 /// The most shared shapes a thread makes, for the same reason.
 const SHARED_MAX: usize = 1 << 15;
 
@@ -465,7 +468,7 @@ impl Shape {
             return Some(s);
         }
         let count = next.map.as_ref().map_or(next.list.len(), |m| m.len());
-        if self.len >= SHARED_KEYS || count >= SHARED_NEXT || SHARED.with(|n| n.get()) >= SHARED_MAX {
+        if self.len >= SHARED_KEYS || count >= if self.len == 0 { SHARED_ROOT } else { SHARED_NEXT } || SHARED.with(|n| n.get()) >= SHARED_MAX {
             return None;
         }
         SHARED.with(|n| n.set(n.get() + 1));
