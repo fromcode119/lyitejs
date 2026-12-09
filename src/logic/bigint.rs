@@ -748,6 +748,7 @@ impl Interp<'_> {
 
     /// `-x`: a BigInt negated, anything else made a number first.
     pub(crate) fn negate(&self, v: &V) -> R<V> {
+        let v = &self.to_primitive_number(v)?;
         match of(v) {
             Some(b) => Ok(value(b.neg())),
             None => Ok(V::Num(-self.to_num(v)?)),
@@ -761,6 +762,7 @@ impl Interp<'_> {
 
     /// What `x++` or `x--` reads and writes: the old value made numeric, and the new one.
     pub(crate) fn step(&self, v: &V, inc: bool) -> R<(V, V)> {
+        let v = &self.to_primitive_number(v)?;
         match of(v) {
             Some(b) => {
                 let one = BigInt::from_u64(1);

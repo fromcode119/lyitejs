@@ -40,9 +40,18 @@ pub(crate) const PANIC: u32 = u32::MAX - 2;
 
 /// What compiled code calls to have the machine run one instruction it does not compile: the instruction's place
 /// in, the place of the next one (or [`FINISH`], [`PANIC`]) out.
+#[repr(C)]
 pub(crate) struct Env<'a> {
+    /// What a compiled `return` leaves for the caller (at offset 0, where the code writes it).
+    pub ret: V,
     pub step: &'a mut dyn FnMut(u32) -> u32,
+    /// Runs a read or a write of a property the way the machine does when its cache holds the place, and says
+    /// whether it did (so nothing is left for `step` to do).
+    pub quick: &'a mut dyn FnMut(u32) -> u32,
 }
+
+/// The compiled code ended the call with a `return`: the value is in [`Env::ret`].
+pub(crate) const RET: u32 = u32::MAX - 3;
 
 thread_local! {
     /// How the call ended, when a loop returned [`FINISH`].
@@ -233,16 +242,95 @@ fn run(
             }
         }
     };
-    let mut env = Env { step: &mut step };
+    let mut quick = |pc: u32| -> u32 { super::run::quick(it, code, regs, pc as usize) as u32 };
+    let mut env = Env {
+        ret: V::Undef,
+        step: &mut step,
+        quick: &mut quick,
+    };
     // SAFETY: as above; `env` outlives the call.
     let next = unsafe { f(regs, &mut env as *mut Env<'_> as *mut Env<'static>) };
+    let ret = std::mem::replace(&mut env.ret, V::Undef);
     match next {
         FINISH => {
             OUT.with(|o| *o.borrow_mut() = result.take());
             FINISH
         }
+        RET => {
+            OUT.with(|o| *o.borrow_mut() = Some(Ok(Exit::Ret(ret))));
+            FINISH
+        }
         PANIC => std::panic::resume_unwind(panicked.take().expect("a panic")),
         n => n,
+    }
+}
+
+/// A call of `code`, number of its frame's registers at `regs`: the function as a whole in machine code, once it
+/// has been called enough times. `None` while it is not (the machine runs it); otherwise how the call ended.
+#[inline]
+pub(crate) fn call(
+    it: &Interp<'_>,
+    code: &Code,
+    cx: &Cx,
+    regs: *mut V,
+    pend: *mut Pending,
+    live: &mut super::run::Live,
+) -> Option<R<Exit>> {
+    let slot = &code.whole;
+    let n = match slot.entry.get() {
+        Some(f) => {
+            let next = run(slot, f, it, code, cx, regs, pend, live);
+            return Some(match next {
+                FINISH => finish(),
+                _ => unreachable!("a function in machine code ends its call"),
+            });
+        }
+        None => slot.n.get(),
+    };
+    if n == u32::MAX {
+        return None;
+    }
+    let limit = match mode() {
+        Mode::After(limit) => *limit,
+        Mode::Fault => 0,
+        Mode::Off => {
+            slot.n.set(u32::MAX);
+            return None;
+        }
+    };
+    if n < limit {
+        slot.n.set(n + 1);
+        return None;
+    }
+    compile_whole(slot, code, it, cx, regs, pend, live)
+}
+
+#[cold]
+#[inline(never)]
+fn compile_whole(
+    slot: &Slot,
+    code: &Code,
+    it: &Interp<'_>,
+    cx: &Cx,
+    regs: *mut V,
+    pend: *mut Pending,
+    live: &mut super::run::Live,
+) -> Option<R<Exit>> {
+    slot.n.set(u32::MAX);
+    #[cfg(feature = "jit")]
+    {
+        let f = lower::compile_whole(code, matches!(mode(), Mode::Fault))?;
+        slot.entry.set(Some(f));
+        slot.calls.set(true);
+        slot.n.set(0);
+        let next = run(slot, f, it, code, cx, regs, pend, live);
+        debug_assert_eq!(next, FINISH);
+        return Some(finish());
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (code, it, cx, regs, pend, live);
+        None
     }
 }
 

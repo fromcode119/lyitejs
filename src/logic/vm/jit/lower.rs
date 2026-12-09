@@ -85,6 +85,18 @@ pub(super) fn compile(code: &Code, head: usize, back: usize, regs: *mut V, fault
     })
 }
 
+/// Compiles the whole of `code` as the machine does not run it: instruction by instruction, from its first.
+pub(super) fn compile_whole(code: &Code, fault: bool) -> Option<Entry> {
+    JIT.with(|cell| {
+        attempt(&mut cell.borrow_mut(), |jit| {
+            if fault {
+                panic!("a fault injected into the code generator");
+            }
+            jit.build_tmpl(code, 0, code.ins.len() - 1)
+        })
+    })
+}
+
 /// Runs `build` on the thread's compiler. A loop it cannot compile, or that the code generator or its verifier
 /// reports an error for, is refused: the machine runs it. A fault inside the code generator (a panic) refuses it
 /// too and turns the tier off for the thread; the process, and the loop's result, go on.

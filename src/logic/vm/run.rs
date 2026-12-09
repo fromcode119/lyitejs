@@ -115,7 +115,10 @@ fn unwind(it: &Interp<'_>, live: &mut Live, depth: usize, mut flow: R<Exit>) -> 
 
 pub(crate) fn run(it: &Interp<'_>, code: &Code, cx: &Cx, regs: *mut V, pend: *mut Pending) -> R<V> {
     let mut live = Live::new();
-    let mut flow = exec::<false>(it, code, cx, regs, pend, 0, &mut live);
+    let mut flow = match super::jit::call(it, code, cx, regs, pend, &mut live) {
+        Some(flow) => flow,
+        None => exec::<false>(it, code, cx, regs, pend, 0, &mut live),
+    };
     if !live.is_empty() {
         flow = unwind(it, &mut live, 0, flow);
     }
@@ -139,6 +142,44 @@ pub(crate) fn step(
     live: &mut Live,
 ) -> R<Exit> {
     exec::<true>(it, code, cx, regs, pend, pc, live)
+}
+
+/// The read or the write of a property at `pc` when the place it was found at before still holds it, answering
+/// whether it was done; otherwise nothing is touched and the machine runs the instruction.
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+pub(crate) fn quick(it: &Interp<'_>, code: &Code, regs: *mut V, pc: usize) -> bool {
+    let _ = it;
+    match code.ins[pc] {
+        I::Get(d, o, x) => {
+            let K::Key(_, _, cache) = &code.k[x as usize] else {
+                unreachable!()
+            };
+            // SAFETY: registers of the frame `code` runs on.
+            let v = match unsafe { &*regs.add(o as usize) } {
+                V::Obj(ob) => ob.cached_get(cache),
+                _ => None,
+            };
+            match v {
+                Some(v) => {
+                    unsafe { *regs.add(d as usize) = v };
+                    true
+                }
+                None => false,
+            }
+        }
+        I::Set(o, x, s) => {
+            let K::Key(_, name, _) = &code.k[x as usize] else {
+                unreachable!()
+            };
+            // SAFETY: as above.
+            let (target, value) = unsafe { (&*regs.add(o as usize), (*regs.add(s as usize)).clone()) };
+            match target {
+                V::Obj(ob) => ob.set_plain(name, value),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Runs from instruction `start` to a `return`, or to the end of a guarded part of a `try`; with `ONE`, only the
@@ -542,7 +583,7 @@ fn exec<const ONE: bool>(
                 set!(d, V::Num(v));
             }
             I::BitNot(d, a) => {
-                let v = &*r!(a);
+                let v = &it.to_primitive_number(&*r!(a))?;
                 let v = match it.bigint_not(v) {
                     Some(b) => b,
                     None => V::Num(!(to_i32(it.to_num(v)?)) as f64),

@@ -684,6 +684,24 @@ impl O {
             d.props.push_new(key.to_key(), Slot::Data(value));
         }
     }
+    /// `o.key = value` when `o` is a plain object that has `key` as a data property of its own and nothing stands in
+    /// the way (it is not frozen and no key has attributes of its own): the value is stored, and `true`. Otherwise
+    /// nothing is changed and the full assignment has to be made.
+    pub fn set_plain(&self, key: &Str, value: V) -> bool {
+        let Ok(mut d) = self.0.try_borrow_mut() else {
+            return false;
+        };
+        if d.frozen || d.attrs.is_some() || !matches!(d.kind, Kind::Plain) {
+            return false;
+        }
+        match d.props.get_mut(&Hashed::from(key)) {
+            Some(slot @ Slot::Data(_)) => {
+                *slot = Slot::Data(value);
+                true
+            }
+            _ => false,
+        }
+    }
     pub fn own(&self, key: &str) -> Option<Slot> {
         self.0.borrow().props.get(key).cloned()
     }

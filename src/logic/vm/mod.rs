@@ -285,6 +285,8 @@ pub(crate) struct Code {
     pub spare: Cell<Option<Rc<Scope>>>,
     /// What the machine-code tier knows of each loop, by the number its back edge carries.
     pub loops: Box<[jit::Slot]>,
+    /// The same for the function as a whole, counted by its calls.
+    pub whole: jit::Slot,
 }
 
 /// Whether the machine runs `func`: it is laid out first, which decides.

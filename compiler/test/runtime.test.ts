@@ -655,6 +655,32 @@ test('loops of numbers and booleans, compiled to machine code on their first rou
   }
 });
 
+test('a result the machine gives for an operator may be a BigInt, which compiled loops never read as a number (LYITE_JIT=all)', async () => {
+  const before = process.env.LYITE_JIT;
+  process.env.LYITE_JIT = 'all';
+  try {
+    const { node, lyite } = await both(checks(`
+  const big = { valueOf: () => 7n };
+  const each = (f) => { const r = []; for (let i = 0; i < 4; i++) r.push(String(f(i))); return r.join(); };
+  T(() => each((i) => { const a = 5n + BigInt(i), b = 2n; const t = a - b; return t - t; }));
+  T(() => each((i) => { const a = 5n + BigInt(i), b = 2n; const t = a * b; return t * t; }));
+  T(() => each((i) => { const a = 5n + BigInt(i), b = 2n; const t = a | b; return t | t; }));
+  T(() => each((i) => { const a = 5n + BigInt(i), b = 2n; const t = a / b; return t / b; }));
+  T(() => each((i) => { const a = 5n + BigInt(i); const t = -a; return t - t; }));
+  T(() => each((i) => { const a = 5n + BigInt(i); const t = ~a; return t - t; }));
+  T(() => each((i) => { let a = 5n + BigInt(i); a++; a++; return a * a; }));
+  T(() => each((i) => { let a = 5n + BigInt(i); --a; return a - a; }));
+  T(() => each((i) => { const t = big - i * 0n; return t - t; }));
+  T(() => each((i) => { const t = -big; return t - t; }));
+  T(() => each((i) => { const t = big * 2n; return t * t; }));
+`));
+    assert.equal(lyite, node);
+  } finally {
+    if (before === undefined) delete process.env.LYITE_JIT;
+    else process.env.LYITE_JIT = before;
+  }
+});
+
 test('a fault inside the machine-code compiler leaves the process and the result as they were (LYITE_JIT=fault)', async () => {
   const before = process.env.LYITE_JIT;
   process.env.LYITE_JIT = 'fault';

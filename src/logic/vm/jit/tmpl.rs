@@ -15,7 +15,7 @@ use cranelift_frontend::FunctionBuilder;
 
 use super::analysis::{decode, target, Bk, Op};
 use super::lower::{int32, rem, Jit};
-use super::{Entry, Env};
+use super::{Entry, Env, RET};
 use crate::logic::value::V;
 use crate::logic::vm::{Code, Reg, I, NONE};
 
@@ -30,6 +30,11 @@ const BOOL: u64 = 2;
 extern "C" fn opaque(env: *mut Env<'static>, pc: u32) -> u32 {
     // SAFETY: the loop was entered with an `Env` that outlives the call.
     unsafe { ((*env).step)(pc) }
+}
+
+extern "C" fn quick(env: *mut Env<'static>, pc: u32) -> u32 {
+    // SAFETY: as for `opaque`.
+    unsafe { ((*env).quick)(pc) }
 }
 
 extern "C" fn drop_reg(p: *mut V) {
@@ -442,7 +447,10 @@ impl<'a, 'b> Tmpl<'a, 'b> {
                 self.b.ins().jump(done, &[]);
                 self.machine(slow, done, pc, None);
                 self.known.clear();
-                self.known.insert(d, NUM);
+                // Unary `+` of a BigInt throws; `-` of one gives a BigInt.
+                if matches!(op, Op::Plus(..)) {
+                    self.known.insert(d, NUM);
+                }
             }
             Op::BitNot(d, a) => {
                 let bad = self.not_numbers(&[a]);
@@ -456,7 +464,6 @@ impl<'a, 'b> Tmpl<'a, 'b> {
                 self.b.ins().jump(done, &[]);
                 self.machine(slow, done, pc, None);
                 self.known.clear();
-                self.known.insert(d, NUM);
             }
             Op::Step(d, t, inc, prefix) => {
                 let bad = self.not_numbers(&[t]);
@@ -473,8 +480,6 @@ impl<'a, 'b> Tmpl<'a, 'b> {
                 self.b.ins().jump(done, &[]);
                 self.machine(slow, done, pc, None);
                 self.known.clear();
-                self.known.insert(t, NUM);
-                self.known.insert(d, NUM);
             }
             Op::Jmp(l) => {
                 self.jump_to(l);
@@ -525,7 +530,42 @@ impl<'a, 'b> Tmpl<'a, 'b> {
                 self.generic(pc, to)
             }
             I::ForInNext(_, _, l) | I::ForOfNext(_, l) => self.generic(pc, Some(l)),
-            I::Ret(_) | I::RetUndef | I::Throw(_) | I::Tdz(_) => {
+            I::Ret(r) => {
+                // The value goes to where the caller looks for it, and the register it was in is left empty.
+                let t = self.tag(r);
+                let w = self
+                    .b
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), self.regs, Self::off(r) + PAYLOAD);
+                self.b.ins().store(MemFlagsData::trusted(), t, self.env, 0);
+                self.b.ins().store(MemFlagsData::trusted(), w, self.env, PAYLOAD);
+                self.put_tag(r, 0);
+                let done = self.iconst(types::I32, RET as i64);
+                self.b.ins().return_(&[done]);
+                false
+            }
+            I::RetUndef => {
+                let z = self.iconst(types::I64, 0);
+                self.b.ins().store(MemFlagsData::trusted(), z, self.env, 0);
+                let done = self.iconst(types::I32, RET as i64);
+                self.b.ins().return_(&[done]);
+                false
+            }
+            I::Get(..) | I::Set(..) => {
+                let at = self.iconst(types::I32, pc as i64);
+                let hit = self
+                    .call(self.sig_opaque, quick as *const () as usize, &[self.env, at])
+                    .expect("an answer");
+                let (next, miss) = (self.b.create_block(), self.b.create_block());
+                self.b.set_cold_block(miss);
+                self.b.ins().brif(hit, next, &[], miss, &[]);
+                self.b.switch_to_block(miss);
+                self.hand_over(pc, None, next);
+                self.b.switch_to_block(next);
+                self.known.clear();
+                true
+            }
+            I::Throw(_) | I::Tdz(_) => {
                 self.generic(pc, None);
                 false
             }
@@ -643,9 +683,10 @@ impl<'a, 'b> Tmpl<'a, 'b> {
         self.b.ins().jump(done, &[]);
         self.machine(slow, done, pc, None);
         self.known.clear();
-        // The machine's own way gives a number too, except for `+`, which may join strings.
-        if k != Bk::Add {
-            self.known.insert(d, result);
+        // The machine's own way may give anything but for a comparison (`-` of a BigInt gives a BigInt, `+` may join
+        // strings), so only a boolean is known after it.
+        if result == BOOL {
+            self.known.insert(d, BOOL);
         }
     }
 }

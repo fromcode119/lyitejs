@@ -54,6 +54,7 @@ pub(super) fn code(func: &Func, plan: &Plan) -> Code {
     e.ins.push(I::RetUndef);
     e.patch();
     let loops = loops(&mut e.ins);
+    let whole = super::jit::Slot::new(e.ins.len() - 1);
     Code {
         ins: e.ins.into_boxed_slice(),
         k: e.k.into_boxed_slice(),
@@ -63,6 +64,7 @@ pub(super) fn code(func: &Func, plan: &Plan) -> Code {
         layout: func.layout().get().filter(|l| !l.names.is_empty()).cloned(),
         spare: std::cell::Cell::new(None),
         loops,
+        whole,
     }
 }
 
