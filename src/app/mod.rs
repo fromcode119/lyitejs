@@ -5,8 +5,8 @@
 //! app's own `index.html` and the page rendered into it, and the files the build wrote. See `docs/react-apps.md`.
 
 mod build;
+pub mod prepare;
 pub mod site;
-mod translate;
 
 pub use build::{build, changed_at, is_stale, Built};
 

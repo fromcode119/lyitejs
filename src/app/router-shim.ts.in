@@ -1,0 +1,60 @@
+import * as React from 'react';
+import { Routes as RealRoutes, createRoutesFromChildren, matchRoutes, useLocation, UNSAFE_RouteContext } from '@@PKG@@';
+import { createStaticHandler, createStaticRouter, StaticRouterProvider } from '@@SERVER@@';
+
+export * from '@@PKG@@';
+
+type Handler = ReturnType<typeof createStaticHandler>;
+export const state: { status: number; redirect?: string; seen: boolean; warmed?: boolean; handler?: Handler; router?: unknown; context?: unknown } = { status: 200, seen: false };
+
+export function Routes(props: React.ComponentProps<typeof RealRoutes>) {
+  const route = React.useContext(UNSAFE_RouteContext);
+  const location = useLocation();
+  if (route.matches.length === 0 && !state.seen) {
+    state.seen = true;
+    const found = matchRoutes(createRoutesFromChildren(props.children), props.location ?? location);
+    if (!found || found[found.length - 1].route.path === '*') state.status = 404;
+  }
+  return React.createElement(RealRoutes, props);
+}
+
+export function createBrowserRouter(routes: Parameters<typeof createStaticHandler>[0], options?: { basename?: string }) {
+  state.handler = createStaticHandler(routes, { basename: options?.basename });
+  return { lyite: 'the server draws this router from its handler' } as never;
+}
+
+export function RouterProvider() {
+  if (!state.router) return null;
+  return React.createElement(StaticRouterProvider, { router: state.router as never, context: state.context as never });
+}
+
+/** Runs the loaders the routes of `url` ask for. The app makes its router when its module first runs, which is when the
+ * page is first drawn: that first draw (`draw`, whose result is thrown away) is what finds the routes. */
+export async function prepare(url: string, origin: string, draw: () => string) {
+  if (!state.handler && !state.warmed) {
+    state.warmed = true;
+    try {
+      draw();
+    } catch {
+      // The first request finds out what is wrong with the page when it is drawn for real.
+    }
+  }
+  state.status = 200;
+  state.redirect = undefined;
+  state.seen = false;
+  state.router = undefined;
+  state.context = undefined;
+  if (!state.handler) return;
+  const result = await state.handler.query(new Request(origin + url));
+  if (result instanceof Response) {
+    state.status = result.status;
+    state.redirect = result.headers.get('Location') ?? undefined;
+    return;
+  }
+  state.context = result;
+  state.router = createStaticRouter(state.handler.dataRoutes, result);
+  state.status = result.statusCode;
+  // A page the `*` route drew is a page for nothing the app has: 404, as for `<Routes>` above.
+  const matched = result.matches[result.matches.length - 1];
+  if (state.status === 200 && matched && matched.route.path === '*') state.status = 404;
+}

@@ -1,7 +1,6 @@
 //! `lyite build <app>`: the app's own Vite build for the browser, its own Vite build for the server, and the
 //! translation of the server build into the program.
 
-use super::translate::Translator;
 use super::OUT;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -36,18 +35,39 @@ fn vite(app: &Path, config: &str, what: &str) -> Result<(), String> {
     ))
 }
 
+/// Translates the server build a build file names into its program, with the translator in this binary.
+fn translate(build_file: &Path, allow_problems: bool) -> Result<String, String> {
+    let built = crate::translator::build::build_file(build_file).map_err(|e| e.to_string())?;
+    let summary = format!(
+        "{}: {} declarations, {} modules, entries {}; {:.0} ms",
+        built.out.display(),
+        built.declarations,
+        built.modules,
+        built.entries.join(", "),
+        built.ms
+    );
+    if built.problems.is_empty() || allow_problems {
+        return Ok(summary);
+    }
+    let mut text = format!("{} part(s) could not be translated:", built.problems.len());
+    for p in &built.problems {
+        text.push_str("\n  ");
+        text.push_str(p);
+    }
+    Err(text)
+}
+
 /// Builds the app. Code the translator cannot translate fails the build unless `allow_problems`: the program is then
 /// written anyway, and a render that reaches such code fails.
 pub fn build(app: &Path, allow_problems: bool) -> Result<Built, String> {
     let app = app.canonicalize().map_err(|e| format!("{}: {e}", app.display()))?;
-    let translator = Translator::find()?;
-    let found = translator.prepare(&app)?;
+    let found = super::prepare::prepare(&app)?;
     let out = app.join(OUT);
     let say = |what: &str| eprintln!("lyite: {what}");
     say(&format!(
         "server entry: {}",
-        match found.get("source").and_then(|s| s.as_str()) {
-            Some("app") => "the app's own",
+        match found.app.source {
+            "app" => "the app's own",
             _ => "written from the client entry",
         }
     ));
@@ -55,7 +75,7 @@ pub fn build(app: &Path, allow_problems: bool) -> Result<Built, String> {
     say("browser build done");
     vite(&app, &format!("{OUT}/vite.ssr.ts"), "server")?;
     say("server build done");
-    let summary = translator.translate(&out.join("build.json"), allow_problems)?;
+    let summary = translate(&out.join("build.json"), allow_problems)?;
     say(summary
         .trim_start_matches(&*out.to_string_lossy())
         .trim_start_matches('/'));
