@@ -603,3 +603,10 @@ test('spread, delete, member updates, destructuring assignment, objects with acc
   T(() => { const f = () => { let n = 0; const o = { get v() { return n; } }; n = 5; return o.v; }; return f(); });
 `));
 });
+
+test('bit operations on numbers beyond the 64-bit integers cut them modulo 2^32, as Node does', async () => {
+  await sameAsNode(checks(`
+  const v = [1e19, -1e19, 2 ** 63, 2 ** 64, 2 ** 64 + 2 ** 20, -(2 ** 70), 1e300, -1e300, 4294967297, 1e10, NaN, Infinity];
+  T(() => v.map((x) => [x | 0, x >>> 0, x << 1, x >> 1, ~x].join('/')).join(' '));
+`));
+});
