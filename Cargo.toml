@@ -21,7 +21,7 @@ path = "src/main.rs"
 minijinja = { version = "2", features = ["builtins", "loop_controls", "preserve_order", "fuel"] }
 serde = { version = "1", features = ["derive", "rc"] }
 indexmap = { version = "2", features = ["serde"] }
-serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value", "float_roundtrip"] }
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case", "unicode-gencat"] }
 regress = "0.12.0"
 foldhash = "0.2"

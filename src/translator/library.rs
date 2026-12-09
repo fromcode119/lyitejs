@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use super::ctx::{scope_of, LibFacts, Translator};
+use super::ctx::{scope_of, LibFacts, Packed, Translator};
 use super::modules::{data, REACT_MODULES};
 use super::resolve::{is_declaration, read_package, resolve_module, split_specifier};
 use super::store::{Binding, DeclKind, ExportEntry, File, ImportKind, ItemKind};
@@ -469,7 +469,7 @@ impl Translator {
         if self.out.modules.contains_key(&id) {
             return json!({"k": "ns", "id": id});
         }
-        self.out.modules.insert(id.clone(), json!({}));
+        self.out.modules.insert(id.clone(), Packed::new(&json!({})));
         // The modules it re-exports from are read together: a package of a thousand icons is one program.
         let mut targets: Vec<PathBuf> = Vec::new();
         for imp in sf.imports.iter().filter(|i| i.used && is_reexport(sf, &i.spec)) {
@@ -487,7 +487,9 @@ impl Translator {
             let v = self.library_export(&spec, &path, &name, at, 0);
             exports.insert(name, v);
         }
-        self.out.modules.insert(id.clone(), Value::Object(exports));
+        self.out
+            .modules
+            .insert(id.clone(), Packed::new(&Value::Object(exports)));
         json!({"k": "ns", "id": id})
     }
 
@@ -568,7 +570,7 @@ impl Translator {
         if self.out.globals.contains_key(&id) {
             return json!({"k": "ref", "id": id});
         }
-        self.out.globals.insert(id.clone(), json!({}));
+        self.out.globals.insert(id.clone(), Packed::new(&json!({})));
         self.translated.insert(sf.id);
         let saved = self.cur;
         self.cur = sf;
@@ -607,7 +609,7 @@ impl Translator {
             {"k": "expr", "v": {"k": "call", "f": {"k": "get", "o": {"k": "fn", "fn": code}, "p": {"k": "lit", "v": "call"}}, "a": [exports_of, exports_of, req, module]}},
             {"k": "ret", "v": exports_of}
         ]}}, "a": [{"k": "obj", "props": [{"k": "prop", "key": {"k": "lit", "v": "exports"}, "v": {"k": "obj", "props": []}}]}]});
-        self.out.globals.insert(id.clone(), json!({"init": init}));
+        self.out.globals.insert(id.clone(), Packed::new(&json!({"init": init})));
         self.cur = saved;
         json!({"k": "ref", "id": id})
     }

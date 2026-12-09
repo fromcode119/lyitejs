@@ -43,12 +43,32 @@ pub struct Link {
 }
 
 /// The program, as the translation builds it.
+/// A finished piece of the program, kept as its JSON text: a tree of `Value`s costs ten times its text in memory,
+/// and a program is held whole until it is written.
+pub struct Packed(Box<str>);
+
+impl Packed {
+    pub fn new(v: &Value) -> Packed {
+        Packed(serde_json::to_string(v).unwrap_or_default().into_boxed_str())
+    }
+
+    /// The value it was made from (numbers keep their kind: a float prints with its point and reads back as one).
+    pub fn value(&self) -> Value {
+        serde_json::from_str(&self.0).unwrap_or(Value::Null)
+    }
+
+    /// Whether it is `[]`.
+    pub fn is_empty_list(&self) -> bool {
+        &*self.0 == "[]"
+    }
+}
+
 pub struct Out {
     pub entries: Map<String, Value>,
-    pub globals: IndexMap<String, Value>,
-    pub modules: IndexMap<String, Value>,
-    pub inits: IndexMap<String, Value>,
-    pub effects: IndexMap<String, Vec<Value>>,
+    pub globals: IndexMap<String, Packed>,
+    pub modules: IndexMap<String, Packed>,
+    pub inits: IndexMap<String, Packed>,
+    pub effects: IndexMap<String, Packed>,
     pub boot: IndexMap<String, Vec<String>>,
     pub problems: Vec<String>,
     pub files: Option<IndexMap<String, PathBuf>>,
