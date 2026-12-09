@@ -675,7 +675,7 @@ fn visit_expr(e: &E, f: &mut dyn FnMut(Node<'_>)) {
         | E::Host { .. }
         | E::React { .. }
         | E::Ref { .. }
-        | E::Regex { .. }
+        | E::Regex(_)
         | E::BigInt { .. }
         | E::Ns { .. } => {}
         E::Var { n, .. } => f(Node::Name(n)),
@@ -721,10 +721,10 @@ fn visit_expr(e: &E, f: &mut dyn FnMut(Node<'_>)) {
         }
         E::Fn { func } => f(Node::Func(func)),
         E::Class { cls } => f(Node::Class(cls)),
-        E::El { ty, props, children } => {
-            visit_expr(ty, f);
-            list(props, f);
-            list(children, f);
+        E::El(el) => {
+            visit_expr(&el.ty, f);
+            list(&el.props, f);
+            list(&el.children, f);
         }
         E::Tpl { parts } => {
             for p in parts.iter() {

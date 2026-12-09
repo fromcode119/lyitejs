@@ -494,7 +494,7 @@ impl Resolver {
             | E::Host { .. }
             | E::React { .. }
             | E::BigInt { .. }
-            | E::Regex { .. }
+            | E::Regex(_)
             | E::Ns { .. } => {}
             E::Var { n, r } => self.resolve(n, r),
             E::Ref { id, g } => {
@@ -544,10 +544,10 @@ impl Resolver {
             }
             E::Fn { func } => self.func(func),
             E::Class { cls } => self.class(cls),
-            E::El { ty, props, children } => {
-                self.expr(ty);
-                self.exprs(props);
-                self.exprs(children);
+            E::El(el) => {
+                self.expr(&el.ty);
+                self.exprs(&el.props);
+                self.exprs(&el.children);
             }
             E::Tpl { parts } => {
                 for p in parts {

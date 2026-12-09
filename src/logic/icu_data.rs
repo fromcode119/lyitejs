@@ -45,6 +45,8 @@ fn file() -> Result<&'static [u8], String> {
         for &b in bytes {
             h = (h ^ b as u64).wrapping_mul(0x100000001b3);
         }
+        // Checking the file read all of it: give the pages back, so the process holds only the ones its renders use.
+        unused(bytes);
         if bytes.len() < 12 || &bytes[..8] != MAGIC || h != HASH {
             return Err(format!("{} is not the ICU data of this build", path.display()));
         }
@@ -100,6 +102,29 @@ fn map(path: &std::path::Path) -> std::io::Result<&'static [u8]> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(unsafe { std::slice::from_raw_parts(p, len) })
+}
+
+/// Takes the pages of a mapped file out of this process's memory, where the system can: a page read again is
+/// brought back from the file cache, which every process shares.
+fn unused(bytes: &'static [u8]) {
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
+        }
+        const MADV_DONTNEED: i32 = 4;
+        const PAGE: usize = 4096;
+        let start = bytes.as_ptr() as usize;
+        let from = start.next_multiple_of(PAGE);
+        let to = (start + bytes.len()) / PAGE * PAGE;
+        if to > from {
+            // SAFETY: whole pages inside a read-only shared file mapping that lives as long as the process. Dropping
+            // them from the process changes nothing a read sees: each is read again from the file.
+            unsafe { madvise(from as *mut u8, to - from, MADV_DONTNEED) };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = bytes;
 }
 
 #[cfg(not(unix))]

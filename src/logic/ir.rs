@@ -469,16 +469,16 @@ pub struct Cls {
     pub ctor: Option<Rc<Func>>,
     pub fields: Box<[Field]>,
     pub methods: IndexMap<String, Rc<Func>>,
-    pub getters: IndexMap<String, Rc<Func>>,
-    pub statics: IndexMap<String, Rc<Func>>,
+    pub getters: Members,
+    pub statics: Members,
     #[serde(rename = "staticGetters")]
-    pub static_getters: IndexMap<String, Rc<Func>>,
+    pub static_getters: Members,
     #[serde(rename = "staticFields")]
     pub static_fields: Box<[Field]>,
     #[serde(default)]
-    pub setters: IndexMap<String, Rc<Func>>,
+    pub setters: Members,
     #[serde(default, rename = "staticSetters")]
-    pub static_setters: IndexMap<String, Rc<Func>>,
+    pub static_setters: Members,
     /// Fields as TypeScript compiles them without `useDefineForClassFields`: one with an initializer is assigned
     /// (so a setter on the prototype runs), one without is not created at all.
     #[serde(default)]
@@ -496,6 +496,32 @@ pub struct Cls {
     /// Legacy decorators of the class itself; one that returns a value replaces the class.
     #[serde(default)]
     pub decorators: Box<[E]>,
+}
+
+/// The members of a class of one kind (getters, statics, setters): most classes have none of a kind, so an empty
+/// list is one pointer, not a table.
+#[derive(Default)]
+pub struct Members(Option<Box<IndexMap<String, Rc<Func>>>>);
+
+impl Members {
+    pub fn values(&self) -> impl Iterator<Item = &Rc<Func>> {
+        self.0.iter().flat_map(|m| m.values())
+    }
+}
+
+impl<'a> IntoIterator for &'a Members {
+    type Item = (&'a String, &'a Rc<Func>);
+    type IntoIter = Box<dyn Iterator<Item = (&'a String, &'a Rc<Func>)> + 'a>;
+    fn into_iter(self) -> Self::IntoIter {
+        Box::new(self.0.iter().flat_map(|m| m.iter()))
+    }
+}
+
+impl<'de> Deserialize<'de> for Members {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let members = IndexMap::<String, Rc<Func>>::deserialize(d)?;
+        Ok(Members((!members.is_empty()).then(|| Box::new(members))))
+    }
 }
 
 #[derive(Deserialize)]
@@ -812,14 +838,9 @@ pub enum E {
     #[serde(rename = "class")]
     Class { cls: Rc<Cls> },
     #[serde(rename = "el")]
-    El {
-        #[serde(rename = "type")]
-        ty: Box<E>,
-        props: Box<[E]>,
-        children: Box<[E]>,
-    },
+    El(Box<El>),
     #[serde(rename = "regex")]
-    Regex { src: Box<str>, flags: Box<str> },
+    Regex(Box<RegexLit>),
     /// A BigInt literal, its digits in base 10 (`-12`); read once, a new value each time it is evaluated.
     #[serde(rename = "bigint")]
     BigInt {
@@ -846,7 +867,23 @@ pub enum E {
         id: Str,
     },
     #[serde(rename = "pattern")]
-    Pattern { pat: Pat },
+    Pattern { pat: Box<Pat> },
+}
+
+/// An element written in the code. Boxed in [`E`], where it is rare, so the node every expression is stays small.
+#[derive(Deserialize)]
+pub struct El {
+    #[serde(rename = "type")]
+    pub ty: E,
+    pub props: Box<[E]>,
+    pub children: Box<[E]>,
+}
+
+/// A regular expression written in the code, boxed in [`E`] for the same reason.
+#[derive(Deserialize)]
+pub struct RegexLit {
+    pub src: Box<str>,
+    pub flags: Box<str>,
 }
 
 /// A literal value. A primitive is made once, when the program is loaded, and shared by every world; data (an
@@ -891,10 +928,65 @@ impl From<LitText> for Lit {
     }
 }
 
+/// Every operator the compiler writes. An [`Op`] names one by its place here, so a node holds no text of its own.
+const KNOWN: [&str; 46] = [
+    "!",
+    "!=",
+    "!==",
+    "%",
+    "%=",
+    "&",
+    "&&",
+    "&&=",
+    "&=",
+    "*",
+    "**",
+    "**=",
+    "*=",
+    "+",
+    "++",
+    "+=",
+    "-",
+    "--",
+    "-=",
+    "/",
+    "/=",
+    "<",
+    "<<",
+    "<<=",
+    "<=",
+    "=",
+    "==",
+    "===",
+    ">",
+    ">=",
+    ">>",
+    ">>=",
+    ">>>",
+    ">>>=",
+    "??",
+    "??=",
+    "^",
+    "^=",
+    "in",
+    "instanceof",
+    "typeof",
+    "void",
+    "|",
+    "|=",
+    "||",
+    "||=",
+];
+
+/// Operators not in [`KNOWN`] (a program from a newer compiler), each text once, kept for the life of the process.
+static EXTRA: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
 /// An operator as the program writes it, with a code worked out when the program is read: the interpreter
 /// branches on the code instead of comparing the text at every step. It reads as its text everywhere else.
+#[derive(Clone, Copy)]
 pub struct Op {
-    text: Box<str>,
+    /// The operator's place in [`KNOWN`], then in `EXTRA`.
+    id: u16,
     /// The operator itself.
     pub code: OpCode,
     /// For a compound assignment (`+=`), the operator it applies; otherwise the operator itself.
@@ -968,14 +1060,17 @@ impl OpCode {
 
 impl std::fmt::Display for Op {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.text)
+        f.write_str(self)
     }
 }
 
 impl std::ops::Deref for Op {
     type Target = str;
     fn deref(&self) -> &str {
-        &self.text
+        match KNOWN.get(self.id as usize) {
+            Some(text) => text,
+            None => EXTRA.lock().map(|e| e[self.id as usize - KNOWN.len()]).unwrap_or(""),
+        }
     }
 }
 
@@ -988,11 +1083,22 @@ impl<'de> Deserialize<'de> for Op {
             Some(base) if code == OpCode::Other && !base.is_empty() => OpCode::of(base),
             _ => code,
         };
-        Ok(Op {
-            text: text.into(),
-            code,
-            bin,
-        })
+        let id = match KNOWN.iter().position(|k| *k == &*text) {
+            Some(i) => i,
+            None => {
+                let mut extra = EXTRA.lock().map_err(|_| serde::de::Error::custom("operator table"))?;
+                let at = match extra.iter().position(|k| *k == &*text) {
+                    Some(i) => i,
+                    None => {
+                        extra.push(Box::leak(text.to_string().into_boxed_str()));
+                        extra.len() - 1
+                    }
+                };
+                KNOWN.len() + at
+            }
+        };
+        let id = u16::try_from(id).map_err(|_| serde::de::Error::custom("too many operators"))?;
+        Ok(Op { id, code, bin })
     }
 }
 
@@ -1003,7 +1109,7 @@ mod size {
     #[test]
     fn nodes_stay_small() {
         use super::*;
-        assert!(std::mem::size_of::<E>() <= 48);
+        assert!(std::mem::size_of::<E>() <= 32);
         assert!(std::mem::size_of::<S>() <= 104);
     }
 }
