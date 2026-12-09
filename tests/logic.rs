@@ -629,3 +629,34 @@ fn a_kept_value_replaced_after_sealing_is_the_one_read() {
         world.collect();
     }
 }
+
+#[test]
+fn a_module_value_is_made_again_by_a_second_world_after_the_first_let_its_initialiser_go() {
+    // const d = { list: [1, 2] }, t = <data kept as text>, n = d.list.length + 40;
+    // function f() { return JSON.stringify([d, t, n]); }
+    let d = json!({ "k": "ref", "id": "m#d@0" });
+    let p = json!({
+        "version": 1,
+        "entries": { "f": "m#f@3" },
+        "globals": {
+            "m#d@0": { "init": { "k": "lit", "v": { "list": [1, 2] } } },
+            "m#t@1": { "init": { "k": "lit", "j": "{\"text\":[3]}" } },
+            "m#n@2": { "init": { "k": "bin", "op": "+",
+                "a": { "k": "get", "o": { "k": "get", "o": d, "p": { "k": "lit", "v": "list" } }, "p": { "k": "lit", "v": "length" } },
+                "b": { "k": "lit", "v": 40 } } },
+            "m#f@3": { "fn": { "params": [], "body": [
+                { "k": "ret", "v": { "k": "call",
+                    "f": { "k": "get", "o": { "k": "global", "n": "JSON" }, "p": { "k": "lit", "v": "stringify" } },
+                    "a": [{ "k": "arr", "items": [d, { "k": "ref", "id": "m#t@1" }, { "k": "ref", "id": "m#n@2" }] }] } }
+            ] } }
+        }
+    });
+    let logic = Logic::from_json(&p.to_string()).unwrap();
+    let want = r#"[{"list":[1,2]},{"text":[3]},42]"#;
+    for _ in 0..3 {
+        let world = logic.world(&json!({}));
+        for _ in 0..3 {
+            assert_eq!(world.render("f", &[], 0.0).unwrap(), want);
+        }
+    }
+}

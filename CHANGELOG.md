@@ -4,6 +4,11 @@ What changed in each version of lyite.js, newest first.
 
 ## Unreleased
 
+- A module value's initialiser is let go once it has run: a world makes each module value once, and the
+  expression (often large literal tables) stayed in memory for the life of the process. A large app's server
+  holds about 1.2 MB less. Another world of the same program reads the initialiser from the program again, which
+  adds a few milliseconds to that world's first render. A world's cache of the data literals it made now holds
+  the literal's data, so the address it is found by is never taken by another literal.
 - The register machine reserves its register stack from the system instead of allocating it. A page of it is memory
   only once a call reaches it, and a render uses a few hundred of its quarter million registers: the 10.5 MB it
   allocated untouched no longer count against `--max-memory`. A thread gives its stack back when it ends; before,

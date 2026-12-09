@@ -123,6 +123,22 @@ pub(crate) enum Callee {
 /// A string and its UTF-16 units.
 type KeptUnits = (Str, Rc<[u16]>);
 
+/// What a world made a data literal from, held by its cache of what it made: the cache finds the literal by this
+/// address, and holding it keeps that address from being taken by another literal while the cache has the entry.
+pub(crate) enum Made {
+    Text(Rc<str>),
+    Data(Rc<serde_json::Value>),
+}
+
+impl Made {
+    fn key(&self) -> usize {
+        match self {
+            Made::Text(t) => Rc::as_ptr(t) as *const u8 as usize,
+            Made::Data(d) => Rc::as_ptr(d) as usize,
+        }
+    }
+}
+
 pub struct Interp<'p> {
     pub prog: &'p Program,
     /// Module values, by `Program::global_index`; `None` until first read.
@@ -162,7 +178,7 @@ pub struct Interp<'p> {
     pub(crate) held: super::generator::Held,
     pub react: super::render::ReactState,
     /// Object and array literals, made once per world as a module would hold them (see `E::Lit`).
-    pub(crate) lits: RefCell<HashMap<usize, V, foldhash::fast::RandomState>>,
+    pub(crate) lits: RefCell<HashMap<usize, (V, Made), foldhash::fast::RandomState>>,
     /// The UTF-16 units of the strings last read by index, so a loop over a long string
     /// (`charCodeAt(i)`, `slice`, `length`) does not convert the whole string at every step.
     units: RefCell<Vec<KeptUnits>>,
@@ -233,7 +249,7 @@ impl<'p> Interp<'p> {
         out.extend(self.globals.borrow().iter().flatten().cloned());
         out.extend(self.natives.borrow().values().cloned());
         out.extend(self.namespaces.borrow().values().cloned());
-        out.extend(self.lits.borrow().values().cloned());
+        out.extend(self.lits.borrow().values().map(|(v, _)| v.clone()));
         out.extend(self.visiting.borrow().iter().map(|o| V::Obj(o.clone())));
         out.push(self.env.clone());
         out.push(V::Obj(self.global_this.clone()));
@@ -359,8 +375,21 @@ impl<'p> Interp<'p> {
             let name = id.split('#').nth(1).and_then(|s| s.split('@').next()).unwrap_or("");
             // A class can refer to itself in its own static fields: it is registered before they run.
             self.class(c, &cx, name, Some(id))?
-        } else if let Some(init) = &def.init {
-            self.eval(init, &cx)?
+        } else if def.ran.get() || def.init.borrow().is_some() {
+            // Run once per world, then let go; a later world of the program reads it again.
+            let init = def.init.borrow_mut().take();
+            def.ran.set(true);
+            let init = match init {
+                Some(init) => init,
+                None => match self.prog.initialiser(id) {
+                    Ok(Some(init)) => init,
+                    Ok(None) => E::Undef,
+                    Err(message) => return Err(Ctl::Throw(self.error("Error", &message))),
+                },
+            };
+            let value = self.eval(&init, &cx);
+            drop(init);
+            value?
         } else {
             V::Undef
         };
@@ -1429,8 +1458,13 @@ impl<'p> Interp<'p> {
             // A primitive is shared by every world; an object belongs to this one, so no other world can change it.
             E::Lit(Lit::Prim(v)) => Ok(v.clone()),
             E::Lit(l) => {
-                let key = e as *const E as usize;
-                if let Some(o) = self.lits.borrow().get(&key) {
+                let made = match l {
+                    Lit::Prim(v) => return Ok(v.clone()),
+                    Lit::Text(t) | Lit::File(t) => Made::Text(t.clone()),
+                    Lit::Data(d) => Made::Data(d.clone()),
+                };
+                let key = made.key();
+                if let Some((o, _)) = self.lits.borrow().get(&key) {
                     return Ok(o.clone());
                 }
                 let o = match l {
@@ -1445,7 +1479,7 @@ impl<'p> Interp<'p> {
                     Lit::Data(v) => V::from_json(v),
                     Lit::Prim(v) => v.clone(),
                 };
-                self.lits.borrow_mut().insert(key, o.clone());
+                self.lits.borrow_mut().insert(key, (o.clone(), made));
                 Ok(o)
             }
             E::Undef => Ok(V::Undef),
