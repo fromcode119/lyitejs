@@ -44,9 +44,7 @@ fn make() -> Option<Jit> {
     flags.set("opt_level", "speed").ok()?;
     flags.set("is_pic", "false").ok()?;
     flags.set("use_colocated_libcalls", "false").ok()?;
-    flags
-        .set("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" })
-        .ok()?;
+    flags.set("enable_verifier", "true").ok()?;
     let isa = cranelift_native::builder()
         .ok()?
         .finish(settings::Flags::new(flags))
@@ -73,22 +71,36 @@ pub(super) fn stats() -> Stats {
 /// Compiles the loop of `code` that starts at instruction `head` and ends at `back`, for the types `regs` hold.
 pub(super) fn compile(code: &Code, head: usize, back: usize, regs: *mut V) -> Option<Entry> {
     JIT.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let jit = slot.get_or_insert_with(make).as_mut()?;
         // SAFETY: the registers named by instructions of `code` are inside its frame.
         let tag = |r: Reg| unsafe { *(regs.add(r as usize) as *const u64) };
-        let made = region(&code.ins, &code.k, head, back, tag).and_then(|r| jit.build(&r));
-        match made {
-            Some(f) => {
-                jit.stats.compiled += 1;
-                Some(f)
-            }
-            None => {
-                jit.stats.refused += 1;
-                None
-            }
-        }
+        attempt(&mut cell.borrow_mut(), |jit| {
+            region(&code.ins, &code.k, head, back, tag).and_then(|r| jit.build(&r))
+        })
     })
+}
+
+/// Runs `build` on the thread's compiler. A loop it cannot compile is refused, and a fault inside the code
+/// generator (a panic) refuses it too and turns the tier off for the thread: the machine runs the loop either way,
+/// the process goes on.
+fn attempt(slot: &mut Option<Option<Jit>>, build: impl FnOnce(&mut Jit) -> Option<Entry>) -> Option<Entry> {
+    if slot.is_none() {
+        *slot = Some(make());
+    }
+    let jit = slot.as_mut()?.as_mut()?;
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(jit))) {
+        Ok(Some(f)) => {
+            jit.stats.compiled += 1;
+            Some(f)
+        }
+        Ok(None) => {
+            jit.stats.refused += 1;
+            None
+        }
+        Err(_) => {
+            *slot = Some(None);
+            None
+        }
+    }
 }
 
 extern "C" fn rem(x: f64, y: f64) -> f64 {
@@ -635,6 +647,15 @@ impl<'a, 'b> Lower<'a, 'b> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fault_in_the_compiler_refuses_the_loop_and_the_process_goes_on() {
+        let mut slot = None;
+        assert!(attempt(&mut slot, |_| panic!("a fault in the code generator")).is_none());
+        // The thread does not compile again, and asking is safe.
+        assert!(matches!(slot, Some(None)));
+        assert!(attempt(&mut slot, |_| unreachable!("the tier is off")).is_none());
+    }
 
     /// The tier reads a register as a tag word and the payload 8 bytes on: this is the layout it relies on.
     #[test]
