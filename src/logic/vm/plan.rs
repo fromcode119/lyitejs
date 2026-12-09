@@ -132,7 +132,7 @@ impl Planner<'_> {
         let native = match s {
             S::Let { pat, v } => {
                 self.expr(v);
-                if !matches!(pat, Pat::Id { .. }) {
+                if !matches!(pat, Pat::Id { .. }) && !self.bound(pat) {
                     self.fall_p(pat);
                 }
                 true
@@ -167,6 +167,50 @@ impl Planner<'_> {
                 self.expr(c);
                 self.block(body)
             }
+            // Its variable and the body's names are registers, unless something the machine does not run sees them.
+            S::ForIn { pat, of, body, .. }
+            | S::ForOf {
+                pat,
+                of,
+                body,
+                aw: false,
+                ..
+            } if matches!(pat, Pat::Id { .. }) || simple(pat) => {
+                let mut names = Vec::new();
+                pat_names(pat, &mut names);
+                body_names(body, &mut names);
+                if names.iter().any(|n| self.captured.contains(n)) {
+                    false
+                } else {
+                    self.expr(of);
+                    self.stmts(body)
+                }
+            }
+            // An error, or a `return`, leaves it through the machine; a `break` or `continue` of a loop around it
+            // cannot, and leaves the whole function to the closures.
+            S::Try {
+                body,
+                param,
+                handler,
+                fin,
+                ..
+            } if !escapes(s) && param.as_deref().is_none_or(|p| matches!(p, Pat::Id { .. })) => {
+                let mut names = Vec::new();
+                if let Some(p) = param {
+                    pat_names(p, &mut names);
+                }
+                if let Some(h) = handler {
+                    body_names(h, &mut names);
+                }
+                if names.iter().any(|n| self.captured.contains(n)) {
+                    false
+                } else {
+                    let b = self.block(body);
+                    let h = handler.as_deref().is_none_or(|h| self.stmts(h));
+                    let f = fin.as_deref().is_none_or(|f| self.block(f));
+                    b && h && f
+                }
+            }
             S::Break { label: None } | S::Continue { label: None } => true,
             // The cases' own names would need a scope of their own, or a check that none is read before it is declared.
             S::Switch { v, cases, .. } if cases.iter().all(|c| c.body.iter().all(|s| !matches!(s, S::Let { .. }))) => {
@@ -190,6 +234,13 @@ impl Planner<'_> {
         }
         self.fall_s(s);
         true
+    }
+
+    /// Whether the machine binds `pat` itself: it is one of the patterns of [`simple`], and its names are in registers.
+    fn bound(&self, pat: &Pat) -> bool {
+        let mut names = Vec::new();
+        pat_names(pat, &mut names);
+        simple(pat) && !names.iter().any(|n| self.captured.contains(n))
     }
 
     fn exprs(&mut self, list: &[E]) {
@@ -264,6 +315,29 @@ impl Planner<'_> {
             }
             _ => self.fall_e(e),
         }
+    }
+}
+
+/// A pattern of names, nested as deep as written, with no default, no computed key, no rest and no place to assign
+/// to: what the machine binds into registers on its own.
+fn simple(p: &Pat) -> bool {
+    match p {
+        Pat::Id { .. } => true,
+        Pat::Obj { props, rest, rp } => {
+            rest.is_none()
+                && rp.is_none()
+                && props
+                    .iter()
+                    .all(|x| x.computed.is_none() && x.def.is_none() && simple(&x.pat))
+        }
+        Pat::Arr { items, rest, rp } => {
+            rest.is_none()
+                && rp.is_none()
+                && items
+                    .iter()
+                    .all(|i| i.as_ref().is_none_or(|i| i.def.is_none() && simple(&i.pat)))
+        }
+        Pat::Target { .. } => false,
     }
 }
 
