@@ -196,11 +196,23 @@ impl<T: serde::de::DeserializeOwned + Default> Lazy<T> {
     }
 }
 
-impl<T> Lazy<T> {
-    /// The part's text in the program file, read again; `None` for a part read with its declaration.
-    pub fn text(&self) -> Option<Vec<u8>> {
-        let (file, at, len, _) = self.place.as_ref()?;
-        read_at(file, *at, *len as usize).ok()
+impl<T: serde::de::DeserializeOwned + Default> Lazy<T> {
+    /// Runs `f` on what the part holds. A part not read yet is read for the call and dropped after it, so looking
+    /// at a function that never runs does not keep its statements in memory.
+    pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        if let Some(done) = self.parsed.get() {
+            return f(done);
+        }
+        match &self.place {
+            Some((file, at, len, set)) => {
+                let fresh: T = super::ir::in_set(*set, || {
+                    read_at(file, *at, *len as usize).and_then(|text| parse_at(file, *at, &text))
+                })
+                .unwrap_or_else(|e| panic!("a function of the program: {e}"));
+                f(&fresh)
+            }
+            None => f(self.get()),
+        }
     }
 }
 

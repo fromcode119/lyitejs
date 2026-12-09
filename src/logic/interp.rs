@@ -1360,10 +1360,11 @@ impl<'p> Interp<'p> {
                 self.eval_full(e, cx)
             }
             E::Assign { op, t, v } if !matches!(&**op, "&&=" | "||=" | "??=") => {
+                let place = self.member(t, cx)?;
                 let value = if op.code == OpCode::Assign {
                     self.eval(v, cx)?
                 } else {
-                    let cur = self.eval(t, cx)?;
+                    let cur = self.read_place(&place, t, cx)?;
                     let rhs = self.eval(v, cx)?;
                     let bop = &op[..op.len() - 1];
                     match (&cur, &rhs) {
@@ -1373,7 +1374,7 @@ impl<'p> Interp<'p> {
                         _ => self.binary(bop, cur, rhs)?,
                     }
                 };
-                self.assign_to(t, value.clone(), cx)?;
+                self.write_place(place, t, value.clone(), cx)?;
                 Ok(value)
             }
             E::Get { .. } | E::Call { .. } => Ok(self.eval_chain(e, cx)?.unwrap_or(V::Undef)),
@@ -1528,8 +1529,9 @@ impl<'p> Interp<'p> {
                 })
             }
             E::Update { op, prefix, t } => {
-                let (old, new) = self.step(&self.eval(t, cx)?, &**op == "++")?;
-                self.assign_to(t, new.clone(), cx)?;
+                let place = self.member(t, cx)?;
+                let (old, new) = self.step(&self.read_place(&place, t, cx)?, &**op == "++")?;
+                self.write_place(place, t, new.clone(), cx)?;
                 Ok(if *prefix { new } else { old })
             }
             E::Seq { items } => {
@@ -1548,10 +1550,11 @@ impl<'p> Interp<'p> {
                 Ok(V::Bool(true))
             }
             E::Assign { op, t, v } => {
+                let place = self.member(t, cx)?;
                 let value = match &**op {
                     "=" => self.eval(v, cx)?,
                     "&&=" | "||=" | "??=" => {
-                        let cur = self.eval(t, cx)?;
+                        let cur = self.read_place(&place, t, cx)?;
                         let keep = match &**op {
                             "&&=" => !cur.truthy(),
                             "||=" => cur.truthy(),
@@ -1563,12 +1566,12 @@ impl<'p> Interp<'p> {
                         self.eval(v, cx)?
                     }
                     _ => {
-                        let cur = self.eval(t, cx)?;
+                        let cur = self.read_place(&place, t, cx)?;
                         let rhs = self.eval(v, cx)?;
                         self.binary(&op[..op.len() - 1], cur, rhs)?
                     }
                 };
-                self.assign_to(t, value.clone(), cx)?;
+                self.write_place(place, t, value.clone(), cx)?;
                 Ok(value)
             }
             E::Logic { op, a, b } => {
@@ -1986,6 +1989,38 @@ impl<'p> Interp<'p> {
                 Ok(Some(self.call(&func, V::Undef, args)?))
             }
             _ => Ok(Some(self.eval(e, cx)?)),
+        }
+    }
+
+    /// The object and the key of a property written as a place (`o[k]`), each worked out once, so that reading
+    /// the place and writing it back (`o[i++] += 1`) evaluate neither twice; `None` for any other place.
+    pub(crate) fn member(&self, t: &E, cx: &Cx) -> R<Option<(V, Str)>> {
+        match t {
+            // A name or `this` and a key written in the code have nothing to evaluate twice.
+            E::Get { o, p, .. }
+                if !(matches!(**o, E::Super) || matches!(**o, E::Var { .. } | E::This) && matches!(**p, E::Lit(_))) =>
+            {
+                let obj = self.eval(o, cx)?;
+                let key = self.key(&self.eval(p, cx)?)?;
+                Ok(Some((obj, key)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The value of a place, from the one `member` worked out when there is one.
+    pub(crate) fn read_place(&self, place: &Option<(V, Str)>, t: &E, cx: &Cx) -> R<V> {
+        match place {
+            Some((o, k)) => self.get(o, &V::Str(k.clone())),
+            None => self.eval(t, cx),
+        }
+    }
+
+    /// Writes a place, the one `member` worked out when there is one.
+    pub(crate) fn write_place(&self, place: Option<(V, Str)>, t: &E, value: V, cx: &Cx) -> R<()> {
+        match place {
+            Some((o, k)) => self.set_rc(&o, &k, value),
+            None => self.assign_to(t, value, cx),
         }
     }
 

@@ -555,3 +555,51 @@ export async function page() {
 }`);
   assert.match(out, /FAILED[\s\S]*more than a million promise jobs and timers/);
 });
+
+test('spread, delete, member updates, destructuring assignment, objects with accessors and elements, run by the register machine as Node runs them', async () => {
+  await sameAsNode(checks(`
+  const log = [];
+  const sum = (...xs) => xs.reduce((a, b) => a + b, 0);
+  class P { constructor(...a) { this.a = a; } }
+  T(() => sum(...[1, 2, 3]));
+  T(() => sum(1, ...[2, 3], 4, ...'56'.split('').map(Number)));
+  T(() => Math.max(...new Set([3, 9, 4])));
+  T(() => { const o = { m(...a) { return this.k + a.join(); }, k: 'k' }; return o.m(...[1, 2]); });
+  T(() => { const o = { m(...a) { return this.k + a.join(); }, k: 'k' }; const key = 'm'; return o[key](...[1, 2]); });
+  T(() => new P(...[1, 2]).a.join());
+  T(() => [...'ab', ...[1, 2], 3].join());
+  T(() => { const a = [1, 2]; const b = [...a, ...a]; a.push(9); return b.join(); });
+  T(() => { const f = null; return f(...[1]); });
+  T(() => { const o = {}; return o.m(...[1]); });
+  T(() => { const it = { [Symbol.iterator]() { log.push('it'); return [1, 2][Symbol.iterator](); } }; log.length = 0; return [...it].join() + log.join(); });
+  T(() => { return [...5]; });
+  T(() => { const o = { a: 1, b: 2 }; const r = [delete o.a, delete o['b'], delete o.zz, 'a' in o]; return r.join(); });
+  T(() => { const o = Object.freeze({ a: 1 }); return delete o.a; });
+  T(() => { 'use strict'; const o = Object.freeze({ a: 1 }); try { return delete o.a; } catch (e) { return e.constructor.name; } });
+  T(() => { const o = { n: 1 }; const r = [o.n++, ++o.n, o.n--, --o.n]; return r.join() + o.n; });
+  T(() => { const o = { n: '5' }; o.n++; return typeof o.n + o.n; });
+  T(() => { const o = { n: 10n }; o.n++; return o.n + ''; });
+  T(() => { const a = [1, 2]; let i = 0; a[i++]++; return a.join() + i; });
+  T(() => { const a = [1, 2, 3]; let i = 0; a[i++] += 10; a[i++] ||= 7; return a.join() + i; });
+  T(() => { const r = []; const o = {}; o[(r.push('k'), 'a')] = (r.push('v'), 1); return r.join(); });
+  T(() => { const r = []; const o = { a: 1 }; o[(r.push('k'), 'a')] += (r.push('v'), 1); return r.join() + o.a; });
+  T(() => { const r = []; const o = { a: 1 }; o[(r.push('k'), 'a')]++; return r.join() + o.a; });
+  T(() => { const o = null; o.n++; });
+  T(() => { let a = 1, b = 2; [a, b] = [b, a]; return a + ':' + b; });
+  T(() => { let a, b; const r = ({ a, b } = { a: 1, b: 2 }); return a + b + ':' + r.a; });
+  T(() => { let a, b; [a, [b]] = [1, [2]]; return a + b; });
+  T(() => { let a; [a] = null; });
+  T(() => { let a; ({ a } = undefined); });
+  T(() => { let a; const r = ([a] = 'xy'); return a + r; });
+  T(() => { const o = { get g() { return 1; }, set g(v) { log.push(v); }, h: 2, h2: 3 }; log.length = 0; o.g = 5; return o.g + o.h + log.join(); });
+  T(() => { const k = 'dyn'; const o = { [k]: 1, ['a' + 1]: 2, get [k + 'g']() { return 3; } }; return Object.keys(o).join() + o.dyng; });
+  T(() => { const o = { a: 1, b: 2, a: 3 }; return Object.keys(o).join() + o.a; });
+  T(() => { const o = { a: 1, get b() { return this.a; }, a: 2 }; return o.b; });
+  T(() => { const x = { y: 1 }; const o = { ...x, z: 2, get w() { return 4; } }; return JSON.stringify(o) + o.w; });
+  T(() => { const o = { get a() { return 1; } }; const d = Object.getOwnPropertyDescriptor(o, 'a'); return typeof d.get + typeof d.set + d.enumerable; });
+  T(() => { const o = { get a() { return 1; }, set a(v) {} }; const d = Object.getOwnPropertyDescriptor(o, 'a'); return typeof d.get + typeof d.set; });
+  T(() => { const r = []; for (const k in { a: 1, get b() { return 2; } }) r.push(k); return r.join(); });
+  T(() => { const key = {}; const o = { [key]: 1 }; return Object.keys(o).join(); });
+  T(() => { const f = () => { let n = 0; const o = { get v() { return n; } }; n = 5; return o.v; }; return f(); });
+`));
+});
