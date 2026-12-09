@@ -696,6 +696,28 @@ test('a fault inside the machine-code compiler leaves the process and the result
   }
 });
 
+test('unary minus, ~ and ++/-- of an object whose valueOf gives a BigInt give a BigInt, as in Node', async () => {
+  const { node, lyite } = await both(checks(`
+  const big = { valueOf: () => 7n };
+  const each = (f) => { const r = []; for (let i = 0; i < 4; i++) r.push(String(f(i))); return r.join(); };
+  T(() => each((i) => { const a = 5n + BigInt(i), b = 2n; const t = a - b; return t - t; }));
+  T(() => each((i) => { const a = 5n + BigInt(i), b = 2n; const t = a * b; return t * t; }));
+  T(() => each((i) => { const a = 5n + BigInt(i), b = 2n; const t = a | b; return t | t; }));
+  T(() => each((i) => { const a = 5n + BigInt(i), b = 2n; const t = a / b; return t / b; }));
+  T(() => each((i) => { const a = 5n + BigInt(i); const t = -a; return t - t; }));
+  T(() => each((i) => { const a = 5n + BigInt(i); const t = ~a; return t - t; }));
+  T(() => each((i) => { let a = 5n + BigInt(i); a++; a++; return a * a; }));
+  T(() => each((i) => { let a = 5n + BigInt(i); --a; return a - a; }));
+  T(() => each((i) => { const t = big - i * 0n; return t - t; }));
+  T(() => each((i) => { const t = -big; return t - t; }));
+  T(() => each((i) => { const t = big * 2n; return t * t; }));
+  T(() => each((i) => { const t = ~big; return t - t + 1n; }));
+  T(() => each((i) => { let o = { valueOf: () => 3n }; o++; return typeof o + o; }));
+  T(() => each((i) => { let o = { valueOf: () => 3n }; const old = o--; return typeof old + old + ':' + o; }));
+`));
+  assert.equal(lyite, node);
+});
+
 test('bit operations on numbers beyond the 64-bit integers cut them modulo 2^32, as Node does', async () => {
   await sameAsNode(checks(`
   const v = [1e19, -1e19, 2 ** 63, 2 ** 64, 2 ** 64 + 2 ** 20, -(2 ** 70), 1e300, -1e300, 4294967297, 1e10, NaN, Infinity];

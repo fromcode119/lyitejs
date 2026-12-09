@@ -58,6 +58,7 @@ pub mod registry;
 mod relative_time;
 pub mod render;
 mod resolve;
+pub mod sealed;
 mod segmenter;
 mod table;
 mod typed;
@@ -165,6 +166,8 @@ impl Logic {
             interp,
             heap,
             live: Cell::new(0),
+            rendered: Cell::new(false),
+            sealed: Cell::new(false),
         }
     }
 }
@@ -175,6 +178,9 @@ pub struct World<'p> {
     heap: Rc<Heap>,
     /// Objects and scopes alive after the last collection: the next one runs once the heap has doubled.
     live: Cell<usize>,
+    /// Whether a render has run, and whether what it left reachable has been sealed since ([`World::seal`]).
+    rendered: Cell<bool>,
+    sealed: Cell<bool>,
 }
 
 impl Drop for World<'_> {
@@ -325,6 +331,7 @@ impl World<'_> {
             }
         }
         self.interp.begin_render(now);
+        self.rendered.set(true);
         let r = call_values(&self.interp, entry, values);
         let settled = self.interp.react.suspension_settled();
         self.interp.end_render();
@@ -338,7 +345,16 @@ impl World<'_> {
     /// grows by what a render leaves in cycles, and half again is reached every few renders rather than after each.
     /// Half, not double: a renderer's resident memory follows its largest heap, and on the largest page measured
     /// growing to one and a half times took seven megabytes less than growing to double, for no measurable CPU.
+    ///
+    /// After the first render, which evaluates the modules a page needs, it collects and then seals what is left
+    /// ([`World::seal`]).
     pub fn collect_if_grown(&self) {
+        if self.rendered.get() && !self.sealed.replace(true) {
+            self.collect();
+            self.seal();
+            release_free_memory();
+            return;
+        }
         if 2 * self.heap.len() > 3 * self.live.get() + 2 * MIN_GROWTH {
             self.collect();
             release_free_memory();
@@ -352,6 +368,14 @@ impl World<'_> {
         let freed = self.interp.collect(&self.heap);
         self.live.set(self.heap.len());
         freed
+    }
+
+    /// Seals ([`sealed`]) what the world can reach: its module values, kept values and what they hold. Renders then
+    /// take and let go of them without writing their memory; each is still freed when nothing holds it. Returns how
+    /// many objects and scopes were sealed.
+    pub fn seal(&self) -> usize {
+        let _current = Heap::enter(&self.heap);
+        self.interp.seal()
     }
 
     /// Objects and scopes the world currently tracks.

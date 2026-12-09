@@ -17,9 +17,12 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
+use super::sealed::SEALED;
+
 /// What comes before the text.
 #[repr(C)]
 struct Head {
+    /// The owners, or [`super::sealed::SEALED`] ([`Str::seal`]).
     count: Cell<u32>,
     /// The text's [`text_hash`], or 0 until it is first asked for.
     hash: Cell<u32>,
@@ -155,6 +158,19 @@ impl Str {
         self.head().hash.set(h);
     }
 
+    /// Stops counting the string's owners ([`super::sealed`]), with its hash worked out first, so that taking,
+    /// letting go of and hashing it no longer write its memory. It is never freed after this.
+    pub fn seal(&self) {
+        self.hash32();
+        self.head().count.set(SEALED);
+    }
+
+    /// Whether this string is sealed ([`Str::seal`]).
+    #[inline]
+    pub fn is_sealed(&self) -> bool {
+        self.head().count.get() == SEALED
+    }
+
     /// Whether this is the one copy of its text kept for property names.
     #[inline]
     pub fn is_interned(&self) -> bool {
@@ -198,11 +214,23 @@ impl Drop for Str {
     #[inline]
     fn drop(&mut self) {
         let head = self.head();
-        let n = head.count.get() - 1;
-        if n != 0 {
-            head.count.set(n);
+        let n = head.count.get();
+        if n == SEALED {
             return;
         }
+        if n != 1 {
+            head.count.set(n - 1);
+            return;
+        }
+        self.free();
+    }
+}
+
+impl Str {
+    /// The last owner let go.
+    #[cold]
+    fn free(&mut self) {
+        let head = self.head();
         let layout = Str::layout(head.len as usize);
         // SAFETY: this was the last owner, so nothing reads the block again; it was allocated with this layout.
         unsafe { dealloc(self.0.as_ptr().cast::<u8>(), layout) };
@@ -214,11 +242,12 @@ impl Clone for Str {
     fn clone(&self) -> Str {
         let head = self.head();
         let n = head.count.get();
-        if n == u32::MAX {
+        if n < SEALED - 1 {
+            head.count.set(n + 1);
+        } else if n != SEALED {
             // As `Rc` does when its count would overflow.
             std::process::abort();
         }
-        head.count.set(n + 1);
         Str(self.0)
     }
 }

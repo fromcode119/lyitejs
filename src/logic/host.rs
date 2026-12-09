@@ -1,6 +1,7 @@
 //! Globals a server-side JavaScript host gives a program besides the language's own: `structuredClone`, and the
 //! `Request` (with its `Headers` and an abort signal that never fires) a router's server-side handler is given.
 
+use super::sealed::Shared;
 use std::collections::HashMap;
 
 use super::interp::{Ctl, Interp, R};
@@ -11,7 +12,7 @@ use super::value::{Kind, Slot, O, V};
 type Memory = HashMap<*const (), V, foldhash::fast::RandomState>;
 
 fn address(o: &O) -> *const () {
-    std::rc::Rc::as_ptr(&o.0) as *const ()
+    Shared::as_ptr(&o.0) as *const ()
 }
 
 impl Interp<'_> {
@@ -258,8 +259,8 @@ impl Interp<'_> {
             Kind::Map(pairs) => Shape::Map(pairs.to_vec()),
             Kind::Set(items) => Shape::Set(items.to_vec()),
             Kind::Date(t) => Shape::Done(V::Obj(O::new(Kind::Date(*t), None))),
-            Kind::Regex(re, src, flags, _) => Shape::Done(V::Obj(O::new(
-                Kind::Regex(re.clone(), src.clone(), flags.clone(), super::value::LastIndex::At(0)),
+            Kind::Regex(rx) => Shape::Done(V::Obj(O::new(
+                super::value::Rx::kind(rx.re.clone(), rx.src.clone(), rx.flags.clone()),
                 None,
             ))),
             Kind::Error => Shape::Error,

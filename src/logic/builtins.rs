@@ -916,7 +916,7 @@ impl<'p> Interp<'p> {
             }
         };
         Ok(V::Obj(O::new(
-            Kind::Regex(re, Str::from(src), Str::from(flags), super::value::LastIndex::At(0)),
+            super::value::Rx::kind(re, Str::from(src), Str::from(flags)),
             None,
         )))
     }
@@ -1284,7 +1284,7 @@ impl<'p> Interp<'p> {
                 if !matches!(a(0), V::Obj(_)) || !matches!(a(1), V::Obj(_)) {
                     return self.type_error("Cannot create proxy with a non-object as target or handler");
                 }
-                V::Obj(O::new(Kind::Proxy(a(0), a(1)), None))
+                V::Obj(O::new(Kind::Proxy(Box::new((a(0), a(1)))), None))
             }
             "URL" | "URLSearchParams" => self.construct_url(n, &args)?,
             "Request" => self.construct_request(&args)?,
@@ -1894,9 +1894,8 @@ impl<'p> Interp<'p> {
             }
             "Proxy.revoke" => {
                 if let V::Obj(o) = &this {
-                    if let Kind::Proxy(t, h) = &mut o.0.borrow_mut().kind {
-                        *t = V::Null;
-                        *h = V::Null;
+                    if let Kind::Proxy(p) = &mut o.0.borrow_mut().kind {
+                        **p = (V::Null, V::Null);
                     }
                 }
                 V::Undef
@@ -3456,13 +3455,13 @@ fn js_space(c: char) -> bool {
 
 pub fn regex_of(o: &O) -> Rc<Re> {
     match &o.0.borrow().kind {
-        Kind::Regex(r, ..) => r.clone(),
+        Kind::Regex(rx) => rx.re.clone(),
         _ => unreachable!(),
     }
 }
 fn regex_flags(o: &O) -> Str {
     match &o.0.borrow().kind {
-        Kind::Regex(_, _, f, _) => f.clone(),
+        Kind::Regex(rx) => rx.flags.clone(),
         _ => Str::from(""),
     }
 }

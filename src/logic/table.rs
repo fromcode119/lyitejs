@@ -12,6 +12,7 @@
 //! Up to [`SMALL`] entries a lookup compares keys from the front, with no index; past it a hash index from key to
 //! position is kept.
 
+use super::sealed::Shared;
 use crate::logic::jstr::Str;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -95,7 +96,7 @@ impl Key {
                         _ => {}
                     }
                 }
-                Key::Obj(Rc::as_ptr(&o.0) as *const u8 as usize)
+                Key::Obj(Shared::as_ptr(&o.0) as *const u8 as usize)
             }
         }
     }
@@ -111,7 +112,7 @@ impl Key {
             (Key::Wtf(a), V::Obj(o)) => {
                 matches!(o.0.try_borrow().as_deref(), Ok(d) if matches!(&d.kind, Kind::Wtf(b) if b == a))
             }
-            (Key::Obj(p), V::Obj(o)) => *p == Rc::as_ptr(&o.0) as *const u8 as usize,
+            (Key::Obj(p), V::Obj(o)) => *p == Shared::as_ptr(&o.0) as *const u8 as usize,
             (Key::Sym(a), V::Obj(o)) => {
                 matches!(o.0.try_borrow().as_deref(), Ok(d) if matches!(&d.kind, Kind::Symbol(b) if **b == **a))
             }

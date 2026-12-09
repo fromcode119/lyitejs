@@ -307,19 +307,18 @@ fn exec<const ONE: bool>(
                 set!(d, it.react_value(n));
             }
             I::Get(d, o, x) => {
-                let K::Key(key, name, cache) = k!(x) else {
-                    unreachable!()
-                };
+                let K::Key(kc) = k!(x) else { unreachable!() };
+                let (name, cache) = (&kc.name, &kc.cache);
                 let b = &*r!(o);
                 let v = match b {
                     V::Obj(ob) => match ob.cached_get(cache) {
                         Some(v) => v,
                         None => match cache.get_and_fill(ob, name) {
                             Some(v) => v,
-                            None => it.get(b, key)?,
+                            None => it.get(b, &V::Str(name.clone()))?,
                         },
                     },
-                    _ => it.get(b, key)?,
+                    _ => it.get(b, &V::Str(name.clone()))?,
                 };
                 set!(d, v);
             }
@@ -335,7 +334,8 @@ fn exec<const ONE: bool>(
                 set!(d, v);
             }
             I::Set(o, x, s) => {
-                let K::Key(_, name, _) = k!(x) else { unreachable!() };
+                let K::Key(kc) = k!(x) else { unreachable!() };
+                let name = &kc.name;
                 it.set_rc(r!(o), name, r!(s).clone())?;
             }
             I::SetIdx(o, kr, s) => {
@@ -442,7 +442,8 @@ fn exec<const ONE: bool>(
                 set!(k, V::Null);
             }
             I::ElProp(p, key, x, v) => {
-                let K::Key(_, name, _) = k!(x) else { unreachable!() };
+                let K::Key(kc) = k!(x) else { unreachable!() };
+                let name = &kc.name;
                 let value = take(r!(v));
                 let V::Obj(props) = r!(p).clone() else { unreachable!() };
                 // SAFETY: `key` is a register of this frame, apart from the ones the call reads.
@@ -690,7 +691,8 @@ fn exec<const ONE: bool>(
                 set!(d, V::Obj(O::new(Kind::Array(items), None)));
             }
             I::Obj(d, x, s, n) => {
-                let K::Shape(keys, shape) = k!(x) else { unreachable!() };
+                let K::Shape(ks) = k!(x) else { unreachable!() };
+                let (keys, shape) = (&ks.0, &ks.1);
                 let slots: Vec<Slot> = (0..n).map(|i| Slot::Data(take(r!(s + i)))).collect();
                 let props = match shape.get_or_init(|| crate::logic::props::shape_of(keys)) {
                     Some(sh) => Props::with_shape(sh.clone(), slots),
@@ -706,7 +708,8 @@ fn exec<const ONE: bool>(
             }
             I::NewObj(d) => set!(d, V::Obj(O::new(Kind::Plain, None))),
             I::Put(o, x, s) => {
-                let K::Key(_, name, _) = k!(x) else { unreachable!() };
+                let K::Key(kc) = k!(x) else { unreachable!() };
+                let name = &kc.name;
                 let v = take(r!(s));
                 if let V::Obj(ob) = &*r!(o) {
                     ob.0.borrow_mut().props.insert(name.clone(), Slot::Data(v));

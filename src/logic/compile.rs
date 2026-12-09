@@ -5,6 +5,7 @@
 //! Each form does what the tree walk does for it, through the same helpers. A form not made here (a class, a JSX
 //! element, `import()`) becomes a closure that hands its node to the tree walk, so the two always agree.
 
+use super::sealed::Shared;
 use crate::logic::jstr::Str;
 use std::cell::OnceCell;
 use std::rc::Rc;
@@ -103,7 +104,7 @@ pub struct Body {
     /// reading `arguments`): where each goes, so a call writes its arguments straight in.
     params: Option<Params>,
     /// The scope of a call that returned with nothing keeping it, kept for the next call (see `Scope::recycle`).
-    spare: std::cell::Cell<Option<Rc<Scope>>>,
+    spare: std::cell::Cell<Option<Shared<Scope>>>,
 }
 
 /// The program's nodes outlive the closures made from them: a closure is kept in the `Func` whose body holds the
@@ -156,7 +157,7 @@ impl Body {
 
     /// The scope a call of `func` runs in: the spare one when there is one.
     #[inline]
-    pub fn scope(&self, it: &Interp<'_>, func: &Func, env: &Rc<Scope>) -> Rc<Scope> {
+    pub fn scope(&self, it: &Interp<'_>, func: &Func, env: &Shared<Scope>) -> Shared<Scope> {
         match self.spare.take() {
             Some(s) => Scope::reuse(s, env),
             None => it.fn_scope(func, env),
@@ -166,7 +167,7 @@ impl Body {
     /// Takes back the scope of a call or block that has finished, if nothing else holds it. Only a scope made
     /// for this body is given back: never the closure's own, which a function declaring no names runs in.
     #[inline]
-    fn release(&self, scope: Rc<Scope>) {
+    fn release(&self, scope: Shared<Scope>) {
         if let Some(s) = Scope::recycle(scope) {
             self.spare.set(Some(s));
         }
@@ -174,7 +175,7 @@ impl Body {
 
     /// Takes back the scope a call of `func` ran in.
     #[inline]
-    pub fn release_call(&self, scope: Rc<Scope>, func: &Func) {
+    pub fn release_call(&self, scope: Shared<Scope>, func: &Func) {
         if func.layout().get().is_some_and(|l| !l.names.is_empty()) {
             self.release(scope);
         }
@@ -360,7 +361,7 @@ fn call(it: &Interp<'_>, cx: &Cx, f: &V, this: V, list: &[Opd]) -> R<V> {
 /// left nothing holding its scope gives it back, emptied, to the next pass instead of a new one being made.
 struct Pass {
     lay: &'static Lay,
-    spare: std::cell::Cell<Option<Rc<Scope>>>,
+    spare: std::cell::Cell<Option<Shared<Scope>>>,
 }
 
 impl Pass {
@@ -1131,7 +1132,7 @@ impl NativeSite {
             V::Bool(_) => Some(3),
             V::Obj(o) => {
                 let d = o.0.borrow();
-                if d.proto.is_some() || d.bare || !d.props.is_empty() {
+                if d.proto.is_some() || d.bare() || !d.props.is_empty() {
                     return None;
                 }
                 match d.kind {
@@ -1628,14 +1629,14 @@ fn other(e: &'static E) -> Ex {
             Box::new(move |it, _| {
                 if let Some((re, s, f)) = made.get() {
                     return Ok(V::Obj(O::new(
-                        Kind::Regex(re.clone(), s.clone(), f.clone(), super::value::LastIndex::At(0)),
+                        super::value::Rx::kind(re.clone(), s.clone(), f.clone()),
                         None,
                     )));
                 }
                 let v = it.regex_from(src, flags, true)?;
                 if let V::Obj(o) = &v {
-                    if let Kind::Regex(re, s, f, _) = &o.0.borrow().kind {
-                        let _ = made.set((re.clone(), s.clone(), f.clone()));
+                    if let Kind::Regex(rx) = &o.0.borrow().kind {
+                        let _ = made.set((rx.re.clone(), rx.src.clone(), rx.flags.clone()));
                     }
                 }
                 Ok(v)

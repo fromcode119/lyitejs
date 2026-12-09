@@ -565,3 +565,67 @@ fn a_generator_that_never_finishes_does_not_stop_collection() {
 const TEMPS: &str = r#"{"version":1,"entries":{"f":"app.mjs#f@336"},"globals":{"app.mjs#f@336":{"fn":{"params":[{"pat":{"k":"id","n":"x"},"rest":false}],"body":[{"k":"let","pat":{"k":"id","n":"r"},"v":{"k":"call","f":{"k":"get","o":{"k":"ref","id":"app.mjs#it@326"},"p":{"k":"lit","v":"next"},"opt":false,"chain":false},"a":[{"k":"var","n":"x"}],"opt":false,"chain":false}},{"k":"let","pat":{"k":"id","n":"garbage"},"v":{"k":"obj","props":[{"k":"prop","key":{"k":"lit","v":"r"},"v":{"k":"var","n":"r"}}]}},{"k":"expr","v":{"k":"assign","op":"=","t":{"k":"get","o":{"k":"var","n":"garbage"},"p":{"k":"lit","v":"self"},"opt":false,"chain":false},"v":{"k":"var","n":"garbage"}}},{"k":"ret","v":{"k":"call","f":{"k":"get","o":{"k":"global","n":"JSON"},"p":{"k":"lit","v":"stringify"},"opt":false,"chain":false},"a":[{"k":"cond","c":{"k":"get","o":{"k":"var","n":"r"},"p":{"k":"lit","v":"done"},"opt":false,"chain":false},"t":{"k":"get","o":{"k":"get","o":{"k":"var","n":"r"},"p":{"k":"lit","v":"value"},"opt":false,"chain":false},"p":{"k":"lit","v":"r"},"opt":false,"chain":false},"e":{"k":"get","o":{"k":"var","n":"r"},"p":{"k":"lit","v":"value"},"opt":false,"chain":false}}],"opt":false,"chain":false}}],"arrow":false,"name":"f"}},"app.mjs#it@326":{"init":{"k":"call","f":{"k":"ref","id":"app.mjs#g@0"},"a":[],"opt":false,"chain":false}},"app.mjs#g@0":{"fn":{"params":[],"body":[{"k":"for-of","pat":{"k":"id","n":"x"},"of":{"k":"arr","items":[{"k":"obj","props":[{"k":"prop","key":{"k":"lit","v":"v"},"v":{"k":"lit","v":1}}]},{"k":"obj","props":[{"k":"prop","key":{"k":"lit","v":"v"},"v":{"k":"lit","v":2}}]}]},"body":[{"k":"let","pat":{"k":"id","n":"o"},"v":{"k":"obj","props":[{"k":"prop","key":{"k":"lit","v":"a"},"v":{"k":"obj","props":[{"k":"prop","key":{"k":"lit","v":"v"},"v":{"k":"lit","v":10}}]}},{"k":"prop","key":{"k":"lit","v":"b"},"v":{"k":"yield","v":{"k":"get","o":{"k":"var","n":"x"},"p":{"k":"lit","v":"v"},"opt":false,"chain":false}}}]}},{"k":"expr","v":{"k":"yield","v":{"k":"bin","op":"+","a":{"k":"get","o":{"k":"get","o":{"k":"var","n":"o"},"p":{"k":"lit","v":"a"},"opt":false,"chain":false},"p":{"k":"lit","v":"v"},"opt":false,"chain":false},"b":{"k":"get","o":{"k":"var","n":"o"},"p":{"k":"lit","v":"b"},"opt":false,"chain":false}}}}]},{"k":"let","pat":{"k":"id","n":"pair"},"v":{"k":"arr","items":[{"k":"obj","props":[{"k":"prop","key":{"k":"lit","v":"k"},"v":{"k":"lit","v":"left"}}]},{"k":"yield","v":{"k":"lit","v":"mid"}}]}},{"k":"expr","v":{"k":"yield","v":{"k":"bin","op":"+","a":{"k":"get","o":{"k":"get","o":{"k":"var","n":"pair"},"p":{"k":"lit","v":0},"opt":false,"chain":false},"p":{"k":"lit","v":"k"},"opt":false,"chain":false},"b":{"k":"get","o":{"k":"var","n":"pair"},"p":{"k":"lit","v":1},"opt":false,"chain":false}}}},{"k":"expr","v":{"k":"yield","v":{"k":"call","f":{"k":"fn","fn":{"params":[{"pat":{"k":"id","n":"a"},"rest":false},{"pat":{"k":"id","n":"b"},"rest":false}],"body":[{"k":"ret","v":{"k":"bin","op":"+","a":{"k":"get","o":{"k":"var","n":"a"},"p":{"k":"lit","v":"k"},"opt":false,"chain":false},"b":{"k":"var","n":"b"}}}],"arrow":true}},"a":[{"k":"obj","props":[{"k":"prop","key":{"k":"lit","v":"k"},"v":{"k":"lit","v":"arg"}}]},{"k":"yield","v":{"k":"lit","v":"mid2"}}],"opt":false,"chain":false}}},{"k":"try","body":[{"k":"ret","v":{"k":"obj","props":[{"k":"prop","key":{"k":"lit","v":"r"},"v":{"k":"lit","v":"ret"}}]}}],"fin":[{"k":"expr","v":{"k":"yield","v":{"k":"lit","v":"fin"}}}]}],"arrow":false,"gen":true,"name":"g"}}},"modules":{},"inits":{},"effects":{"app.mjs":[]},"boot":{"f":[]},"problems":[]}"#;
 
 const FOREVER: &str = r#"{"version":1,"entries":{"f":"app.mjs#f@119"},"globals":{"app.mjs#f@119":{"fn":{"params":[],"body":[{"k":"let","pat":{"k":"id","n":"id"},"v":{"k":"get","o":{"k":"call","f":{"k":"get","o":{"k":"ref","id":"app.mjs#seq@106"},"p":{"k":"lit","v":"next"},"opt":false,"chain":false},"a":[],"opt":false,"chain":false},"p":{"k":"lit","v":"value"},"opt":false,"chain":false}},{"k":"let","pat":{"k":"id","n":"a"},"v":{"k":"obj","props":[{"k":"prop","key":{"k":"lit","v":"id"},"v":{"k":"var","n":"id"}}]}},{"k":"expr","v":{"k":"assign","op":"=","t":{"k":"get","o":{"k":"var","n":"a"},"p":{"k":"lit","v":"self"},"opt":false,"chain":false},"v":{"k":"var","n":"a"}}},{"k":"let","pat":{"k":"id","n":"g"},"v":{"k":"fn","fn":{"params":[],"body":[{"k":"ret","v":{"k":"var","n":"g"}}],"arrow":true,"name":"g"}}},{"k":"ret","v":{"k":"var","n":"id"}}],"arrow":false,"name":"f"}},"app.mjs#seq@106":{"init":{"k":"call","f":{"k":"ref","id":"app.mjs#ids@0"},"a":[],"opt":false,"chain":false}},"app.mjs#ids@0":{"fn":{"params":[],"body":[{"k":"let","pat":{"k":"id","n":"n"},"v":{"k":"lit","v":0}},{"k":"while","c":{"k":"lit","v":true},"body":[{"k":"let","pat":{"k":"id","n":"tag"},"v":{"k":"obj","props":[{"k":"prop","key":{"k":"lit","v":"n"},"v":{"k":"var","n":"n"}}]}},{"k":"expr","v":{"k":"yield","v":{"k":"tpl","parts":["",{"k":"get","o":{"k":"var","n":"tag"},"p":{"k":"lit","v":"n"},"opt":false,"chain":false},""]}}},{"k":"expr","v":{"k":"assign","op":"=","t":{"k":"var","n":"n"},"v":{"k":"bin","op":"+","a":{"k":"get","o":{"k":"var","n":"tag"},"p":{"k":"lit","v":"n"},"opt":false,"chain":false},"b":{"k":"lit","v":1}}}}]}],"arrow":false,"gen":true,"name":"ids"}}},"modules":{},"inits":{},"effects":{"app.mjs":[]},"boot":{"f":[]},"problems":[]}"#;
+
+#[test]
+fn a_sealed_world_keeps_what_its_sealed_values_are_given_later() {
+    // const list = []; function f() { list.push({ n: list.length }); return `${list[list.length - 1].n}`; }
+    let list = json!({ "k": "ref", "id": "m#list@0" });
+    let get = |o: &Value, p: Value| json!({ "k": "get", "o": o, "p": p });
+    let length = get(&list, json!({ "k": "lit", "v": "length" }));
+    let item = json!({ "k": "obj", "props": [{ "k": "prop", "key": { "k": "lit", "v": "n" }, "v": length }] });
+    let last = get(
+        &list,
+        json!({ "k": "bin", "op": "-", "a": length, "b": { "k": "lit", "v": 1 } }),
+    );
+    let p = json!({
+        "version": 1,
+        "entries": { "f": "m#f@1" },
+        "globals": {
+            "m#list@0": { "init": { "k": "arr", "items": [] } },
+            "m#f@1": { "fn": { "params": [], "body": [
+                { "k": "expr", "v": { "k": "call", "f": get(&list, json!({ "k": "lit", "v": "push" })), "a": [item] } },
+                { "k": "ret", "v": { "k": "tpl", "parts": ["", get(&last, json!({ "k": "lit", "v": "n" })), ""] } }
+            ] } }
+        }
+    });
+    let logic = Logic::from_json(&p.to_string()).unwrap();
+    let world = logic.world(&json!({}));
+    assert_eq!(world.render("f", &[], 0.0).unwrap(), "0");
+    world.collect();
+    assert!(world.seal() > 0, "the module's values are sealed");
+    // What a render puts into a sealed array is reachable only through it, and every collection must keep it.
+    for i in 1..=30 {
+        assert_eq!(world.render("f", &[], 0.0).unwrap(), i.to_string());
+        world.collect();
+    }
+}
+
+#[test]
+fn a_kept_value_replaced_after_sealing_is_the_one_read() {
+    // function f(x) { return x.words.hello; }
+    let x = json!({ "k": "var", "n": "x" });
+    let get = |o: Value, p: &str| json!({ "k": "get", "o": o, "p": { "k": "lit", "v": p } });
+    let logic = program(get(get(x, "words"), "hello"));
+    let world = logic.world(&json!({}));
+    let place = || {
+        vec![lyite::logic::Place {
+            arg: 0,
+            key: "words".into(),
+            name: "dict".into(),
+        }]
+    };
+    world.keep("dict", &json!({ "hello": "Hi" }));
+    assert_eq!(
+        world.render_with("f", &[json!({})], &place(), 0.0).ok().as_deref(),
+        Some("Hi")
+    );
+    world.collect_if_grown();
+    world.keep("dict", &json!({ "hello": "Hello" }));
+    for _ in 0..3 {
+        assert_eq!(
+            world.render_with("f", &[json!({})], &place(), 0.0).ok().as_deref(),
+            Some("Hello")
+        );
+        world.collect();
+    }
+}

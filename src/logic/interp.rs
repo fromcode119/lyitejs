@@ -2,6 +2,7 @@
 //! fields, getters and static members, exceptions, optional chaining, destructuring and spreading.
 
 use super::props::Hashed;
+use super::sealed::Shared;
 use crate::logic::jstr::Str;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -107,7 +108,7 @@ const DERIVED_THIS: &str = "this%";
 
 #[derive(Clone)]
 pub struct Cx {
-    pub scope: Rc<Scope>,
+    pub scope: Shared<Scope>,
     pub this: V,
     pub home: Option<O>,
     pub class: Option<V>,
@@ -133,7 +134,7 @@ pub struct Interp<'p> {
     /// The same built-ins by the address of the name they were asked for with: a built-in is asked for by the
     /// same static name again and again, and an address is found without hashing the text.
     pub(crate) natives_at: RefCell<HashMap<*const u8, V, super::jstr::KeptHash>>,
-    pub root: Rc<Scope>,
+    pub root: Shared<Scope>,
     /// `process.env` as the host gives it.
     pub env: V,
     /// The clock the host fixes for this render (`Date.now()`, `new Date()`).
@@ -390,7 +391,7 @@ impl<'p> Interp<'p> {
 
     pub fn closure(&self, func: &Rc<Func>, cx: &Cx) -> V {
         let this = if func.arrow { Some(cx.this.clone()) } else { None };
-        cx.scope.capture();
+        Scope::capture(&cx.scope);
         self.func_object(Closure {
             func: func.clone(),
             env: cx.scope.clone(),
@@ -414,7 +415,7 @@ impl<'p> Interp<'p> {
             None => None,
         };
         let prototype = O::new(Kind::Plain, parent_proto);
-        cx.scope.capture();
+        Scope::capture(&cx.scope);
         let data = Rc::new(ClassData {
             cls: c.clone(),
             env: cx.scope.clone(),
@@ -781,8 +782,8 @@ impl<'p> Interp<'p> {
                 drop(d);
                 self.type_error("Class constructor cannot be invoked without 'new'")
             }
-            Kind::Proxy(t, _) => {
-                let t = t.clone();
+            Kind::Proxy(p) => {
+                let t = p.0.clone();
                 drop(d);
                 self.call(&t, this, args)
             }
@@ -844,7 +845,7 @@ impl<'p> Interp<'p> {
     }
 
     /// A call whose arguments the caller already wrote into `scope` (see `compile::call`).
-    pub(crate) fn run_body(&self, clo: &Closure, body: &super::compile::Body, this: V, scope: Rc<Scope>) -> R<V> {
+    pub(crate) fn run_body(&self, clo: &Closure, body: &super::compile::Body, this: V, scope: Shared<Scope>) -> R<V> {
         let _depth = self.enter()?;
         let cx = Cx {
             scope,
@@ -864,7 +865,7 @@ impl<'p> Interp<'p> {
     }
 
     /// The scope a call of `func` runs in: a new one when it declares names, its closure's own when it declares none.
-    pub(crate) fn fn_scope(&self, func: &Func, env: &Rc<Scope>) -> Rc<Scope> {
+    pub(crate) fn fn_scope(&self, func: &Func, env: &Shared<Scope>) -> Shared<Scope> {
         match func.layout().get() {
             Some(l) if l.names.is_empty() => env.clone(),
             Some(l) => Scope::with_layout(env, l),
@@ -1641,7 +1642,7 @@ impl<'p> Interp<'p> {
                         }
                         E::Getter { key, func } | E::Setter { key, func } => {
                             let k = self.key(&self.eval(key, cx)?)?;
-                            cx.scope.capture();
+                            Scope::capture(&cx.scope);
                             let clo = Closure {
                                 func: func.clone(),
                                 env: cx.scope.clone(),
@@ -1730,7 +1731,7 @@ impl<'p> Interp<'p> {
     /// An object's own keys, in order. A Proxy answers through its `ownKeys` trap, or with its target's keys.
     pub fn own_keys(&self, o: &O) -> R<Vec<Str>> {
         let proxy = match &o.0.borrow().kind {
-            Kind::Proxy(t, h) => Some((t.clone(), h.clone())),
+            Kind::Proxy(p) => Some((p.0.clone(), p.1.clone())),
             _ => None,
         };
         let Some((target, handler)) = proxy else {
@@ -2138,11 +2139,11 @@ impl<'p> Interp<'p> {
             // (a BigInt) is not, so the comparison never turns back on itself.
             (V::Obj(x), V::Obj(y)) => match (Self::is_symbol(x), Self::is_symbol(y)) {
                 (true, false) => match self.to_primitive(b)? {
-                    V::Obj(p) if Self::is_symbol(&p) => Rc::ptr_eq(&x.0, &p.0),
+                    V::Obj(p) if Self::is_symbol(&p) => Shared::ptr_eq(&x.0, &p.0),
                     _ => false,
                 },
                 (false, true) => match self.to_primitive(a)? {
-                    V::Obj(p) if Self::is_symbol(&p) => Rc::ptr_eq(&p.0, &y.0),
+                    V::Obj(p) if Self::is_symbol(&p) => Shared::ptr_eq(&p.0, &y.0),
                     _ => false,
                 },
                 _ => false,
@@ -2443,10 +2444,10 @@ impl<'p> Interp<'p> {
                         Kind::Bytes(_) if Interp::typed_len(o).is_some() => {
                             Err(Interp::typed_values(o).unwrap_or_default())
                         }
-                        Kind::Regex(_, src, flags, _) => Ok(format!(
+                        Kind::Regex(rx) => Ok(format!(
                             "/{}/{}",
-                            super::regexp::escape_source(src),
-                            super::regexp::canonical_flags(flags)
+                            super::regexp::escape_source(&rx.src),
+                            super::regexp::canonical_flags(&rx.flags)
                         )),
                         Kind::Date(t) => Ok(super::builtins::date_to_string(*t)),
                         Kind::Error => Ok(String::new()),
@@ -2613,8 +2614,8 @@ impl<'p> Interp<'p> {
                             drop(d);
                             return self.prim_member(target, key);
                         }
-                        Kind::Proxy(t, h) => {
-                            let (t, h) = (t.clone(), h.clone());
+                        Kind::Proxy(p) => {
+                            let (t, h) = (p.0.clone(), p.1.clone());
                             drop(d);
                             let trap = self.get_str(&h, "get")?;
                             if trap.is_nullish() {
@@ -2635,7 +2636,8 @@ impl<'p> Interp<'p> {
                         // The flags and `source` are `RegExp.prototype`'s accessors: answered here while no built-in
                         // prototype has been changed, and `flags` through the accessor when the object has own
                         // properties that could stand for a flag.
-                        Kind::Regex(_, src, flags, last) if !d.props.contains_key(key) => {
+                        Kind::Regex(rx) if !d.props.contains_key(key) => {
+                            let (src, flags, last) = (&rx.src, &rx.flags, &rx.last);
                             if key == "lastIndex" {
                                 return Ok(last.value());
                             }
@@ -2851,7 +2853,7 @@ impl<'p> Interp<'p> {
     pub fn proxy_parts(&self, v: &V) -> Option<(V, V)> {
         match v {
             V::Obj(o) => match &o.0.borrow().kind {
-                Kind::Proxy(t, h) => Some((t.clone(), h.clone())),
+                Kind::Proxy(p) => Some((p.0.clone(), p.1.clone())),
                 _ => None,
             },
             _ => None,
@@ -2969,7 +2971,7 @@ impl<'p> Interp<'p> {
                 }
                 d = o.0.borrow_mut();
             }
-            if d.frozen {
+            if d.frozen() {
                 drop(d);
                 return self.read_only(target, key);
             }
@@ -3001,7 +3003,7 @@ impl<'p> Interp<'p> {
                         return self.unsupported("writing far past the end of an array (a sparse array)");
                     }
                     if i >= items.len() {
-                        if d.closed || (d.attrs.is_some() && d.stored_attr("length") & super::value::NO_WRITE != 0) {
+                        if d.closed() || (d.attrs.is_some() && d.stored_attr("length") & super::value::NO_WRITE != 0) {
                             drop(d);
                             return self.type_error(format!("Cannot add property {key}, object is not extensible"));
                         }
@@ -3037,8 +3039,8 @@ impl<'p> Interp<'p> {
                 }
             }
             match &d.kind {
-                Kind::Proxy(t, h) => {
-                    let (t, h) = (t.clone(), h.clone());
+                Kind::Proxy(p) => {
+                    let (t, h) = (p.0.clone(), p.1.clone());
                     drop(d);
                     let trap = self.get_str(&h, "set")?;
                     if trap.is_nullish() {
@@ -3065,8 +3067,8 @@ impl<'p> Interp<'p> {
             // and `source` are accessors of `RegExp.prototype` with no setter.
             if matches!(d.kind, Kind::Regex(..)) && !d.props.contains_key(key) {
                 if key == "lastIndex" {
-                    if let Kind::Regex(_, _, _, last) = &mut d.kind {
-                        *last = super::value::LastIndex::new(value);
+                    if let Kind::Regex(rx) = &mut d.kind {
+                        rx.last = super::value::LastIndex::new(value);
                     }
                     return Ok(());
                 }
@@ -3125,7 +3127,7 @@ impl<'p> Interp<'p> {
             None => super::props::intern(key),
         };
         let mut d = o.0.borrow_mut();
-        if d.closed {
+        if d.closed() {
             drop(d);
             return self.type_error(format!("Cannot add property {key}, object is not extensible"));
         }
@@ -3231,17 +3233,7 @@ impl<'p> Interp<'p> {
     }
 
     pub fn new_data() -> Data {
-        Data {
-            kind: Kind::Plain,
-            props: Default::default(),
-            proto: None,
-            frozen: false,
-            closed: false,
-            bare: false,
-            mark: Cell::new(0),
-            attrs: None,
-            slot: Cell::new(super::value::NO_SLOT),
-        }
+        Data::bare_data(Kind::Plain, Default::default(), None)
     }
 }
 
@@ -3337,7 +3329,7 @@ impl<'p> Interp<'p> {
             }
         }
         o.set_own("@@Symbol.toStringTag", V::str("Module"));
-        o.0.borrow_mut().frozen = true;
+        o.0.borrow_mut().set_frozen(true);
         let v = V::Obj(o);
         self.namespaces.borrow_mut().insert(id.to_string(), v.clone());
         v

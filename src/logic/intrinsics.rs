@@ -424,7 +424,7 @@ impl Interp<'_> {
                 }
             }
             "Object.prototype" => {
-                o.0.borrow_mut().bare = true;
+                o.0.borrow_mut().set_bare(true);
                 self.proto_members(o, "Object", None, b.object);
             }
             "Function.prototype" => {
@@ -765,7 +765,7 @@ impl Interp<'_> {
             if let Some(p) = &d.proto {
                 return Some(p.clone());
             }
-            if d.bare {
+            if d.bare() {
                 return None;
             }
             Interp::kind_proto(&d.kind)?
@@ -839,7 +839,7 @@ impl Interp<'_> {
     pub(crate) fn inherited_callee(&self, last: &O, key: &str, receiver: &V) -> R<Callee> {
         let name = {
             let d = last.0.borrow();
-            if d.bare || d.proto.is_some() {
+            if d.bare() || d.proto.is_some() {
                 return Ok(Callee::Value(V::Undef));
             }
             if !self.patched() && !needs_prototype(key) {
@@ -878,7 +878,7 @@ impl Interp<'_> {
     pub(crate) fn inherits(&self, last: &O, key: &str) -> bool {
         let name = {
             let d = last.0.borrow();
-            if d.bare || d.proto.is_some() {
+            if d.bare() || d.proto.is_some() {
                 return false;
             }
             if !self.patched() && !needs_prototype(key) {
@@ -912,7 +912,7 @@ impl Interp<'_> {
     fn inherited_setter_slow(&self, last: &O, key: &str) -> Option<Option<V>> {
         let name = {
             let d = last.0.borrow();
-            if d.bare || d.proto.is_some() {
+            if d.bare() || d.proto.is_some() {
                 return None;
             }
             Interp::kind_proto(&d.kind)?
@@ -984,7 +984,7 @@ impl Interp<'_> {
             }
             return Ok(Some((slot.clone(), bits)));
         }
-        let frozen = if d.frozen { NO_WRITE | NO_CONFIG } else { 0 };
+        let frozen = if d.frozen() { NO_WRITE | NO_CONFIG } else { 0 };
         let gone = d.attrs.is_some() && d.stored_attr(key) & GONE != 0;
         Ok(match &d.kind {
             Kind::Array(items) => {
@@ -1041,9 +1041,7 @@ impl Interp<'_> {
                 "prototype" => Some((Slot::Data(V::Obj(c.prototype.clone())), FIXED)),
                 _ => None,
             },
-            Kind::Regex(.., last) if key == "lastIndex" => {
-                Some((Slot::Data(last.value()), NO_ENUM | NO_CONFIG | frozen))
-            }
+            Kind::Regex(rx) if key == "lastIndex" => Some((Slot::Data(rx.last.value()), NO_ENUM | NO_CONFIG | frozen)),
             Kind::Native(n, Some(_)) if !gone && matches!(key, "length" | "name") => {
                 let n = *n;
                 native_length(n).map(|len| {
@@ -1174,7 +1172,7 @@ impl Interp<'_> {
         }
         let V::Obj(o) = v else { return None };
         let d = o.0.borrow();
-        if !matches!(d.kind, Kind::Plain) || d.proto.is_some() || d.bare || d.attrs.is_some() {
+        if !matches!(d.kind, Kind::Plain) || d.proto.is_some() || d.bare() || d.attrs.is_some() {
             return None;
         }
         let mut desc = Desc::default();
@@ -1199,12 +1197,12 @@ impl Interp<'_> {
             (&desc.value, desc.writable, desc.enumerable, desc.configurable)
         {
             let mut d = o.0.borrow_mut();
-            if matches!(d.kind, Kind::Plain) && !d.frozen && d.attrs.is_none() {
+            if matches!(d.kind, Kind::Plain) && !d.frozen() && d.attrs.is_none() {
                 if let Some(slot @ Slot::Data(_)) = d.props.get_mut(key) {
                     *slot = Slot::Data(v.clone());
                     return Ok(true);
                 }
-                if !d.closed && !d.props.contains_key(key) {
+                if !d.closed() && !d.props.contains_key(key) {
                     d.props.push_new(super::props::intern(key), Slot::Data(v.clone()));
                     return Ok(true);
                 }
@@ -1239,7 +1237,7 @@ impl Interp<'_> {
                 if desc.is_accessor() && i >= len {
                     // A new item that is a getter or a setter: `undefined` among the items, the accessor beside them.
                     let mut d = o.0.borrow_mut();
-                    if d.closed || d.frozen || d.stored_attr("length") & NO_WRITE != 0 {
+                    if d.closed() || d.frozen() || d.stored_attr("length") & NO_WRITE != 0 {
                         return Ok(false);
                     }
                     if i > len + (1 << 20) {
@@ -1266,7 +1264,7 @@ impl Interp<'_> {
                 }
                 if i >= len {
                     let mut d = o.0.borrow_mut();
-                    if d.closed || d.frozen || d.stored_attr("length") & NO_WRITE != 0 {
+                    if d.closed() || d.frozen() || d.stored_attr("length") & NO_WRITE != 0 {
                         return Ok(false);
                     }
                     if i > len + (1 << 20) {
@@ -1308,7 +1306,7 @@ impl Interp<'_> {
         }
         let mut d = o.0.borrow_mut();
         let Some((cur, bits)) = current else {
-            if d.closed || d.frozen {
+            if d.closed() || d.frozen() {
                 return Ok(false);
             }
             let slot = if desc.is_accessor() {
@@ -1365,7 +1363,7 @@ impl Interp<'_> {
                 }
             }
         }
-        if d.frozen {
+        if d.frozen() {
             // Nothing can change, and the checks above found that nothing does.
             return Ok(true);
         }
@@ -1437,7 +1435,7 @@ impl Interp<'_> {
         }
         let fixed = {
             let d = o.0.borrow();
-            d.frozen || d.stored_attr("length") & NO_WRITE != 0
+            d.frozen() || d.stored_attr("length") & NO_WRITE != 0
         };
         if let Some(v) = &desc.value {
             let n = self.to_num(v)?;
@@ -1518,7 +1516,7 @@ impl Interp<'_> {
             d = o.0.borrow_mut();
         }
         self.touch(&d.kind);
-        let frozen = d.frozen;
+        let frozen = d.frozen();
         if d.props.contains_key(key) {
             if frozen || d.stored_attr(key) & NO_CONFIG != 0 {
                 return Ok(false);
@@ -1721,7 +1719,7 @@ impl Interp<'_> {
                 let key = &n[7..];
                 let regex = match this {
                     V::Obj(o) => match &o.0.borrow().kind {
-                        Kind::Regex(_, src, flags, _) => Some((src.clone(), flags.clone())),
+                        Kind::Regex(rx) => Some((rx.src.clone(), rx.flags.clone())),
                         Kind::Builtin("RegExp.prototype") => None,
                         _ => {
                             return self.type_error(format!(
@@ -1831,7 +1829,7 @@ impl Interp<'_> {
                     V::Obj(p) if is_object(&a(0)) => O::new(Kind::Plain, Some(p)),
                     V::Null => {
                         let o = O::new(Kind::Plain, None);
-                        o.0.borrow_mut().bare = true;
+                        o.0.borrow_mut().set_bare(true);
                         o
                     }
                     v => {
@@ -1907,9 +1905,9 @@ impl Interp<'_> {
             "Object.freeze" => {
                 if let V::Obj(o) = &a(0) {
                     self.touch(&o.0.borrow().kind);
-                    let mut d = o.0.borrow_mut();
-                    d.frozen = true;
-                    d.closed = true;
+                    let d = o.0.borrow_mut();
+                    d.set_frozen(true);
+                    d.set_closed(true);
                 }
                 a(0)
             }
@@ -1923,16 +1921,16 @@ impl Interp<'_> {
                             d.set_attr(&k, b | NO_CONFIG);
                         }
                     }
-                    d.closed = true;
+                    d.set_closed(true);
                 }
                 a(0)
             }
             "Object.isFrozen" | "Object.isSealed" => match a(0) {
                 V::Obj(o) => {
-                    if o.0.borrow().frozen {
+                    if o.0.borrow().frozen() {
                         return Ok(Some(V::Bool(true)));
                     }
-                    if !o.0.borrow().closed {
+                    if !o.0.borrow().closed() {
                         return Ok(Some(V::Bool(false)));
                     }
                     let mut all = true;
@@ -2059,7 +2057,7 @@ impl Interp<'_> {
                     || super::typed::TYPED.contains(n)
             }
             Kind::Bound(b) => self.is_constructor(&b.0),
-            Kind::Proxy(t, _) => self.is_constructor(t),
+            Kind::Proxy(p) => self.is_constructor(&p.0),
             _ => false,
         }
     }
@@ -2076,7 +2074,7 @@ impl Interp<'_> {
             }
             return Ok(self.call(&trap, h, vec![t])?.truthy());
         }
-        o.0.borrow_mut().closed = true;
+        o.0.borrow_mut().set_closed(true);
         Ok(true)
     }
 
@@ -2093,7 +2091,7 @@ impl Interp<'_> {
             return Ok(self.call(&trap, h, vec![t])?.truthy());
         }
         let d = o.0.borrow();
-        Ok(!d.closed && !d.frozen)
+        Ok(!d.closed() && !d.frozen())
     }
 
     /// What `String(symbol)` gives: `Symbol(description)`.
@@ -2146,7 +2144,7 @@ impl Interp<'_> {
         }
         {
             let d = o.0.borrow();
-            if d.closed || d.frozen || matches!(d.kind, Kind::Builtin("Object.prototype")) {
+            if d.closed() || d.frozen() || matches!(d.kind, Kind::Builtin("Object.prototype")) {
                 return Ok(false);
             }
         }
@@ -2159,7 +2157,7 @@ impl Interp<'_> {
         }
         let mut d = o.0.borrow_mut();
         self.touch(&d.kind);
-        d.bare = p.is_none();
+        d.set_bare(p.is_none());
         d.proto = p;
         Ok(true)
     }

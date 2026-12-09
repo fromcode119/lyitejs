@@ -3,7 +3,7 @@
 use crate::logic::jstr::Str;
 use std::cell::OnceCell;
 
-use super::{Code, Method, Plan, Reg, I, K, NONE};
+use super::{Code, KeyCache, Method, Plan, Reg, I, K, NONE};
 use crate::logic::compile::{self, keep, NativeSite, StaticSite};
 use crate::logic::ir::{Func, Lit, Op, OpCode, Pat, TplPart, E, S};
 use crate::logic::value::{PropCache, Resolved, V};
@@ -248,7 +248,10 @@ impl Emitter<'_> {
     }
 
     fn key(&mut self, name: &Str) -> u32 {
-        self.k(K::Key(V::Str(name.clone()), name.clone(), PropCache::new(name)))
+        self.k(K::Key(Box::new(KeyCache {
+            name: name.clone(),
+            cache: PropCache::new(name),
+        })))
     }
 
     // ---- statements ------------------------------------------------------------------------------------------
@@ -1249,7 +1252,7 @@ impl Emitter<'_> {
                 self.expr(x, start + i as Reg);
                 self.top = mark;
             }
-            let k = self.k(K::Shape(keys.into_boxed_slice(), OnceCell::new()));
+            let k = self.k(K::Shape(Box::new((keys.into_boxed_slice(), OnceCell::new()))));
             self.ins.push(I::Obj(dst, k, start, values.len() as u16));
             return;
         }
