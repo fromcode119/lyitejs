@@ -468,7 +468,10 @@ impl Shape {
             return Some(s);
         }
         let count = next.map.as_ref().map_or(next.list.len(), |m| m.len());
-        if self.len >= SHARED_KEYS || count >= if self.len == 0 { SHARED_ROOT } else { SHARED_NEXT } || SHARED.with(|n| n.get()) >= SHARED_MAX {
+        if self.len >= SHARED_KEYS
+            || count >= if self.len == 0 { SHARED_ROOT } else { SHARED_NEXT }
+            || SHARED.with(|n| n.get()) >= SHARED_MAX
+        {
             return None;
         }
         SHARED.with(|n| n.set(n.get() + 1));
