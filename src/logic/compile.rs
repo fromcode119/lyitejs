@@ -1069,7 +1069,14 @@ fn compound(
     t: &E,
     resolved: Option<(&Str, &Resolved)>,
 ) -> R<V> {
-    let c = cur.get(it, cx)?;
+    let place = match resolved {
+        Some(_) => None,
+        None => it.member(t, cx)?,
+    };
+    let c = match &place {
+        Some(_) => it.read_place(&place, t, cx)?,
+        None => cur.get(it, cx)?,
+    };
     let rhs = value.get(it, cx)?;
     let v = match (&c, &rhs) {
         (V::Num(x), V::Num(y)) if num_binary(op.bin, *x, *y).is_some() => num_binary(op.bin, *x, *y).unwrap(),
@@ -1078,7 +1085,7 @@ fn compound(
     };
     match resolved {
         Some((n, r)) => set_var(it, t, &cx.scope, n, r, v.clone(), cx)?,
-        None => it.assign_to(t, v.clone(), cx)?,
+        None => it.write_place(place, t, v.clone(), cx)?,
     }
     Ok(v)
 }
@@ -1317,12 +1324,12 @@ pub fn expr(e: &E) -> Ex {
         E::Update { op, prefix, t } => {
             let (E::Var { n, r }, Some(_)) = (&**t, t_resolved(t)) else {
                 // Any other place: read, converted to a number, and written back, as `eval_full` does.
-                let cur = expr(t);
                 let inc = op.code == OpCode::Inc;
                 let prefix = *prefix;
                 return Box::new(move |it, cx| {
-                    let (old, new) = it.step(&cur(it, cx)?, inc)?;
-                    it.assign_to(t, new.clone(), cx)?;
+                    let place = it.member(t, cx)?;
+                    let (old, new) = it.step(&it.read_place(&place, t, cx)?, inc)?;
+                    it.write_place(place, t, new.clone(), cx)?;
                     Ok(if prefix { new } else { old })
                 });
             };
@@ -1361,8 +1368,9 @@ pub fn expr(e: &E) -> Ex {
                         Ok(v)
                     }),
                     None => Box::new(move |it, cx| {
+                        let place = it.member(t, cx)?;
                         let v = value(it, cx)?;
-                        it.assign_to(t, v.clone(), cx)?;
+                        it.write_place(place, t, v.clone(), cx)?;
                         Ok(v)
                     }),
                 };
@@ -1401,7 +1409,11 @@ pub fn expr(e: &E) -> Ex {
                 _ => OpCode::Nullish,
             };
             Box::new(move |it, cx| {
-                let c = cur.get(it, cx)?;
+                let place = it.member(t, cx)?;
+                let c = match &place {
+                    Some(_) => it.read_place(&place, t, cx)?,
+                    None => cur.get(it, cx)?,
+                };
                 let keep = match code {
                     OpCode::And => !c.truthy(),
                     OpCode::Or => c.truthy(),
@@ -1411,7 +1423,7 @@ pub fn expr(e: &E) -> Ex {
                     return Ok(c);
                 }
                 let v = value(it, cx)?;
-                it.assign_to(t, v.clone(), cx)?;
+                it.write_place(place, t, v.clone(), cx)?;
                 Ok(v)
             })
         }

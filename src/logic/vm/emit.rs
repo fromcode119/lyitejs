@@ -89,6 +89,22 @@ fn collect_regs(p: &Pat, out: &mut Vec<u32>) {
     }
 }
 
+/// How a property place names its property: a key written in the code, or one in a register.
+enum Member {
+    Name(u32),
+    Index(Reg),
+}
+
+/// The names a pattern binds, with their registers.
+fn pat_ids<'a>(p: &'a Pat, out: &mut Vec<(&'a Str, u32)>) {
+    match p {
+        Pat::Id { n, r } => out.extend(r.get().and_then(Resolved::reg).map(|x| (n, x))),
+        Pat::Obj { props, .. } => props.iter().for_each(|x| pat_ids(&x.pat, out)),
+        Pat::Arr { items, .. } => items.iter().flatten().for_each(|i| pat_ids(&i.pat, out)),
+        Pat::Target { .. } => {}
+    }
+}
+
 /// A property name written in the code.
 fn literal_key(p: &E) -> Option<&Str> {
     match p {
@@ -601,6 +617,28 @@ impl Emitter<'_> {
         (start, a.len() as u16)
     }
 
+    /// The arguments of a call with a spread among them, gathered into an array in a register.
+    fn spread_list(&mut self, a: &[E]) -> Reg {
+        let list = self.tmp();
+        self.ins.push(I::NewArr(list));
+        for x in a {
+            let mark = self.top;
+            let v = self.tmp();
+            match x {
+                E::Spread { v: inner } => {
+                    self.expr(inner, v);
+                    self.ins.push(I::SpreadArr(list, v));
+                }
+                x => {
+                    self.expr(x, v);
+                    self.ins.push(I::Push(list, v));
+                }
+            }
+            self.top = mark;
+        }
+        list
+    }
+
     fn fallback(&mut self, e: &E, dst: Reg) {
         let k = self.k(K::Ex(compile::expr(e)));
         self.ins.push(I::Ex(dst, k));
@@ -698,6 +736,17 @@ impl Emitter<'_> {
                         site,
                         exit: NONE,
                     });
+                    if a.iter().any(|x| matches!(x, E::Spread { .. })) {
+                        let list = self.spread_list(a);
+                        self.ins.push(I::CallA {
+                            dst,
+                            f,
+                            obj: b,
+                            list,
+                            method: true,
+                        });
+                        return;
+                    }
                     let (args, n) = self.args(a);
                     self.ins.push(I::CallM {
                         dst,
@@ -713,6 +762,17 @@ impl Emitter<'_> {
                     self.expr(callee, fr);
                     let node = self.k(K::Node(keep(callee)));
                     self.ins.push(I::CheckFn(fr, node));
+                    if a.iter().any(|x| matches!(x, E::Spread { .. })) {
+                        let list = self.spread_list(a);
+                        self.ins.push(I::CallA {
+                            dst,
+                            f: fr,
+                            obj: fr,
+                            list,
+                            method: false,
+                        });
+                        return;
+                    }
                     let (args, n) = self.args(a);
                     self.ins.push(I::Call { dst, f: fr, args, n });
                 }
@@ -723,6 +783,11 @@ impl Emitter<'_> {
                 self.expr(f, fr);
                 let node = self.k(K::Node(keep(&**f)));
                 self.ins.push(I::CheckCtor(fr, node));
+                if a.iter().any(|x| matches!(x, E::Spread { .. })) {
+                    let list = self.spread_list(a);
+                    self.ins.push(I::NewA { dst, f: fr, list });
+                    return;
+                }
                 let (args, n) = self.args(a);
                 self.ins.push(I::New { dst, f: fr, args, n });
             }
@@ -754,6 +819,15 @@ impl Emitter<'_> {
             },
             E::Update { op, prefix, t } => {
                 let inc = op.code == OpCode::Inc;
+                if matches!(&**t, E::Get { .. }) {
+                    // The place is worked out once: read, stepped, and written back.
+                    let (b, m) = self.member(t, &[]);
+                    let c = self.tmp();
+                    self.read_member(c, b, &m);
+                    self.ins.push(I::Step(dst, c, inc, *prefix));
+                    self.write_member(b, &m, c);
+                    return;
+                }
                 let E::Var { n, r } = &**t else {
                     unreachable!("an update the plan keeps")
                 };
@@ -838,6 +912,76 @@ impl Emitter<'_> {
                 });
             }
             E::Assign { op, t, v } => self.assign(op, t, v, dst),
+            E::Arr { items } if items.iter().any(|x| matches!(x, E::Spread { .. })) => {
+                let list = self.spread_list(items);
+                self.ins.push(I::Move(dst, list));
+            }
+            E::El(el) => {
+                let ty = self.tmp();
+                self.expr(&el.ty, ty);
+                // The props object and the key, in two registers in a row.
+                let props = self.tmps(2);
+                self.ins.push(I::ElInit(props, props + 1));
+                for item in el.props.iter() {
+                    let mark = self.top;
+                    match item {
+                        E::Prop { key, v } => match literal_key(key) {
+                            Some(name) => {
+                                let value = self.tmp();
+                                self.expr(v, value);
+                                let k = self.key(name);
+                                self.ins.push(I::ElProp(props, props + 1, k, value));
+                            }
+                            None => {
+                                let name = self.tmp();
+                                self.expr(key, name);
+                                let value = self.tmp();
+                                self.expr(v, value);
+                                self.ins.push(I::ElPropIdx(props, props + 1, name, value));
+                            }
+                        },
+                        E::Spread { v } => {
+                            let value = self.tmp();
+                            self.expr(v, value);
+                            self.ins.push(I::ElSpread(props, props + 1, value));
+                        }
+                        _ => unreachable!("an attribute the plan keeps"),
+                    }
+                    self.top = mark;
+                }
+                if el.children.iter().any(|x| matches!(x, E::Spread { .. })) {
+                    let args = self.spread_list(&el.children);
+                    self.ins.push(I::ElMake {
+                        dst,
+                        ty,
+                        props,
+                        args,
+                        n: 0,
+                        list: true,
+                    });
+                } else {
+                    let (args, n) = self.args(&el.children);
+                    self.ins.push(I::ElMake {
+                        dst,
+                        ty,
+                        props,
+                        args,
+                        n,
+                        list: false,
+                    });
+                }
+            }
+            E::Delete { t } => match &**t {
+                E::Get { o, p, .. } => {
+                    let b = self.operand(o, &[p]);
+                    let key = self.operand(p, &[]);
+                    self.ins.push(I::Delete(dst, b, key));
+                }
+                _ => {
+                    let k = self.k(K::Val(V::Bool(true)));
+                    self.ins.push(I::Val(dst, k));
+                }
+            },
             E::Arr { items } => {
                 let (start, n) = self.args(items);
                 self.ins.push(I::Arr(dst, start, n));
@@ -999,6 +1143,17 @@ impl Emitter<'_> {
                             });
                         }
                     }
+                    if a.iter().any(|x| matches!(x, E::Spread { .. })) {
+                        let list = self.spread_list(a);
+                        self.ins.push(I::CallA {
+                            dst: t,
+                            f: fr,
+                            obj: b,
+                            list,
+                            method: true,
+                        });
+                        return t;
+                    }
                     let (args, n) = self.args(a);
                     self.ins.push(I::CallM {
                         dst: t,
@@ -1021,6 +1176,17 @@ impl Emitter<'_> {
                 }
                 let node = self.k(K::Node(keep(&**f)));
                 self.ins.push(I::CheckFn(fr, node));
+                if a.iter().any(|x| matches!(x, E::Spread { .. })) {
+                    let list = self.spread_list(a);
+                    self.ins.push(I::CallA {
+                        dst: t,
+                        f: fr,
+                        obj: fr,
+                        list,
+                        method: false,
+                    });
+                    return t;
+                }
                 let (args, n) = self.args(a);
                 self.ins.push(I::Call { dst: t, f: fr, args, n });
                 t
@@ -1034,8 +1200,19 @@ impl Emitter<'_> {
     }
 
     fn object(&mut self, props: &[E], dst: Reg) {
-        let spread = props.iter().any(|p| matches!(p, E::Spread { .. }));
-        if !spread {
+        let computed = props
+            .iter()
+            .any(|p| !matches!(p, E::Prop { key, .. } if literal_key(key).is_some()));
+        let mut seen: Vec<&Str> = Vec::new();
+        let distinct = props.iter().all(|p| match p {
+            E::Prop { key, .. } => literal_key(key).is_some_and(|k| {
+                let fresh = !seen.contains(&k);
+                seen.push(k);
+                fresh
+            }),
+            _ => false,
+        });
+        if !computed && distinct {
             let mut keys = Vec::with_capacity(props.len());
             let values: Vec<&E> = props
                 .iter()
@@ -1063,10 +1240,28 @@ impl Emitter<'_> {
             let after = props[i + 1..].iter().filter(|p| matches!(p, E::Prop { .. })).count() as u16;
             let v = self.tmp();
             match p {
-                E::Prop { key, v: x } => {
-                    self.expr(x, v);
-                    let k = self.key(literal_key(key).expect("a key the plan keeps"));
-                    self.ins.push(I::Put(o, k, v));
+                E::Prop { key, v: x } => match literal_key(key) {
+                    Some(name) => {
+                        self.expr(x, v);
+                        let k = self.key(name);
+                        self.ins.push(I::Put(o, k, v));
+                    }
+                    None => {
+                        let name = v;
+                        self.expr(key, name);
+                        self.ins.push(I::ToKey(name));
+                        let value = self.tmp();
+                        self.expr(x, value);
+                        self.ins.push(I::PutIdx(o, name, value));
+                    }
+                },
+                E::Getter { key, func } | E::Setter { key, func } => {
+                    self.expr(key, v);
+                    self.ins.push(I::ToKey(v));
+                    let f = self.tmp();
+                    let k = self.k(K::Func(keep(func)));
+                    self.ins.push(I::Closure(f, k));
+                    self.ins.push(I::Accessor(o, v, f, matches!(p, E::Getter { .. })));
                 }
                 E::Spread { v: x } => {
                     self.expr(x, v);
@@ -1077,6 +1272,41 @@ impl Emitter<'_> {
             self.top -= 1;
         }
         self.ins.push(I::Move(dst, o));
+    }
+
+    /// `o[k] = v`, `o[k] += v`, `o[k] ||= v`: the object and the key are worked out first, once.
+    fn assign_member(&mut self, op: &Op, t: &E, v: &E, dst: Reg) {
+        let (b, m) = self.member(t, &[v]);
+        if op.code == OpCode::Assign {
+            let tv = self.tmp();
+            self.expr(v, tv);
+            self.write_member(b, &m, tv);
+            self.ins.push(I::Move(dst, tv));
+            return;
+        }
+        let c = self.tmp();
+        self.read_member(c, b, &m);
+        if matches!(&**op, "&&=" | "||=" | "??=") {
+            let end = self.label();
+            self.ins.push(I::Move(dst, c));
+            self.ins.push(match &**op {
+                "&&=" => I::JmpF(c, end as u32),
+                "||=" => I::JmpT(c, end as u32),
+                _ => I::JmpNotNullish(c, end as u32),
+            });
+            let tv = self.tmp();
+            self.expr(v, tv);
+            self.write_member(b, &m, tv);
+            self.ins.push(I::Move(dst, tv));
+            self.place(end);
+            return;
+        }
+        let text = &op[..op.len() - 1];
+        let k = self.k(K::BinOp(op.bin, keep(text)));
+        let rv = self.operand(v, &[]);
+        self.ins.push(I::Bin(c, c, rv, k));
+        self.write_member(b, &m, c);
+        self.ins.push(I::Move(dst, c));
     }
 
     /// Writes the value in `v` to a place, as `Interp::assign_to` does (a property's object and key evaluated
@@ -1125,7 +1355,60 @@ impl Emitter<'_> {
         }
     }
 
+    /// The object and the key of a property place, each worked out once, in registers (or, for a key written in
+    /// the code, its place among the constants), with `after` the code that runs before the place is used.
+    fn member(&mut self, t: &E, after: &[&E]) -> (Reg, Member) {
+        let E::Get { o, p, .. } = t else {
+            unreachable!("a property place the plan keeps")
+        };
+        let mut hazards: Vec<&E> = vec![&**p];
+        hazards.extend(after.iter().copied());
+        let b = self.operand(o, &hazards);
+        match literal_key(p) {
+            Some(name) => {
+                let k = self.key(name);
+                (b, Member::Name(k))
+            }
+            None => {
+                let key = self.operand(p, after);
+                (b, Member::Index(key))
+            }
+        }
+    }
+
+    fn read_member(&mut self, dst: Reg, b: Reg, m: &Member) {
+        self.ins.push(match *m {
+            Member::Name(k) => I::Get(dst, b, k),
+            Member::Index(key) => I::GetIdx(dst, b, key),
+        });
+    }
+
+    fn write_member(&mut self, b: Reg, m: &Member, v: Reg) {
+        self.ins.push(match *m {
+            Member::Name(k) => I::Set(b, k, v),
+            Member::Index(key) => I::SetIdx(b, key, v),
+        });
+    }
+
     fn assign(&mut self, op: &Op, t: &E, v: &E, dst: Reg) {
+        if matches!(t, E::Get { .. }) {
+            return self.assign_member(op, t, v, dst);
+        }
+        if let E::Pattern { pat } = t {
+            let tv = self.tmp();
+            self.expr(v, tv);
+            let mut names = Vec::new();
+            pat_ids(pat, &mut names);
+            if let Some((n, _)) = names.iter().find(|(_, r)| !self.declared(*r)) {
+                let k = self.name(n);
+                self.ins.push(I::Tdz(k));
+                return;
+            }
+            self.ins.push(I::Move(dst, tv));
+            let k = self.k(K::Pat(keep(&**pat)));
+            self.ins.push(I::BindRegs(k, tv));
+            return;
+        }
         // `x = v` into a name's register: the value goes straight there.
         if op.code == OpCode::Assign {
             if let Some(reg) = reg_of(t) {

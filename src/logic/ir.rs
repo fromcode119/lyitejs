@@ -410,15 +410,10 @@ impl Func {
         (params, body)
     }
 
-    /// The program text of the parameters and of the body, for each part read from the program file (whether or not
-    /// it has been parsed since); `None` for a part that was read with its declaration.
-    pub(crate) fn texts(&self) -> [Option<Vec<u8>>; 2] {
-        [self.params.text(), self.body.text()]
-    }
-
-    /// The body, parsed, without laying the function out.
-    pub(crate) fn body_unlaid(&self) -> &[S] {
-        self.body.get()
+    /// Runs `f` on the parameters and the body without keeping them: what a part read only to be looked at costs
+    /// nothing once `f` returns.
+    pub(crate) fn look<R>(&self, f: impl FnOnce(&[Param], &[S]) -> R) -> R {
+        self.params.with(|params| self.body.with(|body| f(params, body)))
     }
 
     /// Records the scopes around the function; it is laid out when it is first used.

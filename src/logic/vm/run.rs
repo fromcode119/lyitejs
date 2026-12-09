@@ -19,6 +19,17 @@ fn take(v: &mut V) -> V {
 }
 
 /// A call of `f` from the machine, with its arguments in registers (each taken by the call that keeps it).
+/// The items of the array a call's arguments were gathered into.
+fn items_of(list: &V) -> Vec<V> {
+    match list {
+        V::Obj(o) => match &o.0.borrow().kind {
+            Kind::Array(items) => items.clone(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
 pub(crate) fn call(it: &Interp<'_>, f: &V, this: V, args: &mut [V]) -> R<V> {
     enum Target {
         Closure(Rc<crate::logic::value::Closure>),
@@ -336,6 +347,124 @@ fn exec(
                 };
                 set!(dst, v);
             }
+            I::CallA {
+                dst,
+                f,
+                obj,
+                list,
+                method,
+            } => {
+                let mut items = items_of(r!(list));
+                let v = if method {
+                    let this = r!(obj).clone();
+                    // SAFETY: the `Lookup` into `f` wrote it.
+                    match unsafe { pend.add(f as usize).read() } {
+                        Pending::Known(group, name) => it.call_native_in(group, name, this, &items)?,
+                        Pending::Native(name) => it.call_native(name, this, &items)?,
+                        Pending::Value => call(it, r!(f), this, &mut items)?,
+                    }
+                } else {
+                    call(it, r!(f), V::Undef, &mut items)?
+                };
+                set!(dst, v);
+            }
+            I::NewA { dst, f, list } => {
+                let items = items_of(r!(list));
+                let v = it.construct(r!(f), items)?;
+                set!(dst, v);
+            }
+            I::ElInit(p, k) => {
+                set!(p, V::Obj(O::new(Kind::Plain, None)));
+                set!(k, V::Null);
+            }
+            I::ElProp(p, key, x, v) => {
+                let K::Key(_, name, _) = k!(x) else { unreachable!() };
+                let value = take(r!(v));
+                let V::Obj(props) = r!(p).clone() else { unreachable!() };
+                // SAFETY: `key` is a register of this frame, apart from the ones the call reads.
+                it.element_prop(&props, unsafe { &mut *regs.add(key as usize) }, name, value)?;
+            }
+            I::ElPropIdx(p, key, name, v) => {
+                let name = it.key(r!(name))?;
+                let value = take(r!(v));
+                let V::Obj(props) = r!(p).clone() else { unreachable!() };
+                // SAFETY: as for `ElProp`.
+                it.element_prop(&props, unsafe { &mut *regs.add(key as usize) }, &name, value)?;
+            }
+            I::ElSpread(p, key, v) => {
+                let V::Obj(props) = r!(p).clone() else { unreachable!() };
+                let src = r!(v).clone();
+                // SAFETY: as for `ElProp`.
+                it.element_spread(&props, unsafe { &mut *regs.add(key as usize) }, &src)?;
+            }
+            I::ElMake {
+                dst,
+                ty,
+                props,
+                args,
+                n,
+                list,
+            } => {
+                let kids: Vec<V> = if list {
+                    items_of(r!(args))
+                } else {
+                    (0..n).map(|i| take(r!(args + i))).collect()
+                };
+                let V::Obj(p) = r!(props).clone() else { unreachable!() };
+                let key = r!(props + 1).clone();
+                let v = it.element_made(r!(ty).clone(), p, key, kids)?;
+                set!(dst, v);
+            }
+            I::ToKey(r) => {
+                let key = it.key(r!(r))?;
+                set!(r, V::Str(key));
+            }
+            I::PutIdx(o, k, s) => {
+                let key = it.key(r!(k))?;
+                let v = take(r!(s));
+                if let V::Obj(ob) = &*r!(o) {
+                    ob.set_own_rc(&key, v);
+                }
+            }
+            I::Accessor(o, k, f, getter) => {
+                let key = it.key(r!(k))?;
+                let f = r!(f).clone();
+                if let V::Obj(ob) = &*r!(o) {
+                    // `get x()` and `set x(v)` of one literal make one property with both.
+                    let (mut get, mut set) = match ob.0.borrow().props.get(&key) {
+                        Some(Slot::Accessor(g, s)) => (g.clone(), s.clone()),
+                        _ => (None, None),
+                    };
+                    if getter {
+                        get = Some(f);
+                    } else {
+                        set = Some(f);
+                    }
+                    ob.0.borrow_mut().props.insert(key, Slot::Accessor(get, set));
+                }
+            }
+            I::NewArr(d) => set!(d, V::Obj(O::new(Kind::Array(Vec::new()), None))),
+            I::Push(a, s) => {
+                let v = take(r!(s));
+                if let V::Obj(o) = &*r!(a) {
+                    if let Kind::Array(items) = &mut o.0.borrow_mut().kind {
+                        items.push(v);
+                    }
+                }
+            }
+            I::SpreadArr(a, s) => {
+                let more = it.iterate(r!(s))?;
+                if let V::Obj(o) = &*r!(a) {
+                    if let Kind::Array(items) = &mut o.0.borrow_mut().kind {
+                        items.extend(more);
+                    }
+                }
+            }
+            I::Delete(d, o, k) => {
+                let key = it.key(r!(k))?;
+                let v = it.delete_value(r!(o), &key)?;
+                set!(d, v);
+            }
             I::New { dst, f, args, n } => {
                 let list: Vec<V> = (0..n).map(|i| take(r!(args + i))).collect();
                 let v = it.construct(r!(f), list)?;
@@ -630,7 +759,7 @@ fn exec(
             I::BindRegs(x, s) => {
                 let K::Pat(pat) = k!(x) else { unreachable!() };
                 let v = take(r!(s));
-                bind_regs(it, regs, pat, v)?;
+                bind_regs(it, cx, regs, pat, v)?;
             }
             I::Ret(s) => return Ok(Exit::Ret(take(r!(s)))),
             I::RetUndef => return Ok(Exit::Ret(V::Undef)),
@@ -644,16 +773,24 @@ fn exec(
     }
 }
 
-/// Binds `v` to a pattern whose names are registers of the frame (`plan::simple`), as the compiled closure binds it.
-fn bind_regs(it: &Interp<'_>, regs: *mut V, pat: &Pat, v: V) -> R<()> {
+/// Binds `v` to a pattern (`plan::simple`) whose names are registers of the frame, as the compiled closure binds it;
+/// in an assignment, a name that is not one is a variable of a scope around the function, assigned there.
+fn bind_regs(it: &Interp<'_>, cx: &Cx, regs: *mut V, pat: &Pat, v: V) -> R<()> {
     match pat {
-        Pat::Id { r, .. } => {
-            let reg = r
-                .get()
-                .and_then(Resolved::reg)
-                .expect("a name the plan keeps in a register");
-            // SAFETY: a register of this frame.
-            unsafe { *regs.add(reg as usize) = v };
+        Pat::Id { n, r } => {
+            match r.get().and_then(Resolved::reg) {
+                // SAFETY: a register of this frame.
+                Some(reg) => unsafe { *regs.add(reg as usize) = v },
+                None => {
+                    let done = match r.get() {
+                        Some(r) => cx.scope.set_resolved(r, n, v),
+                        None => cx.scope.assign(n, v),
+                    };
+                    if !done {
+                        return Err(it.name_error(&cx.scope, n));
+                    }
+                }
+            }
             Ok(())
         }
         Pat::Obj { props, .. } => {
@@ -669,7 +806,7 @@ fn bind_regs(it: &Interp<'_>, regs: *mut V, pat: &Pat, v: V) -> R<()> {
                     Some(x) => x,
                     None => it.get_str(&v, &p.key)?,
                 };
-                bind_regs(it, regs, &p.pat, item)?;
+                bind_regs(it, cx, regs, &p.pat, item)?;
             }
             Ok(())
         }
@@ -686,7 +823,7 @@ fn bind_regs(it: &Interp<'_>, regs: *mut V, pat: &Pat, v: V) -> R<()> {
             if let Some(values) = direct {
                 for (item, x) in items.iter().zip(values) {
                     if let Some(item) = item {
-                        bind_regs(it, regs, &item.pat, x)?;
+                        bind_regs(it, cx, regs, &item.pat, x)?;
                     }
                 }
                 return Ok(());
@@ -698,7 +835,7 @@ fn bind_regs(it: &Interp<'_>, regs: *mut V, pat: &Pat, v: V) -> R<()> {
                 |i, fetch| {
                     let x = fetch()?;
                     match &items[i] {
-                        Some(item) => bind_regs(it, regs, &item.pat, x),
+                        Some(item) => bind_regs(it, cx, regs, &item.pat, x),
                         None => Ok(()),
                     }
                 },

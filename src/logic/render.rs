@@ -452,40 +452,49 @@ impl<'p> Interp<'p> {
                 E::Prop { key: k, v } => {
                     let k = self.key(&self.eval(k, cx)?)?;
                     let value = self.eval(v, cx)?;
-                    if &*k == "key" {
-                        key = if matches!(value, V::Undef) {
-                            V::Null
-                        } else {
-                            V::Str(self.to_str(&value)?)
-                        };
-                    } else {
-                        p.set_own(&k, value);
-                    }
+                    self.element_prop(&p, &mut key, &k, value)?;
                 }
                 E::Spread { v } => {
                     let src = self.eval(v, cx)?;
-                    if let V::Obj(s) = &src {
-                        for k in s.keys() {
-                            let value = self.get_str(&src, &k)?;
-                            if &*k == "key" {
-                                key = if matches!(value, V::Undef) {
-                                    V::Null
-                                } else {
-                                    V::Str(self.to_str(&value)?)
-                                };
-                            } else {
-                                p.set_own(&k, value);
-                            }
-                        }
-                    }
+                    self.element_spread(&p, &mut key, &src)?;
                 }
                 _ => return self.unsupported("JSX attribute"),
             }
         }
         let kids = self.args(children, cx)?;
-        self.with_children(&p, kids);
-        self.default_props(&ty, &p)?;
-        Ok(self.make_element(ty, p, key))
+        self.element_made(ty, p, key, kids)
+    }
+
+    /// One attribute of an element being made: `key` is the element's key, every other name a prop.
+    pub(crate) fn element_prop(&self, props: &O, key: &mut V, name: &str, value: V) -> R<()> {
+        if name == "key" {
+            *key = if matches!(value, V::Undef) {
+                V::Null
+            } else {
+                V::Str(self.to_str(&value)?)
+            };
+        } else {
+            props.set_own(name, value);
+        }
+        Ok(())
+    }
+
+    /// `{...src}` among the attributes of an element being made.
+    pub(crate) fn element_spread(&self, props: &O, key: &mut V, src: &V) -> R<()> {
+        if let V::Obj(s) = src {
+            for k in s.keys() {
+                let value = self.get_str(src, &k)?;
+                self.element_prop(props, key, &k, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The element, once its type, attributes and children are known.
+    pub(crate) fn element_made(&self, ty: V, props: O, key: V, kids: Vec<V>) -> R<V> {
+        self.with_children(&props, kids);
+        self.default_props(&ty, &props)?;
+        Ok(self.make_element(ty, props, key))
     }
 
     fn element_parts(&self, el: &V) -> Option<(V, V)> {

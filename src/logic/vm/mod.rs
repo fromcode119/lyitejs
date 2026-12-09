@@ -9,6 +9,7 @@
 //! as they always did (`plan`).
 
 mod emit;
+mod free;
 mod plan;
 mod run;
 
@@ -129,6 +130,54 @@ pub(crate) enum I {
         exit: u32,
         node: u32,
     },
+    /// A call whose arguments are the items of the array in `list` (some of them spread): of the method a `Lookup`
+    /// into `f` found on `obj` when `method` is set, else of a value.
+    CallA {
+        dst: Reg,
+        f: Reg,
+        obj: Reg,
+        list: Reg,
+        method: bool,
+    },
+    /// `new` with the items of the array in `list` as the arguments.
+    NewA {
+        dst: Reg,
+        f: Reg,
+        list: Reg,
+    },
+    /// An empty array being made, for a list with a spread in it.
+    NewArr(Reg),
+    /// A value added to the array being made.
+    Push(Reg, Reg),
+    /// `...v` added to the array being made.
+    SpreadArr(Reg, Reg),
+    /// An element being made: its props object and its key (`null` until one is given).
+    ElInit(Reg, Reg),
+    /// An attribute written in the code: the props object, the key, the name's place, the value.
+    ElProp(Reg, Reg, u32, Reg),
+    /// An attribute whose name is computed.
+    ElPropIdx(Reg, Reg, Reg, Reg),
+    /// `{...v}` among the attributes.
+    ElSpread(Reg, Reg, Reg),
+    /// The element: into the first, its type, props and key, and its children (in `n` registers from `args`, or in
+    /// the array in `args` when `list` is set).
+    ElMake {
+        dst: Reg,
+        ty: Reg,
+        props: Reg,
+        args: Reg,
+        n: u16,
+        list: bool,
+    },
+    /// The register's value made a property key, where a computed key is worked out before the value after it.
+    ToKey(Reg),
+    /// A key written into an object being made, its name computed.
+    PutIdx(Reg, Reg, Reg),
+    /// A getter (or a setter) written into an object being made: the object, the name, the function, whether it
+    /// gets.
+    Accessor(Reg, Reg, Reg, bool),
+    /// `delete o[k]`.
+    Delete(Reg, Reg, Reg),
     /// A call of the method a `Lookup` into `f` found, on `obj`.
     CallM {
         dst: Reg,

@@ -10,7 +10,7 @@
 use crate::logic::jstr::Str;
 use std::collections::HashSet;
 
-use super::super::ir::{Cls, Func, Lit, Param, Pat, TplPart, E, S};
+use super::super::ir::{Cls, Func, Lit, OpCode, Param, Pat, TplPart, E, S};
 
 /// What the machine makes of a function, decided when the function is laid out.
 pub struct Plan {
@@ -245,7 +245,10 @@ impl Planner<'_> {
 
     fn exprs(&mut self, list: &[E]) {
         for e in list {
-            self.expr(e);
+            match e {
+                E::Spread { v } => self.expr(v),
+                e => self.expr(e),
+            }
         }
     }
 
@@ -264,7 +267,7 @@ impl Planner<'_> {
                 self.expr(o);
                 self.expr(p);
             }
-            E::Call { f, a, .. } if callable(f) && !a.iter().any(|x| matches!(x, E::Spread { .. })) => {
+            E::Call { f, a, .. } if callable(f) => {
                 match &**f {
                     E::Get { o, p, .. } => {
                         self.expr(o);
@@ -274,7 +277,7 @@ impl Planner<'_> {
                 }
                 self.exprs(a);
             }
-            E::New { f, a } if !a.iter().any(|x| matches!(x, E::Spread { .. })) => {
+            E::New { f, a } => {
                 self.expr(f);
                 self.exprs(a);
             }
@@ -285,6 +288,17 @@ impl Planner<'_> {
             }
             E::Un { op, a } if matches!(&**op, "typeof" | "!" | "-" | "+" | "~" | "void") => self.expr(a),
             E::Update { t, .. } if matches!(**t, E::Var { .. }) => {}
+            E::Update { t, .. } if assignable(t) => {
+                if let E::Get { o, p, .. } = &**t {
+                    self.expr(o);
+                    self.expr(p);
+                }
+            }
+            E::Assign { op, t, v }
+                if op.code == OpCode::Assign && matches!(&**t, E::Pattern { pat } if self.bound(pat)) =>
+            {
+                self.expr(v);
+            }
             E::Seq { items } | E::Chain { items, .. } => self.exprs(items),
             E::Logic { a, b, .. } | E::Bin { a, b, .. } => {
                 self.expr(a);
@@ -297,14 +311,40 @@ impl Planner<'_> {
                 }
                 self.expr(v);
             }
-            E::Arr { items } if !items.iter().any(|x| matches!(x, E::Spread { .. })) => self.exprs(items),
-            E::Obj { props } if plain_object(props) => {
+            E::Arr { items } => self.exprs(items),
+            E::Delete { t } if matches!(&**t, E::Get { o, opt: false, chain: false, .. } if !matches!(**o, E::Super)) => {
+                if let E::Get { o, p, .. } = &**t {
+                    self.expr(o);
+                    self.expr(p);
+                }
+            }
+            E::Delete { t } if !matches!(**t, E::Get { .. }) => {}
+            E::Obj { props } => {
                 for p in props.iter() {
                     match p {
-                        E::Prop { v, .. } | E::Spread { v } => self.expr(v),
+                        E::Prop { key, v } => {
+                            self.expr(key);
+                            self.expr(v);
+                        }
+                        E::Getter { key, .. } | E::Setter { key, .. } => self.expr(key),
+                        E::Spread { v } => self.expr(v),
                         _ => {}
                     }
                 }
+            }
+            E::El(el) if el.props.iter().all(|p| matches!(p, E::Prop { .. } | E::Spread { .. })) => {
+                self.expr(&el.ty);
+                for p in el.props.iter() {
+                    match p {
+                        E::Prop { key, v } => {
+                            self.expr(key);
+                            self.expr(v);
+                        }
+                        E::Spread { v } => self.expr(v),
+                        _ => {}
+                    }
+                }
+                self.exprs(&el.children);
             }
             E::Tpl { parts } => {
                 for p in parts.iter() {
@@ -339,32 +379,6 @@ fn simple(p: &Pat) -> bool {
         }
         Pat::Target { .. } => false,
     }
-}
-
-/// An object literal the machine makes itself: keys written in the code, and spreads; without a spread, no key
-/// twice.
-fn plain_object(props: &[E]) -> bool {
-    let mut keys: Vec<&str> = Vec::new();
-    let mut spread = false;
-    for p in props {
-        match p {
-            E::Prop { key: k, .. } => match &**k {
-                E::Lit(Lit::Prim(super::super::value::V::Str(s))) => keys.push(s),
-                _ => return false,
-            },
-            E::Spread { .. } => spread = true,
-            _ => return false,
-        }
-    }
-    if !spread {
-        let mut sorted = keys.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        if sorted.len() != keys.len() {
-            return false;
-        }
-    }
-    true
 }
 
 /// A callee the machine calls itself: a value, or a property of a value (not of `super`).
@@ -512,121 +526,17 @@ impl Names<'_> {
     }
 }
 
-/// Every name a function reads or declares: from its text in the program file when it has one (without parsing
-/// it), from its nodes otherwise.
+/// Every name a function reads from outside itself (see `free`).
 pub(crate) fn func_names(f: &Func, out: &mut HashSet<Str>) {
-    let [params, body] = f.texts();
-    match params {
-        Some(text) => scan_names(&text, out),
-        None => {
-            for p in f.params() {
-                visit_pat(&p.pat, &mut Names::each(out));
-                if let Some(d) = &p.def {
-                    visit_expr(d, &mut Names::each(out));
-                }
-            }
-        }
-    }
-    match body {
-        Some(text) => scan_names(&text, out),
-        None => visit_stmts(f.body_unlaid(), &mut Names::each(out)),
-    }
+    super::free::free_names(f, out);
 }
 
-fn class_names(c: &Cls, out: &mut HashSet<Str>) {
-    if let Some(n) = &c.self_name {
-        out.insert(n.clone());
-    }
-    let mut each = Names::each(out);
-    if let Some(e) = &c.ext {
-        visit_expr(e, &mut each);
-    }
-    for d in c.decorators.iter() {
-        visit_expr(d, &mut each);
-    }
-    for m in c.member_decorators.iter() {
-        for d in m.ds.iter() {
-            visit_expr(d, &mut each);
-        }
-    }
-    for f in c.fields.iter().chain(c.static_fields.iter()) {
-        if let Some(v) = &f.v {
-            visit_expr(v, &mut each);
-        }
-        if let Some(b) = &f.block {
-            visit_stmts(b, &mut each);
-        }
-    }
-    for m in c.computed.iter() {
-        visit_expr(&m.key, &mut each);
-        each(Node::Func(&m.f));
-    }
-    if let Some(f) = &c.ctor {
-        each(Node::Func(f));
-    }
-    for f in c
-        .methods
-        .values()
-        .chain(c.getters.values())
-        .chain(c.setters.values())
-        .chain(c.statics.values())
-        .chain(c.static_getters.values())
-        .chain(c.static_setters.values())
-    {
-        each(Node::Func(f));
-    }
-}
-
-/// The names in a function's program text: the values of its `n`, `rest` and `selfName` keys, the only keys a
-/// variable is written under (more than that is harmless: an extra name only stays in the scope).
-fn scan_names(text: &[u8], out: &mut HashSet<Str>) {
-    let mut i = 0;
-    let string_end = |mut j: usize| -> usize {
-        while j < text.len() && text[j] != b'"' {
-            j += if text[j] == b'\\' { 2 } else { 1 };
-        }
-        j.min(text.len())
-    };
-    while i < text.len() {
-        if text[i] != b'"' {
-            i += 1;
-            continue;
-        }
-        let start = i + 1;
-        let end = string_end(start);
-        let key = &text[start..end];
-        i = end + 1;
-        let mut j = i;
-        while j < text.len() && text[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if text.get(j) != Some(&b':') || !matches!(key, b"n" | b"rest" | b"selfName") {
-            continue;
-        }
-        j += 1;
-        while j < text.len() && text[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if text.get(j) != Some(&b'"') {
-            continue;
-        }
-        let vstart = j + 1;
-        let vend = string_end(vstart);
-        let raw = &text[vstart..vend];
-        let name: Option<String> = if raw.contains(&b'\\') {
-            serde_json::from_slice(&text[j..(vend + 1).min(text.len())]).ok()
-        } else {
-            std::str::from_utf8(raw).ok().map(str::to_string)
-        };
-        if let Some(n) = name {
-            out.insert(Str::from(n));
-        }
-        i = vend + 1;
-    }
+pub(crate) fn class_names(c: &Cls, out: &mut HashSet<Str>) {
+    super::free::class_free_names(c, out);
 }
 
 /// What a walk over a body meets: a name, a function or a class (whose insides it does not walk).
-enum Node<'a> {
+pub(crate) enum Node<'a> {
     Name(&'a Str),
     Func(&'a Func),
     Class(&'a Cls),
@@ -695,7 +605,7 @@ fn visit_stmts(body: &[S], f: &mut dyn FnMut(Node<'_>)) {
     }
 }
 
-fn visit_pat(p: &Pat, f: &mut dyn FnMut(Node<'_>)) {
+pub(crate) fn visit_pat(p: &Pat, f: &mut dyn FnMut(Node<'_>)) {
     match p {
         Pat::Id { n, .. } => f(Node::Name(n)),
         Pat::Obj { props, rest, rp } => {
@@ -733,7 +643,7 @@ fn visit_pat(p: &Pat, f: &mut dyn FnMut(Node<'_>)) {
     }
 }
 
-fn visit_expr(e: &E, f: &mut dyn FnMut(Node<'_>)) {
+pub(crate) fn visit_expr(e: &E, f: &mut dyn FnMut(Node<'_>)) {
     let list = |items: &[E], f: &mut dyn FnMut(Node<'_>)| {
         for x in items {
             visit_expr(x, f);
