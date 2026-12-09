@@ -33,8 +33,9 @@ pub(crate) const NONE: u32 = u32::MAX;
 /// What an instruction names besides registers, by its place in [`Code::k`].
 pub(crate) enum K {
     Val(V),
-    /// A property name written in the code, as a value and as a key, and what the place found the last time.
-    Key(V, Str, PropCache),
+    /// A property name written in the code, and what the place found the last time. Boxed: the cache is most of
+    /// a constant's size, and without it every other constant of a function is a third as large.
+    Key(Box<KeyCache>),
     /// A method called by name: what the place found the last time, and the object's node for an error.
     Method(Box<Method>),
     /// A variable kept in a scope: its node and where the loader found it.
@@ -52,7 +53,8 @@ pub(crate) enum K {
     /// A node for an error message, or the place an assignment writes.
     Node(&'static E),
     /// The keys of an object literal, and the shape every object made there has.
-    Shape(Box<[Str]>, OnceCell<Option<Rc<super::props::Shape>>>),
+    /// Boxed, as `Key` is: in place it would make every constant larger.
+    Shape(Box<ShapeK>),
     /// The parts of a template literal, a text or a value from the next register, and the length of the texts.
     Tpl(Box<[Option<&'static str>]>, usize),
     Ex(Ex),
@@ -74,6 +76,15 @@ pub(crate) struct Guard {
 pub(crate) enum Exit {
     Ret(V),
     Done,
+}
+
+/// The keys of an object literal, and the shape every object made there has, once worked out.
+pub(crate) type ShapeK = (Box<[Str]>, OnceCell<Option<Rc<super::props::Shape>>>);
+
+/// A property name written in the code and the cache of the place that reads it.
+pub(crate) struct KeyCache {
+    pub name: Str,
+    pub cache: PropCache,
 }
 
 pub(crate) struct Method {
@@ -420,5 +431,18 @@ impl Drop for Frame {
             unsafe { *self.base.add(i) = V::Undef };
         }
         FRAMES.with(|s| s.top.set(self.at));
+    }
+}
+
+#[cfg(test)]
+mod size {
+    #[test]
+    fn a_constant_is_small() {
+        // Every constant of every function a program runs: a cache kept in place made each one 96 bytes.
+        assert!(
+            std::mem::size_of::<super::K>() <= 32,
+            "{}",
+            std::mem::size_of::<super::K>()
+        );
     }
 }
