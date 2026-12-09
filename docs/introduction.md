@@ -9,12 +9,6 @@ lyite.js renders your pages from templates and writes the same HTML, byte for by
 
 ## Why it exists
 
-| | Node + React `renderToString` | lyite.js |
-|---|---|---|
-| Memory per site process | tens of MB | about 3 MB |
-| Render of a typical page | milliseconds | microseconds |
-| JavaScript on the server | yes | none |
-
 You keep your React components for the browser. Only the server side changes, in one of three ways:
 
 - Templates: a template per component, checked against React's own output.

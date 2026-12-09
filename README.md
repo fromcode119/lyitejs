@@ -6,12 +6,6 @@ Lyite renders your pages from templates and writes the same HTML, byte for byte,
 `renderToString` writes. React in the browser hydrates it as if Node had rendered it, but the server is a
 small native process instead of a JavaScript runtime.
 
-| | Node + React `renderToString` | Lyite |
-|---|---|---|
-| Memory per site process | tens of MB | about 3 MB |
-| Render of a typical page | milliseconds | microseconds |
-| JavaScript on the server | yes | none |
-
 ## Install
 
 ```bash
