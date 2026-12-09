@@ -333,6 +333,33 @@ impl Emitter<'_> {
                 self.jump_true(c, start);
                 self.place(exit);
             }
+            S::Switch { v, cases, .. } => {
+                let value = self.tmp();
+                self.expr(v, value);
+                let end = self.label();
+                let bodies: Vec<usize> = cases.iter().map(|_| self.label()).collect();
+                for (c, body) in cases.iter().zip(&bodies) {
+                    if let Some(t) = &c.test {
+                        let mark = self.top;
+                        let r = self.operand(t, &[]);
+                        let same = self.tmp();
+                        self.ins.push(I::StrictEq(same, value, r));
+                        self.ins.push(I::JmpT(same, *body as u32));
+                        self.top = mark;
+                    }
+                }
+                let default = cases.iter().position(|c| c.test.is_none()).map_or(end, |i| bodies[i]);
+                self.ins.push(I::Jmp(default as u32));
+                // A `continue` goes on with the loop around the switch.
+                let next = self.loops.last().map_or(end, |l| l.1);
+                self.loops.push((end, next));
+                for (c, body) in cases.iter().zip(&bodies) {
+                    self.place(*body);
+                    self.block(&c.body);
+                }
+                self.loops.pop();
+                self.place(end);
+            }
             S::Break { .. } => {
                 let (exit, _) = *self.loops.last().expect("a break inside a loop");
                 self.ins.push(I::Jmp(exit as u32));

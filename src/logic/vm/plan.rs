@@ -168,6 +168,18 @@ impl Planner<'_> {
                 self.block(body)
             }
             S::Break { label: None } | S::Continue { label: None } => true,
+            // The cases' own names would need a scope of their own, or a check that none is read before it is declared.
+            S::Switch { v, cases, .. } if cases.iter().all(|c| c.body.iter().all(|s| !matches!(s, S::Let { .. }))) => {
+                self.expr(v);
+                let mut ok = true;
+                for c in cases.iter() {
+                    if let Some(t) = &c.test {
+                        self.expr(t);
+                    }
+                    ok &= self.stmts(&c.body);
+                }
+                ok
+            }
             _ => false,
         };
         if native {
