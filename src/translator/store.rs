@@ -7,13 +7,16 @@
 use indexmap::IndexMap;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
+use oxc_ast_visit::{walk, Visit};
 use oxc_span::GetSpan;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::source::{is_declaration_file, parse, Language, Parsed};
 
 pub type FileId = usize;
+pub type Stmt = Statement<'static>;
+pub type Ex = Expression<'static>;
 
 /// What a declaration is, with its place in the tree.
 #[derive(Clone, Copy)]
@@ -27,11 +30,10 @@ pub enum DeclKind {
     Binding {
         root: &'static VariableDeclarator<'static>,
         name: &'static str,
-        start: u32,
     },
     Enum(&'static TSEnumDeclaration<'static>),
     /// `export default <expression>` and `export = <expression>`.
-    ExportAssign(&'static Expression<'static>),
+    ExportAssign(&'static Ex),
     /// Declarations that are types or namespaces, which have no value to read; named by their syntax kind.
     Other(&'static str),
 }
@@ -40,7 +42,8 @@ pub enum DeclKind {
 pub struct Decl {
     pub file: FileId,
     pub kind: DeclKind,
-    /// Where TypeScript says the node starts: its first token, including `export`, modifiers and decorators.
+    /// Where TypeScript says the node starts, as a byte offset: its first token, including `export`, modifiers and
+    /// decorators.
     pub start: u32,
     /// `declare`d, or without code.
     pub ambient: bool,
@@ -58,8 +61,6 @@ pub struct ImportBinding {
     pub spec: String,
     pub kind: ImportKind,
     pub type_only: bool,
-    /// The statement the import is in, for where it is.
-    pub start: u32,
 }
 
 #[derive(Clone)]
@@ -71,10 +72,14 @@ pub enum Binding {
 
 #[derive(Clone)]
 pub enum ExportEntry {
-    /// `export { a as b }`, `export function a`, `export default a`: the local name.
-    Local(String),
-    /// `export default <expression or anonymous declaration>`, `export =`.
+    /// `export function f`, `export const a`: the name is a declaration of the file itself.
+    Own(String),
+    /// `export { a as b }`: an alias for the local name `a`.
+    Spec(String),
+    /// `export default <expression>`, `export =`, `export default function () {}`.
     Decl(Decl),
+    /// `export default name`: an alias for a local name, with the statement that makes it.
+    DefaultName { name: String, decl: Decl },
     /// `export { name as x } from 'spec'`.
     From { spec: String, name: String },
     /// `export * as x from 'spec'`.
@@ -88,6 +93,45 @@ pub struct Exports {
     pub stars: Vec<String>,
 }
 
+/// One statement of a file's top level, as the translator tells them apart.
+#[derive(Clone)]
+pub enum ItemKind {
+    /// `import … from`, `import x = require()`.
+    Import,
+    /// `export { … }`, `export * from`: statements that name things and make none.
+    ExportList,
+    /// `export default <expression>` and `export =`.
+    ExportAssign(Decl),
+    Class(Decl, &'static Class<'static>),
+    Function,
+    Enum(Decl),
+    Var {
+        declare: bool,
+        decls: Vec<VarItem>,
+    },
+    /// Interfaces, type aliases, namespaces and empty statements.
+    TypeOnly,
+    /// A string expression statement (a directive).
+    Directive,
+    /// Any other statement: an expression, `if`, a loop, a block, `try`, …
+    Other,
+}
+
+#[derive(Clone)]
+pub struct VarItem {
+    pub decl: Decl,
+    /// The names of a destructuring pattern, each with its own id.
+    pub names: Vec<Decl>,
+}
+
+#[derive(Clone)]
+pub struct Item {
+    /// The statement, or for an `export` the statement it exports.
+    pub stmt: &'static Stmt,
+    pub kind: ItemKind,
+    pub start: u32,
+}
+
 pub struct File {
     pub id: FileId,
     pub path: PathBuf,
@@ -99,15 +143,21 @@ pub struct File {
     pub is_declaration: bool,
     pub scope: HashMap<String, Binding>,
     pub exports: Exports,
+    pub items: Vec<Item>,
     /// Every `import` and `export … from` specifier in order, with its kind.
     pub imports: Vec<ImportRef>,
+    /// The specifiers `import('…')` and `require('…')` name.
+    pub dynamic: Vec<String>,
+    /// For each non-ASCII character: its byte offset and the bytes it has beyond its UTF-16 length, summed.
+    wide: Vec<(u32, u32)>,
 }
 
 #[derive(Clone)]
 pub struct ImportRef {
     pub spec: String,
     pub type_only: bool,
-    pub export: bool,
+    /// Whether anything is imported by value: a side-effect import, or a binding something reads.
+    pub used: bool,
 }
 
 pub struct Store {
@@ -121,6 +171,22 @@ pub fn module_export_name(m: &ModuleExportName<'_>) -> String {
         ModuleExportName::IdentifierName(n) => n.name.to_string(),
         ModuleExportName::IdentifierReference(n) => n.name.to_string(),
         ModuleExportName::StringLiteral(s) => s.value.to_string(),
+    }
+}
+
+impl File {
+    /// A UTF-16 offset for a byte offset, the position TypeScript names a node by.
+    pub fn pos16(&self, byte: u32) -> u32 {
+        let i = self.wide.partition_point(|(at, _)| *at < byte);
+        if i == 0 {
+            byte
+        } else {
+            byte - self.wide[i - 1].1
+        }
+    }
+
+    pub fn line_of(&self, byte: u32) -> u32 {
+        self.parsed.lines.line(byte)
     }
 }
 
@@ -141,12 +207,18 @@ impl Store {
         self.by_path.get(path).map(|i| self.files[*i])
     }
 
+    pub fn all(&self) -> &[&'static File] {
+        &self.files
+    }
+
     /// The file at `path`, read and parsed on first use.
     pub fn load(&mut self, path: &Path) -> Option<&'static File> {
         if let Some(f) = self.find(path) {
             return Some(f);
         }
-        let text = std::fs::read_to_string(path).ok()?;
+        let bytes = std::fs::read(path).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
         let text: &'static str = Box::leak(text.into_boxed_str());
         let lang = Language::of(path);
         let allocator: &'static Allocator = Box::leak(Box::new(Allocator::default()));
@@ -157,6 +229,16 @@ impl Store {
         };
         let id = self.files.len();
         let rel = relative(&self.root, path);
+        let mut wide = Vec::new();
+        if !text.is_ascii() {
+            let mut total = 0u32;
+            for (at, c) in text.char_indices() {
+                if !c.is_ascii() {
+                    total += (c.len_utf8() - c.len_utf16()) as u32;
+                    wide.push((at as u32 + c.len_utf8() as u32, total));
+                }
+            }
+        }
         let mut file = File {
             id,
             path: path.to_path_buf(),
@@ -167,7 +249,10 @@ impl Store {
             is_declaration: is_declaration_file(path),
             scope: HashMap::new(),
             exports: Exports::default(),
+            items: Vec::new(),
             imports: Vec::new(),
+            dynamic: Vec::new(),
+            wide,
         };
         if lang.is_code() {
             index(&mut file);
@@ -194,8 +279,41 @@ pub fn relative(root: &Path, file: &Path) -> String {
     parts.join("/")
 }
 
-fn start_of(span_start: u32, others: &[u32]) -> u32 {
-    others.iter().copied().fold(span_start, u32::min)
+/// The earliest of the positions.
+fn first(a: u32, others: &[u32]) -> u32 {
+    others.iter().copied().fold(a, u32::min)
+}
+
+/// Finds the specifiers of `import('…')` and `require('…')` calls.
+struct Dynamic {
+    found: Vec<String>,
+    require: bool,
+}
+
+impl<'a> Visit<'a> for Dynamic {
+    fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
+        match &it.source {
+            Expression::StringLiteral(s) => self.found.push(s.value.to_string()),
+            Expression::TemplateLiteral(t) if t.expressions.is_empty() && t.quasis.len() == 1 => {
+                if let Some(c) = &t.quasis[0].value.cooked {
+                    self.found.push(c.to_string());
+                }
+            }
+            _ => {}
+        }
+        walk::walk_import_expression(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if self.require && it.arguments.len() == 1 {
+            if let (Expression::Identifier(f), Argument::StringLiteral(s)) = (&it.callee, &it.arguments[0]) {
+                if f.name == "require" {
+                    self.found.push(s.value.to_string());
+                }
+            }
+        }
+        walk::walk_call_expression(self, it);
+    }
 }
 
 fn index(file: &mut File) {
@@ -205,24 +323,13 @@ fn index(file: &mut File) {
     let mut scope: HashMap<String, Binding> = HashMap::new();
     let mut exports = Exports::default();
     let mut imports: Vec<ImportRef> = Vec::new();
-    let add = |scope: &mut HashMap<String, Binding>, name: &str, d: Decl| match scope.entry(name.to_string()) {
-        std::collections::hash_map::Entry::Occupied(mut e) => {
-            if let Binding::Decls(v) = e.get_mut() {
-                v.push(d);
-            }
-        }
-        std::collections::hash_map::Entry::Vacant(e) => {
-            e.insert(Binding::Decls(vec![d]));
-        }
-    };
+    let mut items: Vec<Item> = Vec::new();
     for st in program.body.iter() {
+        let st: &'static Stmt = st;
+        let at = st.span().start;
         match st {
             Statement::ImportDeclaration(imp) => {
-                imports.push(ImportRef {
-                    spec: imp.source.value.to_string(),
-                    type_only: imp.import_kind.is_type(),
-                    export: false,
-                });
+                let mut used = imp.specifiers.is_none();
                 if let Some(specs) = &imp.specifiers {
                     for s in specs {
                         let (local, kind, type_only) = match s {
@@ -238,58 +345,98 @@ fn index(file: &mut File) {
                                 (x.local.name.to_string(), ImportKind::Namespace, false)
                             }
                         };
+                        let type_only = type_only || imp.import_kind.is_type();
+                        if !type_only && file.parsed.value_imports.contains(&local) {
+                            used = true;
+                        }
                         scope.insert(
                             local,
                             Binding::Import(ImportBinding {
                                 spec: imp.source.value.to_string(),
                                 kind,
-                                type_only: type_only || imp.import_kind.is_type(),
-                                start: imp.span.start,
+                                type_only,
                             }),
                         );
                     }
                 }
+                imports.push(ImportRef {
+                    spec: imp.source.value.to_string(),
+                    type_only: imp.import_kind.is_type(),
+                    used,
+                });
+                items.push(Item {
+                    stmt: st,
+                    kind: ItemKind::Import,
+                    start: at,
+                });
+            }
+            Statement::TSImportEqualsDeclaration(i) => {
+                add_decl(
+                    &mut scope,
+                    i.id.name.as_str(),
+                    Decl {
+                        file: id,
+                        kind: DeclKind::Other("ImportEqualsDeclaration"),
+                        start: at,
+                        ambient: is_decl,
+                    },
+                );
+                items.push(Item {
+                    stmt: st,
+                    kind: ItemKind::Import,
+                    start: at,
+                });
             }
             Statement::ExportAllDeclaration(e) => {
                 imports.push(ImportRef {
                     spec: e.source.value.to_string(),
                     type_only: e.export_kind.is_type(),
-                    export: true,
+                    used: true,
                 });
                 if !e.export_kind.is_type() {
                     match &e.exported {
                         Some(name) => {
-                            exports.own.insert(
-                                module_export_name(name),
-                                ExportEntry::NamespaceFrom {
+                            exports
+                                .own
+                                .entry(module_export_name(name))
+                                .or_insert(ExportEntry::NamespaceFrom {
                                     spec: e.source.value.to_string(),
-                                },
-                            );
+                                });
                         }
                         None => exports.stars.push(e.source.value.to_string()),
                     }
                 }
+                items.push(Item {
+                    stmt: st,
+                    kind: ItemKind::ExportList,
+                    start: at,
+                });
             }
             Statement::ExportFromDeclaration(e) => {
                 imports.push(ImportRef {
                     spec: e.source.value.to_string(),
                     type_only: e.export_kind.is_type(),
-                    export: true,
+                    used: true,
                 });
                 if !e.export_kind.is_type() {
                     for s in e.specifiers.iter() {
                         if s.export_kind.is_type() {
                             continue;
                         }
-                        exports.own.insert(
-                            module_export_name(&s.exported),
-                            ExportEntry::From {
+                        exports
+                            .own
+                            .entry(module_export_name(&s.exported))
+                            .or_insert(ExportEntry::From {
                                 spec: e.source.value.to_string(),
                                 name: module_export_name(&s.local),
-                            },
-                        );
+                            });
                     }
                 }
+                items.push(Item {
+                    stmt: st,
+                    kind: ItemKind::ExportList,
+                    start: at,
+                });
             }
             Statement::ExportNamedDeclaration(e) => {
                 if !e.export_kind.is_type() {
@@ -297,108 +444,188 @@ fn index(file: &mut File) {
                         if s.export_kind.is_type() {
                             continue;
                         }
-                        exports.own.insert(
-                            module_export_name(&s.exported),
-                            ExportEntry::Local(module_export_name(&s.local)),
-                        );
-                    }
-                }
-            }
-            Statement::ExportDeclaration(e) => {
-                let names = bind_declaration(id, is_decl, &e.declaration, e.span.start, &mut scope, &add);
-                for n in names {
-                    exports.own.entry(n.clone()).or_insert(ExportEntry::Local(n));
-                }
-            }
-            Statement::ExportDefaultDeclaration(e) => match &e.declaration {
-                ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
-                    let start = start_of(e.span.start, &[f.span.start]);
-                    let decl = Decl {
-                        file: id,
-                        kind: DeclKind::Function(f),
-                        start,
-                        ambient: is_decl || f.body.is_none() && f.declare,
-                    };
-                    match &f.id {
-                        Some(i) => {
-                            add(&mut scope, i.name.as_str(), decl);
-                            exports
-                                .own
-                                .insert("default".into(), ExportEntry::Local(i.name.to_string()));
-                        }
-                        None => {
-                            exports.own.insert("default".into(), ExportEntry::Decl(decl));
-                        }
-                    }
-                }
-                ExportDefaultDeclarationKind::ClassDeclaration(c) => {
-                    let start = start_of(
-                        e.span.start,
-                        &[c.span.start, c.decorators.first().map_or(u32::MAX, |d| d.span.start)],
-                    );
-                    let decl = Decl {
-                        file: id,
-                        kind: DeclKind::Class(c),
-                        start,
-                        ambient: is_decl,
-                    };
-                    match &c.id {
-                        Some(i) => {
-                            add(&mut scope, i.name.as_str(), decl);
-                            exports
-                                .own
-                                .insert("default".into(), ExportEntry::Local(i.name.to_string()));
-                        }
-                        None => {
-                            exports.own.insert("default".into(), ExportEntry::Decl(decl));
-                        }
-                    }
-                }
-                ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => {}
-                other => {
-                    let expr = other.to_expression();
-                    let inner = strip_parens(expr);
-                    if let Expression::Identifier(i) = inner {
                         exports
                             .own
-                            .insert("default".into(), ExportEntry::Local(i.name.to_string()));
-                    } else {
+                            .entry(module_export_name(&s.exported))
+                            .or_insert(ExportEntry::Spec(module_export_name(&s.local)));
+                    }
+                }
+                items.push(Item {
+                    stmt: st,
+                    kind: ItemKind::ExportList,
+                    start: at,
+                });
+            }
+            Statement::ExportDeclaration(e) => {
+                let kind = bind_declaration(id, is_decl, &e.declaration, at, &mut scope, &mut exports);
+                items.push(Item {
+                    stmt: st,
+                    kind,
+                    start: at,
+                });
+            }
+            Statement::ExportDefaultDeclaration(e) => {
+                let kind = match &e.declaration {
+                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                        let start = first(e.span.start, &[f.span.start]);
+                        let decl = Decl {
+                            file: id,
+                            kind: DeclKind::Function(f),
+                            start,
+                            ambient: is_decl || (f.body.is_none() && f.declare),
+                        };
+                        match &f.id {
+                            Some(i) => {
+                                add_decl(&mut scope, i.name.as_str(), decl);
+                                exports
+                                    .own
+                                    .entry("default".into())
+                                    .or_insert(ExportEntry::Own(i.name.to_string()));
+                            }
+                            None => {
+                                exports.own.entry("default".into()).or_insert(ExportEntry::Decl(decl));
+                            }
+                        }
+                        ItemKind::Function
+                    }
+                    ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                        let start = first(e.span.start, &[c.span.start, decorators_start(c)]);
+                        let decl = Decl {
+                            file: id,
+                            kind: DeclKind::Class(c),
+                            start,
+                            ambient: is_decl,
+                        };
+                        match &c.id {
+                            Some(i) => {
+                                add_decl(&mut scope, i.name.as_str(), decl);
+                                exports
+                                    .own
+                                    .entry("default".into())
+                                    .or_insert(ExportEntry::Own(i.name.to_string()));
+                            }
+                            None => {
+                                exports.own.entry("default".into()).or_insert(ExportEntry::Decl(decl));
+                            }
+                        }
+                        ItemKind::Class(decl, c)
+                    }
+                    ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => ItemKind::TypeOnly,
+                    other => {
+                        let expr: &'static Ex = other.to_expression();
                         let decl = Decl {
                             file: id,
                             kind: DeclKind::ExportAssign(expr),
                             start: e.span.start,
                             ambient: is_decl,
                         };
-                        exports.own.insert("default".into(), ExportEntry::Decl(decl));
+                        if let Expression::Identifier(i) = expr {
+                            exports.own.entry("default".into()).or_insert(ExportEntry::DefaultName {
+                                name: i.name.to_string(),
+                                decl,
+                            });
+                        } else {
+                            exports.own.entry("default".into()).or_insert(ExportEntry::Decl(decl));
+                        }
+                        ItemKind::ExportAssign(decl)
                     }
-                }
-            },
+                };
+                items.push(Item {
+                    stmt: st,
+                    kind,
+                    start: at,
+                });
+            }
             Statement::TSExportAssignment(e) => {
                 let decl = Decl {
                     file: id,
                     kind: DeclKind::ExportAssign(&e.expression),
-                    start: e.span.start,
+                    start: at,
                     ambient: is_decl,
                 };
-                exports.own.insert("export=".into(), ExportEntry::Decl(decl));
+                exports.own.entry("export=".into()).or_insert(ExportEntry::Decl(decl));
+                items.push(Item {
+                    stmt: st,
+                    kind: ItemKind::ExportAssign(decl),
+                    start: at,
+                });
             }
+            Statement::TSNamespaceExportDeclaration(_) => {
+                items.push(Item {
+                    stmt: st,
+                    kind: ItemKind::TypeOnly,
+                    start: at,
+                });
+            }
+            Statement::ExpressionStatement(e) if matches!(e.expression, Expression::StringLiteral(_)) => {
+                items.push(Item {
+                    stmt: st,
+                    kind: ItemKind::Directive,
+                    start: at,
+                });
+            }
+            Statement::EmptyStatement(_) => items.push(Item {
+                stmt: st,
+                kind: ItemKind::TypeOnly,
+                start: at,
+            }),
             other => {
                 if let Some(d) = other.as_declaration() {
-                    bind_declaration(id, is_decl, d, d.span().start, &mut scope, &add);
+                    let d: &'static Declaration<'static> = d;
+                    let kind = bind_declaration(id, is_decl, d, d.span().start, &mut scope, &mut exports_sink());
+                    items.push(Item {
+                        stmt: st,
+                        kind,
+                        start: at,
+                    });
+                } else {
+                    items.push(Item {
+                        stmt: st,
+                        kind: ItemKind::Other,
+                        start: at,
+                    });
                 }
             }
         }
     }
+    // What a top-level declaration of the file exports by name needs the scope; entries are resolved when read.
+    let mut dynamic = Dynamic {
+        found: Vec::new(),
+        require: file.lang == Language::JavaScript,
+    };
+    dynamic.visit_program(program);
+    file.dynamic = dynamic.found;
     file.scope = scope;
     file.exports = exports;
     file.imports = imports;
+    file.items = items;
 }
 
-/// Removes the parentheses around an expression.
-pub fn strip_parens<'a, 'b>(mut e: &'b Expression<'a>) -> &'b Expression<'a> {
-    while let Expression::ParenthesizedExpression(p) = e {
-        e = &p.expression;
+/// A sink for the exports a declaration that is not exported makes: none.
+fn exports_sink() -> Exports {
+    Exports::default()
+}
+
+fn decorators_start(c: &Class<'_>) -> u32 {
+    c.decorators.first().map_or(u32::MAX, |d| d.span.start)
+}
+
+fn add_decl(scope: &mut HashMap<String, Binding>, name: &str, d: Decl) {
+    match scope.entry(name.to_string()) {
+        std::collections::hash_map::Entry::Occupied(mut e) => match e.get_mut() {
+            Binding::Decls(v) => v.push(d),
+            Binding::Import(_) => {
+                e.insert(Binding::Decls(vec![d]));
+            }
+        },
+        std::collections::hash_map::Entry::Vacant(e) => {
+            e.insert(Binding::Decls(vec![d]));
+        }
     }
+}
+
+/// Removes the parentheses around an expression (the parser keeps none; kept for symmetry with callers).
+pub fn strip_parens<'a, 'b>(e: &'b Expression<'a>) -> &'b Expression<'a> {
     e
 }
 
@@ -408,7 +635,7 @@ pub fn pattern_names(p: &'static BindingPattern<'static>, out: &mut Vec<(&'stati
         BindingPattern::BindingIdentifier(i) => out.push((i.name.as_str(), i.span.start)),
         BindingPattern::ObjectPattern(o) => {
             for prop in o.properties.iter() {
-                pattern_names_at(&prop.value, prop.span.start, out);
+                names_of_value(&prop.value, prop.span.start, out);
             }
             if let Some(r) = &o.rest {
                 rest_names(r, out);
@@ -436,7 +663,7 @@ fn rest_names(r: &'static BindingRestElement<'static>, out: &mut Vec<(&'static s
 }
 
 /// The first name of a property's value starts where the property does (`{ a: b }` is one binding element).
-fn pattern_names_at(p: &'static BindingPattern<'static>, start: u32, out: &mut Vec<(&'static str, u32)>) {
+fn names_of_value(p: &'static BindingPattern<'static>, start: u32, out: &mut Vec<(&'static str, u32)>) {
     let before = out.len();
     pattern_names(p, out);
     if let Some(first) = out.get_mut(before) {
@@ -449,63 +676,65 @@ fn pattern_names_at(p: &'static BindingPattern<'static>, start: u32, out: &mut V
     }
 }
 
-type AddDecl = dyn Fn(&mut HashMap<String, Binding>, &str, Decl);
-
-/// Binds the names a declaration introduces at the top level; returns them (what an `export` exports).
+/// Binds the names a declaration introduces at the top level, and exports them when the statement says so.
 fn bind_declaration(
     id: FileId,
     is_decl: bool,
     d: &'static Declaration<'static>,
     start: u32,
     scope: &mut HashMap<String, Binding>,
-    add: &AddDecl,
-) -> Vec<String> {
-    let mut names = Vec::new();
+    exports: &mut Exports,
+) -> ItemKind {
+    let mut export = |name: &str| {
+        exports
+            .own
+            .entry(name.to_string())
+            .or_insert(ExportEntry::Own(name.to_string()));
+    };
     match d {
         Declaration::VariableDeclaration(v) => {
+            let mut decls = Vec::new();
             for decl in v.declarations.iter() {
+                let ambient = v.declare || is_decl;
+                let item = Decl {
+                    file: id,
+                    kind: DeclKind::Var(decl, v.kind),
+                    start: decl.id.span().start,
+                    ambient,
+                };
+                let mut names = Vec::new();
                 match &decl.id {
                     BindingPattern::BindingIdentifier(i) => {
-                        add(
-                            scope,
-                            i.name.as_str(),
-                            Decl {
-                                file: id,
-                                kind: DeclKind::Var(decl, v.kind),
-                                start: decl.span.start,
-                                ambient: v.declare || is_decl,
-                            },
-                        );
-                        names.push(i.name.to_string());
+                        add_decl(scope, i.name.as_str(), item);
+                        export(i.name.as_str());
                     }
                     pattern => {
                         let mut found = Vec::new();
                         pattern_names(pattern, &mut found);
                         for (name, at) in found {
-                            add(
-                                scope,
-                                name,
-                                Decl {
-                                    file: id,
-                                    kind: DeclKind::Binding {
-                                        root: decl,
-                                        name,
-                                        start: at,
-                                    },
-                                    start: at,
-                                    ambient: v.declare || is_decl,
-                                },
-                            );
-                            names.push(name.to_string());
+                            let bd = Decl {
+                                file: id,
+                                kind: DeclKind::Binding { root: decl, name },
+                                start: at,
+                                ambient,
+                            };
+                            add_decl(scope, name, bd);
+                            export(name);
+                            names.push(bd);
                         }
                     }
                 }
+                decls.push(VarItem { decl: item, names });
+            }
+            ItemKind::Var {
+                declare: v.declare,
+                decls,
             }
         }
         Declaration::FunctionDeclaration(f) => {
             if let Some(i) = &f.id {
-                let start = start_of(start, &[f.span.start]);
-                add(
+                let start = first(start, &[f.span.start]);
+                add_decl(
                     scope,
                     i.name.as_str(),
                     Decl {
@@ -515,43 +744,37 @@ fn bind_declaration(
                         ambient: is_decl || f.declare,
                     },
                 );
-                names.push(i.name.to_string());
+                export(i.name.as_str());
             }
+            ItemKind::Function
         }
         Declaration::ClassDeclaration(c) => {
+            let start = first(start, &[c.span.start, decorators_start(c)]);
+            let decl = Decl {
+                file: id,
+                kind: DeclKind::Class(c),
+                start,
+                ambient: is_decl || c.declare,
+            };
             if let Some(i) = &c.id {
-                let start = start_of(
-                    start,
-                    &[c.span.start, c.decorators.first().map_or(u32::MAX, |x| x.span.start)],
-                );
-                add(
-                    scope,
-                    i.name.as_str(),
-                    Decl {
-                        file: id,
-                        kind: DeclKind::Class(c),
-                        start,
-                        ambient: is_decl || c.declare,
-                    },
-                );
-                names.push(i.name.to_string());
+                add_decl(scope, i.name.as_str(), decl);
+                export(i.name.as_str());
             }
+            ItemKind::Class(decl, c)
         }
         Declaration::TSEnumDeclaration(e) => {
-            add(
-                scope,
-                e.id.name.as_str(),
-                Decl {
-                    file: id,
-                    kind: DeclKind::Enum(e),
-                    start: start_of(start, &[e.span.start]),
-                    ambient: is_decl || e.declare,
-                },
-            );
-            names.push(e.id.name.to_string());
+            let decl = Decl {
+                file: id,
+                kind: DeclKind::Enum(e),
+                start: first(start, &[e.span.start]),
+                ambient: is_decl || e.declare,
+            };
+            add_decl(scope, e.id.name.as_str(), decl);
+            export(e.id.name.as_str());
+            ItemKind::Enum(decl)
         }
         Declaration::TSInterfaceDeclaration(i) => {
-            add(
+            add_decl(
                 scope,
                 i.id.name.as_str(),
                 Decl {
@@ -561,10 +784,10 @@ fn bind_declaration(
                     ambient: true,
                 },
             );
-            names.push(i.id.name.to_string());
+            ItemKind::TypeOnly
         }
         Declaration::TSTypeAliasDeclaration(t) => {
-            add(
+            add_decl(
                 scope,
                 t.id.name.as_str(),
                 Decl {
@@ -574,10 +797,10 @@ fn bind_declaration(
                     ambient: true,
                 },
             );
-            names.push(t.id.name.to_string());
+            ItemKind::TypeOnly
         }
         Declaration::TSNamespaceDeclaration(n) => {
-            add(
+            add_decl(
                 scope,
                 n.id.name.as_str(),
                 Decl {
@@ -587,10 +810,10 @@ fn bind_declaration(
                     ambient: is_decl || n.declare,
                 },
             );
-            names.push(n.id.name.to_string());
+            ItemKind::TypeOnly
         }
         Declaration::TSImportEqualsDeclaration(i) => {
-            add(
+            add_decl(
                 scope,
                 i.id.name.as_str(),
                 Decl {
@@ -600,9 +823,11 @@ fn bind_declaration(
                     ambient: is_decl,
                 },
             );
-            names.push(i.id.name.to_string());
+            ItemKind::Import
         }
-        Declaration::TSExternalModuleDeclaration(_) | Declaration::TSGlobalDeclaration(_) => {}
+        Declaration::TSExternalModuleDeclaration(_) | Declaration::TSGlobalDeclaration(_) => ItemKind::TypeOnly,
     }
-    names
 }
+
+/// The set of files a library or app program reads, by path.
+pub type PathSet = HashSet<PathBuf>;

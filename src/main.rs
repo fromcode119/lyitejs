@@ -19,6 +19,7 @@ const USAGE: &str = "usage:
   lyite page-parity <page dir> <data.json> <expected.html>
   lyite page-bench  <page dir> <runs>
   lyite logic  <program.json> <entry> <call.json> [expected.html]
+  lyite build  <build.json> [--allow-problems]
   lyite image  <program.json>...
   lyite builtins <candidates.json|->
   lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--max-shared-bytes n] [--write-token-file path] [--program program.json] [--program-env env.json]";
@@ -130,6 +131,30 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 println!("{} {}", if written { "wrote" } else { "current" }, path.display());
             }
             Ok(ExitCode::SUCCESS)
+        }
+        // Translates the app a build file describes into the program the logic runtime runs.
+        ("build", [file, rest @ ..]) if rest.iter().all(|a| a == "--allow-problems") => {
+            let built = lyite::translator::build::build_file(std::path::Path::new(file)).map_err(|e| e.to_string())?;
+            println!(
+                "{}: {} declarations, {} modules, entries {}; {:.0} ms",
+                built.out.display(),
+                built.declarations,
+                built.modules,
+                built.entries.join(", "),
+                built.ms
+            );
+            if built.problems.is_empty() {
+                return Ok(ExitCode::SUCCESS);
+            }
+            println!("{} part(s) could not be translated:", built.problems.len());
+            for p in &built.problems {
+                println!("  {p}");
+            }
+            Ok(if rest.is_empty() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            })
         }
         ("builtins", [file]) => {
             let text = if file == "-" {

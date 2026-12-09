@@ -126,6 +126,11 @@ pub struct Parsed<'a> {
     pub errors: Vec<SyntaxError>,
     /// An `import` or `export` statement, or `import.meta`: what makes a file a module and not a script.
     pub module_syntax: bool,
+    /// The local names of the imports something reads as a value: the rest are used as types only, or not at all,
+    /// and a compiler that drops types drops the import with them.
+    pub value_imports: std::collections::HashSet<String>,
+    /// Span starts of named function expressions that read their own name.
+    pub self_named: std::collections::HashSet<u32>,
 }
 
 /// Parses `text` as the file at `path` is read by TypeScript with `allowJs`: a `.js` file may hold JSX, a file
@@ -149,6 +154,8 @@ pub fn parse<'a>(allocator: &'a Allocator, path: &Path, text: &'a str) -> Parsed
     let program: &'a Program<'a> = allocator.alloc(ret.program);
     let built = SemanticBuilder::new_compiler().build(program);
     errors.extend(built.diagnostics.errors().map(SyntaxError::of));
+    let value_imports = value_imports(program, &built.semantic);
+    let self_named = self_named(program, &built.semantic);
     let valid = ValidAwaitNames::of(program);
     errors.retain(|e| !(e.message == "The keyword 'await' is reserved" && valid.contains(&e.at)));
     errors.sort_by_key(|e| e.at);
@@ -158,13 +165,68 @@ pub fn parse<'a>(allocator: &'a Allocator, path: &Path, text: &'a str) -> Parsed
         lines: LineIndex::new(text),
         errors,
         module_syntax: has_module_syntax,
+        value_imports,
+        self_named,
     }
+}
+
+fn self_named(program: &Program<'_>, semantic: &oxc_semantic::Semantic<'_>) -> std::collections::HashSet<u32> {
+    use oxc_ast_visit::{walk, Visit};
+    use oxc_syntax::scope::ScopeFlags;
+    struct V<'s> {
+        scoping: &'s oxc_semantic::Scoping,
+        out: std::collections::HashSet<u32>,
+    }
+    impl<'a, 's> Visit<'a> for V<'s> {
+        fn visit_function(&mut self, it: &oxc_ast::ast::Function<'a>, flags: ScopeFlags) {
+            if it.r#type == oxc_ast::ast::FunctionType::FunctionExpression {
+                if let Some(id) = &it.id {
+                    if let Some(sym) = id.symbol_id.get() {
+                        if self.scoping.get_resolved_references(sym).next().is_some() {
+                            self.out.insert(it.span.start);
+                        }
+                    }
+                }
+            }
+            walk::walk_function(self, it, flags);
+        }
+    }
+    let mut v = V {
+        scoping: semantic.scoping(),
+        out: Default::default(),
+    };
+    v.visit_program(program);
+    v.out
+}
+
+fn value_imports(program: &Program<'_>, semantic: &oxc_semantic::Semantic<'_>) -> std::collections::HashSet<String> {
+    let mut used = std::collections::HashSet::new();
+    let scoping = semantic.scoping();
+    for st in program.body.iter() {
+        let oxc_ast::ast::Statement::ImportDeclaration(imp) = st else {
+            continue;
+        };
+        let Some(specs) = &imp.specifiers else { continue };
+        for spec in specs {
+            let local = match spec {
+                oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(x) => &x.local,
+                oxc_ast::ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(x) => &x.local,
+                oxc_ast::ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(x) => &x.local,
+            };
+            let Some(id) = local.symbol_id.get() else { continue };
+            if scoping.get_resolved_references(id).any(|r| !r.is_type()) {
+                used.insert(local.name.to_string());
+            }
+        }
+    }
+    used
 }
 
 fn parse_as<'a>(allocator: &'a Allocator, text: &'a str, source_type: SourceType) -> oxc_parser::ParserReturn<'a> {
     Parser::new(allocator, text, source_type)
         .with_options(ParseOptions {
             parse_regular_expression: true,
+            preserve_parens: false,
             ..ParseOptions::default()
         })
         .parse()
