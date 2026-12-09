@@ -36,21 +36,38 @@ fn find<'a>(table: &'a [(&str, &str)], key: &str) -> Option<&'a str> {
 
 type Likely = (&'static str, &'static str, &'static str);
 
-/// `language` → (maximized language, script, region), read from the packed table on first use.
+/// `language` → (maximized language, script, region), found in the packed table where it lies. The table is one
+/// line per language, sorted by it, so halving the text finds the line with nothing built: a map of its 7,000 lines
+/// held a megabyte for the life of the process.
 fn likely(language: &str) -> Option<Likely> {
-    static TABLE: std::sync::OnceLock<std::collections::HashMap<&'static str, Likely>> = std::sync::OnceLock::new();
-    let table = TABLE.get_or_init(|| {
-        let blank = |s: &'static str| if s == "-" { "" } else { s };
-        LIKELY
-            .lines()
-            .filter_map(|line| {
-                let mut p = line.split(' ');
-                let (key, script, region) = (p.next()?, p.next()?, p.next()?);
-                Some((key, (p.next().unwrap_or(key), blank(script), blank(region))))
-            })
-            .collect()
-    });
-    table.get(language).copied()
+    let text: &'static str = LIKELY;
+    let bytes = text.as_bytes();
+    // `lo` and `hi` are always at the start of a line, or at the end of the text.
+    let (mut lo, mut hi) = (0, bytes.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let start = bytes[lo..mid]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(lo, |i| lo + i + 1);
+        let end = bytes[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |i| start + i);
+        let line = &text[start..end];
+        let mut p = line.split(' ');
+        let key = p.next().unwrap_or_default();
+        match key.cmp(language) {
+            std::cmp::Ordering::Less => lo = end + 1,
+            std::cmp::Ordering::Greater => hi = start,
+            std::cmp::Ordering::Equal => {
+                let blank = |s: &'static str| if s == "-" { "" } else { s };
+                let (script, region) = (p.next()?, p.next()?);
+                return Some((p.next().unwrap_or(key), blank(script), blank(region)));
+            }
+        }
+    }
+    None
 }
 
 fn alpha(s: &str, lengths: std::ops::RangeInclusive<usize>) -> bool {
@@ -445,5 +462,36 @@ impl Interp<'_> {
             },
             _ => return self.unsupported(format!("{name}()")),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_language_of_the_likely_table_is_found_and_nothing_between_them() {
+        let blank = |s: &'static str| if s == "-" { "" } else { s };
+        let mut n = 0;
+        for line in super::LIKELY.lines() {
+            let mut p = line.split(' ');
+            let (key, script, region) = (p.next().unwrap(), p.next().unwrap(), p.next().unwrap());
+            let want = (p.next().unwrap_or(key), blank(script), blank(region));
+            assert_eq!(super::likely(key), Some(want), "{key}");
+            for near in [
+                format!("{key}a"),
+                format!("{key}~"),
+                key[..key.len() - 1].to_string() + "0",
+            ] {
+                if !super::LIKELY
+                    .lines()
+                    .any(|l| l.split(' ').next() == Some(near.as_str()))
+                {
+                    assert_eq!(super::likely(&near), None, "{near}");
+                }
+            }
+            n += 1;
+        }
+        assert!(n > 7000);
+        assert_eq!(super::likely(""), None);
+        assert_eq!(super::likely("zzzz"), None);
     }
 }
