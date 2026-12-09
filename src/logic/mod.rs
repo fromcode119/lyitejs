@@ -166,6 +166,7 @@ impl Logic {
             live: Cell::new(0),
             rendered: Cell::new(false),
             sealed: Cell::new(false),
+            unreleased: Cell::new(0),
         }
     }
 }
@@ -179,6 +180,8 @@ pub struct World<'p> {
     /// Whether a render has run, and whether what it left reachable has been sealed since ([`World::seal`]).
     rendered: Cell<bool>,
     sealed: Cell<bool>,
+    /// What collections freed since the pages were last given back.
+    unreleased: Cell<usize>,
 }
 
 impl Drop for World<'_> {
@@ -210,6 +213,10 @@ pub enum Unrendered {
 /// How much a heap grows past one and a half times before it is collected, so a world with almost nothing alive
 /// is not collected after every render.
 const MIN_GROWTH: usize = 1024;
+/// What collections must free, in objects and scopes, before the pages they left are given back. Giving pages back
+/// walks every free block, and the next renders touch the pages again: that costs more than a collection that
+/// freed a few, and the memory it returns is a few megabytes at most then.
+const RELEASE_AFTER: usize = 131_072;
 
 /// The most renders one request takes: the first, and again while what it suspended on settled by its end (a
 /// lazy module that loads another lazy module takes one pass more).
@@ -354,8 +361,14 @@ impl World<'_> {
             return;
         }
         if 2 * self.heap.len() > 3 * self.live.get() + 2 * MIN_GROWTH {
-            self.collect();
-            release_free_memory();
+            let freed = self.collect();
+            let owed = self.unreleased.get() + freed;
+            if owed >= RELEASE_AFTER {
+                self.unreleased.set(0);
+                release_free_memory();
+            } else {
+                self.unreleased.set(owed);
+            }
         }
     }
 
