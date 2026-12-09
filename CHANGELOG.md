@@ -2,7 +2,7 @@
 
 What changed in each version of lyite.js, newest first.
 
-## Unreleased
+## 0.3.0 · 9 December 2026
 
 - Functions run on the register machine by default: their own names live in registers instead of a scope made for
   each call, and each property read keeps what it found last. A component library's page renders about 7% faster.

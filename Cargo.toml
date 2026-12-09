@@ -1,6 +1,6 @@
 [package]
 name = "lyite"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "React-compatible server rendering in Rust. Templates produce the same HTML as React's renderToString, so React hydrates it, with no JavaScript on the server."
 license = "MIT OR Apache-2.0"
