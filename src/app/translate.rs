@@ -1,8 +1,9 @@
 //! The translation step: the one place a server build becomes the program the runtime runs.
 //!
-//! Today the translator is the TypeScript one in `compiler/`, run with Node. When the translator is a Rust
-//! function, this file is the only one that changes: `Translator::translate` takes the build file the app step
-//! wrote (see `compiler/src/build.ts`) and leaves the program beside it, whatever does the work.
+//! The translation of the server build is the Rust translator in this binary (`crate::translator`). What still runs
+//! in Node is the step before it, `Translator::prepare`: it reads the app's `index.html` and client entry and writes
+//! the build file and the Vite configs, with the TypeScript compiler API; Vite itself, which bundles the app, is
+//! Node too.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -74,14 +75,26 @@ impl Translator {
         serde_json::from_str(text.trim()).map_err(|e| format!("the translator's answer is not JSON: {e}"))
     }
 
-    /// Translates the server build a build file names into its program.
+    /// Translates the server build a build file names into its program. This is the Rust translator, in this
+    /// binary: no Node runs for it.
     pub fn translate(&self, build_file: &Path, allow_problems: bool) -> Result<String, String> {
-        let file = build_file.to_string_lossy();
-        let mut args = vec!["build", &*file];
-        if allow_problems {
-            args.push("--allow-problems");
+        let built = crate::translator::build::build_file(build_file).map_err(|e| e.to_string())?;
+        let summary = format!(
+            "{}: {} declarations, {} modules, entries {}; {:.0} ms",
+            built.out.display(),
+            built.declarations,
+            built.modules,
+            built.entries.join(", "),
+            built.ms
+        );
+        if built.problems.is_empty() || allow_problems {
+            return Ok(summary);
         }
-        self.node(&args, build_file.parent().unwrap_or(Path::new(".")))
-            .map(|text| text.lines().next().unwrap_or("").to_string())
+        let mut text = format!("{} part(s) could not be translated:", built.problems.len());
+        for p in &built.problems {
+            text.push_str("\n  ");
+            text.push_str(p);
+        }
+        Err(text)
     }
 }
