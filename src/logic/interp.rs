@@ -3423,6 +3423,7 @@ impl<'p> Interp<'p> {
             let ran = list
                 .map_err(|m| Ctl::Throw(self.error("Error", &m)))
                 .and_then(|list| list.iter().try_for_each(|e| self.eval(e, &cx).map(drop)));
+            // The statements are not kept (`Program::effects`): they are dropped here, having run.
             self.booting.set(self.booting.get() - 1);
             if ran.is_err() {
                 // Half a module is not a module: the next render runs it again, from its start.
@@ -3447,7 +3448,7 @@ impl<'p> Interp<'p> {
             home: None,
             class: None,
         };
-        for e in list {
+        for e in &list {
             self.eval(e, &cx)?;
         }
         Ok(())
