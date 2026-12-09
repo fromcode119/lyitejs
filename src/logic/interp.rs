@@ -139,6 +139,8 @@ pub struct Interp<'p> {
     pub env: V,
     /// The clock the host fixes for this render (`Date.now()`, `new Date()`).
     pub now: Cell<f64>,
+    /// The state of `Math.random`, xorshift128+ as in V8, seeded at random for each process's interpreter.
+    random_state: Cell<[u64; 2]>,
     pub global_this: O,
     pub symbols: RefCell<usize>,
     /// Bytes of strings and array slots this render has built, against [`RENDER_BUDGET`].
@@ -202,6 +204,7 @@ impl<'p> Interp<'p> {
             root: Scope::root(),
             env,
             now: Cell::new(now),
+            random_state: Cell::new(random_seed()),
             global_this: O::new(Kind::Plain, None),
             symbols: RefCell::new(0),
             allocated: Cell::new(0),
@@ -313,10 +316,15 @@ impl<'p> Interp<'p> {
         Err(Ctl::Throw(self.error("LyiteUnsupported", what.as_ref())))
     }
 
-    /// Whether a module-level value is being computed (`const prefix = Math.random()`): that runs once for the
-    /// process, as it does under Node, and not once per render.
-    pub fn initialising(&self) -> bool {
-        self.booting.get() > 0 || !self.busy.borrow().is_empty()
+    /// `Math.random()`: the next number of the generator, in [0, 1) with 52 random bits, as V8 makes it.
+    pub fn random(&self) -> f64 {
+        let [mut s1, s0] = self.random_state.get();
+        s1 ^= s1 << 23;
+        s1 ^= s1 >> 17;
+        s1 ^= s0;
+        s1 ^= s0 >> 26;
+        self.random_state.set([s0, s1]);
+        f64::from_bits((s0 >> 12) | 0x3FF0_0000_0000_0000) - 1.0
     }
 
     // ---- module values ---------------------------------------------------------------------------------------
@@ -3410,4 +3418,11 @@ impl<'p> Interp<'p> {
         }
         Ok(())
     }
+}
+
+/// Two words of state for `Math.random`, from the system's random keys; never both zero.
+fn random_seed() -> [u64; 2] {
+    use std::hash::{BuildHasher, Hasher};
+    let word = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+    [word() | 1, word()]
 }

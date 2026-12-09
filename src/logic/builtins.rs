@@ -1727,14 +1727,7 @@ impl<'p> Interp<'p> {
                 V::Num(r)
             }
             "Math.round" => V::Num((self.to_num(&a(0))? + 0.5).floor()),
-            "Math.random" if self.initialising() => {
-                use std::hash::{BuildHasher, Hasher};
-                let bits = std::collections::hash_map::RandomState::new().build_hasher().finish() >> 11;
-                V::Num(bits as f64 / (1u64 << 53) as f64)
-            }
-            "Math.random" => {
-                return self.unsupported("Math.random while rendering (the output would differ every time)")
-            }
+            "Math.random" => V::Num(self.random()),
             n if n.starts_with("Math.") => {
                 let x = self.to_num(&a(0))?;
                 let y = self.to_num(&a(1))?;
