@@ -24,7 +24,7 @@ fn this_as_variable(v: Value) -> Value {
             }
             let is_fn = o.get("params").is_some_and(Value::is_array)
                 && o.get("body").is_some_and(Value::is_array)
-                && !o.get("arrow").is_some_and(|a| a.as_bool() == Some(true));
+                && o.get("arrow").is_none_or(|a| a.as_bool() != Some(true));
             if o.get("k").and_then(Value::as_str) == Some("class") || is_fn {
                 return Value::Object(o);
             }

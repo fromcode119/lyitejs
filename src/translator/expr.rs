@@ -664,7 +664,7 @@ impl Translator {
                 json!({"k": "spread", "v": v})
             }
             ObjectPropertyKind::ObjectProperty(p) => {
-                let key = self.prop_name(&p.key, l);
+                let key = self.prop_name(&p.key, p.computed, l);
                 if p.method || p.kind != PropertyKind::Init {
                     let Expression::FunctionExpression(f) = &p.value else {
                         return self.problem(p.span, "object member");
@@ -695,11 +695,12 @@ impl Translator {
         }
     }
 
-    pub fn prop_name(&mut self, key: &'static PropertyKey<'static>, l: &Scopes) -> Value {
+    pub fn prop_name(&mut self, key: &'static PropertyKey<'static>, computed: bool, l: &Scopes) -> Value {
         match key {
             PropertyKey::StaticIdentifier(i) => self.lit_str(i.name.as_str()),
             PropertyKey::PrivateIdentifier(i) => self.lit_str(&format!("#{}", i.name)),
             PropertyKey::StringLiteral(s) => self.string_lit(&s.value, s.lone_surrogates, s.span),
+            PropertyKey::NumericLiteral(n) if computed => self.lit_num(n.value),
             PropertyKey::NumericLiteral(n) => self.lit_str(&number(n.value)),
             other => match other.as_expression() {
                 Some(Expression::TemplateLiteral(t)) if t.expressions.is_empty() => {

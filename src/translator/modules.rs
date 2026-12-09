@@ -184,7 +184,8 @@ impl Translator {
 
     /// Whether an import resolves, for the program TypeScript would build, to a file it reads.
     pub fn alias_module(&mut self, spec: &str, from: &Path) -> Option<&'static File> {
-        if self.linked(spec) {
+        // A library's files are read as programs of their own, with no path aliases.
+        if self.linked(spec) || !self.program.contains(from) {
             return None;
         }
         let opts = self.options_for(from).clone();
@@ -312,6 +313,10 @@ impl Translator {
         if depth > 32 {
             return Some(Sym::Unknown);
         }
+        // A JSON module's default export is its value.
+        if name == "default" && file.lang == super::source::Language::Json {
+            return Some(Sym::Module(file));
+        }
         if let Some(entry) = file.exports.own.get(name) {
             return Some(match entry {
                 ExportEntry::Own(n) | ExportEntry::Spec(n) => self.local_sym(file, n, depth + 1),
@@ -390,11 +395,13 @@ impl Translator {
         if Self::is_global_name(name) {
             return json!({"k": "global", "n": name});
         }
-        if Self::is_host_name(name) {
+        // In a JavaScript file TypeScript gives `require` a symbol of its own, with no declaration behind it.
+        let js_require = name == "require" && matches!(self.cur.lang, super::source::Language::JavaScript);
+        if Self::is_host_name(name) && !js_require {
             return json!({"k": "host", "n": name});
         }
         // A name declared nowhere: `typeof` of it is "undefined", and reading it throws, as in JavaScript.
-        if typeof_arg {
+        if typeof_arg && !js_require {
             return json!({"k": "host", "n": name});
         }
         not_defined(name)
@@ -478,6 +485,7 @@ impl Translator {
         }
         match real {
             Sym::Decl(d) => self.decl_ref(d, span),
+            Sym::Module(f) if f.lang == super::source::Language::Json => data(f.text),
             Sym::Module(f) => {
                 let p = f.path.clone();
                 self.ns_of(&p, span)

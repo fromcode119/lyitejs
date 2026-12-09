@@ -59,6 +59,12 @@ pub struct Out {
     pub order: Vec<&'static str>,
 }
 
+impl Default for Out {
+    fn default() -> Out {
+        Out::new()
+    }
+}
+
 impl Out {
     pub fn new() -> Out {
         Out {

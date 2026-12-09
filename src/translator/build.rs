@@ -62,8 +62,7 @@ pub fn build(config: &BuildConfig) -> Result<Built, BuildError> {
         None => None,
     };
     let t = translate(config, link)?;
-    let out = write_program(config, &t.out)?;
-    let _ = out;
+    write_program(config, &t.out)?;
     Ok(Built {
         out: config.out.clone(),
         entries: t.out.entries.keys().cloned().collect(),

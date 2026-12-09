@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 
 use super::ctx::{scope_of, LibFacts, Translator};
 use super::modules::{data, REACT_MODULES};
-use super::resolve::{exports_subpath, exports_target, is_declaration, read_package, resolve_module, split_specifier};
+use super::resolve::{is_declaration, read_package, resolve_module, split_specifier};
 use super::store::{Binding, DeclKind, ExportEntry, File, ImportKind, ItemKind};
 use super::walks::nested_vars;
 
@@ -695,10 +695,4 @@ fn is_reexport(sf: &File, spec: &str) -> bool {
         Statement::ExportFromDeclaration(e) => e.source.value == spec,
         _ => false,
     })
-}
-
-#[allow(dead_code)]
-fn unused() {
-    let _ = exports_subpath;
-    let _ = exports_target;
 }
