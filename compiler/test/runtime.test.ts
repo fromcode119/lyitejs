@@ -626,6 +626,22 @@ test('unary minus, ~ and ++/-- of an object whose valueOf gives a BigInt give a 
   assert.equal(lyite, node);
 });
 
+test('=== and !== that decide a branch or compare with a literal give what Node gives', async () => {
+  await sameAsNode(checks(`
+  const vals = [0, -0, 1, NaN, '1', '', 'a', 'x', true, false, null, undefined, {}, [], 1n, 0n, 'é', 2 ** 53];
+  const o = { k: 'x' };
+  const tag = (v) => Object.is(v, -0) ? '-0' : typeof v + String(v);
+  T(() => vals.map((v) => tag(v) + (v === 'x' ? 'A' : 'a') + (v !== 'x' ? 'B' : 'b') + ('x' === v ? 'C' : 'c') + ('x' !== v ? 'D' : 'd')).join());
+  T(() => vals.map((v) => tag(v) + (v === 0 ? 'A' : 'a') + (v !== 0 ? 'B' : 'b') + (0 === v ? 'C' : 'c') + (v === null ? 'D' : 'd') + (v === undefined ? 'E' : 'e') + (v === true ? 'F' : 'f') + (v === NaN ? 'G' : 'g') + (v === 1n ? 'H' : 'h')).join());
+  T(() => vals.map((v) => { let r = ''; if (v === 'a') r += 'a'; else if (v !== 'a' && v === 1) r += 'one'; else r += 'other'; if (!(v === 'x')) r += '!x'; if (!(v !== '')) r += 'empty'; return r; }).join());
+  T(() => vals.map((v) => { let n = 0; while (v === 1 && n < 3) n++; do { n += 10; } while (v !== 1 && n < 20); return n; }).join());
+  T(() => vals.map((v) => (v === 'x' && o.k === 'x') + ':' + (v === 'x' || o.k !== 'x') + ':' + (v === 1 ? 'y' : v === '1' ? 'z' : 'n')).join());
+  T(() => vals.map((v) => { const a = v === 'x', b = v !== 'x'; return [a, b, a === true, b !== false].join(); }).join('|'));
+  T(() => { let n = 0; const f = () => { n++; return 'x'; }; const r = []; for (const v of vals) r.push((f() === v) + ':' + (v !== f())); return r.join() + n; });
+  T(() => { const r = []; for (let i = 0; i < 5; i++) { if (i === 2) continue; if (i !== 4) r.push(i); else break; } return r.join(); });
+`));
+});
+
 test('bit operations on numbers beyond the 64-bit integers cut them modulo 2^32, as Node does', async () => {
   await sameAsNode(checks(`
   const v = [1e19, -1e19, 2 ** 63, 2 ** 64, 2 ** 64 + 2 ** 20, -(2 ** 70), 1e300, -1e300, 4294967297, 1e10, NaN, Infinity];

@@ -208,6 +208,10 @@ impl Emitter<'_> {
                 I::Jmp(l)
                 | I::JmpT(_, l)
                 | I::JmpF(_, l)
+                | I::JmpEq(_, _, l)
+                | I::JmpNe(_, _, l)
+                | I::JmpEqK(_, _, l)
+                | I::JmpNeK(_, _, l)
                 | I::JmpNullish(_, l)
                 | I::JmpNotNullish(_, l)
                 | I::JmpDef(_, l)
@@ -546,12 +550,51 @@ impl Emitter<'_> {
                     self.jump_false(b, l);
                     return self.place(yes);
                 }
+                E::Bin { op, a, b } if matches!(op.code, OpCode::StrictEq | OpCode::StrictNe) => {
+                    return self.jump_strict(op.code == OpCode::StrictNe, a, b, l);
+                }
                 _ => {}
             }
         }
         let mark = self.top;
         let r = self.operand(c, &[]);
         self.ins.push(I::JmpF(r, l as u32));
+        self.top = mark;
+    }
+
+    /// Jumps to `l` when `a === b` is `equal`. A literal on either side is compared from the constants.
+    fn jump_strict(&mut self, jump_if_equal: bool, a: &E, b: &E, l: usize) {
+        let mark = self.top;
+        let literal = |e: &E| match e {
+            E::Lit(Lit::Prim(v)) => Some(v.clone()),
+            _ => None,
+        };
+        // A literal has no effects, so it may be taken first.
+        let (a, b) = match (literal(a), literal(b)) {
+            (Some(_), None) => (b, a),
+            _ => (a, b),
+        };
+        let ins = match literal(b) {
+            Some(v) => {
+                let ra = self.operand(a, &[]);
+                let k = self.k(K::Val(v));
+                if jump_if_equal {
+                    I::JmpEqK(ra, k, l as u32)
+                } else {
+                    I::JmpNeK(ra, k, l as u32)
+                }
+            }
+            None => {
+                let ra = self.operand(a, &[b]);
+                let rb = self.operand(b, &[]);
+                if jump_if_equal {
+                    I::JmpEq(ra, rb, l as u32)
+                } else {
+                    I::JmpNe(ra, rb, l as u32)
+                }
+            }
+        };
+        self.ins.push(ins);
         self.top = mark;
     }
 
@@ -569,6 +612,9 @@ impl Emitter<'_> {
                     self.jump_false(a, no);
                     self.jump_true(b, l);
                     return self.place(no);
+                }
+                E::Bin { op, a, b } if matches!(op.code, OpCode::StrictEq | OpCode::StrictNe) => {
+                    return self.jump_strict(op.code == OpCode::StrictEq, a, b, l);
                 }
                 _ => {}
             }
@@ -897,6 +943,18 @@ impl Emitter<'_> {
                     self.expr(x, dst);
                 }
                 self.place(end);
+            }
+            E::Bin { op, a, b }
+                if matches!(op.code, OpCode::StrictEq | OpCode::StrictNe) && matches!(&**b, E::Lit(Lit::Prim(_))) =>
+            {
+                let E::Lit(Lit::Prim(v)) = &**b else { unreachable!() };
+                let ra = self.operand(a, &[]);
+                let k = self.k(K::Val(v.clone()));
+                self.ins.push(if op.code == OpCode::StrictEq {
+                    I::StrictEqK(dst, ra, k)
+                } else {
+                    I::StrictNeK(dst, ra, k)
+                });
             }
             E::Bin { op, a, b } => {
                 let ra = self.operand(a, &[b]);

@@ -216,6 +216,9 @@ pub(crate) enum I {
     Ge(Reg, Reg, Reg, u32),
     StrictEq(Reg, Reg, Reg),
     StrictNe(Reg, Reg, Reg),
+    /// `StrictEq` and `StrictNe` against a constant of the function.
+    StrictEqK(Reg, Reg, u32),
+    StrictNeK(Reg, Reg, u32),
     Not(Reg, Reg),
     Neg(Reg, Reg),
     Plus(Reg, Reg),
@@ -248,6 +251,12 @@ pub(crate) enum I {
     Jmp(u32),
     JmpT(Reg, u32),
     JmpF(Reg, u32),
+    /// Jumps when two registers are (`JmpEq`) or are not (`JmpNe`) strictly equal; the `K` forms compare with a
+    /// constant of the function. What a `===` or `!==` that only decides a branch comes to.
+    JmpEq(Reg, Reg, u32),
+    JmpNe(Reg, Reg, u32),
+    JmpEqK(Reg, u32, u32),
+    JmpNeK(Reg, u32, u32),
     JmpNullish(Reg, u32),
     JmpNotNullish(Reg, u32),
     /// Jumps when the register is not `undefined`: a parameter that was given.
