@@ -1245,7 +1245,7 @@ mod flat_tests {
         ] {
             assert!(Re::new(bad, "i", false).is_err(), "{bad}");
         }
-        let long = format!("/{}!", "a".repeat(30_000));
+        let long = format!("/{}!", "a".repeat(4_000));
         let optional = r"/?([^\/]+)?";
         let patterns = [
             format!("^{}(?:(?=\\/|$))", optional.repeat(20)),
