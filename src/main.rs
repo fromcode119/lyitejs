@@ -159,6 +159,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 now: call.get("now").and_then(|n| n.as_f64()).unwrap_or(0.0),
             };
             let html = logic.render(entry, &args, &host)?;
+            if std::env::var_os("LYITE_JIT_STATS").is_some() {
+                eprintln!("jit: {:?}", lyite::logic::jit_stats());
+            }
             let Some(expected) = rest.first() else {
                 print!("{html}");
                 return Ok(ExitCode::SUCCESS);

@@ -3262,11 +3262,15 @@ impl Drop for Depth<'_> {
     }
 }
 
+/// `ToInt32`: the number cut to its integer, modulo 2^32. Beyond what an `i64` holds the remainder is taken first
+/// (exact in floating point), where a plain cast would stop at the largest `i64`.
 pub fn to_i32(n: f64) -> i32 {
     if !n.is_finite() {
         return 0;
     }
-    (n.trunc() as i64 as u64 & 0xffff_ffff) as u32 as i32
+    let t = n.trunc();
+    let t = if t.abs() < 9.0e18 { t } else { t % 4_294_967_296.0 };
+    t as i64 as u32 as i32
 }
 pub fn to_u32(n: f64) -> u32 {
     to_i32(n) as u32

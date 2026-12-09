@@ -53,6 +53,7 @@ pub(super) fn code(func: &Func, plan: &Plan) -> Code {
     e.block(body);
     e.ins.push(I::RetUndef);
     e.patch();
+    let loops = loops(&mut e.ins);
     Code {
         ins: e.ins.into_boxed_slice(),
         k: e.k.into_boxed_slice(),
@@ -61,7 +62,23 @@ pub(super) fn code(func: &Func, plan: &Plan) -> Code {
         rest: rest.then(|| params.len() as u32 - 1),
         layout: func.layout().get().filter(|l| !l.names.is_empty()).cloned(),
         spare: std::cell::Cell::new(None),
+        loops,
     }
+}
+
+/// The jumps that go back to an earlier instruction become the ones the machine-code tier counts; one slot each.
+fn loops(ins: &mut [I]) -> Box<[super::jit::Slot]> {
+    let mut slots = Vec::new();
+    for (at, i) in ins.iter_mut().enumerate() {
+        let n = slots.len() as u32;
+        match *i {
+            I::Jmp(l) if (l as usize) <= at && l != NONE => *i = I::Back(l, n),
+            I::JmpT(c, l) if (l as usize) <= at && l != NONE => *i = I::BackT(c, l, n),
+            _ => continue,
+        }
+        slots.push(super::jit::Slot::new(at));
+    }
+    slots.into_boxed_slice()
 }
 
 struct Emitter<'p> {
