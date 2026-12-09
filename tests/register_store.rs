@@ -84,3 +84,20 @@ fn registers_overwritten_in_a_loop_free_what_they_held() {
         }
     }
 }
+
+#[test]
+fn the_register_stack_is_reserved_not_allocated() {
+    // The first call on a thread makes its register stack: room for a quarter of a million registers, of which a
+    // render touches a few hundred. Reserved from the system, it is not an allocation, so it is not counted
+    // against the process's memory limit; allocated, it counted over 10 MB that were never used.
+    std::thread::spawn(|| {
+        let logic = Logic::from_json(OVERWRITTEN).unwrap();
+        let world = logic.world(&json!({}));
+        let before = live();
+        assert_eq!(world.render("f", &[json!(3)], 0.0).unwrap(), "numberobject");
+        let grew = live() - before;
+        assert!(grew < 1 << 20, "the first call allocated {grew} bytes");
+    })
+    .join()
+    .unwrap();
+}

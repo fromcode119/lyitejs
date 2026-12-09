@@ -364,7 +364,7 @@ pub(crate) fn invoke(it: &Interp<'_>, clo: &Closure, this: V, args: &mut [V]) ->
     result
 }
 
-/// The stack the frames' registers are on: allocated once, never moved, so a frame's registers stay where they are
+/// The stack the frames' registers are on: made once, never moved, so a frame's registers stay where they are
 /// while calls above it come and go. Every slot below `high` holds a value; those above `top` are `undefined`.
 struct Stack {
     base: Cell<*mut V>,
@@ -372,10 +372,66 @@ struct Stack {
     pend: Cell<*mut Pending>,
     top: Cell<usize>,
     high: Cell<usize>,
+    /// Whether the stacks are a reservation from the system rather than allocations.
+    reserved: Cell<bool>,
 }
 
 /// How many registers the stack holds; a deeper program stops with "Maximum call stack size exceeded".
 const STACK: usize = 1 << 18;
+
+/// The bytes of one reservation holding both stacks: the registers, then what each one's `Lookup` found.
+const STACK_BYTES: usize = STACK * (std::mem::size_of::<V>() + std::mem::size_of::<Pending>());
+
+impl Stack {
+    /// Reserves both stacks. Reserved from the system, a page is memory only once a call reaches it: a render uses a
+    /// few hundred registers of the quarter million, and the rest is neither memory nor counted against the
+    /// process's limit. Where the system cannot reserve, they are allocated, and count in full.
+    #[cold]
+    fn make(&self) {
+        const { assert!(std::mem::align_of::<Pending>() <= std::mem::align_of::<V>()) };
+        match crate::alloc::reserve_pages(STACK_BYTES) {
+            Some(p) => {
+                self.base.set(p as *mut V);
+                // SAFETY: inside the reservation, which holds `STACK` of each; `V` is aligned at least as `Pending`.
+                self.pend
+                    .set(unsafe { p.add(STACK * std::mem::size_of::<V>()) } as *mut Pending);
+                self.reserved.set(true);
+            }
+            None => {
+                let mut v: Vec<V> = Vec::with_capacity(STACK);
+                self.base.set(v.as_mut_ptr());
+                std::mem::forget(v);
+                let mut p: Vec<Pending> = Vec::with_capacity(STACK);
+                self.pend.set(p.as_mut_ptr());
+                std::mem::forget(p);
+            }
+        }
+    }
+}
+
+impl Drop for Stack {
+    /// When the thread ends: the values its registers still hold, then the stacks themselves.
+    fn drop(&mut self) {
+        let base = self.base.get();
+        if base.is_null() {
+            return;
+        }
+        for i in 0..self.high.get() {
+            // SAFETY: every slot below `high` holds a value, dropped once here.
+            unsafe { std::ptr::drop_in_place(base.add(i)) };
+        }
+        if self.reserved.get() {
+            // SAFETY: the reservation `make` took, of that size; no frame is left to use it.
+            unsafe { crate::alloc::release_pages(base as *mut u8, STACK_BYTES) };
+        } else {
+            // SAFETY: the allocations `make` made and forgot, with their capacities; the values were dropped above.
+            unsafe {
+                drop(Vec::from_raw_parts(base, 0, STACK));
+                drop(Vec::from_raw_parts(self.pend.get(), 0, STACK));
+            }
+        }
+    }
+}
 
 thread_local! {
     static FRAMES: Stack = const {
@@ -384,6 +440,7 @@ thread_local! {
             pend: Cell::new(std::ptr::null_mut()),
             top: Cell::new(0),
             high: Cell::new(0),
+            reserved: Cell::new(false),
         }
     };
 }
@@ -401,12 +458,7 @@ impl Frame {
     fn push(it: &Interp<'_>, n: usize) -> R<Frame> {
         FRAMES.with(|s| {
             if s.base.get().is_null() {
-                let mut v: Vec<V> = Vec::with_capacity(STACK);
-                s.base.set(v.as_mut_ptr());
-                std::mem::forget(v);
-                let mut p: Vec<Pending> = Vec::with_capacity(STACK);
-                s.pend.set(p.as_mut_ptr());
-                std::mem::forget(p);
+                s.make();
             }
             let at = s.top.get();
             if at + n > STACK {
