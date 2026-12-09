@@ -1131,7 +1131,7 @@ impl NativeSite {
             V::Bool(_) => Some(3),
             V::Obj(o) => {
                 let d = o.0.borrow();
-                if d.proto.is_some() || d.bare || !d.props.is_empty() {
+                if d.proto.is_some() || d.bare() || !d.props.is_empty() {
                     return None;
                 }
                 match d.kind {
@@ -1628,14 +1628,14 @@ fn other(e: &'static E) -> Ex {
             Box::new(move |it, _| {
                 if let Some((re, s, f)) = made.get() {
                     return Ok(V::Obj(O::new(
-                        Kind::Regex(re.clone(), s.clone(), f.clone(), super::value::LastIndex::At(0)),
+                        super::value::Rx::kind(re.clone(), s.clone(), f.clone()),
                         None,
                     )));
                 }
                 let v = it.regex_from(src, flags, true)?;
                 if let V::Obj(o) = &v {
-                    if let Kind::Regex(re, s, f, _) = &o.0.borrow().kind {
-                        let _ = made.set((re.clone(), s.clone(), f.clone()));
+                    if let Kind::Regex(rx) = &o.0.borrow().kind {
+                        let _ = made.set((rx.re.clone(), rx.src.clone(), rx.flags.clone()));
                     }
                 }
                 Ok(v)

@@ -80,12 +80,17 @@ impl Interp<'_> {
                         push(&mut values, this, epoch);
                         args.iter().for_each(|v| push(&mut values, v, epoch));
                     }
-                    Kind::Proxy(t, h) => {
+                    Kind::Proxy(p) => {
+                        let (t, h) = &**p;
                         push(&mut values, t, epoch);
                         push(&mut values, h, epoch);
                     }
                     Kind::Promise(state) => state.trace(&mut values),
-                    Kind::Regex(_, _, _, super::value::LastIndex::Value(last)) => values.push((**last).clone()),
+                    Kind::Regex(rx) => {
+                        if let super::value::LastIndex::Value(last) = &rx.last {
+                            values.push((**last).clone())
+                        }
+                    }
                     Kind::Generator(g) => g.trace(&mut values, &mut scopes),
                     Kind::Bytes(b) => match &**b {
                         super::typed::Bytes::Array(v) | super::typed::Bytes::Data(v) => {

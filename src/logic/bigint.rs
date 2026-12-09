@@ -546,7 +546,7 @@ pub fn is_bigint(v: &V) -> bool {
 /// A BigInt value: frozen, as a primitive cannot be given properties.
 pub fn value(b: BigInt) -> V {
     let o = O::new(Kind::BigInt(Rc::new(b)), None);
-    o.0.borrow_mut().frozen = true;
+    o.0.borrow_mut().set_frozen(true);
     V::Obj(o)
 }
 
