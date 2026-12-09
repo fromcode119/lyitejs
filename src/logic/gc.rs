@@ -9,6 +9,7 @@
 //! other way, and the entries whose keys were not are dropped, as JavaScript does. A library that caches per object
 //! in one (a theme processed once per theme object) would otherwise keep every render's objects.
 
+use super::sealed::Shared;
 use std::rc::Rc;
 
 use super::interp::Interp;
@@ -19,7 +20,7 @@ impl Interp<'_> {
     pub fn collect(&self, heap: &Heap) -> usize {
         self.unwind_abandoned();
         let mut values: Vec<V> = Vec::new();
-        let mut scopes: Vec<Rc<Scope>> = vec![self.root.clone()];
+        let mut scopes: Vec<Shared<Scope>> = vec![self.root.clone()];
         self.roots(&mut values);
 
         // A new number for this collection: whatever carries it in `mark` has been reached.
@@ -226,6 +227,100 @@ impl Interp<'_> {
     }
 }
 
+impl Interp<'_> {
+    /// Seals ([`super::sealed`]) every object, scope and string reachable from the world's roots, so that the
+    /// renders after this one take and let go of them without writing their memory. Called once the world has
+    /// evaluated its modules: what is reachable then is what every render reads. Returns how many objects and
+    /// scopes were sealed.
+    pub fn seal(&self) -> usize {
+        let mut values: Vec<V> = Vec::new();
+        let mut scopes: Vec<Shared<Scope>> = vec![self.root.clone()];
+        self.roots(&mut values);
+        let mut sealed = 0;
+        loop {
+            if let Some(v) = values.pop() {
+                let o = match v {
+                    V::Str(s) => {
+                        s.seal();
+                        continue;
+                    }
+                    V::Obj(o) if !Shared::is_sealed(&o.0) => o,
+                    _ => continue,
+                };
+                Shared::seal(&o.0);
+                sealed += 1;
+                let d = o.0.borrow();
+                for (k, slot) in d.props.iter() {
+                    k.seal();
+                    match slot {
+                        Slot::Data(v) => values.push(v.clone()),
+                        Slot::Accessor(g, s) => values.extend(g.iter().chain(s.iter()).cloned()),
+                    }
+                }
+                values.extend(d.proto.iter().map(|p| V::Obj(p.clone())));
+                match &d.kind {
+                    Kind::Array(items) => values.extend(items.iter().cloned()),
+                    Kind::Set(items) => values.extend(items.iter().cloned()),
+                    Kind::Map(pairs) => pairs.iter().for_each(|(k, v)| values.extend([k.clone(), v.clone()])),
+                    Kind::Func(c) => {
+                        scopes.push(c.env.clone());
+                        values.extend(c.this.iter().cloned());
+                        values.extend(c.home.iter().map(|h| V::Obj(h.clone())));
+                    }
+                    Kind::Class(c) => {
+                        scopes.push(c.env.clone());
+                        values.extend(c.parent.iter().cloned());
+                        values.push(V::Obj(c.prototype.clone()));
+                    }
+                    Kind::Native(_, Some(v)) | Kind::Prim(v) => values.push(v.clone()),
+                    Kind::Bound(b) => {
+                        let (f, this, args) = &**b;
+                        values.extend([f.clone(), this.clone()]);
+                        values.extend(args.iter().cloned());
+                    }
+                    Kind::Proxy(p) => {
+                        let (t, h) = &**p;
+                        values.extend([t.clone(), h.clone()]);
+                    }
+                    Kind::Promise(state) => state.trace(&mut values),
+                    Kind::Regex(rx) => {
+                        values.extend([V::Str(rx.src.clone()), V::Str(rx.flags.clone())]);
+                        if let super::value::LastIndex::Value(last) = &rx.last {
+                            values.push((**last).clone())
+                        }
+                    }
+                    Kind::Generator(g) => g.trace(&mut values, &mut scopes),
+                    Kind::Bytes(b) => match &**b {
+                        super::typed::Bytes::Array(v) | super::typed::Bytes::Data(v) => {
+                            values.push(V::Obj(v.buffer.clone()))
+                        }
+                        super::typed::Bytes::Buffer(_) => {}
+                    },
+                    Kind::Intl(s) => values.extend(s.format.borrow().iter().cloned()),
+                    _ => {}
+                }
+                continue;
+            }
+            if let Some(s) = scopes.pop() {
+                if Shared::is_sealed(&s) {
+                    continue;
+                }
+                Shared::seal(&s);
+                sealed += 1;
+                values.extend(s.slots.borrow().iter().flatten().cloned());
+                for (name, v) in s.extra.borrow().iter() {
+                    name.seal();
+                    values.push(v.clone());
+                }
+                scopes.extend(s.parent.iter().cloned());
+                continue;
+            }
+            break;
+        }
+        sealed
+    }
+}
+
 /// Pushes `v` to be marked when it is an object not reached yet.
 #[inline]
 fn push(values: &mut Vec<V>, v: &V, epoch: u32) {
@@ -242,7 +337,7 @@ fn push_object(values: &mut Vec<V>, o: &O, epoch: u32) {
 }
 
 #[inline]
-fn push_scope(scopes: &mut Vec<Rc<Scope>>, s: &Rc<Scope>, epoch: u32) {
+fn push_scope(scopes: &mut Vec<Shared<Scope>>, s: &Shared<Scope>, epoch: u32) {
     if s.mark.get() != epoch {
         scopes.push(s.clone());
     }

@@ -2,6 +2,7 @@
 //! fields, getters and static members, exceptions, optional chaining, destructuring and spreading.
 
 use super::props::Hashed;
+use super::sealed::Shared;
 use crate::logic::jstr::Str;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -107,7 +108,7 @@ const DERIVED_THIS: &str = "this%";
 
 #[derive(Clone)]
 pub struct Cx {
-    pub scope: Rc<Scope>,
+    pub scope: Shared<Scope>,
     pub this: V,
     pub home: Option<O>,
     pub class: Option<V>,
@@ -133,7 +134,7 @@ pub struct Interp<'p> {
     /// The same built-ins by the address of the name they were asked for with: a built-in is asked for by the
     /// same static name again and again, and an address is found without hashing the text.
     pub(crate) natives_at: RefCell<HashMap<*const u8, V, super::jstr::KeptHash>>,
-    pub root: Rc<Scope>,
+    pub root: Shared<Scope>,
     /// `process.env` as the host gives it.
     pub env: V,
     /// The clock the host fixes for this render (`Date.now()`, `new Date()`).
@@ -390,7 +391,7 @@ impl<'p> Interp<'p> {
 
     pub fn closure(&self, func: &Rc<Func>, cx: &Cx) -> V {
         let this = if func.arrow { Some(cx.this.clone()) } else { None };
-        cx.scope.capture();
+        Scope::capture(&cx.scope);
         self.func_object(Closure {
             func: func.clone(),
             env: cx.scope.clone(),
@@ -414,7 +415,7 @@ impl<'p> Interp<'p> {
             None => None,
         };
         let prototype = O::new(Kind::Plain, parent_proto);
-        cx.scope.capture();
+        Scope::capture(&cx.scope);
         let data = Rc::new(ClassData {
             cls: c.clone(),
             env: cx.scope.clone(),
@@ -844,7 +845,7 @@ impl<'p> Interp<'p> {
     }
 
     /// A call whose arguments the caller already wrote into `scope` (see `compile::call`).
-    pub(crate) fn run_body(&self, clo: &Closure, body: &super::compile::Body, this: V, scope: Rc<Scope>) -> R<V> {
+    pub(crate) fn run_body(&self, clo: &Closure, body: &super::compile::Body, this: V, scope: Shared<Scope>) -> R<V> {
         let _depth = self.enter()?;
         let cx = Cx {
             scope,
@@ -864,7 +865,7 @@ impl<'p> Interp<'p> {
     }
 
     /// The scope a call of `func` runs in: a new one when it declares names, its closure's own when it declares none.
-    pub(crate) fn fn_scope(&self, func: &Func, env: &Rc<Scope>) -> Rc<Scope> {
+    pub(crate) fn fn_scope(&self, func: &Func, env: &Shared<Scope>) -> Shared<Scope> {
         match func.layout().get() {
             Some(l) if l.names.is_empty() => env.clone(),
             Some(l) => Scope::with_layout(env, l),
@@ -1641,7 +1642,7 @@ impl<'p> Interp<'p> {
                         }
                         E::Getter { key, func } | E::Setter { key, func } => {
                             let k = self.key(&self.eval(key, cx)?)?;
-                            cx.scope.capture();
+                            Scope::capture(&cx.scope);
                             let clo = Closure {
                                 func: func.clone(),
                                 env: cx.scope.clone(),
@@ -2138,11 +2139,11 @@ impl<'p> Interp<'p> {
             // (a BigInt) is not, so the comparison never turns back on itself.
             (V::Obj(x), V::Obj(y)) => match (Self::is_symbol(x), Self::is_symbol(y)) {
                 (true, false) => match self.to_primitive(b)? {
-                    V::Obj(p) if Self::is_symbol(&p) => Rc::ptr_eq(&x.0, &p.0),
+                    V::Obj(p) if Self::is_symbol(&p) => Shared::ptr_eq(&x.0, &p.0),
                     _ => false,
                 },
                 (false, true) => match self.to_primitive(a)? {
-                    V::Obj(p) if Self::is_symbol(&p) => Rc::ptr_eq(&p.0, &y.0),
+                    V::Obj(p) if Self::is_symbol(&p) => Shared::ptr_eq(&p.0, &y.0),
                     _ => false,
                 },
                 _ => false,

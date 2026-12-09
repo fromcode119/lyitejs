@@ -9,6 +9,7 @@
 //! An `async` generator's `next()` answers a promise. Its body runs as far as it can at once, as an `async`
 //! function's does here; requests made while it runs (by the body itself) wait their turn, as JavaScript queues them.
 
+use super::sealed::Shared;
 use crate::logic::jstr::Str;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -78,7 +79,7 @@ pub struct Gen {
     /// The interpreter the body runs in: a generator is only ever continued by it.
     world: usize,
     /// What the collector must reach while the body is stopped: the scope of the call and its `this`.
-    scope: Option<Rc<Scope>>,
+    scope: Option<Shared<Scope>>,
     roots: RefCell<Vec<V>>,
     /// For an iterator helper, the iterator it reads: `return()` before the first `next()` closes it.
     underlying: Option<V>,
@@ -190,7 +191,7 @@ impl ListKind {
 }
 
 impl Gen {
-    pub fn trace(&self, values: &mut Vec<V>, scopes: &mut Vec<Rc<Scope>>) {
+    pub fn trace(&self, values: &mut Vec<V>, scopes: &mut Vec<Shared<Scope>>) {
         scopes.extend(self.scope.iter().cloned());
         scopes.extend(self.held.at.borrow().iter().cloned());
         values.extend(self.held.values.borrow().iter().cloned());
@@ -224,7 +225,7 @@ impl Gen {
 pub struct Frames {
     values: RefCell<Vec<V>>,
     /// The scope of the innermost expression that may stop the body, while one is being evaluated.
-    at: RefCell<Option<Rc<Scope>>>,
+    at: RefCell<Option<Shared<Scope>>>,
     /// The call level, counted from the one the body runs at, of the expression that may stop the body; while
     /// one is being evaluated at that level, the interpreter keeps every operand it works out.
     rel: Cell<usize>,
@@ -273,7 +274,7 @@ impl Drop for Hold<'_> {
 }
 
 /// Puts back the scope [`Held::at`] replaced.
-pub struct At<'a>(&'a Held, Option<Rc<Scope>>);
+pub struct At<'a>(&'a Held, Option<Shared<Scope>>);
 
 impl Drop for At<'_> {
     fn drop(&mut self) {
@@ -284,7 +285,7 @@ impl Drop for At<'_> {
 /// What [`Held::begin`] replaced, given back to [`Held::end`].
 pub struct Region {
     rel: usize,
-    at: Option<Rc<Scope>>,
+    at: Option<Shared<Scope>>,
     values: usize,
 }
 
@@ -340,7 +341,7 @@ impl Held {
     }
 
     /// Starts evaluating an expression that may stop the body, in `scope` at call level `depth`.
-    pub fn begin(&self, depth: usize, scope: &Rc<Scope>) -> Region {
+    pub fn begin(&self, depth: usize, scope: &Shared<Scope>) -> Region {
         Region {
             rel: self.frames.rel.replace(depth.wrapping_sub(self.base.get())),
             at: self.frames.at.replace(Some(scope.clone())),
@@ -349,7 +350,7 @@ impl Held {
     }
 
     /// The body may stop while the guard lives, in `scope`.
-    pub fn at(&self, scope: &Rc<Scope>) -> At<'_> {
+    pub fn at(&self, scope: &Shared<Scope>) -> At<'_> {
         At(self, self.frames.at.replace(Some(scope.clone())))
     }
 
@@ -660,7 +661,7 @@ impl<'p> Interp<'p> {
         self.running.borrow_mut().pop();
     }
 
-    fn generator_object(&self, brand: Brand, proto: O, scope: Option<Rc<Scope>>, roots: Vec<V>) -> (O, Rc<Gen>) {
+    fn generator_object(&self, brand: Brand, proto: O, scope: Option<Shared<Scope>>, roots: Vec<V>) -> (O, Rc<Gen>) {
         let g = Rc::new(Gen {
             state: Cell::new(State::Start),
             brand,
@@ -1394,7 +1395,7 @@ impl<'p> Interp<'p> {
         v: &V,
         aw: bool,
         label: Option<&str>,
-        scope: &Rc<Scope>,
+        scope: &Shared<Scope>,
         mut each: impl FnMut(V) -> R<()>,
     ) -> R<()> {
         // An array, the common case: its items by index, with nothing to close.

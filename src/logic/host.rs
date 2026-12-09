@@ -1,6 +1,7 @@
 //! Globals a server-side JavaScript host gives a program besides the language's own: `structuredClone`, and the
 //! `Request` (with its `Headers` and an abort signal that never fires) a router's server-side handler is given.
 
+use super::sealed::Shared;
 use std::collections::HashMap;
 
 use super::interp::{Ctl, Interp, R};
@@ -11,7 +12,7 @@ use super::value::{Kind, Slot, O, V};
 type Memory = HashMap<*const (), V, foldhash::fast::RandomState>;
 
 fn address(o: &O) -> *const () {
-    std::rc::Rc::as_ptr(&o.0) as *const ()
+    Shared::as_ptr(&o.0) as *const ()
 }
 
 impl Interp<'_> {
