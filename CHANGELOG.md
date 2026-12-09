@@ -2,6 +2,14 @@
 
 What changed in each version of lyite.js, newest first.
 
+## Unreleased
+
+- `lyite serve <app>`, `lyite dev <app>` and `lyite build <app>` serve an ordinary Vite + React app: the app's own
+  routes (`BrowserRouter` at the request's URL), its own `index.html` with the page written into it, the files of its
+  Vite build, and hydration with no change to the app. `examples/notes` is one; see `docs/react-apps.md`.
+- `lyite-compile compare` renders an app's pages with its own React and with a running `lyite serve`, and says whether
+  the HTML is identical, the time per render and the memory of each.
+
 ## 0.3.0 · 9 December 2026
 
 - Functions run on the register machine by default: their own names live in registers instead of a scope made for

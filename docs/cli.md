@@ -13,6 +13,9 @@ One command line tool, `lyite`, with nine commands: four for templates, three fo
 $ lyite render <templates> <template> <data.json>
 $ lyite parity <templates> <template> <data.json> <expected.html>   # exit 1 and the first difference
 $ lyite bench  <templates> <template> <data.json> <runs>
+$ lyite build [app dir]                                           # a React app: see react-apps.md
+$ lyite dev   [app dir] [--listen host:port]
+$ lyite serve <app dir> [--listen host:port] [--timeout seconds]
 $ lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--max-shared-bytes n] [--program program.json]
 $ lyite page        <page dir> [data.json]                    # a compiled page's HTML
 $ lyite page-parity <page dir> <data.json> <expected.html>
@@ -26,6 +29,7 @@ $ lyite builtins <candidates.json|->                               # which of th
 
 | Command | Does |
 |---|---|
+| `build`, `dev`, `serve <app dir>` | build and serve an ordinary Vite + React app: see [Your React app](react-apps.md) |
 | `render` | renders one template with a data file and prints the HTML |
 | `parity` | renders and compares with the expected HTML; exits 1 and prints the first difference |
 | `bench` | renders the same page the given number of times and reports the timing |
