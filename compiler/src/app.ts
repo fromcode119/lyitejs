@@ -339,7 +339,7 @@ export function prepare(appDir: string): Prepared {
     }
   }
 
-  for (const f of ['vite.client.ts', 'vite.ssr.ts', 'vite.ref.ts', 'hydrate.ts']) fs.copyFileSync(path.join(HERE, 'vite', f), path.join(lyite, f));
+  for (const f of ['vite.client.ts', 'vite.ssr.ts', 'vite.ref.ts', 'hydrate.ts']) fs.copyFileSync(path.join(HERE, '../../src/app/vite', f), path.join(lyite, f));
   const ssrSettings = { entry: path.relative(dir, serverFile).split(path.sep).join('/'), router: aliases };
   fs.writeFileSync(path.join(lyite, 'ssr.json'), JSON.stringify(ssrSettings));
 
