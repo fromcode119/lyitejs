@@ -35,8 +35,9 @@ What changed in each version of lyite.js, newest first.
   with `--fetch-base`, `--fetch-allow`, `--fetch-timeout` (http only, refused unless allowed); the status of a page
   (404 for a `*` route, a loader's response, redirects); `<title>`/`<meta>`/`<link>` moved into `<head>`; a Vite
   `base` other than `/`; `useId` ids in the format of the app's React (19.0, 19.1, 19.2 and later); `setTimeout`
-  while a render awaits; `lyite build --allow-problems`. `Math.random` while a module's top level runs is allowed
-  (it runs once per process, as under Node), and a module whose top level failed runs again on the next render.
+  while a render awaits; `lyite build --allow-problems`. `Math.random` works wherever it is called, at a module's top
+  level and while a page renders (xorshift128+ as in V8, seeded at random per process), and a module whose top level
+  failed runs again on the next render.
 - A data pattern that needs the backtracking engine but is short and has no repeated group (a router's route
   matcher) is accepted.
 - The translator is ported from TypeScript to Rust, so that `lyite build` needs no Node: the parser (oxc, MIT,
