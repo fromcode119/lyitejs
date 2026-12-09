@@ -116,14 +116,27 @@ fn router_prefix_pattern(src: &str) -> bool {
     }
     let mut rest = body;
     let mut params = 0;
+    // Whether the last thing read was a parameter, and whether it was an optional one: an optional parameter next
+    // to another parameter can split a segment between them in as many ways as it has characters, and that
+    // multiplies with each one, so it is refused. A required parameter is always set off by its `/`.
+    let (mut after_param, mut after_optional) = (false, false);
     while !rest.is_empty() {
-        if let Some(r) = rest.strip_prefix(PARAM).or_else(|| rest.strip_prefix(OPTIONAL)) {
+        let (next, optional) = if let Some(r) = rest.strip_prefix(PARAM) {
+            (Some(r), false)
+        } else {
+            (rest.strip_prefix(OPTIONAL), true)
+        };
+        if let Some(r) = next {
             params += 1;
-            if params > 3 {
+            if params > 3 || (after_param && (optional || after_optional)) {
                 return false;
             }
+            (after_param, after_optional) = (true, optional);
             rest = r;
-        } else if let Some(r) = rest.strip_prefix('\\') {
+            continue;
+        }
+        (after_param, after_optional) = (false, false);
+        if let Some(r) = rest.strip_prefix('\\') {
             let mut chars = r.chars();
             match chars.next() {
                 Some(c) if "\\.*+^${}|()[]/".contains(c) => rest = chars.as_str(),
@@ -1214,5 +1227,33 @@ mod flat_tests {
             assert!(!router_prefix_pattern(bad), "{bad}");
         }
         assert!(!router_prefix_pattern(&format!("^{}(?:(?=\\/|$))", "a".repeat(300))));
+        // An optional parameter beside another parameter, either way round, is refused; set off by text it is not.
+        assert!(!router_prefix_pattern(r"^/?([^\/]+)?/?([^\/]+)?(?:(?=\/|$))"));
+        assert!(!router_prefix_pattern(r"^/([^\/]+)/?([^\/]+)?(?:(?=\/|$))"));
+        assert!(!router_prefix_pattern(r"^/?([^\/]+)?/([^\/]+)(?:(?=\/|$))"));
+        assert!(router_prefix_pattern(r"^/([^\/]+)/([^\/]+)(?:(?=\/|$))"));
+        assert!(router_prefix_pattern(r"^/a/?([^\/]+)?/edit(?:(?=\/|$))"));
+    }
+
+    #[test]
+    fn twenty_adjacent_optional_parameters_are_refused_at_once_and_the_worst_one_allowed_is_fast() {
+        use super::Re;
+        use std::time::Instant;
+        let optional = r"/?([^\/]+)?";
+        let long = format!("/{}!", "a".repeat(20_000));
+        let started = Instant::now();
+        let pattern = format!("^{}(?:(?=\\/|$))", optional.repeat(20));
+        assert!(Re::new(&pattern, "i", false).is_err());
+        // Three, each set off by text: the most the shape allows.
+        let worst = format!("^/a{optional}x{optional}y{optional}(?:(?=\\/|$))");
+        let Ok(re) = Re::new(&worst, "i", false) else {
+            panic!("the router's own shape is allowed");
+        };
+        assert!(!re.is_match(&long));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }
