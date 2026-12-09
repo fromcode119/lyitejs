@@ -22,6 +22,7 @@ pub struct Options {
     pub module_resolution: Option<String>,
     pub no_lib: bool,
     pub lib: Option<Vec<String>>,
+    pub types: Option<Vec<String>>,
 }
 
 impl Options {
@@ -224,6 +225,7 @@ pub fn read(file: &Path) -> Result<Config, String> {
         module_resolution: o.get("moduleResolution").and_then(Value::as_str).map(str::to_string),
         no_lib: boolean("noLib").unwrap_or(false),
         lib: o.get("lib").and_then(strings),
+        types: o.get("types").and_then(strings),
     };
     if let Some(Value::Object(paths)) = o.get("paths") {
         for (k, v) in paths {

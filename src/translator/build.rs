@@ -254,6 +254,10 @@ pub fn translate(config: &BuildConfig, link: Option<Link>) -> Result<Translator,
         shipped: HashSet::new(),
         cur: first,
         errors_reported: HashSet::new(),
+        probe: false,
+        used: None,
+        aliases: Default::default(),
+        libs: Default::default(),
     };
     t.build_program(roots);
 

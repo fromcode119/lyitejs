@@ -128,10 +128,18 @@ impl Translator {
     }
 
     fn fn_of(&mut self, n: FnNode, outer: &Scopes, arrow: bool, stripped: bool) -> Value {
+        let saved = self.aliases.clone();
+        let v = self.fn_body(n, outer, arrow, stripped);
+        self.aliases = saved;
+        v
+    }
+
+    fn fn_body(&mut self, n: FnNode, outer: &Scopes, arrow: bool, stripped: bool) -> Value {
         let scope = scope_of(&["arguments"]);
         let l = pushed(outer, &scope);
         for name in param_names(n.params()) {
             if name != "this" {
+                self.aliases.remove(&name);
                 scope.borrow_mut().insert(name);
             }
         }
@@ -317,6 +325,7 @@ impl Translator {
                 vec![json!({"k": "expr", "v": v})]
             }
             Statement::IfStatement(i) => {
+                self.probe = true;
                 let c = self.expr(&i.test, l);
                 let t = self.sub(&i.consequent, l);
                 let e = match &i.alternate {
@@ -376,11 +385,13 @@ impl Translator {
                 vec![json!({"k": "for", "init": init, "c": c, "step": step, "body": body})]
             }
             Statement::WhileStatement(w) => {
+                self.probe = true;
                 let c = self.expr(&w.test, l);
                 let body = self.sub(&w.body, l);
                 vec![json!({"k": "while", "c": c, "body": body})]
             }
             Statement::DoWhileStatement(w) => {
+                self.probe = true;
                 let c = self.expr(&w.test, l);
                 let body = self.sub(&w.body, l);
                 vec![json!({"k": "do", "c": c, "body": body})]
@@ -519,6 +530,7 @@ impl Translator {
                         json!({"k": "pattern", "pat": targets(p)})
                     }
                 };
+                self.probe = true;
                 let v = self.expr(init, l);
                 let v = named(v, name);
                 out.push(json!({"k": "expr", "v": {"k": "assign", "op": "=", "t": t, "v": v}}));
@@ -526,10 +538,24 @@ impl Translator {
                 let pat = self.pattern(&d.id, l, Some(scope_));
                 let v = match &d.init {
                     Some(init) => {
+                        // A built-in kept in a variable is tested later, as a polyfill does.
+                        let path = self.global_path(init, l);
+                        self.probe = true;
                         let v = self.expr(init, l);
+                        if let Some(n) = name {
+                            match path {
+                                Some(p) => self.aliases.insert(n.to_string(), p),
+                                None => self.aliases.remove(n),
+                            };
+                        }
                         named(v, name)
                     }
-                    None => undef(),
+                    None => {
+                        if let Some(n) = name {
+                            self.aliases.remove(n);
+                        }
+                        undef()
+                    }
                 };
                 out.push(json!({"k": "let", "pat": pat, "v": v}));
             }
@@ -848,6 +874,7 @@ impl Translator {
                 };
                 let init = match &d.init {
                     Some(i) => {
+                        self.probe = true;
                         let v = self.expr(i, &none);
                         named(v, name)
                     }

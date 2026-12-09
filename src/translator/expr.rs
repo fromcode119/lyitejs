@@ -23,6 +23,24 @@ pub fn kind_of(v: &Value) -> &str {
 
 impl Translator {
     pub fn expr(&mut self, e: &'static Ex, l: &Scopes) -> Value {
+        // What the parent told about this expression is for an identifier or a member, or for what wraps one.
+        if !matches!(
+            e,
+            Expression::Identifier(_)
+                | Expression::StaticMemberExpression(_)
+                | Expression::ComputedMemberExpression(_)
+                | Expression::PrivateFieldExpression(_)
+                | Expression::ChainExpression(_)
+                | Expression::TSAsExpression(_)
+                | Expression::TSSatisfiesExpression(_)
+                | Expression::TSNonNullExpression(_)
+                | Expression::TSTypeAssertion(_)
+                | Expression::TSInstantiationExpression(_)
+                | Expression::ParenthesizedExpression(_)
+        ) {
+            self.probe = false;
+            self.used = None;
+        }
         match e {
             Expression::TSAsExpression(x) => self.expr(&x.expression, l),
             Expression::TSSatisfiesExpression(x) => self.expr(&x.expression, l),
@@ -59,11 +77,21 @@ impl Translator {
             },
             Expression::ImportExpression(i) => self.import_call(i, l),
             Expression::NewExpression(n) => {
+                if matches!(
+                    n.callee,
+                    Expression::Identifier(_)
+                        | Expression::StaticMemberExpression(_)
+                        | Expression::ComputedMemberExpression(_)
+                ) {
+                    self.used = Some(n.span);
+                }
                 let f = self.expr(&n.callee, l);
+                self.used = None;
                 let a = self.args(&n.arguments, l);
                 json!({"k": "new", "f": f, "a": a})
             }
             Expression::ConditionalExpression(c) => {
+                self.probe = true;
                 let t = self.expr(&c.test, l);
                 let a = self.expr(&c.consequent, l);
                 let b = self.expr(&c.alternate, l);
@@ -71,6 +99,7 @@ impl Translator {
             }
             Expression::UnaryExpression(u) => match u.operator {
                 UnaryOperator::Delete => {
+                    self.probe = true;
                     let t = self.target_expr(&u.argument, l);
                     json!({"k": "delete", "t": t})
                 }
@@ -83,11 +112,15 @@ impl Translator {
                         Expression::Identifier(i) if i.name != "yield" && i.name != "undefined" => {
                             self.resolve_ident(i.name.as_str(), i.span, l, true)
                         }
-                        other => self.expr(other, l),
+                        other => {
+                            self.probe = true;
+                            self.expr(other, l)
+                        }
                     };
                     json!({"k": "un", "op": "typeof", "a": a})
                 }
                 op => {
+                    self.probe = op == UnaryOperator::LogicalNot;
                     let a = self.expr(&u.argument, l);
                     json!({"k": "un", "op": op.as_str(), "a": a})
                 }
@@ -97,7 +130,13 @@ impl Translator {
                 json!({"k": "update", "op": u.operator.as_str(), "prefix": u.prefix, "t": t})
             }
             Expression::AssignmentExpression(a) => {
+                // A polyfill assigns the built-in it finds missing.
+                self.probe = matches!(
+                    a.operator,
+                    AssignmentOperator::Assign | AssignmentOperator::LogicalOr | AssignmentOperator::LogicalNullish
+                );
                 let t = self.assign_target(&a.left, l);
+                self.probe = false;
                 let v = self.expr(&a.right, l);
                 json!({"k": "assign", "op": a.operator.as_str(), "t": t, "v": v})
             }
@@ -112,9 +151,17 @@ impl Translator {
             Expression::LogicalExpression(x) => {
                 let op = x.operator.as_str();
                 if let Some(run) = logical_run(x) {
-                    let items: Vec<Value> = run.iter().map(|e| self.expr(e, l)).collect();
+                    let items: Vec<Value> = run
+                        .iter()
+                        .enumerate()
+                        .map(|(i, e)| {
+                            self.probe = i == 0;
+                            self.expr(e, l)
+                        })
+                        .collect();
                     return json!({"k": "chain", "op": op, "items": items});
                 }
+                self.probe = true;
                 let a = self.expr(&x.left, l);
                 let b = self.expr(&x.right, l);
                 json!({"k": "logic", "op": op, "a": a, "b": b})
@@ -125,7 +172,17 @@ impl Translator {
                     let items: Vec<Value> = run.iter().map(|e| self.expr(e, l)).collect();
                     return json!({"k": "chain", "op": op, "items": items});
                 }
+                let tests = matches!(
+                    x.operator,
+                    BinaryOperator::Equality
+                        | BinaryOperator::Inequality
+                        | BinaryOperator::StrictEquality
+                        | BinaryOperator::StrictInequality
+                        | BinaryOperator::In
+                );
+                self.probe = tests;
                 let a = self.expr(&x.left, l);
+                self.probe = tests;
                 let b = self.expr(&x.right, l);
                 json!({"k": "bin", "op": op, "a": a, "b": b})
             }
@@ -305,6 +362,16 @@ impl Translator {
         l: &Scopes,
         in_chain: bool,
     ) -> (Value, bool) {
+        let probing = std::mem::take(&mut self.probe);
+        let used = self.used.take().unwrap_or(m.span);
+        if !probing {
+            if let Some(full) = self.missing_member(&m.object, m.property.name.as_str(), l) {
+                return (
+                    self.problem(used, &format!("{full} is not implemented in lyite")),
+                    false,
+                );
+            }
+        }
         if let (Expression::ImportMeta(_), "url") = (&m.object, m.property.name.as_str()) {
             let f = self.cur;
             self.ship_files_beside(f);
@@ -328,6 +395,16 @@ impl Translator {
         l: &Scopes,
         in_chain: bool,
     ) -> (Value, bool) {
+        let probing = std::mem::take(&mut self.probe);
+        let used = self.used.take().unwrap_or(m.span);
+        if let (false, Expression::StringLiteral(s)) = (probing, &m.expression) {
+            if let Some(full) = self.missing_member(&m.object, s.value.as_str(), l) {
+                return (
+                    self.problem(used, &format!("{full} is not implemented in lyite")),
+                    false,
+                );
+            }
+        }
         let (o, inner) = self.chain_object(&m.object, l, in_chain);
         let p = self.expr(&m.expression, l);
         let chain = in_chain && (m.optional || inner);
@@ -343,6 +420,8 @@ impl Translator {
         l: &Scopes,
         in_chain: bool,
     ) -> (Value, bool) {
+        self.probe = false;
+        self.used = None;
         let (o, inner) = self.chain_object(&m.object, l, in_chain);
         (
             json!({"k": "get", "o": o, "p": {"k": "lit", "v": format!("#{}", m.field.name)}, "opt": false}),
@@ -358,6 +437,8 @@ impl Translator {
     }
 
     fn call(&mut self, c: &'static CallExpression<'static>, l: &Scopes, in_chain: bool) -> (Value, bool) {
+        self.probe = false;
+        self.used = None;
         if let Expression::StaticMemberExpression(m) = &c.callee {
             if matches!(m.object, Expression::ImportMeta(_)) && m.property.name == "glob" {
                 return (self.glob(c, l), false);
@@ -367,7 +448,15 @@ impl Translator {
             let a = self.args(&c.arguments, l);
             return (json!({"k": "super-call", "a": a}), false);
         }
+        if matches!(
+            c.callee,
+            Expression::Identifier(_) | Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_)
+        ) {
+            self.used = Some(c.span);
+        }
         let (f, inner) = self.chain_object(&c.callee, l, in_chain);
+        self.used = None;
+        self.probe = false;
         let a = self.args(&c.arguments, l);
         let chain = in_chain && (c.optional || inner);
         (

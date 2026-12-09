@@ -123,9 +123,38 @@ pub struct Translator {
     /// The file whose code is being translated.
     pub cur: &'static File,
     pub errors_reported: HashSet<FileId>,
+    /// Set by the parent of the expression about to be translated: the code only asks whether a built-in is there.
+    pub probe: bool,
+    /// Set by a call or `new`: the node a problem with its callee is reported at.
+    pub used: Option<Span>,
+    /// Local names that hold a built-in (`const intl = Intl as X`), by the path of the built-in.
+    pub aliases: HashMap<String, String>,
+    /// The names the libraries in effect declare, by the options and files they were read from.
+    pub libs: HashMap<String, Rc<super::builtins::LibNames>>,
 }
 
 impl Translator {
+    /// The names declared by the standard library and `@types/node` for the file being translated.
+    pub fn lib_names(&mut self) -> Rc<super::builtins::LibNames> {
+        // A library's files are read as programs of their own, with no standard library and no `@types`.
+        if !self.program.contains(&self.cur.path) {
+            return self.libs.entry(String::new()).or_default().clone();
+        }
+        let dir = self.cur.path.parent().unwrap_or(Path::new("/")).to_path_buf();
+        let options = self.options_for(&self.cur.path).clone();
+        let (ts_lib, node) = super::builtins::sources(&dir);
+        let key = format!(
+            "{:?}|{:?}|{:?}|{}|{ts_lib:?}|{node:?}",
+            options.lib, options.target, options.types, options.no_lib
+        );
+        if let Some(n) = self.libs.get(&key) {
+            return n.clone();
+        }
+        let n = Rc::new(super::builtins::lib_names(&options, ts_lib.as_deref(), node.as_deref()));
+        self.libs.insert(key, n.clone());
+        n
+    }
+
     pub fn options_for(&self, file: &Path) -> &Options {
         self.projects
             .iter()

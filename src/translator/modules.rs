@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use super::ctx::{has, scope, undef, Scopes, Translator};
 use super::resolve::{is_declaration, resolve_module};
-use super::store::{Binding, Decl, DeclKind, ExportEntry, File, ImportBinding, ImportKind, Item, ItemKind};
+use super::store::{Binding, Decl, DeclKind, Ex, ExportEntry, File, ImportBinding, ImportKind, Item, ItemKind};
 use super::walks::hands_over;
 
 pub const REACT_MODULES: [&str; 5] = [
@@ -373,12 +373,14 @@ impl Translator {
     /// What an identifier refers to: a local of the function being translated, a module-level declaration, React,
     /// or a JavaScript global.
     pub fn resolve_ident(&mut self, name: &str, span: Span, l: &Scopes, typeof_arg: bool) -> Value {
+        let probing = std::mem::take(&mut self.probe) || typeof_arg;
+        let used = self.used.take().unwrap_or(span);
         if has(l, name) {
             return json!({"k": "var", "n": name});
         }
         let file = self.cur;
         match file.scope.get(name).cloned() {
-            None => self.global_or_missing(name, typeof_arg),
+            None => self.global_or_missing(name, typeof_arg, probing, used),
             Some(Binding::Import(b)) => self.import_ref(name, &b, span, file),
             Some(Binding::Decls(_)) => match self.local_sym(file, name, 0) {
                 Sym::Decl(d) => self.decl_ref(d, span),
@@ -386,17 +388,36 @@ impl Translator {
                     let p = m.path.clone();
                     self.ns_of(&p, span)
                 }
-                Sym::Unknown => self.global_or_missing(name, typeof_arg),
+                Sym::Unknown => self.global_or_missing(name, typeof_arg, probing, used),
             },
         }
     }
 
-    fn global_or_missing(&mut self, name: &str, typeof_arg: bool) -> Value {
+    /// A name no declaration of the program makes: the standard library's, the host's, or nobody's.
+    fn global_or_missing(&mut self, name: &str, typeof_arg: bool, probing: bool, used: Span) -> Value {
+        // A global of the standard library the runtime does not have: named here, at translation, unless the code
+        // only asks whether it is there.
+        if !probing && super::builtins::registry().global_missing(name) {
+            return self.problem(used, &format!("{name} is not implemented in lyite"));
+        }
+        let libs = self.lib_names();
+        // In a JavaScript file TypeScript gives `require` a symbol of its own, with no declaration behind it.
+        let js_require = name == "require" && matches!(self.cur.lang, super::source::Language::JavaScript);
+        if libs.language.contains(name) || libs.host.contains(name) {
+            if Self::is_global_name(name) {
+                return json!({"k": "global", "n": name});
+            }
+            if Self::is_host_name(name) || libs.host.contains(name) {
+                return json!({"k": "host", "n": name});
+            }
+            return json!({"k": "global", "n": name});
+        }
+        if Self::is_host_name(name) && libs.node.contains(name) {
+            return json!({"k": "host", "n": name});
+        }
         if Self::is_global_name(name) {
             return json!({"k": "global", "n": name});
         }
-        // In a JavaScript file TypeScript gives `require` a symbol of its own, with no declaration behind it.
-        let js_require = name == "require" && matches!(self.cur.lang, super::source::Language::JavaScript);
         if Self::is_host_name(name) && !js_require {
             return json!({"k": "host", "n": name});
         }
@@ -405,6 +426,49 @@ impl Translator {
             return json!({"k": "host", "n": name});
         }
         not_defined(name)
+    }
+
+    /// The path of a built-in an expression names (`Intl.NumberFormat`): a global the program does not declare, or
+    /// a local that holds one.
+    pub fn global_path(&mut self, e: &'static Ex, l: &Scopes) -> Option<String> {
+        match e {
+            Expression::TSAsExpression(x) => self.global_path(&x.expression, l),
+            Expression::TSSatisfiesExpression(x) => self.global_path(&x.expression, l),
+            Expression::TSNonNullExpression(x) => self.global_path(&x.expression, l),
+            Expression::TSTypeAssertion(x) => self.global_path(&x.expression, l),
+            Expression::ParenthesizedExpression(x) => self.global_path(&x.expression, l),
+            Expression::Identifier(i) => {
+                let name = i.name.as_str();
+                if has(l, name) {
+                    return self.aliases.get(name).cloned();
+                }
+                if self.cur.scope.contains_key(name) {
+                    return None;
+                }
+                super::builtins::registry().knows(name).then(|| name.to_string())
+            }
+            Expression::StaticMemberExpression(m) => {
+                let base = self.global_path(&m.object, l)?;
+                Some(format!("{base}.{}", m.property.name))
+            }
+            _ => None,
+        }
+    }
+
+    /// The member of a built-in that `object.name` reads when the runtime does not have it, named by its path.
+    pub fn missing_member(&mut self, object: &'static Ex, name: &str, l: &Scopes) -> Option<String> {
+        let owner = self.global_path(object, l)?;
+        let reg = super::builtins::registry();
+        if !reg.member_missing(&owner, name) || format!("{owner}.{name}") == "String.raw" {
+            return None;
+        }
+        // A method of an instance of a built-in that is itself missing: the constructor is what is named.
+        if let Some(ctor) = owner.strip_suffix(".prototype") {
+            if reg.path_missing(ctor) {
+                return None;
+            }
+        }
+        Some(format!("{owner}.{name}"))
     }
 
     fn import_ref(&mut self, name: &str, b: &ImportBinding, span: Span, file: &'static File) -> Value {
