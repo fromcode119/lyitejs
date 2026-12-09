@@ -668,6 +668,7 @@ test('a fault inside the machine-code compiler leaves the process and the result
     if (before === undefined) delete process.env.LYITE_JIT;
     else process.env.LYITE_JIT = before;
   }
+});
 
 test('bit operations on numbers beyond the 64-bit integers cut them modulo 2^32, as Node does', async () => {
   await sameAsNode(checks(`
