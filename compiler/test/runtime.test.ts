@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { translate } from '../src/translate.ts';
 
@@ -13,7 +13,7 @@ const here = import.meta.dirname;
 const LYITE = process.env.LYITE_BIN ?? path.join(here, '..', '..', 'target', 'release', 'lyite');
 
 /** `page()` of a module with this source, as Node answers it and as lyite answers it. */
-async function both(source: string): Promise<{ node: string; lyite: string }> {
+async function both(source: string): Promise<{ node: string; lyite: string; stderr: string }> {
   const dir = fs.mkdtempSync(path.join(here, '.runtime-'));
   try {
     fs.writeFileSync(path.join(dir, 'app.mjs'), source);
@@ -22,14 +22,10 @@ async function both(source: string): Promise<{ node: string; lyite: string }> {
     assert.deepEqual(program.problems, []);
     fs.writeFileSync(path.join(dir, 'program.json'), JSON.stringify(program));
     fs.writeFileSync(path.join(dir, 'call.json'), JSON.stringify({ args: [], env: {}, now: 0 }));
-    let ly: string;
-    try {
-      ly = execFileSync(LYITE, ['logic', path.join(dir, 'program.json'), 'page', path.join(dir, 'call.json')], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-    } catch (e: any) {
-      ly = `FAILED ${String(e.stderr || e.message).trim()}`;
-    }
+    const run = spawnSync(LYITE, ['logic', path.join(dir, 'program.json'), 'page', path.join(dir, 'call.json')], { encoding: 'utf8' });
+    const ly = run.status === 0 ? run.stdout : `FAILED ${String(run.stderr || run.error?.message).trim()}`;
     const { page } = await import(pathToFileURL(path.join(dir, 'app.mjs')).href);
-    return { node: String(await page()), lyite: ly };
+    return { node: String(await page()), lyite: ly, stderr: run.stderr };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -602,6 +598,76 @@ test('spread, delete, member updates, destructuring assignment, objects with acc
   T(() => { const key = {}; const o = { [key]: 1 }; return Object.keys(o).join(); });
   T(() => { const f = () => { let n = 0; const o = { get v() { return n; } }; n = 5; return o.v; }; return f(); });
 `));
+});
+
+test('loops of numbers and booleans, compiled to machine code on their first round (LYITE_JIT=all), give what Node gives', async () => {
+  const before = process.env.LYITE_JIT;
+  process.env.LYITE_JIT = 'all';
+  process.env.LYITE_JIT_STATS = '1';
+  try {
+    const { node, lyite, stderr } = await both(checks(`
+  const same = (x) => Object.is(x, -0) ? '-0' : String(x);
+  T(() => { let s = 0; for (let i = 0; i < 50; i++) s += (i * 3) % 7 + (i & 5) - (i >> 2) + (i | 9) + (i ^ 6); return s; });
+  T(() => { let s = 0; for (let i = -20; i < 20; i++) s += i % 7 + (i << 3) + (i >>> 28) + (i >> 1) + (~i) + (-i); return s; });
+  T(() => { const v = [0, -0, 1, -1, 0.5, 2 ** 31, 2 ** 32, 2 ** 53, 1e300, -1e300, NaN, Infinity, -Infinity, 4294967297, -2147483649, 1e19, 3.9, -3.9]; const r = []; for (const x of v) { let a = x, b = 7, c = 0; for (let i = 0; i < 3; i++) { c += (a & b) + (a | b) + (a ^ b) + (a << b) + (a >> b) + (a >>> b) + (~a); a = a + 1; } r.push(c); } return r.join(); });
+  T(() => { let a = 5.5, r = ''; for (let i = 0; i < 4; i++) { r += same(a % 2) + same(-a % 2) + same(a % 0) + same(a / 0) + same(-a / 0) + same(0 / 0) + ','; a += 1.5; } return r; });
+  T(() => { let r = ''; for (let i = -3; i < 3; i++) { const z = i * 0; r += same(z) + same(-z) + same(0 * -1) + (z === -z) + (z < 1) + (z >= 0) + (NaN === NaN) + (NaN !== NaN) + (NaN < 1) + (1 <= NaN) + ','; } return r; });
+  T(() => { let n = 0; for (let i = 0; i < 100; i++) { if (i % 2 === 0) continue; if (i > 61) break; n += i; } return n; });
+  T(() => { let n = 0, i = 0; do { n += i; i++; } while (i < 10); return n + ':' + i; });
+  T(() => { let n = 0; for (let i = 0; i < 10; i++) { for (let j = 0; j < i; j++) { if (j === 5) break; n += i * j; } } return n; });
+  T(() => { let n = 0; outer: for (let i = 0; i < 10; i++) { for (let j = 0; j < 10; j++) { if (j === 3) continue outer; if (i === 7) break outer; n += j; } } return n; });
+  T(() => { let i = 0, n = 0; while (true) { if (++i > 30) break; n += i--; i += 2; } return n + ':' + i; });
+  T(() => { let a = 0, r = []; for (let i = 0; i < 6; i++) { r.push(a++, ++a, a--, --a); } return r.join(); });
+  T(() => { let t = true, f = false, n = 0; for (let i = 0; i < 6; i++) { t = !t; f = !f; n += (t === f) + (t !== f) + (!i) + (!!i); } return n + ':' + t + f; });
+  T(() => { let u, n = 0; for (let i = 0; i < 6; i++) { if (!u) n++; u = undefined; } return n; });
+  T(() => { let x = 0, s = 0; for (let i = 0; i < 8; i++) { x = i % 2 ? true : 1; s += x ? 1 : 0; } return s; });
+  T(() => { let x = 0, s = ''; for (let i = 0; i < 8; i++) { s += x; x = i; } return s; });
+  T(() => { const f = (a) => { let s = 0; for (let i = 0; i < 5; i++) s += a; return s; }; return [f(1), f('x'), f(2.5), f(true), f(null), f(undefined), f(1), f(3)].join(); });
+  T(() => { let s = 0; for (let i = 0; i < 1e6; i += 1000) s += i; return s; });
+  T(() => { let a = 1; for (let i = 0; i < 40; i++) a = a * 3 % 1000003; return a; });
+  T(() => { let a = 0.1, s = 0; for (let i = 0; i < 20; i++) { s += a; a *= 1.7; } return s; });
+  T(() => { let x = 12345; const r = []; for (let i = 0; i < 6; i++) { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; r.push(x); } return r.join(); });
+  T(() => { let n = 0; for (let i = 0; i < 20; i++) { n += i < 5 && i > 1 ? 1 : 0; n += i < 3 || i > 15 ? 10 : 0; } return n; });
+  T(() => { let hi = 0; for (let i = 0; i < 3; i++) { hi = hi + 2 ** 32; hi = hi | 0; } return hi; });
+  T(() => { let s = 0; for (let i = 0; i < 5; i++) { s = s + i; if (s > 100) throw new Error('x'); } return s; });
+  T(() => { let s = 0; for (let i = 0; i < 3; i++) { s += i; } return s + 'a'; });
+  T(() => { let i = 0; for (; i < 10; i += 3); return i; });
+  // The loop leaves right after a bit operation gave an integer: what it wrote back must be that value.
+  T(() => { let x = 0.5, k = 0, y = 0.25; for (;;) { x = (k * 7) & 12; y = (k + 1) | 0; if (k > 4) break; k++; } return [x, y, k].join(); });
+  T(() => { let x = 0.5, k = 0; while (k < 9) { x = ~k; if (k === 6) break; k++; } return x + ':' + k; });
+  T(() => { let x = 1.5, k = 0; do { x = (k << 2) >>> 1; k++; } while (k < 5); return x + ':' + k; });
+  const edge = [0, -0, 1, -1, 5, -5, 7, 2147483647, -2147483648, 2147483648, 4294967296, 4294967297, 0.5, -0.5, 3.7, -3.7, 1e19, 1e300, -1e300, NaN, Infinity, -Infinity];
+  const rem = (a, b) => { let r = 0; for (let k = 0; k < 2; k++) r = a % b; return r; };
+  const ops = (a, b) => { let r = 0; for (let k = 0; k < 2; k++) r = (a | b) + (a & b) * 3 + (a ^ b) * 5 + (a << b) * 7 + (a >> b) * 11 + (a >>> b) * 13 + ~a; return r; };
+  const mixed = (a) => { let h = a, s = 0; for (let k = 0; k < 4; k++) { h = h | 0; s += h * 0.5; h = h + 0.25; h ^= 7; s += h; } return s; };
+  T(() => { const r = []; for (const a of edge) for (const b of edge) r.push(same(rem(a, b))); return r.join(); });
+  T(() => { const r = []; for (const a of edge) for (const b of edge) r.push(same(ops(a, b))); return r.join(); });
+  T(() => edge.map((a) => same(mixed(a))).join());
+`));
+    assert.equal(lyite, node);
+    // The loops that hold only numbers and booleans were compiled, not left to the machine: this is what the run proves.
+    const compiled = Number(/compiled: (\d+)/.exec(stderr)?.[1]);
+    assert.ok(compiled >= 18, `compiled ${compiled} loops: ${stderr}`);
+  } finally {
+    delete process.env.LYITE_JIT_STATS;
+    if (before === undefined) delete process.env.LYITE_JIT;
+    else process.env.LYITE_JIT = before;
+  }
+});
+
+test('a fault inside the machine-code compiler leaves the process and the result as they were (LYITE_JIT=fault)', async () => {
+  const before = process.env.LYITE_JIT;
+  process.env.LYITE_JIT = 'fault';
+  try {
+    const { node, lyite } = await both(checks(`
+  T(() => { let s = 0; for (let i = 0; i < 50; i++) s += i % 7 + (i & 5); return s; });
+  T(() => { let s = 0; for (let i = 0; i < 5; i++) for (let j = 0; j < 5; j++) s += i * j; return s; });
+`));
+    assert.equal(lyite, node);
+  } finally {
+    if (before === undefined) delete process.env.LYITE_JIT;
+    else process.env.LYITE_JIT = before;
+  }
 });
 
 test('bit operations on numbers beyond the 64-bit integers cut them modulo 2^32, as Node does', async () => {

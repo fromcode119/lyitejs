@@ -65,6 +65,8 @@ mod url;
 pub mod value;
 pub(crate) mod vm;
 
+pub use vm::jit::{stats as jit_stats, Stats as JitStats};
+
 use std::cell::Cell;
 use std::rc::Rc;
 

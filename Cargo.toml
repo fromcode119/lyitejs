@@ -40,8 +40,22 @@ oxc_diagnostics = "=0.146.0"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 
+# The machine-code tier. Pinned exactly: 0.135.11 is the newest line that builds on Rust 1.95 (0.136 needs 1.96,
+# 0.137 and later 1.97). Apache-2.0 WITH LLVM-exception, pure Rust, no system libraries.
+cranelift-codegen = { version = "=0.135.11", optional = true, default-features = false, features = ["std", "host-arch"] }
+cranelift-frontend = { version = "=0.135.11", optional = true }
+cranelift-jit = { version = "=0.135.11", optional = true }
+cranelift-module = { version = "=0.135.11", optional = true }
+cranelift-native = { version = "=0.135.11", optional = true }
+
+[features]
+default = ["jit"]
+jit = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native"]
+
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
-panic = "abort"
+# Unwinding: a fault in the machine-code tier's compiler is caught and the tier is switched off for the thread, and a
+# request that panics answers 500 (src/server.rs) instead of ending the process.
+panic = "unwind"

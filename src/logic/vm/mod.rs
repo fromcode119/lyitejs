@@ -10,6 +10,7 @@
 
 mod emit;
 mod free;
+pub mod jit;
 mod plan;
 mod run;
 
@@ -234,7 +235,11 @@ pub(crate) enum I {
     CatchEnd,
     FinallyEnd,
     Jmp(u32),
+    /// A jump back to the head of a loop, which the machine-code tier counts: the loop's number is the second.
+    Back(u32, u32),
     JmpT(Reg, u32),
+    /// `JmpT` that goes back to the head of a loop.
+    BackT(Reg, u32, u32),
     JmpF(Reg, u32),
     JmpNullish(Reg, u32),
     JmpNotNullish(Reg, u32),
@@ -276,6 +281,8 @@ pub(crate) struct Code {
     pub layout: Option<Rc<Layout>>,
     /// The scope of a call that returned with nothing keeping it, for the next call.
     pub spare: Cell<Option<Rc<Scope>>>,
+    /// What the machine-code tier knows of each loop, by the number its back edge carries.
+    pub loops: Box<[jit::Slot]>,
 }
 
 /// Whether the machine runs `func`: it is laid out first, which decides.

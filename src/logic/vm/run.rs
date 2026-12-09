@@ -576,6 +576,14 @@ fn exec(
                 set!(d, v);
             }
             I::Jmp(l) => pc = l as usize,
+            I::Back(l, id) => {
+                pc = super::jit::back(code, id, l, regs).map_or(l as usize, |n| n as usize);
+            }
+            I::BackT(c, l, id) => {
+                if r!(c).truthy() {
+                    pc = super::jit::back(code, id, l, regs).map_or(l as usize, |n| n as usize);
+                }
+            }
             I::JmpT(c, l) => {
                 if r!(c).truthy() {
                     pc = l as usize;
