@@ -235,6 +235,11 @@ impl<'p> Interp<'p> {
                         at.map(|i| timers.remove(i))
                     };
                     if let Some((due, _, f, args)) = next {
+                        // A timer is a job like any other: a page that sets timers without end stops at the cap.
+                        ran += 1;
+                        if ran > MAX_JOBS {
+                            return self.unsupported("more than a million promise jobs and timers in one render");
+                        }
                         self.jobs.3.set(due);
                         self.call(&f, V::Undef, args)?;
                         continue;

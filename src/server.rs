@@ -634,6 +634,12 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
+/// Whether `value` can be a header's value: no CR, LF or NUL (which would end the line or the head), and no other
+/// control character but a tab.
+fn header_value_ok(value: &str) -> bool {
+    value.chars().all(|c| c == '\t' || !(c.is_control()))
+}
+
 /// Writes the response within one deadline for the whole write, so a client that reads slowly is
 /// dropped when the time is up instead of holding the connection one chunk at a time.
 fn write_response(stream: &mut dyn Connection, response: &Response, deadline: Instant) {
@@ -648,7 +654,10 @@ fn write_response(stream: &mut dyn Connection, response: &Response, deadline: In
         head.push_str(&format!("Server-Timing: render;dur={timing}\r\n"));
     }
     for (name, value) in &response.headers {
-        head.push_str(&format!("{name}: {value}\r\n"));
+        // A value that could end its line and start another is never written.
+        if header_value_ok(value) {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
     }
     head.push_str("\r\n");
     let body = response.raw.as_deref().unwrap_or(response.body.as_bytes());
@@ -968,6 +977,9 @@ fn route_app(request: &Request, program: Option<&Program>, options: &ServeOption
             match run_job(program, work, options, &request.path) {
                 Ok(Progress::Done(Ok(answer))) => match site.rendered(answer) {
                     Ok(page) => match page.redirect {
+                        Some(location) if !header_value_ok(&location) => {
+                            failed("the redirect's Location holds a line break or a control character")
+                        }
                         Some(location) => Response {
                             status: if (300..400).contains(&page.status) {
                                 page.status
@@ -1122,6 +1134,20 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
         });
         if spawned.is_err() {
             open.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::header_value_ok;
+
+    #[test]
+    fn a_header_value_cannot_end_its_line() {
+        assert!(header_value_ok("/docs/about?x=1"));
+        assert!(header_value_ok("/caf\u{e9}\tx"));
+        for bad in ["/a\r\nSet-Cookie: x=1", "/a\nX: y", "/a\rX", "/a\0b", "/a\u{7f}"] {
+            assert!(!header_value_ok(bad), "{bad:?}");
         }
     }
 }
