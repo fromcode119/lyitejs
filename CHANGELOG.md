@@ -7,6 +7,9 @@ What changed in each version of lyite.js, newest first.
 - The register machine keeps each property name's read cache in a box of its own. Before, every constant of every
   function was the size of that cache: 96 bytes instead of 32. A large app's server holds about 1 MB less, and a
   small one about 0.3 MB less.
+- An object takes 88 bytes, not 112. A regular expression's state and a proxy's target and handler are kept in a
+  box, as are the keys of an object whose keys are its own; these are rare. The flags that mark an object frozen,
+  sealed or inheriting nothing share a word with its place in the heap.
 - A server gives back the memory a render no longer holds: after a collection, the whole pages of its small-block
   region that only free blocks cover go back to the system, and new blocks are cut from them again. A translated
   app's server no longer stays at the most its first render held.

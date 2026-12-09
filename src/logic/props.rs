@@ -637,8 +637,17 @@ pub enum Props {
     Shaped(Option<Rc<Shape>>, Vec<Slot>),
     /// Keys of this object's own, each beside its value; the bit of each key's hash, as a shape keeps them
     /// ([`Shape::bloom`]); the index past [`SMALL_OWN`] keys.
-    // Boxed so an object without an index (nearly all of them) carries one pointer, not a whole table.
-    Own(Vec<Entry>, u64, Option<Box<Index>>),
+    // Boxed whole: an object whose keys are its own is rare, and in place they made every object 8 bytes larger.
+    Own(Box<OwnKeys>),
+}
+
+/// The keys of an object's own ([`Props::Own`]).
+#[derive(Clone)]
+pub struct OwnKeys {
+    entries: Vec<Entry>,
+    bloom: u64,
+    // Boxed so a list without an index (nearly all of them) carries one pointer, not a whole table.
+    index: Option<Box<Index>>,
 }
 
 impl Default for Props {
@@ -688,10 +697,14 @@ impl Props {
                 copy.extend(values.iter().cloned());
                 Props::Shaped(s.clone(), copy)
             }
-            Props::Own(entries, bloom, index) => {
-                let mut copy = Vec::with_capacity(entries.len() + n);
-                copy.extend(entries.iter().cloned());
-                Props::Own(copy, *bloom, index.clone())
+            Props::Own(own) => {
+                let mut entries = Vec::with_capacity(own.entries.len() + n);
+                entries.extend(own.entries.iter().cloned());
+                Props::Own(Box::new(OwnKeys {
+                    entries,
+                    bloom: own.bloom,
+                    index: own.index.clone(),
+                }))
             }
         }
     }
@@ -750,7 +763,7 @@ impl Props {
         match self {
             Props::Shaped(None, _) => None,
             Props::Shaped(Some(s), _) if s.len <= SMALL => s.find_long(text),
-            Props::Own(entries, _, None) => entries.iter().position(|e| same(&e.key, text)),
+            Props::Own(own) if own.index.is_none() => own.entries.iter().position(|e| same(&e.key, text)),
             _ => self.find_hashed(text, key.hash32()),
         }
     }
@@ -759,11 +772,12 @@ impl Props {
     fn find_hashed(&self, key: &str, h: u32) -> Option<usize> {
         match self {
             Props::Shaped(s, _) => s.as_deref()?.find(key, h),
-            Props::Own(entries, bloom, index) => {
-                if bloom & bit(h) == 0 {
+            Props::Own(own) => {
+                if own.bloom & bit(h) == 0 {
                     return None;
                 }
-                match index {
+                let entries = &own.entries;
+                match &own.index {
                     Some(index) => index.find(h, |i| same(&entries[i].key, key)),
                     None => entries.iter().position(|e| e.hash == h && same(&e.key, key)),
                 }
@@ -776,7 +790,7 @@ impl Props {
     pub fn slot(&self, i: usize) -> &Slot {
         match self {
             Props::Shaped(_, values) => &values[i],
-            Props::Own(entries, ..) => &entries[i].slot,
+            Props::Own(own) => &own.entries[i].slot,
         }
     }
 
@@ -784,7 +798,7 @@ impl Props {
     fn slot_mut(&mut self, i: usize) -> &mut Slot {
         match self {
             Props::Shaped(_, values) => &mut values[i],
-            Props::Own(entries, ..) => &mut entries[i].slot,
+            Props::Own(own) => &mut own.entries[i].slot,
         }
     }
 
@@ -802,9 +816,10 @@ impl Props {
             }
             self.make_own();
         }
-        let Props::Own(entries, bloom, index) = self else {
+        let Props::Own(own) = self else {
             unreachable!("made own above")
         };
+        let OwnKeys { entries, bloom, index } = &mut **own;
         let at = entries.len();
         let hash = key.hash32();
         *bloom |= bit(hash);
@@ -835,7 +850,7 @@ impl Props {
         );
         let index = index_of_entries(&entries);
         let bloom = bloom_of(&entries);
-        *self = Props::Own(entries, bloom, index);
+        *self = Props::Own(Box::new(OwnKeys { entries, bloom, index }));
     }
 
     #[inline]
@@ -871,9 +886,10 @@ impl Props {
     pub fn shift_remove<K: KeyRef + ?Sized>(&mut self, key: &K) -> Option<Slot> {
         let i = self.find(key)?;
         self.make_own();
-        let Props::Own(entries, bloom, index) = self else {
+        let Props::Own(own) = self else {
             unreachable!("made own above")
         };
+        let OwnKeys { entries, bloom, index } = &mut **own;
         let removed = entries.remove(i);
         *bloom = bloom_of(entries);
         if index.is_some() {
@@ -886,7 +902,7 @@ impl Props {
     pub fn reserve(&mut self, n: usize) {
         match self {
             Props::Shaped(_, values) => values.reserve(n),
-            Props::Own(entries, ..) => entries.reserve(n),
+            Props::Own(own) => own.entries.reserve(n),
         }
     }
 
@@ -901,7 +917,7 @@ impl Props {
             Props::Shaped(s, values) => {
                 Iter::Shaped(s.as_deref().map_or(&[][..], Shape::keys).iter().zip(values.iter()))
             }
-            Props::Own(entries, ..) => Iter::Own(entries.iter()),
+            Props::Own(own) => Iter::Own(own.entries.iter()),
         }
     }
 
@@ -916,7 +932,7 @@ impl Props {
     pub fn len(&self) -> usize {
         match self {
             Props::Shaped(_, values) => values.len(),
-            Props::Own(entries, ..) => entries.len(),
+            Props::Own(own) => own.entries.len(),
         }
     }
 

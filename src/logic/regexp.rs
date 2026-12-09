@@ -436,7 +436,7 @@ impl Interp<'_> {
         }
         let own = match pattern {
             V::Obj(o) => match &o.0.borrow().kind {
-                Kind::Regex(re, src, f, _) => Some((V::Str(src.clone()), V::Str(f.clone()), re.trusted())),
+                Kind::Regex(rx) => Some((V::Str(rx.src.clone()), V::Str(rx.flags.clone()), rx.re.trusted())),
                 _ => None,
             },
             _ => None,
@@ -467,7 +467,7 @@ impl Interp<'_> {
     /// `Set(R, "lastIndex", v, true)`: a frozen expression refuses with a `TypeError` instead of ignoring it.
     fn put_last_index(&self, rx: &V, v: V) -> R<()> {
         if let V::Obj(o) = rx {
-            if o.0.borrow().frozen {
+            if o.0.borrow().frozen() {
                 return self.type_error("Cannot assign to read only property 'lastIndex' of object");
             }
         }
@@ -478,9 +478,9 @@ impl Interp<'_> {
     pub fn clear_last_index(&self, rx: &V) -> R<()> {
         if let V::Obj(o) = rx {
             let mut d = o.0.borrow_mut();
-            if !d.frozen {
-                if let Kind::Regex(_, _, _, last) = &mut d.kind {
-                    *last = LastIndex::At(0);
+            if !d.frozen() {
+                if let Kind::Regex(rx) = &mut d.kind {
+                    rx.last = LastIndex::At(0);
                     return Ok(());
                 }
             }
@@ -513,8 +513,11 @@ impl Interp<'_> {
         {
             let d = o.0.borrow();
             match &d.kind {
-                Kind::Regex(_, _, flags, LastIndex::At(_))
-                    if d.props.is_empty() && d.proto.is_none() && !flags.contains('y') => {}
+                Kind::Regex(rx)
+                    if matches!(rx.last, LastIndex::At(_))
+                        && d.props.is_empty()
+                        && d.proto.is_none()
+                        && !rx.flags.contains('y') => {}
                 _ => return None,
             }
         }
@@ -642,7 +645,7 @@ impl Interp<'_> {
             match (d.props.get("lastIndex"), &d.kind) {
                 // Given attributes of its own by `defineProperty`.
                 (Some(Slot::Data(v)), _) => v.clone(),
-                (_, Kind::Regex(_, _, _, l)) => l.value(),
+                (_, Kind::Regex(rx)) => rx.last.value(),
                 _ => V::Undef,
             }
         };
@@ -693,7 +696,7 @@ impl Interp<'_> {
             }
             // A groups object has no prototype, so a name like `toString` is only ever a group.
             let g = O::new(Kind::Plain, None);
-            g.0.borrow_mut().bare = true;
+            g.0.borrow_mut().set_bare(true);
             for n in re.capture_names() {
                 g.set_own(n, value(n));
             }
@@ -778,7 +781,7 @@ impl Interp<'_> {
         let flags = self.flags_of(rx)?;
         let source = match rx {
             V::Obj(o) => match &o.0.borrow().kind {
-                Kind::Regex(re, src, _, _) => Some((src.clone(), re.trusted())),
+                Kind::Regex(rx) => Some((rx.src.clone(), rx.re.trusted())),
                 _ => None,
             },
             _ => None,
@@ -1116,7 +1119,7 @@ pub fn to_uint32(n: f64) -> u32 {
 
 fn parts(o: &O) -> (Rc<Re>, Str) {
     match &o.0.borrow().kind {
-        Kind::Regex(re, _, flags, _) => (re.clone(), flags.clone()),
+        Kind::Regex(rx) => (rx.re.clone(), rx.flags.clone()),
         _ => unreachable!("not a regular expression"),
     }
 }

@@ -87,7 +87,7 @@ impl Interp<'_> {
         let options = match a(1) {
             V::Undef => {
                 let o = O::new(Kind::Plain, None);
-                o.0.borrow_mut().bare = true;
+                o.0.borrow_mut().set_bare(true);
                 V::Obj(o)
             }
             o @ V::Obj(_) => o,

@@ -47,28 +47,29 @@ pub struct Data {
     pub kind: Kind,
     pub props: Props,
     pub proto: Option<O>,
-    /// `Object.freeze`: no property can be added, changed or removed.
-    pub frozen: bool,
-    /// Not extensible (`Object.preventExtensions`, `seal`, `freeze`): no property can be added.
-    pub closed: bool,
-    /// Inherits nothing, not even what its kind's built-in prototype gives (`Object.create(null)`): `proto` is
-    /// `None` for it as for an object that inherits only from that prototype.
-    pub bare: bool,
     /// The last collection that found this object reachable.
     pub mark: Cell<u32>,
     /// Own keys whose attributes are not the default (enumerable, writable, configurable), with what they are
     /// instead ([`NO_ENUM`], [`NO_WRITE`], [`NO_CONFIG`], [`GONE`]). Nearly every object has none.
     pub attrs: Option<Box<Attrs>>,
-    /// Its place in the heap of the world that made it ([`Heap::object`]), or [`NO_SLOT`].
-    pub slot: Cell<u32>,
+    /// Its place in the heap of the world that made it ([`Heap::object`]), in the low bits, and three flags above
+    /// it ([`Data::frozen`], [`Data::closed`], [`Data::bare`]): kept apart, the flags made every object 8 bytes
+    /// larger.
+    bits: Cell<u32>,
 }
+
+const FROZEN: u32 = 1 << 31;
+const CLOSED: u32 = 1 << 30;
+const BARE: u32 = 1 << 29;
+/// The bits of [`Data::bits`] that hold the heap place; all of them set is no place.
+const PLACE: u32 = BARE - 1;
 
 /// The place of an object or scope no heap tracks.
 pub const NO_SLOT: u32 = u32::MAX;
 
 impl Drop for Data {
     fn drop(&mut self) {
-        let slot = self.slot.get();
+        let slot = self.slot();
         if slot != NO_SLOT {
             Heap::release(slot, |h| &h.objects);
         }
@@ -91,6 +92,68 @@ pub const GONE: u8 = 8;
 pub const ITEM_ACCESSOR: u8 = 16;
 
 impl Data {
+    /// A data of no kind, nothing in it and no place in a heap.
+    pub fn bare_data(kind: Kind, props: Props, proto: Option<O>) -> Data {
+        Data {
+            kind,
+            props,
+            proto,
+            mark: Cell::new(0),
+            attrs: None,
+            bits: Cell::new(PLACE),
+        }
+    }
+
+    /// `Object.freeze`: no property can be added, changed or removed.
+    #[inline]
+    pub fn frozen(&self) -> bool {
+        self.bits.get() & FROZEN != 0
+    }
+
+    /// Not extensible (`Object.preventExtensions`, `seal`, `freeze`): no property can be added.
+    #[inline]
+    pub fn closed(&self) -> bool {
+        self.bits.get() & CLOSED != 0
+    }
+
+    /// Inherits nothing, not even what its kind's built-in prototype gives (`Object.create(null)`): `proto` is
+    /// `None` for it as for an object that inherits only from that prototype.
+    #[inline]
+    pub fn bare(&self) -> bool {
+        self.bits.get() & BARE != 0
+    }
+
+    pub fn set_frozen(&self, on: bool) {
+        self.flag(FROZEN, on)
+    }
+
+    pub fn set_closed(&self, on: bool) {
+        self.flag(CLOSED, on)
+    }
+
+    pub fn set_bare(&self, on: bool) {
+        self.flag(BARE, on)
+    }
+
+    fn flag(&self, bit: u32, on: bool) {
+        let b = self.bits.get();
+        self.bits.set(if on { b | bit } else { b & !bit });
+    }
+
+    /// Its place in the heap of the world that made it ([`Heap::object`]), or [`NO_SLOT`].
+    #[inline]
+    pub fn slot(&self) -> u32 {
+        match self.bits.get() & PLACE {
+            PLACE => NO_SLOT,
+            s => s,
+        }
+    }
+
+    fn set_slot(&self, slot: u32) {
+        assert!(slot < PLACE, "more objects than a heap can place");
+        self.bits.set(self.bits.get() & !PLACE | slot);
+    }
+
     /// The attributes of own key `key` as stored, without what `frozen` adds.
     #[inline]
     pub fn stored_attr(&self, key: &str) -> u8 {
@@ -104,7 +167,7 @@ impl Data {
     #[inline]
     pub fn attr(&self, key: &str) -> u8 {
         let stored = self.stored_attr(key);
-        if self.frozen {
+        if self.frozen() {
             stored | NO_WRITE | NO_CONFIG
         } else {
             stored
@@ -199,6 +262,26 @@ pub struct ClassData {
     pub size: Cell<u32>,
 }
 
+/// A regular expression object's state ([`Kind::Regex`]).
+pub struct Rx {
+    pub re: Rc<Re>,
+    pub src: Str,
+    pub flags: Str,
+    pub last: LastIndex,
+}
+
+impl Rx {
+    /// A new regular expression object's state, its `lastIndex` at 0.
+    pub fn kind(re: Rc<Re>, src: Str, flags: Str) -> Kind {
+        Kind::Regex(Box::new(Rx {
+            re,
+            src,
+            flags,
+            last: LastIndex::At(0),
+        }))
+    }
+}
+
 /// A regular expression's `lastIndex`: an index while it holds one, as it does unless a program writes some
 /// other value there.
 #[derive(Clone)]
@@ -235,7 +318,8 @@ pub enum Kind {
     /// A bound function: what it calls, the `this` and the arguments it was bound with.
     Bound(Box<(V, V, Vec<V>)>),
     /// A regular expression: the compiled pattern, its source, its flags and `lastIndex`.
-    Regex(Rc<Re>, Str, Str, LastIndex),
+    // Boxed: a regular expression is rare among objects, and in place it made every object larger.
+    Regex(Box<Rx>),
     Map(Box<super::table::Table<(V, V)>>),
     Set(Box<super::table::Table<V>>),
     Date(f64),
@@ -247,7 +331,8 @@ pub enum Kind {
     /// `V::Str`. Held in an object, as a BigInt is, so that the common value stays as it is; it is a primitive all
     /// the same (see `wtf_of`).
     Wtf(Rc<[u16]>),
-    Proxy(V, V),
+    /// Its target and handler. Boxed, as a proxy is rare and in place made every object larger.
+    Proxy(Box<(V, V)>),
     Context,
     Error,
     Promise(super::promise::PState),
@@ -581,12 +666,9 @@ impl O {
             kind,
             props: Default::default(),
             proto,
-            frozen: false,
-            closed: false,
-            bare: false,
             mark: Cell::new(0),
             attrs: None,
-            slot: Cell::new(NO_SLOT),
+            bits: Cell::new(PLACE),
         }))))
     }
     /// A plain object with these properties.
@@ -599,12 +681,9 @@ impl O {
             kind: Kind::Plain,
             props,
             proto,
-            frozen: false,
-            closed: false,
-            bare: false,
             mark: Cell::new(0),
             attrs: None,
-            slot: Cell::new(NO_SLOT),
+            bits: Cell::new(PLACE),
         }))))
     }
     /// A data property read along a chain of plain objects; `None` for anything else (an accessor, a built-in
@@ -911,7 +990,7 @@ impl V {
                 Kind::Symbol(_) => "symbol",
                 Kind::BigInt(_) => "bigint",
                 Kind::Wtf(_) => "string",
-                Kind::Proxy(t, _) => t.type_of(),
+                Kind::Proxy(p) => p.0.type_of(),
                 Kind::Builtin("Function.prototype") => "function",
                 _ => "object",
             },
@@ -992,7 +1071,7 @@ impl V {
             Ok(s) => V::Str(Str::from(s)),
             Err(_) => {
                 let o = O::new(Kind::Wtf(Rc::from(u)), None);
-                o.0.borrow_mut().frozen = true;
+                o.0.borrow_mut().set_frozen(true);
                 V::Obj(o)
             }
         }
@@ -1149,7 +1228,7 @@ impl Heap {
     fn object(o: O) -> O {
         Heap::active(|h| {
             let slot = h.objects.borrow_mut().add(Rc::downgrade(&o.0));
-            o.0.borrow().slot.set(slot);
+            o.0.borrow().set_slot(slot);
         });
         o
     }
@@ -1202,7 +1281,9 @@ mod size {
     fn objects_stay_small() {
         use super::*;
         assert!(std::mem::size_of::<V>() <= 16);
-        assert!(std::mem::size_of::<Kind>() <= 40);
-        assert!(std::mem::size_of::<Data>() <= 112);
+        // A rare kind, keys of an object's own, and the flags are kept so as to leave every object 88 bytes.
+        assert!(std::mem::size_of::<Kind>() <= 32);
+        assert!(std::mem::size_of::<Props>() <= 32);
+        assert!(std::mem::size_of::<Data>() <= 88);
     }
 }

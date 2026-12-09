@@ -494,7 +494,7 @@ impl Interp<'_> {
         let options = match options {
             V::Undef => {
                 let o = O::new(Kind::Plain, None);
-                o.0.borrow_mut().bare = true;
+                o.0.borrow_mut().set_bare(true);
                 V::Obj(o)
             }
             V::Null => return self.type_error("Cannot convert undefined or null to object"),

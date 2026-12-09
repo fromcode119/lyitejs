@@ -410,7 +410,7 @@ impl<'p> Interp<'p> {
                 .unwrap_or(V::Null),
         );
         el.set_own("props", V::Obj(props));
-        el.0.borrow_mut().frozen = true;
+        el.0.borrow_mut().set_frozen(true);
         V::Obj(el)
     }
 
