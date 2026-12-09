@@ -21,7 +21,7 @@ const USAGE: &str = "usage:
   lyite logic  <program.json> <entry> <call.json> [expected.html]
   lyite image  <program.json>...
   lyite builtins <candidates.json|->
-  lyite build [app dir | build.json] [--allow-problems]
+  lyite build [app dir | build.json] [--allow-problems] [--max-memory <MB>]
   lyite dev   [app dir] [--listen host:port]
   lyite serve <app dir> [--allow-problems] [--listen host:port] [--timeout seconds] [--origin url] [--fetch-base url] [--fetch-allow host[:port],...] [--fetch-timeout seconds]
   lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--max-shared-bytes n] [--write-token-file path] [--program program.json] [--program-env env.json]";
@@ -427,6 +427,18 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = match lyite::alloc::take_limit_flag(&args) {
+        Ok((limit, rest)) => {
+            if let Some(megabytes) = limit {
+                lyite::alloc::limit_memory(megabytes);
+            }
+            rest
+        }
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
     run(&args).unwrap_or_else(|message| {
         eprintln!("{message}");
         ExitCode::FAILURE

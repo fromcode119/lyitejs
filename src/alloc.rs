@@ -23,7 +23,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, UnsafeCell};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicUsize, Ordering};
 
 const CLASSES: usize = 32;
 const STEP: usize = 8;
@@ -269,11 +269,121 @@ fn class_layout(class: usize) -> Layout {
     unsafe { Layout::from_size_align_unchecked((class + 1) * STEP, STEP) }
 }
 
+/// The most live bytes the process may hold, or 0 for no limit. See [`limit_memory`].
+static LIMIT: AtomicUsize = AtomicUsize::new(0);
+/// The bytes allocated and not yet freed since the limit was set. Signed: a block made before the limit was set
+/// and freed after it takes it below zero.
+static LIVE: AtomicIsize = AtomicIsize::new(0);
+static EXCEEDED: AtomicBool = AtomicBool::new(false);
+
+/// The exit code of a process that passed its memory limit.
+pub const OVER_LIMIT: i32 = 3;
+
+/// Counts the bytes this process holds, and ends it with a message and [`OVER_LIMIT`] when they pass `megabytes`.
+/// A process that grows without bound is stopped by its own count before the system's out-of-memory kill takes
+/// the container it runs in. Counts allocations from now on, whichever thread makes them; 0 turns it off.
+pub fn limit_memory(megabytes: usize) {
+    LIVE.store(0, Ordering::Relaxed);
+    LIMIT.store(megabytes.saturating_mul(1 << 20), Ordering::Relaxed);
+}
+
+/// The `<n>` of `--max-memory <n>`, taken out of `args`; `Ok(None)` when it is not there.
+pub fn take_limit_flag(args: &[String]) -> Result<(Option<usize>, Vec<String>), String> {
+    let mut rest = Vec::new();
+    let mut limit = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--max-memory" {
+            let value = it.next().ok_or("--max-memory needs a number of megabytes")?;
+            match value.parse::<usize>() {
+                Ok(n) if n > 0 => limit = Some(n),
+                _ => return Err(format!("--max-memory needs a number of megabytes, not {value}")),
+            }
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    Ok((limit, rest))
+}
+
+#[inline]
+fn charge(size: usize) {
+    let limit = LIMIT.load(Ordering::Relaxed);
+    if limit != 0 {
+        let live = LIVE.fetch_add(size as isize, Ordering::Relaxed) + size as isize;
+        if live > limit as isize {
+            stop(limit);
+        }
+    }
+}
+
+#[inline]
+fn uncharge(size: usize) {
+    if LIMIT.load(Ordering::Relaxed) != 0 {
+        LIVE.fetch_sub(size as isize, Ordering::Relaxed);
+    }
+}
+
+/// Says so and exits. Allocates nothing: the message is written from a stack buffer.
+#[cold]
+#[inline(never)]
+fn stop(limit: usize) -> ! {
+    use std::io::Write;
+    thread_local! {
+        static STOPPING: Cell<bool> = const { Cell::new(false) };
+    }
+    if STOPPING.try_with(|s| s.replace(true)).unwrap_or(true) {
+        // Ending the process allocated again on this thread: end it without more.
+        std::process::abort();
+    }
+    if EXCEEDED.swap(true, Ordering::SeqCst) {
+        // Another thread is ending the process: this one waits for it.
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut n = limit >> 20;
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    // The raw descriptor: the standard stream's lock may allocate.
+    use std::os::fd::FromRawFd;
+    let mut err = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(2) });
+    let _ = err.write_all(b"lyite: out of memory: the process passed its limit of ");
+    let _ = err.write_all(&digits[at..]);
+    let _ = err.write_all(b" MiB (--max-memory); it stopped, and wrote nothing more\n");
+    std::process::exit(OVER_LIMIT);
+}
+
 pub struct Small;
 
 unsafe impl GlobalAlloc for Small {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let p = unsafe { self.take(layout) };
+        if !p.is_null() {
+            charge(layout.size());
+        }
+        p
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        uncharge(layout.size());
+        unsafe { self.give(ptr, layout) }
+    }
+}
+
+impl Small {
+    #[inline]
+    unsafe fn take(&self, layout: Layout) -> *mut u8 {
         let Some(c) = class(&layout) else {
             return unsafe { System.alloc(layout) };
         };
@@ -306,7 +416,7 @@ unsafe impl GlobalAlloc for Small {
     }
 
     #[inline]
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+    unsafe fn give(&self, ptr: *mut u8, layout: Layout) {
         let Some(c) = class(&layout) else {
             return unsafe { System.dealloc(ptr, layout) };
         };
