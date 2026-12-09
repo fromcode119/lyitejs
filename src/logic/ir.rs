@@ -26,10 +26,6 @@ pub struct Program {
     decls: Box<[Ready<Box<Parsed<Global>>>]>,
     /// Module namespaces (`import * as m`, `import()`), by place: each export and the value it stands for.
     modules: Box<[Ready<Parsed<Exports>>]>,
-    /// What evaluating a module runs, in order, the first time `import()` loads it.
-    inits: Box<[Ready<Parsed<Vec<E>>>]>,
-    /// A statically imported module's top-level statements, run once before an entry that imports it is called.
-    effects: Box<[Ready<Parsed<Vec<E>>>]>,
     pub problems: Vec<String>,
     /// For each entry, the modules whose `effects` run before its first call, in evaluation order.
     pub boot: HashMap<String, Vec<String>>,
@@ -160,8 +156,6 @@ impl Program {
             entries: own.entries,
             decls: cells(places.count(Table::Globals)),
             modules: cells(places.count(Table::Modules)),
-            inits: cells(places.count(Table::Inits)),
-            effects: cells(places.count(Table::Effects)),
             places,
             problems: own.problems,
             boot: own.boot,
@@ -252,32 +246,28 @@ impl Program {
         Some(ready.as_ref().map_err(Clone::clone))
     }
 
-    /// What evaluating module `id` runs, the first time `import()` loads it.
-    pub fn inits(&self, id: &str) -> Option<Result<&[E], String>> {
-        self.exprs(Table::Inits, &self.inits, id)
+    /// What evaluating module `id` runs, the first time `import()` loads it. Read from the program each time it is
+    /// asked for and not kept: a world runs it once, and the statements are then of no more use to it.
+    pub fn inits(&self, id: &str) -> Option<Result<Vec<E>, String>> {
+        self.exprs(Table::Inits, id)
     }
 
-    /// The top-level statements of module `id`, run once before an entry that imports it is called.
-    pub fn effects(&self, id: &str) -> Option<Result<&[E], String>> {
-        self.exprs(Table::Effects, &self.effects, id)
+    /// The top-level statements of module `id`, run once before an entry that imports it is called; read each time
+    /// and not kept, as [`Program::inits`].
+    pub fn effects(&self, id: &str) -> Option<Result<Vec<E>, String>> {
+        self.exprs(Table::Effects, id)
     }
 
-    fn exprs<'a>(
-        &'a self,
-        table: Table,
-        cells: &'a [Ready<Parsed<Vec<E>>>],
-        id: &str,
-    ) -> Option<Result<&'a [E], String>> {
+    fn exprs(&self, table: Table, id: &str) -> Option<Result<Vec<E>, String>> {
         let i = self.places.find(table, id)?;
-        let ready = cells[i].get_or_init(|| {
-            let (set, image, j) = self.places.at(table, i);
-            let (at, len) = image.place(table, j);
-            let list: Vec<E> =
-                in_set(set, || image.source().parse(at, len)).map_err(|e| format!("a module of the program: {e}"))?;
-            super::resolve::exprs(self, &list);
-            Ok(list)
-        });
-        Some(ready.as_deref().map_err(Clone::clone))
+        let (set, image, j) = self.places.at(table, i);
+        let (at, len) = image.place(table, j);
+        let list: Result<Vec<E>, String> =
+            in_set(set, || image.source().parse(at, len)).map_err(|e| format!("a module of the program: {e}"));
+        if let Ok(list) = &list {
+            super::resolve::exprs(self, list);
+        }
+        Some(list)
     }
 
     /// Reads a file a module shipped beside itself, by its path from the program's root. Nothing outside the

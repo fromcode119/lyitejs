@@ -631,6 +631,44 @@ fn a_kept_value_replaced_after_sealing_is_the_one_read() {
 }
 
 #[test]
+fn a_second_world_runs_a_module_top_level_again_after_the_first_let_its_statements_go() {
+    // const seen = [], box = {};  seen.push({ a: [1] }); box.f = () => "fx";   (the module's top level)
+    // function f() { return JSON.stringify([seen, box.f()]); }
+    let seen = json!({ "k": "ref", "id": "m#seen@0" });
+    let bx = json!({ "k": "ref", "id": "m#box@1" });
+    let p = json!({
+        "version": 1,
+        "entries": { "f": "m#f@2" },
+        "globals": {
+            "m#seen@0": { "init": { "k": "arr", "items": [] } },
+            "m#box@1": { "init": { "k": "obj", "props": [] } },
+            "m#f@2": { "fn": { "params": [], "body": [
+                { "k": "ret", "v": { "k": "call",
+                    "f": { "k": "get", "o": { "k": "global", "n": "JSON" }, "p": { "k": "lit", "v": "stringify" } },
+                    "a": [{ "k": "arr", "items": [seen,
+                        { "k": "call", "f": { "k": "get", "o": bx, "p": { "k": "lit", "v": "f" } }, "a": [] }] }] } }
+            ] } }
+        },
+        "modules": {},
+        "inits": {},
+        "effects": { "m": [
+            { "k": "call", "f": { "k": "get", "o": seen, "p": { "k": "lit", "v": "push" } },
+                "a": [{ "k": "lit", "v": { "a": [1] } }] },
+            { "k": "assign", "op": "=", "t": { "k": "get", "o": bx, "p": { "k": "lit", "v": "f" } },
+                "v": { "k": "fn", "fn": { "params": [], "body": [{ "k": "ret", "v": { "k": "lit", "v": "fx" } }], "arrow": true } } }
+        ] },
+        "boot": { "f": ["m"] }
+    });
+    let logic = Logic::from_json(&p.to_string()).unwrap();
+    for _ in 0..3 {
+        let world = logic.world(&json!({}));
+        for _ in 0..3 {
+            assert_eq!(world.render("f", &[], 0.0).unwrap(), r#"[[{"a":[1]}],"fx"]"#);
+        }
+    }
+}
+
+#[test]
 fn a_module_value_is_made_again_by_a_second_world_after_the_first_let_its_initialiser_go() {
     // const d = { list: [1, 2] }, t = <data kept as text>, n = d.list.length + 40;
     // function f() { return JSON.stringify([d, t, n]); }

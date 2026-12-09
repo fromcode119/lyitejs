@@ -4,6 +4,10 @@ What changed in each version of lyite.js, newest first.
 
 ## Unreleased
 
+- A module's top-level statements, and what `import()` runs to evaluate a module, are read from the program when
+  they run and let go after, instead of being kept for the life of the process. A world runs each list once. A
+  server holds about 0.2 MB less for a small app and 0.3-0.4 MB less for a large one. Another world of the same
+  program reads them again.
 - A module value's initialiser is let go once it has run: a world makes each module value once, and the
   expression (often large literal tables) stayed in memory for the life of the process. A large app's server
   holds about 1.2 MB less. Another world of the same program reads the initialiser from the program again, which
