@@ -99,46 +99,43 @@ impl<'h> Caps<'h> {
     }
 }
 
-/// A pattern built from data that needs the backtracking engine may still run there when it is short and has no
-/// quantifier that can nest or sit next to another: with no group repeated and no two unbounded repeats in a row,
-/// no input makes it take more than polynomial time in the input with a small degree (a router builds
-/// `^/docs(?:(?=/|$))` from a route's path, and that is all of it). Anything with a quantifier after a group, a
-/// back-reference, or two quantified atoms in a row is refused, and so is a pattern with more than two quantifiers
-/// in all.
-fn small_and_flat(src: &str) -> bool {
+/// Whether a pattern built from data is exactly what a router writes for a route that matches a prefix of the path
+/// (`^/docs/([^\/]+)(?:(?=\/|$))`): `^`, then literal characters, escaped ones and `/([^\/]+)` or `/?([^\/]+)?`
+/// parameters (at most three), then `(?:(?=\/|$))` and nothing else. That is the one shape that needs the
+/// backtracking engine and is safe on it: a lookahead of one fixed alternative after at most three segments that
+/// cannot overlap by more than a slash. Any other pattern built from data that needs the engine is refused.
+fn router_prefix_pattern(src: &str) -> bool {
+    const END: &str = r"(?:(?=\/|$))";
+    const PARAM: &str = r"/([^\/]+)";
+    const OPTIONAL: &str = r"/?([^\/]+)?";
+    let Some(body) = src.strip_prefix('^').and_then(|s| s.strip_suffix(END)) else {
+        return false;
+    };
     if src.len() > 256 {
         return false;
     }
-    let (mut in_class, mut escaped) = (false, false);
-    let mut quantifiers = 0;
-    let mut previous_was_quantifier = false;
-    let mut previous = ' ';
-    for c in src.chars() {
-        let mut quantifier = false;
-        if escaped {
-            escaped = false;
-            // A back-reference (`\1`, `\k<name>`) makes matching exponential on its own.
-            if c.is_ascii_digit() && c != '0' || c == 'k' {
+    let mut rest = body;
+    let mut params = 0;
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix(PARAM).or_else(|| rest.strip_prefix(OPTIONAL)) {
+            params += 1;
+            if params > 3 {
                 return false;
             }
-        } else if c == '\\' {
-            escaped = true;
-        } else if in_class {
-            in_class = c != ']';
-        } else if c == '[' {
-            in_class = true;
-        } else if matches!(c, '*' | '+' | '{') || (c == '?' && !matches!(previous, '(' | '*' | '+' | '?' | '}')) {
-            if previous == ')' || previous_was_quantifier && c != '?' {
-                return false;
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix('\\') {
+            let mut chars = r.chars();
+            match chars.next() {
+                Some(c) if "\\.*+^${}|()[]/".contains(c) => rest = chars.as_str(),
+                _ => return false,
             }
-            quantifier = true;
-            quantifiers += 1;
-            if quantifiers > 2 {
-                return false;
+        } else {
+            let mut chars = rest.chars();
+            match chars.next() {
+                Some(c) if c.is_ascii_alphanumeric() || "-_~%@!&=,;:'".contains(c) || c == '/' => rest = chars.as_str(),
+                _ => return false,
             }
         }
-        previous_was_quantifier = quantifier || (previous_was_quantifier && c == '?');
-        previous = if escaped { ' ' } else { c };
     }
     true
 }
@@ -170,7 +167,7 @@ impl Re {
             })
         };
         if t.backtracks {
-            if trusted || small_and_flat(src) {
+            if trusted || router_prefix_pattern(src) {
                 return full();
             }
             return Err(Refused::Unsupported(format!(
@@ -1188,22 +1185,34 @@ impl Interp<'_> {
 
 #[cfg(test)]
 mod flat_tests {
-    use super::small_and_flat;
+    use super::router_prefix_pattern;
 
     #[test]
-    fn a_data_pattern_with_no_nested_or_adjacent_repeats_may_backtrack() {
-        assert!(small_and_flat(r"^\/dashboard(?:(?=\/|$))"));
-        assert!(small_and_flat(r"^\/a\/([^\/]+?)\/*$"));
-        assert!(!small_and_flat(r"^(a+)+$"));
-        assert!(!small_and_flat(r"^(?:a|b)*(?=c)"));
-        assert!(!small_and_flat(&format!("^{}", "a".repeat(300))));
-        // A repeated group, a back-reference and more than two repeats are refused.
-        assert!(!small_and_flat(r"^a*a*a*$"));
-        assert!(!small_and_flat(r"^a+a+a+(?=b)"));
-        assert!(!small_and_flat(r"^(a*)*$"));
-        assert!(!small_and_flat(r"^(a)\1+"));
-        assert!(!small_and_flat(r"^(?<x>a)\k<x>"));
-        assert!(!small_and_flat(r"^a*b*c*(?=d)"));
-        assert!(!small_and_flat(r"^(a|a)+(?=b)"));
+    fn only_the_shape_a_router_writes_may_backtrack_when_built_from_data() {
+        assert!(router_prefix_pattern(r"^\/dashboard(?:(?=\/|$))"));
+        assert!(router_prefix_pattern(r"^/docs/([^\/]+)/edit(?:(?=\/|$))"));
+        assert!(router_prefix_pattern(r"^/a/([^\/]+)/([^\/]+)/([^\/]+)(?:(?=\/|$))"));
+        assert!(router_prefix_pattern(r"^/a/?([^\/]+)?(?:(?=\/|$))"));
+        // Everything else is refused: repeats that touch, a lookaround inside, a quantifier after a group, a
+        // back-reference, more than three parameters, a different lookahead, text after the end.
+        for bad in [
+            r"^(a+)+$",
+            r"^(?:a|b)*(?=c)",
+            r"^a*b?a*(?:(?=\/|$))",
+            r"^a*(?=a*)(?:(?=\/|$))",
+            r"^(?=a*b)(?:(?=\/|$))",
+            r"^a*a*a*(?=b)",
+            r"^(a)\1(?:(?=\/|$))",
+            r"^/a/([^\/]+)/([^\/]+)/([^\/]+)/([^\/]+)(?:(?=\/|$))",
+            r"^/a(?=b)",
+            r"^/a(?:(?=\/|$))x",
+            r"^/a(?:(?=\/|$))(?:(?=\/|$))",
+            r"/a(?:(?=\/|$))",
+            r"^/a+(?:(?=\/|$))",
+            r"^/(a|b)(?:(?=\/|$))",
+        ] {
+            assert!(!router_prefix_pattern(bad), "{bad}");
+        }
+        assert!(!router_prefix_pattern(&format!("^{}(?:(?=\\/|$))", "a".repeat(300))));
     }
 }
