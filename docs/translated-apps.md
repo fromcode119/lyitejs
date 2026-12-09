@@ -36,6 +36,8 @@ $ lyite logic dist/program.json Page call.json expected.html  # or: identical / 
 
 Code that cannot be translated is listed with its file and line, and fails the build. `--allow-problems` writes the program anyway; a render that reaches such code then fails, even inside a `try`, instead of reading `undefined`.
 
+`--max-memory <MB>` stops the build, with a message and exit code 3, when the process has allocated more than that many megabytes: a translation that grows without bound ends alone, instead of being killed by the system together with whatever shares its memory. A build that stopped has not made a program: delete what it began.
+
 These are listed the same way:
 
 - **A program that is not valid JavaScript.** Every syntax error in a file the translation reads, and the ECMAScript early errors TypeScript's checker finds (`let a; let a;`, `break` outside a loop, `a || b ?? c`), are named as `invalid JavaScript`, as an engine refuses them before running a line. A type error is not one: a valid program with a type error translates.

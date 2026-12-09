@@ -13,7 +13,7 @@ One command line tool, `lyite`, with nine commands: four for templates, three fo
 $ lyite render <templates> <template> <data.json>
 $ lyite parity <templates> <template> <data.json> <expected.html>   # exit 1 and the first difference
 $ lyite bench  <templates> <template> <data.json> <runs>
-$ lyite build [app dir | build.json] [--allow-problems]           # a React app (react-apps.md), or a build file
+$ lyite build [app dir | build.json] [--allow-problems] [--max-memory <MB>]  # a React app (react-apps.md), or a build file
                                                                   # translated alone: program.json and program.data
 $ lyite dev   [app dir] [--listen host:port]
 $ lyite serve <app dir> [--listen host:port] [--timeout seconds]
