@@ -13,6 +13,9 @@ use super::value::{Kind, LastIndex, Slot, O, V};
 
 pub enum Engine {
     Linear(regex::Regex),
+    /// A pattern that ends with the lookahead `(?=\/|$)`, rewritten as `(\/)|$` so it runs on the linear engine: the
+    /// extra last group holds the slash the lookahead would only have looked at, and the match ends before it.
+    Slash(regex::Regex),
     Full(regress::Regex),
 }
 
@@ -99,58 +102,19 @@ impl<'h> Caps<'h> {
     }
 }
 
-/// Whether a pattern built from data is exactly what a router writes for a route that matches a prefix of the path
-/// (`^/docs/([^\/]+)(?:(?=\/|$))`): `^`, then literal characters, escaped ones and `/([^\/]+)` or `/?([^\/]+)?`
-/// parameters (at most three), then `(?:(?=\/|$))` and nothing else. That is the one shape that needs the
-/// backtracking engine and is safe on it: a lookahead of one fixed alternative after at most three segments that
-/// cannot overlap by more than a slash. Any other pattern built from data that needs the engine is refused.
-fn router_prefix_pattern(src: &str) -> bool {
-    const END: &str = r"(?:(?=\/|$))";
-    const PARAM: &str = r"/([^\/]+)";
-    const OPTIONAL: &str = r"/?([^\/]+)?";
-    let Some(body) = src.strip_prefix('^').and_then(|s| s.strip_suffix(END)) else {
-        return false;
-    };
-    if src.len() > 256 {
-        return false;
+/// What a router ends the pattern of a route that matches the start of the path with.
+const SLASH_LOOKAHEADS: [&str; 2] = [r"(?:(?=\/|$))", r"(?=\/|$)"];
+
+/// The pattern with its final `(?=\/|$)` rewritten as `(?:(\/)|$)`, which the linear engine runs (a pattern built from
+/// data that needs the backtracking engine can take time that grows without bound; this one cannot). The same match
+/// is found: both engines take the first alternative that works in the same order, and the lookahead only differs in
+/// not consuming the slash, which the last group tells.
+fn rewrite_slash_lookahead(src: &str, flags: &str) -> Option<String> {
+    if flags.contains('m') {
+        return None;
     }
-    let mut rest = body;
-    let mut params = 0;
-    // Whether the last thing read was a parameter, and whether it was an optional one: an optional parameter next
-    // to another parameter can split a segment between them in as many ways as it has characters, and that
-    // multiplies with each one, so it is refused. A required parameter is always set off by its `/`.
-    let (mut after_param, mut after_optional) = (false, false);
-    while !rest.is_empty() {
-        let (next, optional) = if let Some(r) = rest.strip_prefix(PARAM) {
-            (Some(r), false)
-        } else {
-            (rest.strip_prefix(OPTIONAL), true)
-        };
-        if let Some(r) = next {
-            params += 1;
-            if params > 3 || (after_param && (optional || after_optional)) {
-                return false;
-            }
-            (after_param, after_optional) = (true, optional);
-            rest = r;
-            continue;
-        }
-        (after_param, after_optional) = (false, false);
-        if let Some(r) = rest.strip_prefix('\\') {
-            let mut chars = r.chars();
-            match chars.next() {
-                Some(c) if "\\.*+^${}|()[]/".contains(c) => rest = chars.as_str(),
-                _ => return false,
-            }
-        } else {
-            let mut chars = rest.chars();
-            match chars.next() {
-                Some(c) if c.is_ascii_alphanumeric() || "-_~%@!&=,;:'".contains(c) || c == '/' => rest = chars.as_str(),
-                _ => return false,
-            }
-        }
-    }
-    true
+    let prefix = SLASH_LOOKAHEADS.iter().find_map(|end| src.strip_suffix(end))?;
+    Some(format!(r"{prefix}(?:(\/)|$)"))
 }
 
 impl Re {
@@ -180,8 +144,28 @@ impl Re {
             })
         };
         if t.backtracks {
-            if trusted || router_prefix_pattern(src) {
+            if trusted {
                 return full();
+            }
+            // A route's matcher ends with a lookahead for a slash or the end: the same match without it runs on
+            // the linear engine, whatever the rest of the pattern is.
+            if let Some(rewritten) = rewrite_slash_lookahead(src, flags) {
+                let linear = regexp_syntax::translate(&rewritten, flags, Some(limit))
+                    .ok()
+                    .filter(|r| !r.backtracks);
+                if let Some(r) = linear {
+                    if let Ok(re) = regex::RegexBuilder::new(&r.rust)
+                        .size_limit(limit)
+                        .dfa_size_limit(limit)
+                        .build()
+                    {
+                        return Ok(Re {
+                            engine: Engine::Slash(re),
+                            names,
+                            trusted,
+                        });
+                    }
+                }
             }
             return Err(Refused::Unsupported(format!(
                 "regular expression /{src}/{flags} built from data: lookaround, a back-reference or a class of \
@@ -233,6 +217,20 @@ impl Re {
                 spans: c.iter().map(|g| g.map(|g| (g.start(), g.end()))).collect(),
                 names: self.names(),
             }),
+            Engine::Slash(r) => r.captures_at(hay, start).map(|c| {
+                let mut spans: Spans = c.iter().map(|g| g.map(|g| (g.start(), g.end()))).collect();
+                // The last group is the slash the lookahead looked at: the match and the groups end before it.
+                if let Some(Some((slash, _))) = spans.pop() {
+                    if let Some(Some((_, end))) = spans.first_mut() {
+                        *end = slash;
+                    }
+                }
+                Caps {
+                    hay,
+                    spans,
+                    names: self.names(),
+                }
+            }),
             Engine::Full(r) => {
                 if start > hay.len() {
                     return None;
@@ -275,6 +273,7 @@ impl Re {
     pub fn find_at<'h>(&self, hay: &'h str, start: usize) -> Option<M<'h>> {
         let (start, end) = match &self.engine {
             Engine::Linear(r) => r.find_at(hay, start).map(|m| (m.start(), m.end()))?,
+            Engine::Slash(_) => return self.captures_at(hay, start).and_then(|c| c.get(0)),
             Engine::Full(r) => {
                 if start > hay.len() {
                     return None;
@@ -313,7 +312,7 @@ impl Re {
     /// Whether the pattern matches at or after `start`, without finding where.
     pub fn is_match_at(&self, hay: &str, start: usize) -> bool {
         match &self.engine {
-            Engine::Linear(r) => r.is_match_at(hay, start),
+            Engine::Linear(r) | Engine::Slash(r) => r.is_match_at(hay, start),
             Engine::Full(r) => start <= hay.len() && r.find_from(hay, start).next().is_some(),
         }
     }
@@ -1198,62 +1197,72 @@ impl Interp<'_> {
 
 #[cfg(test)]
 mod flat_tests {
-    use super::router_prefix_pattern;
+    use super::Re;
+    use std::time::{Duration, Instant};
 
-    #[test]
-    fn only_the_shape_a_router_writes_may_backtrack_when_built_from_data() {
-        assert!(router_prefix_pattern(r"^\/dashboard(?:(?=\/|$))"));
-        assert!(router_prefix_pattern(r"^/docs/([^\/]+)/edit(?:(?=\/|$))"));
-        assert!(router_prefix_pattern(r"^/a/([^\/]+)/([^\/]+)/([^\/]+)(?:(?=\/|$))"));
-        assert!(router_prefix_pattern(r"^/a/?([^\/]+)?(?:(?=\/|$))"));
-        // Everything else is refused: repeats that touch, a lookaround inside, a quantifier after a group, a
-        // back-reference, more than three parameters, a different lookahead, text after the end.
-        for bad in [
-            r"^(a+)+$",
-            r"^(?:a|b)*(?=c)",
-            r"^a*b?a*(?:(?=\/|$))",
-            r"^a*(?=a*)(?:(?=\/|$))",
-            r"^(?=a*b)(?:(?=\/|$))",
-            r"^a*a*a*(?=b)",
-            r"^(a)\1(?:(?=\/|$))",
-            r"^/a/([^\/]+)/([^\/]+)/([^\/]+)/([^\/]+)(?:(?=\/|$))",
-            r"^/a(?=b)",
-            r"^/a(?:(?=\/|$))x",
-            r"^/a(?:(?=\/|$))(?:(?=\/|$))",
-            r"/a(?:(?=\/|$))",
-            r"^/a+(?:(?=\/|$))",
-            r"^/(a|b)(?:(?=\/|$))",
-        ] {
-            assert!(!router_prefix_pattern(bad), "{bad}");
+    fn build(src: &str) -> Re {
+        match Re::new(src, "i", false) {
+            Ok(re) => re,
+            Err(_) => panic!("{src} is refused"),
         }
-        assert!(!router_prefix_pattern(&format!("^{}(?:(?=\\/|$))", "a".repeat(300))));
-        // An optional parameter beside another parameter, either way round, is refused; set off by text it is not.
-        assert!(!router_prefix_pattern(r"^/?([^\/]+)?/?([^\/]+)?(?:(?=\/|$))"));
-        assert!(!router_prefix_pattern(r"^/([^\/]+)/?([^\/]+)?(?:(?=\/|$))"));
-        assert!(!router_prefix_pattern(r"^/?([^\/]+)?/([^\/]+)(?:(?=\/|$))"));
-        assert!(router_prefix_pattern(r"^/([^\/]+)/([^\/]+)(?:(?=\/|$))"));
-        assert!(router_prefix_pattern(r"^/a/?([^\/]+)?/edit(?:(?=\/|$))"));
     }
 
     #[test]
-    fn twenty_adjacent_optional_parameters_are_refused_at_once_and_the_worst_one_allowed_is_fast() {
-        use super::Re;
-        use std::time::Instant;
-        let optional = r"/?([^\/]+)?";
-        let long = format!("/{}!", "a".repeat(20_000));
-        let started = Instant::now();
-        let pattern = format!("^{}(?:(?=\\/|$))", optional.repeat(20));
-        assert!(Re::new(&pattern, "i", false).is_err());
-        // Three, each set off by text: the most the shape allows.
-        let worst = format!("^/a{optional}x{optional}y{optional}(?:(?=\\/|$))");
-        let Ok(re) = Re::new(&worst, "i", false) else {
-            panic!("the router's own shape is allowed");
+    fn a_routes_trailing_lookahead_finds_the_match_a_lookahead_would() {
+        let re = build(r"^/docs(?:(?=\/|$))");
+        let spans = |re: &Re, hay: &str| {
+            re.captures(hay)
+                .map(|c| (c.get(0).unwrap().start(), c.get(0).unwrap().end()))
         };
-        assert!(!re.is_match(&long));
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "{:?}",
-            started.elapsed()
+        assert_eq!(spans(&re, "/docs"), Some((0, 5)));
+        assert_eq!(spans(&re, "/docs/x"), Some((0, 5)));
+        assert_eq!(spans(&re, "/DOCS/x"), Some((0, 5)));
+        assert_eq!(spans(&re, "/docsx"), None);
+        let re = build(r"^/a/([^\/]+)(?:(?=\/|$))");
+        let c = re.captures("/a/b/c").unwrap();
+        assert_eq!(
+            (c.get(0).unwrap().as_str(), c.get(1).unwrap().as_str(), c.len()),
+            ("/a/b", "b", 2)
         );
+        // A prefix that itself ends with a slash: the lookahead sees the next one, or the end.
+        let re = build(r"^/a/(?:(?=\/|$))");
+        assert_eq!(spans(&re, "/a/"), Some((0, 3)));
+        assert_eq!(spans(&re, "/a//"), Some((0, 3)));
+        assert_eq!(spans(&re, "/a/b"), None);
+        assert!(re.find("/a//").is_some_and(|m| m.end() == 3));
+    }
+
+    #[test]
+    fn what_needs_the_backtracking_engine_is_refused_and_the_rest_cannot_run_away() {
+        // A lookahead anywhere but the end, a back-reference, or the lookahead followed by more.
+        for bad in [
+            r"^(?=a*b)a*",
+            r"^(a)\1",
+            r"^a(?=b)",
+            r"^/a(?:(?=\/|$))x",
+            r"(?<=a)b",
+            r"^a(?!b)(?:(?=\/|$))",
+        ] {
+            assert!(Re::new(bad, "i", false).is_err(), "{bad}");
+        }
+        let long = format!("/{}!", "a".repeat(30_000));
+        let optional = r"/?([^\/]+)?";
+        let patterns = [
+            format!("^{}(?:(?=\\/|$))", optional.repeat(20)),
+            r"^(a|a)+(?:(?=\/|$))".to_string(),
+            r"^(a*)*(?:(?=\/|$))".to_string(),
+            r"^(?:a|aa)+(?:(?=\/|$))".to_string(),
+        ];
+        for pattern in patterns {
+            let started = Instant::now();
+            let re = build(&pattern);
+            let _ = re.is_match(&long);
+            let _ = re.captures(&long);
+            assert!(
+                started.elapsed() < Duration::from_millis(50),
+                "{pattern}: {:?}",
+                started.elapsed()
+            );
+        }
     }
 }
