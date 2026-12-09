@@ -384,12 +384,15 @@ struct Frame {
     pend: *mut Pending,
     at: usize,
     n: usize,
+    /// The thread's stack, kept so giving the frame back does not look it up again.
+    stack: *const Stack,
 }
 
 impl Frame {
     #[inline]
     fn push(it: &Interp<'_>, n: usize) -> R<Frame> {
         FRAMES.with(|s| {
+            let stack: *const Stack = s;
             if s.base.get().is_null() {
                 let mut v: Vec<V> = Vec::with_capacity(STACK);
                 s.base.set(v.as_mut_ptr());
@@ -418,6 +421,7 @@ impl Frame {
                 pend: unsafe { s.pend.get().add(at) },
                 at,
                 n,
+                stack,
             })
         })
     }
@@ -430,6 +434,7 @@ impl Drop for Frame {
             // SAFETY: the frame's own registers.
             unsafe { *self.base.add(i) = V::Undef };
         }
-        FRAMES.with(|s| s.top.set(self.at));
+        // SAFETY: the stack of the thread the frame was made on, which a call never leaves.
+        unsafe { (*self.stack).top.set(self.at) };
     }
 }
