@@ -4,6 +4,10 @@ What changed in each version of lyite.js, newest first.
 
 ## Unreleased
 
+- The register machine reserves its register stack from the system instead of allocating it. A page of it is memory
+  only once a call reaches it, and a render uses a few hundred of its quarter million registers: the 10.5 MB it
+  allocated untouched no longer count against `--max-memory`. A thread gives its stack back when it ends; before,
+  it was never freed. Where the system cannot reserve memory, the stack is allocated as before.
 - `Intl.Locale.prototype.maximize` and the locale canonicalisation that uses it find a language in the packed
   likely-subtags table by halving its sorted text, instead of building a map of its 7,000 lines on first use. That
   map stayed for the life of the process: a server whose app calls it holds about 1 MB less.

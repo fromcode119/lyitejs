@@ -159,7 +159,7 @@ fn reserve() -> usize {
 }
 
 #[cfg(unix)]
-fn region() -> usize {
+fn map(len: usize) -> usize {
     extern "C" {
         fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
     }
@@ -175,11 +175,11 @@ fn region() -> usize {
     const MAP_ANON_NORESERVE: i32 = 0x20 | 0x4000;
     #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android")))]
     const MAP_ANON_NORESERVE: i32 = 0x1000;
-    // SAFETY: an anonymous private mapping at an address the system picks; it is never unmapped while threads run.
+    // SAFETY: an anonymous private mapping at an address the system picks; its owner unmaps it only when done.
     let p = unsafe {
         mmap(
             null_mut(),
-            REGION,
+            len,
             PROT_READ | PROT_WRITE,
             MAP_PRIVATE | MAP_ANON_NORESERVE,
             -1,
@@ -189,8 +189,7 @@ fn region() -> usize {
     if p.is_null() || p as isize == -1 {
         return 1;
     }
-    // Blocks are small and the pages a thread writes are few: a huge page would hold a thousand times what is
-    // used of it.
+    // The pages written are few and far apart: a huge page would hold a thousand times what is used of it.
     #[cfg(target_os = "linux")]
     {
         extern "C" {
@@ -198,27 +197,52 @@ fn region() -> usize {
         }
         const MADV_NOHUGEPAGE: i32 = 15;
         // SAFETY: advice on the mapping made above; it changes how pages are backed, not what they hold.
-        unsafe { madvise(p, REGION, MADV_NOHUGEPAGE) };
+        unsafe { madvise(p, len, MADV_NOHUGEPAGE) };
     }
     p as usize
 }
 
 #[cfg(not(unix))]
-fn region() -> usize {
+fn map(_: usize) -> usize {
     1
 }
 
 #[cfg(unix)]
-fn release(base: usize) {
+fn unmap(base: usize, len: usize) {
     extern "C" {
         fn munmap(addr: *mut u8, len: usize) -> i32;
     }
-    // SAFETY: the mapping this call made, which nothing else has seen.
-    unsafe { munmap(base as *mut u8, REGION) };
+    // SAFETY: a mapping `map` made, which the caller no longer uses.
+    unsafe { munmap(base as *mut u8, len) };
 }
 
 #[cfg(not(unix))]
-fn release(_: usize) {}
+fn unmap(_: usize, _: usize) {}
+
+fn region() -> usize {
+    map(REGION)
+}
+
+fn release(base: usize) {
+    unmap(base, REGION)
+}
+
+/// Reserves `len` bytes of zeroed memory straight from the system, outside the allocator: no limit or count sees it,
+/// and the system backs a page only once it is written, so a large reservation that is mostly never touched costs
+/// only what is touched. `None` where the system has no such mapping, or it refused.
+pub fn reserve_pages(len: usize) -> Option<*mut u8> {
+    let p = map(len);
+    (p > 1).then_some(p as *mut u8)
+}
+
+/// Gives back what [`reserve_pages`] took, `len` the same.
+///
+/// # Safety
+///
+/// `p` came from `reserve_pages(len)`, and nothing uses it any more.
+pub unsafe fn release_pages(p: *mut u8, len: usize) {
+    unmap(p as usize, len)
+}
 
 /// Cuts a block of class `c` from this thread's chunk of the region, or `None` when the region is not there or used
 /// up.
