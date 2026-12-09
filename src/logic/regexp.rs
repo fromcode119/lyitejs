@@ -13,6 +13,9 @@ use super::value::{Kind, LastIndex, Slot, O, V};
 
 pub enum Engine {
     Linear(regex::Regex),
+    /// A pattern that ends with the lookahead `(?=\/|$)`, rewritten as `(\/)|$` so it runs on the linear engine: the
+    /// extra last group holds the slash the lookahead would only have looked at, and the match ends before it.
+    Slash(regex::Regex),
     Full(regress::Regex),
 }
 
@@ -99,48 +102,19 @@ impl<'h> Caps<'h> {
     }
 }
 
-/// A pattern built from data that needs the backtracking engine may still run there when it is short and has no
-/// quantifier that can nest or sit next to another: with no group repeated and no two unbounded repeats in a row,
-/// no input makes it take more than polynomial time in the input with a small degree (a router builds
-/// `^/docs(?:(?=/|$))` from a route's path, and that is all of it). Anything with a quantifier after a group, a
-/// back-reference, or two quantified atoms in a row is refused, and so is a pattern with more than two quantifiers
-/// in all.
-fn small_and_flat(src: &str) -> bool {
-    if src.len() > 256 {
-        return false;
+/// What a router ends the pattern of a route that matches the start of the path with.
+const SLASH_LOOKAHEADS: [&str; 2] = [r"(?:(?=\/|$))", r"(?=\/|$)"];
+
+/// The pattern with its final `(?=\/|$)` rewritten as `(?:(\/)|$)`, which the linear engine runs (a pattern built from
+/// data that needs the backtracking engine can take time that grows without bound; this one cannot). The same match
+/// is found: both engines take the first alternative that works in the same order, and the lookahead only differs in
+/// not consuming the slash, which the last group tells.
+fn rewrite_slash_lookahead(src: &str, flags: &str) -> Option<String> {
+    if flags.contains('m') {
+        return None;
     }
-    let (mut in_class, mut escaped) = (false, false);
-    let mut quantifiers = 0;
-    let mut previous_was_quantifier = false;
-    let mut previous = ' ';
-    for c in src.chars() {
-        let mut quantifier = false;
-        if escaped {
-            escaped = false;
-            // A back-reference (`\1`, `\k<name>`) makes matching exponential on its own.
-            if c.is_ascii_digit() && c != '0' || c == 'k' {
-                return false;
-            }
-        } else if c == '\\' {
-            escaped = true;
-        } else if in_class {
-            in_class = c != ']';
-        } else if c == '[' {
-            in_class = true;
-        } else if matches!(c, '*' | '+' | '{') || (c == '?' && !matches!(previous, '(' | '*' | '+' | '?' | '}')) {
-            if previous == ')' || previous_was_quantifier && c != '?' {
-                return false;
-            }
-            quantifier = true;
-            quantifiers += 1;
-            if quantifiers > 2 {
-                return false;
-            }
-        }
-        previous_was_quantifier = quantifier || (previous_was_quantifier && c == '?');
-        previous = if escaped { ' ' } else { c };
-    }
-    true
+    let prefix = SLASH_LOOKAHEADS.iter().find_map(|end| src.strip_suffix(end))?;
+    Some(format!(r"{prefix}(?:(\/)|$)"))
 }
 
 impl Re {
@@ -170,8 +144,28 @@ impl Re {
             })
         };
         if t.backtracks {
-            if trusted || small_and_flat(src) {
+            if trusted {
                 return full();
+            }
+            // A route's matcher ends with a lookahead for a slash or the end: the same match without it runs on
+            // the linear engine, whatever the rest of the pattern is.
+            if let Some(rewritten) = rewrite_slash_lookahead(src, flags) {
+                let linear = regexp_syntax::translate(&rewritten, flags, Some(limit))
+                    .ok()
+                    .filter(|r| !r.backtracks);
+                if let Some(r) = linear {
+                    if let Ok(re) = regex::RegexBuilder::new(&r.rust)
+                        .size_limit(limit)
+                        .dfa_size_limit(limit)
+                        .build()
+                    {
+                        return Ok(Re {
+                            engine: Engine::Slash(re),
+                            names,
+                            trusted,
+                        });
+                    }
+                }
             }
             return Err(Refused::Unsupported(format!(
                 "regular expression /{src}/{flags} built from data: lookaround, a back-reference or a class of \
@@ -223,6 +217,20 @@ impl Re {
                 spans: c.iter().map(|g| g.map(|g| (g.start(), g.end()))).collect(),
                 names: self.names(),
             }),
+            Engine::Slash(r) => r.captures_at(hay, start).map(|c| {
+                let mut spans: Spans = c.iter().map(|g| g.map(|g| (g.start(), g.end()))).collect();
+                // The last group is the slash the lookahead looked at: the match and the groups end before it.
+                if let Some(Some((slash, _))) = spans.pop() {
+                    if let Some(Some((_, end))) = spans.first_mut() {
+                        *end = slash;
+                    }
+                }
+                Caps {
+                    hay,
+                    spans,
+                    names: self.names(),
+                }
+            }),
             Engine::Full(r) => {
                 if start > hay.len() {
                     return None;
@@ -265,6 +273,7 @@ impl Re {
     pub fn find_at<'h>(&self, hay: &'h str, start: usize) -> Option<M<'h>> {
         let (start, end) = match &self.engine {
             Engine::Linear(r) => r.find_at(hay, start).map(|m| (m.start(), m.end()))?,
+            Engine::Slash(_) => return self.captures_at(hay, start).and_then(|c| c.get(0)),
             Engine::Full(r) => {
                 if start > hay.len() {
                     return None;
@@ -303,7 +312,7 @@ impl Re {
     /// Whether the pattern matches at or after `start`, without finding where.
     pub fn is_match_at(&self, hay: &str, start: usize) -> bool {
         match &self.engine {
-            Engine::Linear(r) => r.is_match_at(hay, start),
+            Engine::Linear(r) | Engine::Slash(r) => r.is_match_at(hay, start),
             Engine::Full(r) => start <= hay.len() && r.find_from(hay, start).next().is_some(),
         }
     }
@@ -1188,22 +1197,72 @@ impl Interp<'_> {
 
 #[cfg(test)]
 mod flat_tests {
-    use super::small_and_flat;
+    use super::Re;
+    use std::time::{Duration, Instant};
+
+    fn build(src: &str) -> Re {
+        match Re::new(src, "i", false) {
+            Ok(re) => re,
+            Err(_) => panic!("{src} is refused"),
+        }
+    }
 
     #[test]
-    fn a_data_pattern_with_no_nested_or_adjacent_repeats_may_backtrack() {
-        assert!(small_and_flat(r"^\/dashboard(?:(?=\/|$))"));
-        assert!(small_and_flat(r"^\/a\/([^\/]+?)\/*$"));
-        assert!(!small_and_flat(r"^(a+)+$"));
-        assert!(!small_and_flat(r"^(?:a|b)*(?=c)"));
-        assert!(!small_and_flat(&format!("^{}", "a".repeat(300))));
-        // A repeated group, a back-reference and more than two repeats are refused.
-        assert!(!small_and_flat(r"^a*a*a*$"));
-        assert!(!small_and_flat(r"^a+a+a+(?=b)"));
-        assert!(!small_and_flat(r"^(a*)*$"));
-        assert!(!small_and_flat(r"^(a)\1+"));
-        assert!(!small_and_flat(r"^(?<x>a)\k<x>"));
-        assert!(!small_and_flat(r"^a*b*c*(?=d)"));
-        assert!(!small_and_flat(r"^(a|a)+(?=b)"));
+    fn a_routes_trailing_lookahead_finds_the_match_a_lookahead_would() {
+        let re = build(r"^/docs(?:(?=\/|$))");
+        let spans = |re: &Re, hay: &str| {
+            re.captures(hay)
+                .map(|c| (c.get(0).unwrap().start(), c.get(0).unwrap().end()))
+        };
+        assert_eq!(spans(&re, "/docs"), Some((0, 5)));
+        assert_eq!(spans(&re, "/docs/x"), Some((0, 5)));
+        assert_eq!(spans(&re, "/DOCS/x"), Some((0, 5)));
+        assert_eq!(spans(&re, "/docsx"), None);
+        let re = build(r"^/a/([^\/]+)(?:(?=\/|$))");
+        let c = re.captures("/a/b/c").unwrap();
+        assert_eq!(
+            (c.get(0).unwrap().as_str(), c.get(1).unwrap().as_str(), c.len()),
+            ("/a/b", "b", 2)
+        );
+        // A prefix that itself ends with a slash: the lookahead sees the next one, or the end.
+        let re = build(r"^/a/(?:(?=\/|$))");
+        assert_eq!(spans(&re, "/a/"), Some((0, 3)));
+        assert_eq!(spans(&re, "/a//"), Some((0, 3)));
+        assert_eq!(spans(&re, "/a/b"), None);
+        assert!(re.find("/a//").is_some_and(|m| m.end() == 3));
+    }
+
+    #[test]
+    fn what_needs_the_backtracking_engine_is_refused_and_the_rest_cannot_run_away() {
+        // A lookahead anywhere but the end, a back-reference, or the lookahead followed by more.
+        for bad in [
+            r"^(?=a*b)a*",
+            r"^(a)\1",
+            r"^a(?=b)",
+            r"^/a(?:(?=\/|$))x",
+            r"(?<=a)b",
+            r"^a(?!b)(?:(?=\/|$))",
+        ] {
+            assert!(Re::new(bad, "i", false).is_err(), "{bad}");
+        }
+        let long = format!("/{}!", "a".repeat(4_000));
+        let optional = r"/?([^\/]+)?";
+        let patterns = [
+            format!("^{}(?:(?=\\/|$))", optional.repeat(20)),
+            r"^(a|a)+(?:(?=\/|$))".to_string(),
+            r"^(a*)*(?:(?=\/|$))".to_string(),
+            r"^(?:a|aa)+(?:(?=\/|$))".to_string(),
+        ];
+        for pattern in patterns {
+            let started = Instant::now();
+            let re = build(&pattern);
+            let _ = re.is_match(&long);
+            let _ = re.captures(&long);
+            assert!(
+                started.elapsed() < Duration::from_millis(50),
+                "{pattern}: {:?}",
+                started.elapsed()
+            );
+        }
     }
 }

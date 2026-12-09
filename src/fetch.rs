@@ -427,10 +427,10 @@ fn once(
             Err(e) => return Err(format!("fetch {}: {e}", url.href())),
         }
     }
-    parse(&raw, url)
+    parse(&raw, url, policy.max_body)
 }
 
-fn parse(raw: &[u8], url: &Url) -> Result<Answer, String> {
+fn parse(raw: &[u8], url: &Url, max_body: usize) -> Result<Answer, String> {
     let bad = || format!("fetch {}: the answer is not HTTP", url.href());
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(bad)?;
     let head = std::str::from_utf8(&raw[..split]).map_err(|_| bad())?;
@@ -447,7 +447,8 @@ fn parse(raw: &[u8], url: &Url) -> Result<Answer, String> {
         .iter()
         .any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
     let body = if chunked {
-        dechunk(body).ok_or_else(|| format!("fetch {}: a chunked answer that is cut short", url.href()))?
+        dechunk(body, max_body)
+            .ok_or_else(|| format!("fetch {}: a chunked answer that is cut short or too large", url.href()))?
     } else {
         let length = headers
             .iter()
@@ -469,7 +470,9 @@ fn parse(raw: &[u8], url: &Url) -> Result<Answer, String> {
     })
 }
 
-fn dechunk(mut data: &[u8]) -> Option<Vec<u8>> {
+/// The body of a chunked answer. A chunk larger than `max`, or a body that grows past it, is refused, and the size
+/// arithmetic cannot wrap: a size is whatever the other end wrote.
+fn dechunk(mut data: &[u8], max: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     loop {
         let line_end = data.windows(2).position(|w| w == b"\r\n")?;
@@ -482,11 +485,15 @@ fn dechunk(mut data: &[u8]) -> Option<Vec<u8>> {
         if size == 0 {
             return Some(out);
         }
-        if data.len() < size + 2 {
+        if size > max || out.len().checked_add(size)? > max {
+            return None;
+        }
+        let end = size.checked_add(2)?;
+        if data.len() < end {
             return None;
         }
         out.extend_from_slice(&data[..size]);
-        data = &data[size + 2..];
+        data = &data[end..];
     }
 }
 
@@ -537,18 +544,40 @@ mod tests {
     #[test]
     fn answers_are_parsed_whole_or_chunked() {
         let url = Url::parse("http://h/").unwrap();
-        let a = parse(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabcEXTRA", &url).unwrap();
+        let a = parse(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabcEXTRA", &url, 1 << 20).unwrap();
         assert_eq!((a.status, a.body.as_slice()), (200, &b"abc"[..]));
         let c = parse(
             b"HTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n4\r\n you\r\n0\r\n\r\n",
             &url,
+            1 << 20,
         )
         .unwrap();
         assert_eq!(
             (c.status, c.reason.as_str(), c.body.as_slice()),
             (404, "Not Found", &b"hi you"[..])
         );
-        assert!(parse(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nab", &url).is_err());
+        assert!(parse(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nab", &url, 1 << 20).is_err());
+    }
+
+    #[test]
+    fn a_chunk_size_the_other_end_wrote_cannot_wrap_or_exceed_the_limit() {
+        let url = Url::parse("http://h/").unwrap();
+        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        for size in [
+            "ffffffffffffffff",
+            "fffffffffffffffe",
+            "fffffffffffffffd",
+            "7fffffffffffffff",
+            "100000000",
+        ] {
+            let raw = format!("{head}{size}\r\nab\r\n0\r\n\r\n");
+            let err = parse(raw.as_bytes(), &url, 1 << 20).err().unwrap();
+            assert!(err.contains("cut short or too large"), "{size}: {err}");
+        }
+        // Chunks that each fit but together pass the limit.
+        let raw = format!("{head}3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n");
+        assert!(parse(raw.as_bytes(), &url, 5).is_err());
+        assert_eq!(parse(raw.as_bytes(), &url, 6).unwrap().body, b"abcdef");
     }
 
     #[test]
