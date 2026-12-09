@@ -5,7 +5,7 @@ use oxc_span::{GetSpan, Span};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 
-use super::ctx::{pushed, scope, scope_of, undef, Scope, Scopes, Translator};
+use super::ctx::{pushed, scope, scope_of, undef, Packed, Scope, Scopes, Translator};
 use super::expr::{kind_of, named, with};
 use super::json::number;
 use super::store::{Decl, DeclKind, Stmt};
@@ -939,7 +939,7 @@ impl Translator {
                 json!({})
             }
         };
-        self.out.globals.insert(id.to_string(), g);
+        self.out.globals.insert(id.to_string(), Packed::new(&g));
         self.cur = saved;
     }
 

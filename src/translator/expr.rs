@@ -881,9 +881,10 @@ impl Translator {
                     json!({"k": "obj", "props": [{"k": "prop", "key": {"k": "lit", "v": "value"}, "v": frozen_raw}]}),
                 ],
             );
-            self.out
-                .globals
-                .insert(id.clone(), json!({"init": object("freeze", vec![strings])}));
+            self.out.globals.insert(
+                id.clone(),
+                super::ctx::Packed::new(&json!({"init": object("freeze", vec![strings])})),
+            );
         }
         json!({"k": "ref", "id": id})
     }

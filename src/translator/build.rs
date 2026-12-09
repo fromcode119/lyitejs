@@ -286,7 +286,7 @@ pub fn translate(config: &BuildConfig, link: Option<Link>) -> Result<Translator,
         let mut boot: Vec<String> = t.link.as_ref().map_or(Vec::new(), |l| l.exposed_boot.clone());
         for f in &order {
             let id = t.rel(f);
-            if t.out.effects.get(&id).is_some_and(|l| !l.is_empty()) {
+            if t.out.effects.get(&id).is_some_and(|l| !l.is_empty_list()) {
                 boot.push(id);
             }
         }
@@ -314,7 +314,7 @@ pub fn translate(config: &BuildConfig, link: Option<Link>) -> Result<Translator,
             }
             for f in &order {
                 let id = t.rel(f);
-                if t.out.effects.get(&id).is_some_and(|l| !l.is_empty()) && !boot.contains(&id) {
+                if t.out.effects.get(&id).is_some_and(|l| !l.is_empty_list()) && !boot.contains(&id) {
                     boot.push(id);
                 }
             }
@@ -339,7 +339,7 @@ pub fn translate(config: &BuildConfig, link: Option<Link>) -> Result<Translator,
     t.report_early_errors();
     let lib_boot: Vec<String> = lib_order
         .into_iter()
-        .filter(|id| t.out.effects.get(id).is_some_and(|l| !l.is_empty()))
+        .filter(|id| t.out.effects.get(id).is_some_and(|l| !l.is_empty_list()))
         .collect();
     if !lib_boot.is_empty() {
         let prelude: HashSet<String> = t
@@ -536,24 +536,20 @@ fn write_program(config: &BuildConfig, out: &Out) -> Result<(), BuildError> {
         }
         json::string(id, &mut buf);
         buf.push(':');
-        emit(g, &mut buf, &mut data)?;
+        emit(&g.value(), &mut buf, &mut data)?;
         flush(&mut buf, &mut w, false)?;
     }
     buf.push('}');
     field(&mut buf, &mut first, "modules");
-    let modules: Map<String, Value> = out.modules.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let modules: Map<String, Value> = out.modules.iter().map(|(k, v)| (k.clone(), v.value())).collect();
     emit(&Value::Object(modules), &mut buf, &mut data)?;
     flush(&mut buf, &mut w, false)?;
     field(&mut buf, &mut first, "inits");
-    let inits: Map<String, Value> = out.inits.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let inits: Map<String, Value> = out.inits.iter().map(|(k, v)| (k.clone(), v.value())).collect();
     emit(&Value::Object(inits), &mut buf, &mut data)?;
     flush(&mut buf, &mut w, false)?;
     field(&mut buf, &mut first, "effects");
-    let effects: Map<String, Value> = out
-        .effects
-        .iter()
-        .map(|(k, v)| (k.clone(), Value::Array(v.clone())))
-        .collect();
+    let effects: Map<String, Value> = out.effects.iter().map(|(k, v)| (k.clone(), v.value())).collect();
     emit(&Value::Object(effects), &mut buf, &mut data)?;
     flush(&mut buf, &mut w, false)?;
     field(&mut buf, &mut first, "boot");

@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use super::ctx::{has, scope, undef, Scopes, Translator};
+use super::ctx::{has, scope, undef, Packed, Scopes, Translator};
 use super::resolve::{is_declaration, resolve_module};
 use super::store::{Binding, Decl, DeclKind, Ex, ExportEntry, File, ImportBinding, ImportKind, Item, ItemKind};
 use super::walks::hands_over;
@@ -610,10 +610,10 @@ impl Translator {
         if self.out.modules.contains_key(&id) {
             return json!({"k": "ns", "id": id});
         }
-        self.out.modules.insert(id.clone(), json!({}));
+        self.out.modules.insert(id.clone(), Packed::new(&json!({})));
         if file.extension().is_some_and(|e| e == "json") {
             let v = std::fs::read_to_string(file).map_or(undef(), |t| data(&t));
-            self.out.modules.insert(id.clone(), json!({"default": v}));
+            self.out.modules.insert(id.clone(), Packed::new(&json!({"default": v})));
             return json!({"k": "ns", "id": id});
         }
         // Stylesheets and other assets: imported for their effect on the page, with nothing to read on the server.
@@ -666,7 +666,9 @@ impl Translator {
             };
             exports.insert(name, v);
         }
-        self.out.modules.insert(id.clone(), Value::Object(exports));
+        self.out
+            .modules
+            .insert(id.clone(), Packed::new(&Value::Object(exports)));
         json!({"k": "ns", "id": id})
     }
 
@@ -691,7 +693,7 @@ impl Translator {
         if self.out.inits.contains_key(&id) || !code {
             return;
         }
-        self.out.inits.insert(id.clone(), json!([]));
+        self.out.inits.insert(id.clone(), Packed::new(&json!([])));
         let Some(sf) = self.source_of(file) else { return };
         let saved = self.cur;
         self.cur = sf;
@@ -728,7 +730,7 @@ impl Translator {
                 }
             }
         }
-        self.out.inits.insert(id, Value::Array(list));
+        self.out.inits.insert(id, Packed::new(&Value::Array(list)));
         self.cur = saved;
     }
 
@@ -790,7 +792,7 @@ impl Translator {
         if self.out.effects.contains_key(&id) {
             return;
         }
-        self.out.effects.insert(id.clone(), Vec::new());
+        self.out.effects.insert(id.clone(), Packed::new(&json!([])));
         let Some(sf) = self.source_of(file) else { return };
         self.translated.insert(sf.id);
         let saved = self.cur;
@@ -801,7 +803,7 @@ impl Translator {
                 list.push(e);
             }
         }
-        self.out.effects.insert(id, list);
+        self.out.effects.insert(id, Packed::new(&Value::Array(list)));
         self.cur = saved;
     }
 
