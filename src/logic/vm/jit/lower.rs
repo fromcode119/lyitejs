@@ -79,7 +79,8 @@ pub(super) fn compile(code: &Code, head: usize, back: usize, regs: *mut V, fault
             }
             match region(&code.ins, &code.k, head, back, tag) {
                 Some(r) => jit.build(&r).map(|f| (f, false)),
-                None => jit.build_tmpl(code, head, back).map(|f| (f, true)),
+                None if super::mixed() => jit.build_tmpl(code, head, back).map(|f| (f, true)),
+                None => None,
             }
         })
     })

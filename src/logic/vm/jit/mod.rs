@@ -10,7 +10,8 @@
 //!
 //! `LYITE_JIT=0` turns the tier off, `LYITE_JIT=all` compiles every loop that has a back edge on its first one
 //! (what the tests run to prove it), and a number is how many times a loop goes round before it is compiled.
-//! `LYITE_JIT_MAX` is the most machine code one thread may hold, in bytes.
+//! `LYITE_JIT_MAX` is the most machine code one thread may hold, in bytes. `LYITE_JIT_MIXED=1` also compiles loops that are not
+//! all numbers, and `LYITE_JIT_FN=1` whole functions by their calls (both off: see `mixed` and `functions`).
 
 use std::cell::Cell;
 
@@ -140,7 +141,7 @@ pub(crate) fn back(
 ) -> u32 {
     let slot = unsafe { code.loops.get_unchecked(id as usize) };
     if let Some(f) = slot.entry.get() {
-        let next = run(slot, f, it, code, cx, regs, pend, live);
+        let next = run_loop(slot, f, it, code, cx, regs, pend, live);
         if next != NO_ENTRY {
             return next;
         }
@@ -197,7 +198,7 @@ fn compile_and_run(
             slot.entry.set(Some(f));
             slot.calls.set(calls);
             slot.n.set(0);
-            let next = run(slot, f, it, code, cx, regs, pend, live);
+            let next = run_loop(slot, f, it, code, cx, regs, pend, live);
             if next != NO_ENTRY {
                 return next;
             }
@@ -207,7 +208,28 @@ fn compile_and_run(
     head
 }
 
-/// Runs the compiled loop `f` on the frame at `regs`.
+/// Runs the compiled loop `f` on the frame at `regs`; if the call ended in it, how is kept for [`finish`].
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn run_loop(
+    slot: &Slot,
+    f: Entry,
+    it: &Interp<'_>,
+    code: &Code,
+    cx: &Cx,
+    regs: *mut V,
+    pend: *mut Pending,
+    live: &mut super::run::Live,
+) -> u32 {
+    let mut out = None;
+    let next = run(slot, f, it, code, cx, regs, pend, live, &mut out);
+    if next == FINISH {
+        OUT.with(|o| *o.borrow_mut() = out);
+    }
+    next
+}
+
+/// Runs the compiled code `f` on the frame at `regs`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn run(
@@ -219,6 +241,7 @@ fn run(
     regs: *mut V,
     pend: *mut Pending,
     live: &mut super::run::Live,
+    out: &mut Option<R<Exit>>,
 ) -> u32 {
     if !slot.calls.get() {
         // SAFETY: compiled for this code's registers, which `regs` are; it never calls back.
@@ -249,20 +272,36 @@ fn run(
         quick: &mut quick,
     };
     // SAFETY: as above; `env` outlives the call.
-    let next = unsafe { f(regs, &mut env as *mut Env<'_> as *mut Env<'static>) };
+    let next = unsafe { f(regs, std::ptr::from_mut(&mut env).cast()) };
     let ret = std::mem::replace(&mut env.ret, V::Undef);
     match next {
         FINISH => {
-            OUT.with(|o| *o.borrow_mut() = result.take());
+            *out = result.take();
             FINISH
         }
         RET => {
-            OUT.with(|o| *o.borrow_mut() = Some(Ok(Exit::Ret(ret))));
+            *out = Some(Ok(Exit::Ret(ret)));
             FINISH
         }
         PANIC => std::panic::resume_unwind(panicked.take().expect("a panic")),
         n => n,
     }
+}
+
+/// Whether a loop that is not all numbers is compiled too (`LYITE_JIT_MIXED=1`). It is not by default: on the micro
+/// programs it is faster (property reads and writes 1.4x), on a page 5% slower, because the loops of a page are
+/// mostly calls and string work, which the machine still runs one instruction at a time from the compiled code.
+#[cfg(feature = "jit")]
+fn mixed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LYITE_JIT_MIXED").as_deref() == Ok("1"))
+}
+
+/// Whether whole functions are compiled (`LYITE_JIT_FN=1`): measured on the micro programs and on a page, they cost
+/// more per call than the machine's own run of a short function, so they are not by default.
+fn functions() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LYITE_JIT_FN").as_deref() == Ok("1"))
 }
 
 /// A call of `code`, number of its frame's registers at `regs`: the function as a whole in machine code, once it
@@ -277,13 +316,15 @@ pub(crate) fn call(
     live: &mut super::run::Live,
 ) -> Option<R<Exit>> {
     let slot = &code.whole;
+    if !functions() {
+        return None;
+    }
     let n = match slot.entry.get() {
         Some(f) => {
-            let next = run(slot, f, it, code, cx, regs, pend, live);
-            return Some(match next {
-                FINISH => finish(),
-                _ => unreachable!("a function in machine code ends its call"),
-            });
+            let mut out = None;
+            let next = run(slot, f, it, code, cx, regs, pend, live, &mut out);
+            debug_assert_eq!(next, FINISH);
+            return out;
         }
         None => slot.n.get(),
     };
@@ -323,9 +364,10 @@ fn compile_whole(
         slot.entry.set(Some(f));
         slot.calls.set(true);
         slot.n.set(0);
-        let next = run(slot, f, it, code, cx, regs, pend, live);
+        let mut out = None;
+        let next = run(slot, f, it, code, cx, regs, pend, live, &mut out);
         debug_assert_eq!(next, FINISH);
-        return Some(finish());
+        return out;
     }
     #[allow(unreachable_code)]
     {
