@@ -71,3 +71,22 @@ fn ended_threads_leave_their_blocks_for_others() {
         .unwrap();
     }
 }
+
+#[test]
+fn blocks_of_a_keeping_thread_are_freed_by_one_that_does_not() {
+    lyite::alloc::keep_freed_blocks();
+    for round in 0..50u8 {
+        let blocks = fill(3000, round);
+        let freed = thread::spawn(move || {
+            check(&blocks, round);
+            drop(blocks);
+            fill(1000, 1)
+        })
+        .join()
+        .unwrap();
+        // The blocks freed elsewhere are reused here without being damaged.
+        let again = fill(3000, round.wrapping_add(7));
+        check(&again, round.wrapping_add(7));
+        check(&freed, 1);
+    }
+}
