@@ -45,6 +45,15 @@ fn apps() -> Vec<(&'static str, Vec<(&'static str, String)>)> {
             ],
         ),
         (
+            "lyite.json server",
+            vec![
+                ("index.html", INDEX.into()),
+                ("src/main.tsx", "// client\n".into()),
+                ("lyite.json", "{\"server\":\"ssr/render.tsx\",\"export\":\"page\",\"mount\":\"root\"}".into()),
+                ("ssr/render.tsx", "export function page(url: string) { return url; }\n".into()),
+            ],
+        ),
+        (
             "own server entry",
             vec![
                 ("index.html", INDEX.into()),
