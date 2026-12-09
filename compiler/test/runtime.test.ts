@@ -554,6 +554,7 @@ export async function page() {
   return 'done';
 }`);
   assert.match(out, /FAILED[\s\S]*more than a million promise jobs and timers/);
+});
 
 test('spread, delete, member updates, destructuring assignment, objects with accessors and elements, run by the register machine as Node runs them', async () => {
   await sameAsNode(checks(`
