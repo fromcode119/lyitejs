@@ -360,10 +360,12 @@ impl World<'_> {
     }
 }
 
-/// Gives the pages a collection freed in the middle of the C heap back to the system. glibc returns only what is
+/// Gives the pages a collection freed back to the system: the whole pages of the small-block region that only free
+/// blocks cover, and those in the middle of the C heap. glibc returns only what is
 /// free at the top of its heap on its own, so what a collection frees below a block still in use would stay
 /// resident; other allocators return free pages themselves.
 fn release_free_memory() {
+    crate::alloc::release_free_pages();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         extern "C" {
