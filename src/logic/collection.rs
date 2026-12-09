@@ -8,6 +8,7 @@
 //! ([`Interp::collection_moved`]), so a cursor never falls further behind than the one move the table can always
 //! follow, however many moves happen before it is resumed.
 
+use super::sealed::{Shared, SharedWeak};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -37,7 +38,7 @@ pub struct Cursor {
 }
 
 /// A collection and one cursor walking it, both held weakly.
-type Watch = (Weak<RefCell<Data>>, Weak<Place>);
+type Watch = (SharedWeak<RefCell<Data>>, Weak<Place>);
 
 /// The cursors open on collections, so a move of a table's places can move them too.
 #[derive(Default)]
@@ -91,7 +92,7 @@ impl Interp<'_> {
         if list.len() >= 16 && list.len().is_power_of_two() {
             list.retain(|(o, c)| o.strong_count() > 0 && c.strong_count() > 0);
         }
-        list.push((Rc::downgrade(&o.0), Rc::downgrade(&place)));
+        list.push((Shared::downgrade(&o.0), Rc::downgrade(&place)));
         drop(list);
         Cursor {
             of: o.clone(),
@@ -175,7 +176,7 @@ impl Interp<'_> {
             return;
         }
         let d = o.0.borrow();
-        let me = Rc::as_ptr(&o.0);
+        let me = Shared::as_ptr(&o.0);
         for (of, place) in list.iter() {
             if of.as_ptr() == me {
                 if let Some(p) = place.upgrade() {

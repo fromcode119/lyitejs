@@ -6,6 +6,10 @@ What changed in each version of lyite.js, newest first.
 
 - A shape takes 48 bytes, not 72. A shape that leads to one other holds it in place, and a list or map is boxed
   only for a shape that leads to several.
+- A long-lived world seals what its first render left reachable: module values, kept values, their scopes and
+  strings. A sealed value is no longer counted, so later renders take and let go of it without writing its memory.
+  This is the first step toward a program image that processes share read-only. A sealed value is never freed;
+  the collector still empties one nothing reaches. Objects and scopes keep their owner counts in 8 bytes, not 16.
 - The register machine keeps each property name's read cache in a box of its own. Before, every constant of every
   function was the size of that cache: 96 bytes instead of 32. A large app's server holds about 1 MB less, and a
   small one about 0.3 MB less.

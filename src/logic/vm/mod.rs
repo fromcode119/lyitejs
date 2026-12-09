@@ -14,6 +14,7 @@ mod plan;
 mod run;
 
 use crate::logic::jstr::Str;
+use crate::logic::sealed::Shared;
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
@@ -286,7 +287,7 @@ pub(crate) struct Code {
     /// The layout of the scope a call makes for the names kept in one; `None` when the function keeps none.
     pub layout: Option<Rc<Layout>>,
     /// The scope of a call that returned with nothing keeping it, for the next call.
-    pub spare: Cell<Option<Rc<Scope>>>,
+    pub spare: Cell<Option<Shared<Scope>>>,
 }
 
 /// Whether the machine runs `func`: it is laid out first, which decides.

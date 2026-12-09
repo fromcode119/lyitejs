@@ -2,12 +2,13 @@
 //! `typeof`, and objects with prototypes, getters and insertion order.
 
 use super::regexp::Re;
+use super::sealed::{Shared, SharedWeak};
 use crate::logic::jstr::Str;
 use serde_json::Value as J;
 use std::cell::{Cell, RefCell};
 
 use smallvec::SmallVec;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use super::ir::{Cls, Func};
 use super::props::{Hashed, Props, Shape};
@@ -41,7 +42,7 @@ impl Clone for V {
 }
 
 #[derive(Clone)]
-pub struct O(pub Rc<RefCell<Data>>);
+pub struct O(pub Shared<RefCell<Data>>);
 
 pub struct Data {
     pub kind: Kind,
@@ -245,7 +246,7 @@ pub enum Slot {
 
 pub struct Closure {
     pub func: Rc<Func>,
-    pub env: Rc<Scope>,
+    pub env: Shared<Scope>,
     /// An arrow function's `this`, fixed where it was created.
     pub this: Option<V>,
     /// The object `super` looks above: the prototype (or class) a method was defined on.
@@ -254,7 +255,7 @@ pub struct Closure {
 
 pub struct ClassData {
     pub cls: Rc<Cls>,
-    pub env: Rc<Scope>,
+    pub env: Shared<Scope>,
     pub parent: Option<V>,
     pub prototype: O,
     pub name: Str,
@@ -397,7 +398,7 @@ pub struct Scope {
     pub extra: RefCell<Vec<(Str, V)>>,
     /// Whether `extra` holds anything: read on every variable access that passes this scope.
     pub has_extra: Cell<bool>,
-    pub parent: Option<Rc<Scope>>,
+    pub parent: Option<Shared<Scope>>,
     /// The last collection that found this scope reachable.
     pub mark: Cell<u32>,
     /// Whether the collector tracks it: only a scope a closure or class keeps can be part of a cycle.
@@ -449,9 +450,9 @@ impl Resolved {
 }
 
 impl Scope {
-    fn make(layout: Rc<Layout>, parent: Option<Rc<Scope>>) -> Rc<Scope> {
+    fn make(layout: Rc<Layout>, parent: Option<Shared<Scope>>) -> Shared<Scope> {
         let n = layout.names.len();
-        let scope = Rc::new(Scope {
+        let scope = Shared::new(Scope {
             layout,
             slots: RefCell::new(SmallVec::new()),
             extra: RefCell::new(Vec::new()),
@@ -477,8 +478,8 @@ impl Scope {
     /// Hands this scope and the ones above it to the collector, because a closure or a class now keeps it: that
     /// is the only way a scope becomes part of a cycle (the closure is reachable from a variable of the scope).
     /// A scope no closure keeps is freed by reference counting alone.
-    pub fn capture(self: &Rc<Scope>) {
-        let mut cur = Some(self);
+    pub fn capture(this: &Shared<Scope>) {
+        let mut cur = Some(this);
         while let Some(s) = cur {
             if s.tracked.replace(true) {
                 return;
@@ -489,8 +490,8 @@ impl Scope {
     }
     /// A scope nothing else holds any more, emptied to be used again by the next call of the same function;
     /// `None` when something still holds it (a closure made in it, the collector).
-    pub fn recycle(mut scope: Rc<Scope>) -> Option<Rc<Scope>> {
-        let s = Rc::get_mut(&mut scope)?;
+    pub fn recycle(mut scope: Shared<Scope>) -> Option<Shared<Scope>> {
+        let s = Shared::get_mut(&mut scope)?;
         // One the collector emptied (it was unreachable while something still held it) has no slots to use again.
         if s.slots.get_mut().len() != s.layout.names.len() {
             return None;
@@ -509,20 +510,20 @@ impl Scope {
         Some(scope)
     }
     /// A recycled scope, placed under `parent`.
-    pub fn reuse(mut scope: Rc<Scope>, parent: &Rc<Scope>) -> Rc<Scope> {
-        if let Some(s) = Rc::get_mut(&mut scope) {
+    pub fn reuse(mut scope: Shared<Scope>, parent: &Shared<Scope>) -> Shared<Scope> {
+        if let Some(s) = Shared::get_mut(&mut scope) {
             s.parent = Some(parent.clone());
         }
         scope
     }
-    pub fn root() -> Rc<Scope> {
+    pub fn root() -> Shared<Scope> {
         Scope::make(DYNAMIC.with(Rc::clone), None)
     }
     /// A scope whose names were not worked out: everything declared in it is kept by name.
-    pub fn child(parent: &Rc<Scope>) -> Rc<Scope> {
+    pub fn child(parent: &Shared<Scope>) -> Shared<Scope> {
         Scope::make(DYNAMIC.with(Rc::clone), Some(parent.clone()))
     }
-    pub fn with_layout(parent: &Rc<Scope>, layout: &Rc<Layout>) -> Rc<Scope> {
+    pub fn with_layout(parent: &Shared<Scope>, layout: &Rc<Layout>) -> Shared<Scope> {
         Scope::make(layout.clone(), Some(parent.clone()))
     }
     pub fn declare(&self, name: &Str, value: V) {
@@ -662,7 +663,7 @@ impl Scope {
 
 impl O {
     pub fn new(kind: Kind, proto: Option<O>) -> O {
-        Heap::object(O(Rc::new(RefCell::new(Data {
+        Heap::object(O(Shared::new(RefCell::new(Data {
             kind,
             props: Default::default(),
             proto,
@@ -677,7 +678,7 @@ impl O {
     }
     /// A plain object with these properties and this prototype.
     pub fn plain(props: Props, proto: Option<O>) -> O {
-        Heap::object(O(Rc::new(RefCell::new(Data {
+        Heap::object(O(Shared::new(RefCell::new(Data {
             kind: Kind::Plain,
             props,
             proto,
@@ -735,7 +736,7 @@ impl O {
             };
         }
         let p = d.proto.as_ref()?;
-        if Rc::as_ptr(&p.0) != holder {
+        if Shared::as_ptr(&p.0) != holder {
             return None;
         }
         let pd = p.0.borrow();
@@ -748,7 +749,7 @@ impl O {
         }
     }
     pub fn ptr_eq(&self, other: &O) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
+        Shared::ptr_eq(&self.0, &other.0)
     }
     /// `set_own` with a key the caller already holds, so a new one is not allocated.
     pub fn set_own_rc(&self, key: &Str, value: V) {
@@ -859,7 +860,7 @@ pub struct PropCache {
 
 /// What a [`PropCache`] names, held so its address stays what it was; only ever dropped, never read.
 #[allow(dead_code)]
-struct Kept(Option<Rc<Shape>>, Option<Rc<Shape>>, Weak<RefCell<Data>>);
+struct Kept(Option<Rc<Shape>>, Option<Rc<Shape>>, Option<SharedWeak<RefCell<Data>>>);
 
 /// How many times a cache is filled before its place in the code counts as seeing too many shapes to be worth it.
 const MAX_FILLS: u32 = 256;
@@ -876,7 +877,7 @@ impl PropCache {
             index: Cell::new(u32::MAX),
             fills: Cell::new(0),
             functions: !special,
-            keep: RefCell::new(Kept(None, None, Weak::new())),
+            keep: RefCell::new(Kept(None, None, None)),
         }
     }
 
@@ -945,12 +946,12 @@ impl PropCache {
         self.shape.set(ptr(shape));
         self.index.set(index as u32);
         self.holder
-            .set(holder.map_or(std::ptr::null(), |(h, _)| Rc::as_ptr(&h.0)));
+            .set(holder.map_or(std::ptr::null(), |(h, _)| Shared::as_ptr(&h.0)));
         self.holder_shape.set(ptr(holder.and_then(|(_, s)| s)));
         *self.keep.borrow_mut() = Kept(
             shape.cloned(),
             holder.and_then(|(_, s)| s.cloned()),
-            holder.map_or_else(Weak::new, |(h, _)| Rc::downgrade(&h.0)),
+            holder.map(|(h, _)| Shared::downgrade(&h.0)),
         );
     }
 }
@@ -1135,7 +1136,7 @@ pub struct Heap {
     pub objects: RefCell<Registry<RefCell<Data>>>,
     pub scopes: RefCell<Registry<Scope>>,
     /// The `WeakMap`s and `WeakSet`s: an entry stays only while its key is reachable some other way.
-    pub weak: RefCell<Vec<Weak<RefCell<Data>>>>,
+    pub weak: RefCell<Vec<SharedWeak<RefCell<Data>>>>,
     /// The number of the current collection; what carries it in `mark` was reached by it.
     pub epoch: Cell<u32>,
 }
@@ -1144,7 +1145,7 @@ pub struct Heap {
 /// reference counting frees it, and the next one made takes it: the registry holds only what is alive, so its
 /// length is the heap's, and a freed object's memory goes back to be used again at once.
 pub struct Registry<T> {
-    entries: Vec<Option<Weak<T>>>,
+    entries: Vec<Option<SharedWeak<T>>>,
     /// Places given back, the latest last.
     free: Vec<u32>,
 }
@@ -1159,7 +1160,7 @@ impl<T> Default for Registry<T> {
 }
 
 impl<T> Registry<T> {
-    fn add(&mut self, w: Weak<T>) -> u32 {
+    fn add(&mut self, w: SharedWeak<T>) -> u32 {
         match self.free.pop() {
             Some(i) => {
                 self.entries[i as usize] = Some(w);
@@ -1184,7 +1185,7 @@ impl<T> Registry<T> {
     }
 
     /// What is tracked, by place; a freed place is `None`.
-    pub fn entries(&self) -> impl Iterator<Item = (u32, &Weak<T>)> {
+    pub fn entries(&self) -> impl Iterator<Item = (u32, &SharedWeak<T>)> {
         self.entries
             .iter()
             .enumerate()
@@ -1227,14 +1228,14 @@ impl Heap {
 
     fn object(o: O) -> O {
         Heap::active(|h| {
-            let slot = h.objects.borrow_mut().add(Rc::downgrade(&o.0));
+            let slot = h.objects.borrow_mut().add(Shared::downgrade(&o.0));
             o.0.borrow().set_slot(slot);
         });
         o
     }
 
-    fn scope(s: &Rc<Scope>) {
-        Heap::active(|h| s.slot.set(h.scopes.borrow_mut().add(Rc::downgrade(s))));
+    fn scope(s: &Shared<Scope>) {
+        Heap::active(|h| s.slot.set(h.scopes.borrow_mut().add(Shared::downgrade(s))));
     }
 
     /// Gives back `slot` of the current heap's registry, as what was there is being freed. When the registry is
@@ -1250,7 +1251,7 @@ impl Heap {
 
     /// Marks `o`, a `WeakMap` or `WeakSet`, as holding its keys weakly.
     pub fn weak_container(o: &O) {
-        Heap::active(|h| h.weak.borrow_mut().push(Rc::downgrade(&o.0)));
+        Heap::active(|h| h.weak.borrow_mut().push(Shared::downgrade(&o.0)));
     }
 
     /// Objects and scopes alive and tracked.
