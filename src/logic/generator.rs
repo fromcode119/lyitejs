@@ -473,8 +473,8 @@ impl<'p> Interp<'p> {
             for (k, n, len) in super::iter::HELPERS {
                 self.builtin_method(p, k, n, len);
             }
-            let tag = Slot::Accessor(Some(self.native("iter.tag-get")), Some(self.native("iter.tag-set")));
-            let ctor = Slot::Accessor(Some(self.native("iter.ctor-get")), Some(self.native("iter.ctor-set")));
+            let tag = Slot::accessor(Some(self.native("iter.tag-get")), Some(self.native("iter.tag-set")));
+            let ctor = Slot::accessor(Some(self.native("iter.ctor-get")), Some(self.native("iter.ctor-set")));
             p.0.borrow_mut()
                 .props
                 .insert(super::props::intern("@@Symbol.toStringTag"), tag);

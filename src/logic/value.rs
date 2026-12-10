@@ -241,7 +241,16 @@ impl Data {
 #[derive(Clone)]
 pub enum Slot {
     Data(V),
-    Accessor(Option<V>, Option<V>),
+    /// The getter and the setter. Boxed: few properties are accessors, and held in place the pair made every
+    /// property of every object twice the size of its value.
+    Accessor(Box<(Option<V>, Option<V>)>),
+}
+
+impl Slot {
+    /// An accessor property with these two functions.
+    pub fn accessor(get: Option<V>, set: Option<V>) -> Slot {
+        Slot::Accessor(Box::new((get, set)))
+    }
 }
 
 pub struct Closure {
@@ -1282,6 +1291,7 @@ mod size {
     fn objects_stay_small() {
         use super::*;
         assert!(std::mem::size_of::<V>() <= 16);
+        assert!(std::mem::size_of::<Slot>() <= 16);
         // A rare kind, keys of an object's own, and the flags are kept so as to leave every object 88 bytes.
         assert!(std::mem::size_of::<Kind>() <= 32);
         assert!(std::mem::size_of::<Props>() <= 32);

@@ -568,7 +568,7 @@ impl<'p> Interp<'p> {
 
 /// A slot that reads as an export of a module namespace.
 pub fn ns_slot(getter: V) -> Slot {
-    Slot::Accessor(Some(getter), None)
+    Slot::accessor(Some(getter), None)
 }
 
 pub fn ns_key(module: &str, export: &str) -> V {

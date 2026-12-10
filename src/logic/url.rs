@@ -445,7 +445,7 @@ impl<'p> Interp<'p> {
                 };
                 p.0.borrow_mut()
                     .props
-                    .insert(Str::from(*g), Slot::Accessor(Some(get), set));
+                    .insert(Str::from(*g), Slot::accessor(Some(get), set));
             }
             p.set_own("toString", self.native("url.get.href"));
             p.set_own("toJSON", self.native("url.get.href"));
@@ -463,7 +463,7 @@ impl<'p> Interp<'p> {
             p.set_own("@@Symbol.iterator", self.native("usp.entries"));
             p.0.borrow_mut()
                 .props
-                .insert(Str::from("size"), Slot::Accessor(Some(self.native("usp.size")), None));
+                .insert(Str::from("size"), Slot::accessor(Some(self.native("usp.size")), None));
         })
     }
 

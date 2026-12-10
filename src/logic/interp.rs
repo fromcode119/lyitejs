@@ -487,7 +487,7 @@ impl<'p> Interp<'p> {
             };
             prototype.0.borrow_mut().props.insert(
                 super::props::intern(g),
-                Slot::Accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None),
+                Slot::accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None),
             );
         }
         for (m, f) in &c.statics {
@@ -508,7 +508,7 @@ impl<'p> Interp<'p> {
             };
             class_obj.0.borrow_mut().props.insert(
                 super::props::intern(g),
-                Slot::Accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None),
+                Slot::accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None),
             );
         }
         // A setter joins the getter of the same name, if there is one.
@@ -522,13 +522,13 @@ impl<'p> Interp<'p> {
                 };
                 let set = V::Obj(O::new(Kind::Func(Rc::new(clo)), None));
                 let get = match home.own(n) {
-                    Some(Slot::Accessor(g, _)) => g,
+                    Some(Slot::Accessor(a)) => a.0,
                     _ => None,
                 };
                 home.0
                     .borrow_mut()
                     .props
-                    .insert(super::props::intern(n), Slot::Accessor(get, Some(set)));
+                    .insert(super::props::intern(n), Slot::accessor(get, Some(set)));
             }
         }
         // Members with a computed name, their keys evaluated in source order.
@@ -547,13 +547,13 @@ impl<'p> Interp<'p> {
                 kind => {
                     let f = V::Obj(O::new(Kind::Func(Rc::new(clo)), None));
                     let (get, set) = match home.own(&key) {
-                        Some(Slot::Accessor(g, s)) => (g, s),
+                        Some(Slot::Accessor(a)) => *a,
                         _ => (None, None),
                     };
                     if kind == "g" {
-                        Slot::Accessor(Some(f), set)
+                        Slot::accessor(Some(f), set)
                     } else {
-                        Slot::Accessor(get, Some(f))
+                        Slot::accessor(get, Some(f))
                     }
                 }
             };
@@ -1694,7 +1694,7 @@ impl<'p> Interp<'p> {
                             let f = V::Obj(O::new(Kind::Func(Rc::new(clo)), None));
                             // `get x()` and `set x(v)` of one literal make one property with both.
                             let (mut get, mut set) = match o.0.borrow().props.get(&k) {
-                                Some(Slot::Accessor(g, s)) => (g.clone(), s.clone()),
+                                Some(Slot::Accessor(a)) => (**a).clone(),
                                 _ => (None, None),
                             };
                             if matches!(p, E::Getter { .. }) {
@@ -1702,7 +1702,7 @@ impl<'p> Interp<'p> {
                             } else {
                                 set = Some(f);
                             }
-                            o.0.borrow_mut().props.insert(k, Slot::Accessor(get, set));
+                            o.0.borrow_mut().props.insert(k, Slot::accessor(get, set));
                         }
                         E::Spread { v } => {
                             let src = self.eval(v, cx)?;
@@ -2385,8 +2385,8 @@ impl<'p> Interp<'p> {
         while let Some(c) = cur {
             match c.own(name) {
                 Some(Slot::Data(f)) => return Ok(f.obj().is_some_and(|x| x.is_callable()).then_some(f)),
-                Some(Slot::Accessor(get, _)) => {
-                    let Some(get) = get else { return Ok(None) };
+                Some(Slot::Accessor(a)) => {
+                    let Some(get) = a.0 else { return Ok(None) };
                     let f = self.call(&get, V::Obj(o.clone()), vec![])?;
                     return Ok(f.obj().is_some_and(|x| x.is_callable()).then_some(f));
                 }
@@ -2634,7 +2634,7 @@ impl<'p> Interp<'p> {
                             if let Ok(i) = key.parse::<usize>() {
                                 if d.attrs.is_some() && d.stored_attr(key) & super::value::ITEM_ACCESSOR != 0 {
                                     let getter = match d.props.get(key) {
-                                        Some(Slot::Accessor(g, _)) => g.clone(),
+                                        Some(Slot::Accessor(a)) => a.0.clone(),
                                         _ => None,
                                     };
                                     drop(d);
@@ -2796,12 +2796,11 @@ impl<'p> Interp<'p> {
                 let d = c.0.borrow();
                 match d.props.get(key) {
                     Some(Slot::Data(v)) => return Ok(v.clone()),
-                    Some(Slot::Accessor(Some(g), _)) => {
-                        let g = g.clone();
+                    Some(Slot::Accessor(a)) => {
+                        let Some(g) = a.0.clone() else { return Ok(V::Undef) };
                         drop(d);
                         return self.call(&g, receiver.clone(), vec![]);
                     }
-                    Some(Slot::Accessor(None, _)) => return Ok(V::Undef),
                     None => d.proto.clone(),
                 }
             };
@@ -2855,12 +2854,13 @@ impl<'p> Interp<'p> {
                         let d = cur.0.borrow();
                         match d.props.get(hk) {
                             Some(Slot::Data(v)) => return Ok(Callee::Value(v.clone())),
-                            Some(Slot::Accessor(Some(g), _)) => {
-                                let g = g.clone();
+                            Some(Slot::Accessor(a)) => {
+                                let Some(g) = a.0.clone() else {
+                                    return Ok(Callee::Value(V::Undef));
+                                };
                                 drop(d);
                                 return Ok(Callee::Value(self.call(&g, base.clone(), vec![])?));
                             }
-                            Some(Slot::Accessor(None, _)) => return Ok(Callee::Value(V::Undef)),
                             None => d.proto.clone(),
                         }
                     };
@@ -3057,7 +3057,7 @@ impl<'p> Interp<'p> {
                     }
                     if d.attrs.is_some() && d.stored_attr(key) & super::value::ITEM_ACCESSOR != 0 {
                         let setter = match d.props.get(key) {
-                            Some(Slot::Accessor(_, s)) => s.clone(),
+                            Some(Slot::Accessor(a)) => a.1.clone(),
                             _ => None,
                         };
                         drop(d);
@@ -3136,8 +3136,8 @@ impl<'p> Interp<'p> {
         loop {
             let next = {
                 let d = cur.0.borrow();
-                if let Some(Slot::Accessor(_, set)) = d.props.get(hk) {
-                    let set = set.clone();
+                if let Some(Slot::Accessor(a)) = d.props.get(hk) {
+                    let set = a.1.clone();
                     drop(d);
                     return match set {
                         Some(s) => self.call(&s, target.clone(), vec![value]).map(|_| ()),
