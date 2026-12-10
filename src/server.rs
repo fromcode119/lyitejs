@@ -244,6 +244,10 @@ fn clock_now() -> f64 {
 /// Requests waiting for the program's thread; one more is answered 503 at once.
 const MAX_QUEUED: usize = 64;
 
+/// How long the program's thread has nothing to do before it gives back the memory its renders left behind
+/// ([`crate::logic::World::rest`]). Long enough that the requests of one page view find the thread still warm.
+const REST_AFTER: Duration = Duration::from_secs(2);
+
 /// The translated program, run by a thread of its own. Its values are not shared between threads, so every
 /// render goes through that thread, one at a time, in one world that stays: modules are evaluated by the first
 /// render and keep their state, as in a Node process.
@@ -274,7 +278,25 @@ impl Program {
                 let mut entries: Vec<String> = logic.entries().map(str::to_string).collect();
                 entries.sort();
                 let _ = ready.send(Ok(entries));
-                for job in queue {
+                // Whether the thread has worked since it last rested.
+                let mut worked = false;
+                loop {
+                    let job = if worked {
+                        match queue.recv_timeout(REST_AFTER) {
+                            Ok(job) => job,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                world.rest();
+                                worked = false;
+                                continue;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        match queue.recv() {
+                            Ok(job) => job,
+                            Err(mpsc::RecvError) => break,
+                        }
+                    };
                     // A request that stopped waiting (it was answered 503) is not rendered.
                     if job.answer.send(Progress::Started).is_ok() {
                         let answer = match job.work {
@@ -291,6 +313,7 @@ impl Program {
                         };
                         let _ = job.answer.send(answer);
                         world.collect_if_grown();
+                        worked = true;
                     }
                 }
             })

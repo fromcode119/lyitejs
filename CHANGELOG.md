@@ -4,6 +4,10 @@ What changed in each version of lyite.js, newest first.
 
 ## Unreleased
 
+- A server that has had nothing to render for two seconds frees what its renders left behind and gives the pages
+  back to the system. A busy server still lets its heap grow by half between collections; one that stops kept
+  that for as long as it stayed idle. An idle server of a large app holds 2-4 MB less, a small one 0.3-1.7 MB
+  less. Rendering takes the same time.
 - A property takes 16 bytes, not 32: the getter and setter of an accessor property are kept in a box of their own,
   so every other property is the size of its value. A server holds about 3 MB less for a large app and 0.4 MB
   less for a small one, and a page renders the same bytes in the same time.

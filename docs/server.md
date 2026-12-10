@@ -51,4 +51,5 @@ A large part of the arguments that rarely changes, such as a dictionary of trans
 - Its modules are evaluated by the first request and keep their state, as in a Node process; `--program-env <env.json>` is what it reads as `process.env`.
 - One thread runs the program, so requests render one at a time: one that waits longer than `--timeout` for its turn, or finds 64 already waiting, is answered 503 and not rendered.
 - A render that runs longer than `--timeout` holds that thread, so the process exits, for whoever started it to start it again.
+- After two seconds with nothing to render, the server frees what its renders left behind and gives that memory back to the system, so an idle process is as small as what the app keeps.
 - `/health` lists the program's entries.

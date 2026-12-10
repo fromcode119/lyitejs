@@ -258,6 +258,13 @@ fn a_world_keeps_module_state_and_frees_what_each_render_leaves_behind() {
     world.collect();
     // The root scope and global object stay; fifty renders' cycles do not.
     assert!(world.heap_size() < 10, "{} objects and scopes left", world.heap_size());
+    // A world that rests frees them too, however few there are, and renders on from the same state.
+    for i in 51..=55 {
+        assert_eq!(world.render("f", &[], 0.0).unwrap(), i.to_string());
+    }
+    world.rest();
+    assert!(world.heap_size() < 10, "{} objects and scopes left", world.heap_size());
+    assert_eq!(world.render("f", &[], 0.0).unwrap(), "56");
 }
 
 #[test]
