@@ -520,7 +520,7 @@ impl Interp<'_> {
         let mut d = o.0.borrow_mut();
         d.props.insert(
             super::props::intern(key),
-            Slot::Accessor(Some(g), setter.map(|s| self.native(s))),
+            Slot::accessor(Some(g), setter.map(|s| self.native(s))),
         );
         d.set_attr(key, NO_ENUM);
     }

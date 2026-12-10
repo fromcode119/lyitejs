@@ -610,17 +610,21 @@ impl Interp<'_> {
             return false;
         };
         let d = p.0.borrow();
-        let is = |key: &str, native: &str| match d.props.get(key) {
-            Some(Slot::Data(V::Obj(f)) | Slot::Accessor(Some(V::Obj(f)), _)) => {
-                matches!(&f.0.borrow().kind, Kind::Native(n, _) if *n == native)
-            }
-            _ => false,
+        let is = |key: &str, native: &str| {
+            let found = match d.props.get(key) {
+                Some(Slot::Data(f)) => Some(f),
+                Some(Slot::Accessor(a)) => a.0.as_ref(),
+                None => None,
+            };
+            matches!(found, Some(V::Obj(f)) if matches!(&f.0.borrow().kind, Kind::Native(n, _) if *n == native))
         };
         is("exec", "re.exec")
             && is("flags", "re.get.flags")
             && ["global", "unicode", "unicodeSets", "sticky", "hasIndices"]
                 .iter()
-                .all(|k| d.props.get(k).is_some_and(|s| matches!(s, Slot::Accessor(Some(V::Obj(f)), _) if matches!(&f.0.borrow().kind, Kind::Native(n, _) if n.strip_prefix("re.get.") == Some(*k)))))
+                .all(|k| {
+                    matches!(d.props.get(k), Some(Slot::Accessor(a)) if matches!(&a.0, Some(V::Obj(f)) if matches!(&f.0.borrow().kind, Kind::Native(n, _) if n.strip_prefix("re.get.") == Some(*k))))
+                })
             && [
                 "@@Symbol.match",
                 "@@Symbol.matchAll",

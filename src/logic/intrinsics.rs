@@ -722,7 +722,7 @@ impl Interp<'_> {
         let mut d = o.0.borrow_mut();
         d.props.insert(
             super::props::intern(key),
-            Slot::Accessor(Some(self.native(native)), None),
+            Slot::accessor(Some(self.native(native)), None),
         );
         d.set_attr(key, NO_ENUM);
     }
@@ -809,12 +809,13 @@ impl Interp<'_> {
                 let d = c.0.borrow();
                 match d.props.get(key) {
                     Some(Slot::Data(v)) => return Ok(Some(v.clone())),
-                    Some(Slot::Accessor(Some(g), _)) => {
-                        let g = g.clone();
+                    Some(Slot::Accessor(a)) => {
+                        let Some(g) = a.0.clone() else {
+                            return Ok(Some(V::Undef));
+                        };
                         drop(d);
                         return self.call(&g, receiver.clone(), vec![]).map(Some);
                     }
-                    Some(Slot::Accessor(None, _)) => return Ok(Some(V::Undef)),
                     None => d.proto.clone(),
                 }
             };
@@ -919,8 +920,8 @@ impl Interp<'_> {
         };
         let mut cur = Some(self.intrinsic(name));
         while let Some(c) = cur {
-            if let Some(Slot::Accessor(_, s)) = c.0.borrow().props.get(key) {
-                return Some(s.clone());
+            if let Some(Slot::Accessor(a)) = c.0.borrow().props.get(key) {
+                return Some(a.1.clone());
             }
             cur = c.0.borrow().proto.clone();
         }
@@ -1119,7 +1120,8 @@ impl Interp<'_> {
                 d.set_own("value", v);
                 d.set_own("writable", V::Bool(bits & NO_WRITE == 0));
             }
-            Slot::Accessor(g, s) => {
+            Slot::Accessor(a) => {
+                let (g, s) = *a;
                 d.set_own("get", g.unwrap_or(V::Undef));
                 d.set_own("set", s.unwrap_or(V::Undef));
             }
@@ -1257,7 +1259,7 @@ impl Interp<'_> {
                     }
                     d.props.insert(
                         super::props::intern(key),
-                        Slot::Accessor(func(&desc.get), func(&desc.set)),
+                        Slot::accessor(func(&desc.get), func(&desc.set)),
                     );
                     d.set_attr(key, bits);
                     return Ok(true);
@@ -1310,7 +1312,7 @@ impl Interp<'_> {
                 return Ok(false);
             }
             let slot = if desc.is_accessor() {
-                Slot::Accessor(func(&desc.get), func(&desc.set))
+                Slot::accessor(func(&desc.get), func(&desc.set))
             } else {
                 Slot::Data(desc.value.clone().unwrap_or(V::Undef))
             };
@@ -1341,7 +1343,8 @@ impl Interp<'_> {
                     return Ok(false);
                 }
                 match &cur {
-                    Slot::Accessor(g, s) => {
+                    Slot::Accessor(a) => {
+                        let (g, s) = &**a;
                         let same = |new: &Option<V>, old: &Option<V>| {
                             new.as_ref()
                                 .is_none_or(|n| same_value(n, old.as_ref().unwrap_or(&V::Undef)))
@@ -1370,7 +1373,7 @@ impl Interp<'_> {
         let mut bits = bits & (NO_ENUM | NO_WRITE | NO_CONFIG);
         let slot = if desc.is_accessor() {
             let (g, s) = match &cur {
-                Slot::Accessor(g, s) => (g.clone(), s.clone()),
+                Slot::Accessor(a) => (**a).clone(),
                 Slot::Data(_) => {
                     bits &= !NO_WRITE;
                     (None, None)
@@ -1378,7 +1381,7 @@ impl Interp<'_> {
             };
             let g = if desc.get.is_some() { func(&desc.get) } else { g };
             let s = if desc.set.is_some() { func(&desc.set) } else { s };
-            Slot::Accessor(g, s)
+            Slot::accessor(g, s)
         } else if desc.is_data() || !cur_acc {
             if cur_acc {
                 bits |= NO_WRITE;

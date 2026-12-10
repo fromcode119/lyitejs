@@ -455,7 +455,7 @@ fn exec(
                 if let V::Obj(ob) = &*r!(o) {
                     // `get x()` and `set x(v)` of one literal make one property with both.
                     let (mut get, mut set) = match ob.0.borrow().props.get(&key) {
-                        Some(Slot::Accessor(g, s)) => (g.clone(), s.clone()),
+                        Some(Slot::Accessor(a)) => (**a).clone(),
                         _ => (None, None),
                     };
                     if getter {
@@ -463,7 +463,7 @@ fn exec(
                     } else {
                         set = Some(f);
                     }
-                    ob.0.borrow_mut().props.insert(key, Slot::Accessor(get, set));
+                    ob.0.borrow_mut().props.insert(key, Slot::accessor(get, set));
                 }
             }
             I::NewArr(d) => set!(d, V::Obj(O::new(Kind::Array(Vec::new()), None))),

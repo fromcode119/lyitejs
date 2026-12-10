@@ -41,7 +41,7 @@ impl Interp<'_> {
                     for slot in d.props.values() {
                         match slot {
                             Slot::Data(v) => values.push(v.clone()),
-                            Slot::Accessor(g, s) => values.extend(g.iter().chain(s.iter()).cloned()),
+                            Slot::Accessor(a) => values.extend(a.0.iter().chain(a.1.iter()).cloned()),
                         }
                     }
                     values.extend(d.proto.iter().map(|p| V::Obj(p.clone())));
@@ -51,7 +51,7 @@ impl Interp<'_> {
                 for slot in d.props.values() {
                     match slot {
                         Slot::Data(v) => push(&mut values, v, epoch),
-                        Slot::Accessor(g, s) => g.iter().chain(s.iter()).for_each(|v| push(&mut values, v, epoch)),
+                        Slot::Accessor(a) => a.0.iter().chain(a.1.iter()).for_each(|v| push(&mut values, v, epoch)),
                     }
                 }
                 if let Some(p) = &d.proto {
@@ -254,7 +254,7 @@ impl Interp<'_> {
                     k.seal();
                     match slot {
                         Slot::Data(v) => values.push(v.clone()),
-                        Slot::Accessor(g, s) => values.extend(g.iter().chain(s.iter()).cloned()),
+                        Slot::Accessor(a) => values.extend(a.0.iter().chain(a.1.iter()).cloned()),
                     }
                 }
                 values.extend(d.proto.iter().map(|p| V::Obj(p.clone())));

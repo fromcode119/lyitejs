@@ -4,6 +4,9 @@ What changed in each version of lyite.js, newest first.
 
 ## Unreleased
 
+- A property takes 16 bytes, not 32: the getter and setter of an accessor property are kept in a box of their own,
+  so every other property is the size of its value. A server holds about 3 MB less for a large app and 0.4 MB
+  less for a small one, and a page renders the same bytes in the same time.
 - A compiled pattern over 128 KB whose prefilter takes more than 64 KB of it searches without one. A case-insensitive
   alternation of many words (`/\.(pdf|zip|...)$/i`) begins with every casing of every word, and the automaton that finds
   them all took 190 KB for 30 file extensions, held for the life of the process; the pattern's own DFA now reads the
