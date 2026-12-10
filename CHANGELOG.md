@@ -4,6 +4,9 @@ What changed in each version of lyite.js, newest first.
 
 ## Unreleased
 
+- A value kept with `PUT /shared/<name>`, and a request's arguments, take no spare room: each object and array
+  read from JSON is cut to the size it ended at. A server of a large app with large dictionaries holds about
+  0.4 MB less.
 - A server that has had nothing to render for two seconds frees what its renders left behind and gives the pages
   back to the system. A busy server still lets its heap grow by half between collections; one that stops kept
   that for as long as it stayed idle. An idle server of a large app holds 2-4 MB less, a small one 0.3-1.7 MB

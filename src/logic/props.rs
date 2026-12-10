@@ -894,6 +894,14 @@ impl Props {
         *self = Props::Own(Box::new(OwnKeys { entries, bloom, index }));
     }
 
+    /// Gives back the room grown for keys that did not come.
+    pub fn shrink_to_fit(&mut self) {
+        match self {
+            Props::Shaped(_, values) => values.shrink_to_fit(),
+            Props::Own(own) => own.entries.shrink_to_fit(),
+        }
+    }
+
     #[inline]
     pub fn get<K: KeyRef + ?Sized>(&self, key: &K) -> Option<&Slot> {
         self.find(key).map(|i| self.slot(i))

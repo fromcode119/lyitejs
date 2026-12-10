@@ -55,6 +55,7 @@ impl<'de> Visitor<'de> for ValVisitor {
         while let Some(item) = seq.next_element_seed(Val)? {
             items.push(item);
         }
+        items.shrink_to_fit();
         Ok(V::Obj(O::new(Kind::Array(items), None)))
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<V, A::Error> {
@@ -63,6 +64,7 @@ impl<'de> Visitor<'de> for ValVisitor {
             let value = map.next_value_seed(Val)?;
             o.0.borrow_mut().props.insert(key, Slot::Data(value));
         }
+        o.0.borrow_mut().props.shrink_to_fit();
         Ok(V::Obj(o))
     }
 }
