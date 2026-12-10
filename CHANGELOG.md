@@ -4,6 +4,11 @@ What changed in each version of lyite.js, newest first.
 
 ## Unreleased
 
+- A compiled pattern over 128 KB whose prefilter takes more than 64 KB of it searches without one. A case-insensitive
+  alternation of many words (`/\.(pdf|zip|...)$/i`) begins with every casing of every word, and the automaton that finds
+  them all took 190 KB for 30 file extensions, held for the life of the process; the pattern's own DFA now reads the
+  text instead. Every other pattern keeps its prefilter. A server holds about 0.2 MB less for a small app and for a
+  large one, and a page takes the same number of instructions.
 - A module's top-level statements, and what `import()` runs to evaluate a module, are read from the program when
   they run and let go after, instead of being kept for the life of the process. A world runs each list once. A
   server holds about 0.2 MB less for a small app and 0.3-0.4 MB less for a large one. Another world of the same
