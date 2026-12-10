@@ -37,7 +37,8 @@ const LARGE_PATTERN: usize = 128 << 10;
 const PREFILTER_BUDGET: usize = 64 << 10;
 
 impl Linear {
-    fn build(pattern: &str, limit: usize) -> Result<Linear, regex_automata::meta::BuildError> {
+    /// Fails with the reason the pattern does not compile here (too large, or not valid for the engine).
+    fn build(pattern: &str, limit: usize) -> Result<Linear, String> {
         use regex_automata::{meta, util::syntax, MatchKind};
         let build = |prefilter: bool| {
             meta::Builder::new()
@@ -51,6 +52,7 @@ impl Linear {
                 )
                 .syntax(syntax::Config::new().utf8(true))
                 .build(pattern)
+                .map_err(|e| e.to_string())
         };
         let with = build(true)?;
         if with.memory_usage() > LARGE_PATTERN {
