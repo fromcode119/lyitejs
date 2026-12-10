@@ -12,11 +12,83 @@ use super::regexp_syntax;
 use super::value::{Kind, LastIndex, Slot, O, V};
 
 pub enum Engine {
-    Linear(regex::Regex),
+    Linear(Linear),
     /// A pattern that ends with the lookahead `(?=\/|$)`, rewritten as `(\/)|$` so it runs on the linear engine: the
     /// extra last group holds the slash the lookahead would only have looked at, and the match ends before it.
-    Slash(regex::Regex),
+    Slash(Linear),
     Full(regress::Regex),
+}
+
+/// A pattern on the linear-time engine, built as `regex::Regex` builds one (the same configuration and the same
+/// searches), so that whether it searches with a prefilter can be chosen per pattern.
+pub struct Linear(regex_automata::meta::Regex);
+
+/// How large a compiled pattern may be before it is built a second time without a prefilter, to see whether the
+/// prefilter is what makes it large. The largest patterns programs write in practice are alternations of many
+/// names (100-120 KB, nearly all of it the pattern's own automata); one whose prefilter is large is above this.
+const LARGE_PATTERN: usize = 128 << 10;
+
+/// The most memory a pattern's prefilter may take. A prefilter finds where a match may start by the literals the
+/// pattern begins with: for most patterns it takes a few bytes to a few kilobytes and saves real time. A
+/// case-insensitive alternation of many words begins with every casing of every word, and the automaton that finds
+/// those hundreds of literals at once can take hundreds of kilobytes (190 KB for an alternation of 30 file
+/// extensions), held for the life of the process. Such a pattern searches without one: its own lazy DFA reads the
+/// text instead, and a pattern anchored at the end (`\.(pdf|zip|...)$`) is searched backwards from there anyway.
+const PREFILTER_BUDGET: usize = 64 << 10;
+
+impl Linear {
+    /// Fails with the reason the pattern does not compile here (too large, or not valid for the engine).
+    fn build(pattern: &str, limit: usize) -> Result<Linear, String> {
+        use regex_automata::{meta, util::syntax, MatchKind};
+        let build = |prefilter: bool| {
+            meta::Builder::new()
+                .configure(
+                    meta::Config::new()
+                        .nfa_size_limit(Some(limit))
+                        .hybrid_cache_capacity(limit)
+                        .match_kind(MatchKind::LeftmostFirst)
+                        .utf8_empty(true)
+                        .auto_prefilter(prefilter),
+                )
+                .syntax(syntax::Config::new().utf8(true))
+                .build(pattern)
+                .map_err(|e| e.to_string())
+        };
+        let with = build(true)?;
+        if with.memory_usage() > LARGE_PATTERN {
+            if let Ok(without) = build(false) {
+                if without.memory_usage() + PREFILTER_BUDGET < with.memory_usage() {
+                    return Ok(Linear(without));
+                }
+            }
+        }
+        Ok(Linear(with))
+    }
+
+    fn captures_len(&self) -> usize {
+        self.0.group_info().group_len(regex_automata::PatternID::ZERO)
+    }
+
+    fn find_at(&self, hay: &str, start: usize) -> Option<(usize, usize)> {
+        let input = regex_automata::Input::new(hay).span(start..hay.len());
+        self.0.search(&input).map(|m| (m.start(), m.end()))
+    }
+
+    fn captures_at(&self, hay: &str, start: usize) -> Option<Spans> {
+        let input = regex_automata::Input::new(hay).span(start..hay.len());
+        let mut caps = self.0.create_captures();
+        self.0.search_captures(&input, &mut caps);
+        caps.is_match().then(|| {
+            (0..self.captures_len())
+                .map(|i| caps.get_group(i).map(|g| (g.start, g.end)))
+                .collect()
+        })
+    }
+
+    fn is_match_at(&self, hay: &str, start: usize) -> bool {
+        let input = regex_automata::Input::new(hay).earliest(true).span(start..hay.len());
+        self.0.search_half(&input).is_some()
+    }
 }
 
 /// Named groups, each name once in the order it first appears, with the groups that carry it (two alternatives
@@ -154,11 +226,7 @@ impl Re {
                     .ok()
                     .filter(|r| !r.backtracks);
                 if let Some(r) = linear {
-                    if let Ok(re) = regex::RegexBuilder::new(&r.rust)
-                        .size_limit(limit)
-                        .dfa_size_limit(limit)
-                        .build()
-                    {
+                    if let Ok(re) = Linear::build(&r.rust, limit) {
                         return Ok(Re {
                             engine: Engine::Slash(re),
                             names,
@@ -175,11 +243,7 @@ impl Re {
         if t.approximate && trusted {
             return full();
         }
-        match regex::RegexBuilder::new(&t.rust)
-            .size_limit(limit)
-            .dfa_size_limit(limit)
-            .build()
-        {
+        match Linear::build(&t.rust, limit) {
             Ok(r) => Ok(Re {
                 engine: Engine::Linear(r),
                 names,
@@ -209,16 +273,15 @@ impl Re {
             // Without groups, only where the match is is wanted: the DFA finds that without the capturing engine.
             Engine::Linear(r) if r.captures_len() == 1 => r.find_at(hay, start).map(|m| Caps {
                 hay,
-                spans: smallvec::smallvec![Some((m.start(), m.end()))],
+                spans: smallvec::smallvec![Some(m)],
                 names: None,
             }),
-            Engine::Linear(r) => r.captures_at(hay, start).map(|c| Caps {
+            Engine::Linear(r) => r.captures_at(hay, start).map(|spans| Caps {
                 hay,
-                spans: c.iter().map(|g| g.map(|g| (g.start(), g.end()))).collect(),
+                spans,
                 names: self.names(),
             }),
-            Engine::Slash(r) => r.captures_at(hay, start).map(|c| {
-                let mut spans: Spans = c.iter().map(|g| g.map(|g| (g.start(), g.end()))).collect();
+            Engine::Slash(r) => r.captures_at(hay, start).map(|mut spans| {
                 // The last group is the slash the lookahead looked at: the match and the groups end before it.
                 if let Some(Some((slash, _))) = spans.pop() {
                     if let Some(Some((_, end))) = spans.first_mut() {
@@ -272,7 +335,7 @@ impl Re {
     /// DFA alone.
     pub fn find_at<'h>(&self, hay: &'h str, start: usize) -> Option<M<'h>> {
         let (start, end) = match &self.engine {
-            Engine::Linear(r) => r.find_at(hay, start).map(|m| (m.start(), m.end()))?,
+            Engine::Linear(r) => r.find_at(hay, start)?,
             Engine::Slash(_) => return self.captures_at(hay, start).and_then(|c| c.get(0)),
             Engine::Full(r) => {
                 if start > hay.len() {
@@ -1267,5 +1330,58 @@ mod flat_tests {
                 started.elapsed()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod prefilter_tests {
+    use super::*;
+
+    fn linear(src: &str, flags: &str) -> Linear {
+        let rust = super::super::regexp_syntax::translate(src, flags, None)
+            .ok()
+            .unwrap()
+            .rust;
+        Linear::build(&rust, 1 << 24).unwrap()
+    }
+
+    fn usual(src: &str, flags: &str) -> regex_automata::meta::Regex {
+        let rust = super::super::regexp_syntax::translate(src, flags, None)
+            .ok()
+            .unwrap()
+            .rust;
+        regex_automata::meta::Regex::new(&rust).unwrap()
+    }
+
+    #[test]
+    fn a_pattern_whose_prefilter_is_large_searches_without_it_and_finds_the_same_matches() {
+        let src =
+            r"\.(pdf|zip|rar|7z|gz|dmg|exe|msi|apk|docx?|xlsx?|pptx?|csv|txt|rtf|odt|ods|mp3|mp4|mov|avi|epub|mobi)$";
+        let (small, big) = (linear(src, "i"), usual(src, "i"));
+        assert!(
+            small.0.memory_usage() + 100_000 < big.memory_usage(),
+            "{} and {}",
+            small.0.memory_usage(),
+            big.memory_usage()
+        );
+        for hay in [
+            "/files/report.PDF",
+            "a.b.c.Docx",
+            "/x.pdf/y",
+            "no-extension",
+            "notes.txt.bak",
+            "archive.tar.gz",
+            ".Mp4",
+        ] {
+            let want = big.find(hay).map(|m| (m.start(), m.end()));
+            assert_eq!(small.find_at(hay, 0), want, "{hay}");
+            assert_eq!(small.is_match_at(hay, 0), want.is_some(), "{hay}");
+        }
+    }
+
+    #[test]
+    fn a_small_pattern_keeps_its_prefilter() {
+        let src = r#"<!--[\s\S]*?-->|<![^>]*>|<\/?([a-zA-Z][a-zA-Z0-9-]*)"#;
+        assert_eq!(linear(src, "").0.memory_usage(), usual(src, "").memory_usage());
     }
 }

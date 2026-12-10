@@ -305,6 +305,7 @@ dependencies = [
  "oxc_span",
  "oxc_syntax",
  "regex",
+ "regex-automata",
  "regress",
  "rustls",
  "rustls-native-certs",
