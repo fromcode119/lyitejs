@@ -373,6 +373,18 @@ impl World<'_> {
         }
     }
 
+    /// Gives back what renders left behind, for a world with nothing to render for a while: collects what is left
+    /// in cycles, however little the heap has grown, and returns the free pages to the system. Between two renders
+    /// [`World::collect_if_grown`] lets the heap grow by half first, so that rendering does not pay for it every
+    /// time; a world that has stopped would keep that for as long as it stays idle.
+    pub fn rest(&self) {
+        if self.heap.len() > self.live.get() {
+            self.collect();
+        }
+        self.unreleased.set(0);
+        release_free_memory();
+    }
+
     /// Frees everything no longer reachable from the world. Returns how many objects and scopes went.
     pub fn collect(&self) -> usize {
         // What the collection frees gives its place in the heap back, so the heap is the current one.
