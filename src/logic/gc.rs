@@ -30,13 +30,26 @@ impl Interp<'_> {
         let is_weak = |o: &O| weak.iter().any(|w| w.ptr_eq(o));
         // The weak containers reached so far, and how many of each one's entries have been reached.
         let mut reached_weak: Vec<O> = Vec::new();
+        // The sealed objects and scopes passed through, which carry no mark.
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
         loop {
             if let Some(v) = values.pop() {
                 let V::Obj(o) = v else { continue };
-                let d = o.0.borrow();
-                if d.mark.replace(epoch) == epoch {
-                    continue;
-                }
+                let guard;
+                let d: &super::value::Data = if Shared::is_sealed(&o.0) {
+                    // A sealed object is never freed: it is passed through without a write to its memory.
+                    if !seen.insert(&*o.0 as *const _ as usize) {
+                        continue;
+                    }
+                    // SAFETY: nothing borrows an object mutably while the collector runs between renders.
+                    unsafe { o.0.try_borrow_unguarded() }.expect("an object borrowed during a collection")
+                } else {
+                    guard = o.0.borrow();
+                    if guard.mark.replace(epoch) == epoch {
+                        continue;
+                    }
+                    &guard
+                };
                 if !weak.is_empty() && matches!(d.kind, Kind::Map(_) | Kind::Set(_)) && is_weak(&o) {
                     for slot in d.props.values() {
                         match slot {
@@ -105,15 +118,25 @@ impl Interp<'_> {
                 continue;
             }
             if let Some(s) = scopes.pop() {
-                if s.mark.replace(epoch) == epoch {
-                    continue;
+                if Shared::is_sealed(&s) {
+                    if !seen.insert(&*s as *const _ as usize) {
+                        continue;
+                    }
+                    // SAFETY: as for a sealed object above.
+                    let (slots, extra) = unsafe { (s.slots.try_borrow_unguarded(), s.extra.try_borrow_unguarded()) };
+                    slots.expect("a scope borrowed").iter().flatten().for_each(|v| push(&mut values, v, epoch));
+                    extra.expect("a scope borrowed").iter().for_each(|(_, v)| push(&mut values, v, epoch));
+                } else {
+                    if s.mark.replace(epoch) == epoch {
+                        continue;
+                    }
+                    s.slots
+                        .borrow()
+                        .iter()
+                        .flatten()
+                        .for_each(|v| push(&mut values, v, epoch));
+                    s.extra.borrow().iter().for_each(|(_, v)| push(&mut values, v, epoch));
                 }
-                s.slots
-                    .borrow()
-                    .iter()
-                    .flatten()
-                    .for_each(|v| push(&mut values, v, epoch));
-                s.extra.borrow().iter().for_each(|(_, v)| push(&mut values, v, epoch));
                 if let Some(p) = &s.parent {
                     push_scope(&mut scopes, p, epoch);
                 }
@@ -160,6 +183,9 @@ impl Interp<'_> {
             .entries()
             .filter_map(|(_, w)| {
                 let o = w.upgrade()?;
+                if Shared::is_sealed(&o) {
+                    return None;
+                }
                 let d = o.borrow();
                 match &d.kind {
                     Kind::Generator(g) if d.mark.get() != epoch => Some(g.clone()),
@@ -188,6 +214,9 @@ impl Interp<'_> {
                     dead.push(i);
                     continue;
                 };
+                if Shared::is_sealed(&o) {
+                    continue;
+                }
                 let mut d = o.borrow_mut();
                 if d.mark.get() == epoch {
                     continue;
@@ -210,7 +239,7 @@ impl Interp<'_> {
                     dead.push(i);
                     continue;
                 };
-                if s.mark.get() == epoch {
+                if Shared::is_sealed(&s) || s.mark.get() == epoch {
                     continue;
                 }
                 scope_garbage.push((
@@ -331,14 +360,14 @@ fn push(values: &mut Vec<V>, v: &V, epoch: u32) {
 
 #[inline]
 fn push_object(values: &mut Vec<V>, o: &O, epoch: u32) {
-    if o.0.borrow().mark.get() != epoch {
+    if Shared::is_sealed(&o.0) || o.0.borrow().mark.get() != epoch {
         values.push(V::Obj(o.clone()));
     }
 }
 
 #[inline]
 fn push_scope(scopes: &mut Vec<Shared<Scope>>, s: &Shared<Scope>, epoch: u32) {
-    if s.mark.get() != epoch {
+    if Shared::is_sealed(s) || s.mark.get() != epoch {
         scopes.push(s.clone());
     }
 }
@@ -346,7 +375,7 @@ fn push_scope(scopes: &mut Vec<Shared<Scope>>, s: &Shared<Scope>, epoch: u32) {
 /// Whether a collection has reached `v`: a value that is not an object is never collected.
 fn reached(v: &V, epoch: u32) -> bool {
     match v {
-        V::Obj(o) => o.0.borrow().mark.get() == epoch,
+        V::Obj(o) => Shared::is_sealed(&o.0) || o.0.borrow().mark.get() == epoch,
         _ => true,
     }
 }

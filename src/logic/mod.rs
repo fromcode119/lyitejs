@@ -78,6 +78,8 @@ pub fn fiber_stacks() -> usize {
     fiber::stacks()
 }
 
+pub static NO_GC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// A translated program, loaded once and rendered many times.
 pub struct Logic {
     program: ir::Program,
@@ -389,6 +391,9 @@ impl World<'_> {
 
     /// Frees everything no longer reachable from the world. Returns how many objects and scopes went.
     pub fn collect(&self) -> usize {
+        if NO_GC.load(std::sync::atomic::Ordering::Relaxed) {
+            return 0;
+        }
         // What the collection frees gives its place in the heap back, so the heap is the current one.
         let _current = Heap::enter(&self.heap);
         let freed = self.interp.collect(&self.heap);

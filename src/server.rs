@@ -278,44 +278,7 @@ impl Program {
                 let mut entries: Vec<String> = logic.entries().map(str::to_string).collect();
                 entries.sort();
                 let _ = ready.send(Ok(entries));
-                // Whether the thread has worked since it last rested.
-                let mut worked = false;
-                loop {
-                    let job = if worked {
-                        match queue.recv_timeout(REST_AFTER) {
-                            Ok(job) => job,
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                world.rest();
-                                worked = false;
-                                continue;
-                            }
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        }
-                    } else {
-                        match queue.recv() {
-                            Ok(job) => job,
-                            Err(mpsc::RecvError) => break,
-                        }
-                    };
-                    // A request that stopped waiting (it was answered 503) is not rendered.
-                    if job.answer.send(Progress::Started).is_ok() {
-                        let answer = match job.work {
-                            Work::Render { entry, body } => match world.render_body(&entry, &body, clock_now) {
-                                Ok(html) => Progress::Done(Ok(html)),
-                                Err(crate::logic::Unrendered::NotKept(name)) => Progress::NotKept(name),
-                                Err(crate::logic::Unrendered::Failed(message)) => Progress::Done(Err(message)),
-                                Err(crate::logic::Unrendered::Rejected(message)) => Progress::Rejected(message),
-                            },
-                            Work::Keep { name, body } => match world.keep_body(&name, &body) {
-                                Ok(()) => Progress::Kept,
-                                Err(message) => Progress::Rejected(message),
-                            },
-                        };
-                        let _ = job.answer.send(answer);
-                        world.collect_if_grown();
-                        worked = true;
-                    }
-                }
+                run_loop(&world, queue);
             })
             .map_err(|e| format!("cannot start the program's thread: {e}"))?;
         let entries = started
@@ -323,6 +286,47 @@ impl Program {
             .map_err(|_| "the program's thread stopped while loading".to_string())??;
         Ok(Program { jobs, entries })
     }
+}
+
+fn run_loop(world: &crate::logic::World<'_>, queue: mpsc::Receiver<Job>) {
+// Whether the thread has worked since it last rested.
+let mut worked = false;
+loop {
+    let job = if worked {
+        match queue.recv_timeout(REST_AFTER) {
+            Ok(job) => job,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                world.rest();
+                worked = false;
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    } else {
+        match queue.recv() {
+            Ok(job) => job,
+            Err(mpsc::RecvError) => break,
+        }
+    };
+    // A request that stopped waiting (it was answered 503) is not rendered.
+    if job.answer.send(Progress::Started).is_ok() {
+        let answer = match job.work {
+            Work::Render { entry, body } => match world.render_body(&entry, &body, clock_now) {
+                Ok(html) => Progress::Done(Ok(html)),
+                Err(crate::logic::Unrendered::NotKept(name)) => Progress::NotKept(name),
+                Err(crate::logic::Unrendered::Failed(message)) => Progress::Done(Err(message)),
+                Err(crate::logic::Unrendered::Rejected(message)) => Progress::Rejected(message),
+            },
+            Work::Keep { name, body } => match world.keep_body(&name, &body) {
+                Ok(()) => Progress::Kept,
+                Err(message) => Progress::Rejected(message),
+            },
+        };
+        let _ = job.answer.send(answer);
+        world.collect_if_grown();
+        worked = true;
+    }
+}
 }
 
 /// `POST /logic/<entry>` with `{"args": [...], "now": <ms since 1970>}` answers what the entry returns: the HTML
@@ -1096,13 +1100,63 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
     if let Some(policy) = &options.fetch {
         crate::fetch::set_policy(policy.clone());
     }
-    let state = Arc::new(RwLock::new(load(&options)?));
-    let shared = Arc::new(RwLock::new(Shared::default()));
-    let pages: Arc<Pages> = Arc::new(RwLock::new(load_pages(&options)?));
+    if let (Ok(probe), Some(file)) = (std::env::var("LYITE_FORK_PROBE"), options.program.clone()) {
+        let logic: &'static crate::logic::Logic = Box::leak(Box::new(crate::logic::Logic::from_file(&file)?));
+        crate::alloc::keep_freed_blocks();
+        let world = logic.world(&options.program_env);
+        let mut files: Vec<_> = std::fs::read_dir(&probe).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+        files.sort();
+        for _ in 0..3 {
+            for f in &files {
+                let text = std::fs::read(f).map_err(|e| e.to_string())?;
+                let split = text.iter().position(|&b| b == b'\n').unwrap();
+                let headline = String::from_utf8_lossy(&text[..split]).to_string();
+                let path = headline.split(' ').nth(1).unwrap().to_string();
+                if let Some(entry) = path.strip_prefix("/logic/") {
+                    let _ = world.render_body(entry, &text[split + 1..], clock_now);
+                } else if let Some(name) = path.strip_prefix("/shared/") {
+                    let _ = world.keep_body(name, &text[split + 1..]);
+                }
+                world.collect_if_grown();
+            }
+        }
+        world.rest();
+        extern "C" {
+            fn fork() -> i32;
+            fn pause() -> i32;
+            fn getpid() -> i32;
+        }
+        if unsafe { fork() } != 0 {
+            loop {
+                unsafe { pause() };
+            }
+        }
+        if std::env::var_os("LYITE_NO_GC").is_some() {
+            crate::logic::NO_GC.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let _ = std::fs::write("/tmp/child.pid", unsafe { getpid() }.to_string());
+        let mut entries: Vec<String> = logic.entries().map(str::to_string).collect();
+        entries.sort();
+        let (jobs, queue) = mpsc::sync_channel::<Job>(MAX_QUEUED);
+        let program = Arc::new(Program { jobs, entries });
+        std::thread::spawn(move || {
+            let _ = serve_rest(options, Some(program));
+            std::process::exit(1)
+        });
+        run_loop(&world, queue);
+        return Ok(());
+    }
     let program: Option<Arc<Program>> = match &options.program {
         Some(file) => Some(Arc::new(Program::start(file, options.program_env.clone())?)),
         None => None,
     };
+    serve_rest(options, program)
+}
+
+fn serve_rest(options: ServeOptions, program: Option<Arc<Program>>) -> Result<(), String> {
+    let state = Arc::new(RwLock::new(load(&options)?));
+    let shared = Arc::new(RwLock::new(Shared::default()));
+    let pages: Arc<Pages> = Arc::new(RwLock::new(load_pages(&options)?));
     let listener = Listener::bind(&options.listen, options.socket_mode)?;
     let options = Arc::new(options);
     let open = Arc::new(AtomicUsize::new(0));
