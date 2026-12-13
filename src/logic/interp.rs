@@ -1470,15 +1470,21 @@ impl<'p> Interp<'p> {
             // A primitive is shared by every world; an object belongs to this one, so no other world can change it.
             E::Lit(Lit::Prim(v)) => Ok(v.clone()),
             E::Lit(l) => {
-                let made = match l {
+                // Found by address first: taking a hold on the literal only to look it up would write its count.
+                let key = match l {
                     Lit::Prim(v) => return Ok(v.clone()),
-                    Lit::Text(t) | Lit::File(t) => Made::Text(t.clone()),
-                    Lit::Data(d) => Made::Data(d.clone()),
+                    Lit::Text(t) | Lit::File(t) => Rc::as_ptr(t) as *const u8 as usize,
+                    Lit::Data(d) => Rc::as_ptr(d) as usize,
                 };
-                let key = made.key();
                 if let Some((o, _)) = self.lits.borrow().get(&key) {
                     return Ok(o.clone());
                 }
+                let made = match l {
+                    Lit::Text(t) | Lit::File(t) => Made::Text(t.clone()),
+                    Lit::Data(d) => Made::Data(d.clone()),
+                    Lit::Prim(_) => unreachable!(),
+                };
+                debug_assert_eq!(made.key(), key);
                 let o = match l {
                     Lit::Text(text) => V::from_json(&self.data(text)?),
                     Lit::File(file) => {

@@ -1026,7 +1026,14 @@ impl From<LitText> for Lit {
             // A string written in the code is shared with every other place that writes the same text, so a
             // property name read here and stored there is the same memory (see `props::intern`).
             (None, None) => Lit::Prim(match &l.v {
-                serde_json::Value::String(s) => V::Str(super::props::intern(s)),
+                serde_json::Value::String(s) => {
+                    let s = super::props::intern(s);
+                    // A literal of code kept for the life of the process: counting its owners would only write it.
+                    if super::sealed::SEAL_NEW.with(|n| n.get()) {
+                        s.seal();
+                    }
+                    V::Str(s)
+                }
                 v => V::from_json(v),
             }),
         }
