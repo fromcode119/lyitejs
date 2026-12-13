@@ -79,6 +79,26 @@ pub fn fiber_stacks() -> usize {
     fiber::stacks()
 }
 
+/// Set in a process made from another one that shares its code: a call then keeps no spare scope in the code it
+/// runs, since keeping one writes the shared memory the code is in.
+pub static FROZEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+pub(crate) fn spare_take(c: &Cell<Option<sealed::Shared<value::Scope>>>) -> Option<sealed::Shared<value::Scope>> {
+    if FROZEN.load(std::sync::atomic::Ordering::Relaxed) {
+        None
+    } else {
+        c.take()
+    }
+}
+
+#[inline]
+pub(crate) fn spare_put(c: &Cell<Option<sealed::Shared<value::Scope>>>, s: sealed::Shared<value::Scope>) {
+    if !FROZEN.load(std::sync::atomic::Ordering::Relaxed) {
+        c.set(Some(s));
+    }
+}
+
 pub static NO_GC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A translated program, loaded once and rendered many times.
@@ -192,7 +212,9 @@ impl Logic {
     /// Reads every part of the program now rather than when first used: for a process that others are made from,
     /// so they share what was read instead of each reading it again. Returns how many parts were read.
     pub fn read_all(&self) -> usize {
-        resolve::DEEP.with(|d| d.set(std::env::var_os("LYITE_DEEP").is_some()));
+        let deep = std::env::var_os("LYITE_DEEP").is_some();
+        resolve::DEEP.with(|d| d.set(deep));
+        sealed::SEAL_NEW.with(|s| s.set(deep));
         let mut n = self.program.read_all();
         loop {
             let seen = resolve::SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()));
@@ -205,11 +227,14 @@ impl Logic {
                 let _ = f.layout();
                 if f.vm.get().is_none() && !f.no_vm.get() {
                     let _ = compile::Body::of_func(f);
+                } else {
+                    vm::prepare(f);
                 }
                 n += 1;
             }
         }
         resolve::DEEP.with(|d| d.set(false));
+        sealed::SEAL_NEW.with(|s| s.set(false));
         n
     }
 

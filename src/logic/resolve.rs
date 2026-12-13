@@ -13,6 +13,7 @@ thread_local! {
     pub(crate) static SEEN: std::cell::RefCell<Vec<*const Func>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+use super::sealed::Shared;
 use crate::logic::jstr::Str;
 use std::rc::Rc;
 
@@ -46,7 +47,7 @@ struct Resolver {
     index: Rc<super::image::Places>,
     /// The layouts of the scopes around the code being walked, outermost first; only those that declare names,
     /// because only those become scopes.
-    stack: Vec<Rc<Layout>>,
+    stack: Vec<Shared<Layout>>,
     /// The scopes as they are now, for the functions found here (shared by those in the same scopes); `None` when
     /// they have changed since it was made.
     context: Option<Rc<Context>>,
@@ -132,7 +133,7 @@ fn body_names(body: &[S], out: &mut Vec<Str>) {
 }
 
 impl Resolver {
-    fn new(stack: Vec<Rc<Layout>>, index: Rc<super::image::Places>) -> Resolver {
+    fn new(stack: Vec<Shared<Layout>>, index: Rc<super::image::Places>) -> Resolver {
         Resolver {
             stack,
             index,
@@ -166,7 +167,7 @@ impl Resolver {
             }
             _ => names,
         };
-        let layout = Rc::new(Layout {
+        let layout = Shared::new_kept(Layout {
             names: names.into_boxed_slice(),
         });
         let _ = lay.set(layout.clone());

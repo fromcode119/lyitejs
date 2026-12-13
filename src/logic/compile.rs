@@ -96,7 +96,7 @@ impl Params {
 
 /// A body: the function declarations it hoists, then its statements.
 pub struct Body {
-    hoisted: Box<[(Str, Rc<Func>)]>,
+    hoisted: Box<[(Str, Shared<Func>)]>,
     statements: Box<[St]>,
     /// A last statement `return v`: its value, which a call takes as it is instead of through `Ctl::Ret`.
     tail: Option<Ex>,
@@ -158,7 +158,7 @@ impl Body {
     /// The scope a call of `func` runs in: the spare one when there is one.
     #[inline]
     pub fn scope(&self, it: &Interp<'_>, func: &Func, env: &Shared<Scope>) -> Shared<Scope> {
-        match self.spare.take() {
+        match crate::logic::spare_take(&self.spare) {
             Some(s) => Scope::reuse(s, env),
             None => it.fn_scope(func, env),
         }
@@ -169,7 +169,7 @@ impl Body {
     #[inline]
     fn release(&self, scope: Shared<Scope>) {
         if let Some(s) = Scope::recycle(scope) {
-            self.spare.set(Some(s));
+            crate::logic::spare_put(&self.spare, s);
         }
     }
 
@@ -244,7 +244,7 @@ fn plain_params(func: &Func) -> Option<Params> {
     let mut tdz = false;
     for (i, p) in func.params().iter().enumerate() {
         let Pat::Id { r, .. } = &p.pat else { return None };
-        let slot = r.get().filter(|r| r.hops == 0 && Rc::ptr_eq(&r.layout, layout))?.slot;
+        let slot = r.get().filter(|r| r.hops == 0 && crate::logic::sealed::Shared::ptr_eq(&r.layout, layout))?.slot;
         if p.rest {
             // Only the last parameter can be a rest one, and it has no default.
             if i + 1 != func.params().len() || p.def.is_some() {
@@ -377,7 +377,7 @@ impl Pass {
         match self.lay.get() {
             Some(l) if l.names.is_empty() => None,
             Some(l) => Some(Cx {
-                scope: match self.spare.take() {
+                scope: match crate::logic::spare_take(&self.spare) {
                     Some(s) => Scope::reuse(s, &cx.scope),
                     None => Scope::with_layout(&cx.scope, l),
                 },
@@ -391,7 +391,7 @@ impl Pass {
     fn leave(&self, inner: Option<Cx>) {
         if let (Some(Cx { scope, .. }), Some(_)) = (inner, self.lay.get()) {
             if let Some(s) = Scope::recycle(scope) {
-                self.spare.set(Some(s));
+                crate::logic::spare_put(&self.spare, s);
             }
         }
     }
@@ -416,7 +416,7 @@ impl Block {
         match self.lay.get() {
             Some(l) if l.names.is_empty() => self.body.run(it, cx),
             Some(l) => {
-                let scope = match self.body.spare.take() {
+                let scope = match crate::logic::spare_take(&self.body.spare) {
                     Some(s) => Scope::reuse(s, &cx.scope),
                     None => Scope::with_layout(&cx.scope, l),
                 };
@@ -456,7 +456,7 @@ fn statement_at(s: &S, label: Option<&'static str>) -> St {
                 return Box::new(move |it, cx| {
                     let v = value(it, cx)?;
                     match r.get() {
-                        Some(r) if r.hops == 0 && Rc::ptr_eq(&cx.scope.layout, &r.layout) => {
+                        Some(r) if r.hops == 0 && crate::logic::sealed::Shared::ptr_eq(&cx.scope.layout, &r.layout) => {
                             cx.scope.slots.borrow_mut()[r.slot as usize] = Some(v);
                             Ok(())
                         }
@@ -730,7 +730,7 @@ pub(crate) fn pattern(p: &Pat, declare: bool) -> Bind {
         Pat::Id { n, r } if declare => Box::new(move |_, cx, v| {
             // The loader found the slot in this very scope: write it without searching the names.
             match r.get() {
-                Some(r) if r.hops == 0 && Rc::ptr_eq(&cx.scope.layout, &r.layout) => {
+                Some(r) if r.hops == 0 && crate::logic::sealed::Shared::ptr_eq(&cx.scope.layout, &r.layout) => {
                     cx.scope.slots.borrow_mut()[r.slot as usize] = Some(v);
                 }
                 _ => cx.scope.declare(n, v),

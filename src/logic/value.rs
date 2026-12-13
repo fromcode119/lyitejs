@@ -254,7 +254,7 @@ impl Slot {
 }
 
 pub struct Closure {
-    pub func: Rc<Func>,
+    pub func: Shared<Func>,
     pub env: Shared<Scope>,
     /// An arrow function's `this`, fixed where it was created.
     pub this: Option<V>,
@@ -396,11 +396,11 @@ impl Layout {
 
 thread_local! {
     /// The layout of a scope nothing was worked out for: every name it gets is kept by name.
-    static DYNAMIC: Rc<Layout> = Rc::new(Layout { names: Box::new([]) });
+    static DYNAMIC: Shared<Layout> = Shared::new_kept(Layout { names: Box::new([]) });
 }
 
 pub struct Scope {
-    pub layout: Rc<Layout>,
+    pub layout: Shared<Layout>,
     /// One value per name of the layout; `None` until its declaration has run.
     pub slots: RefCell<SmallVec<[Option<V>; 4]>>,
     /// Names the layout does not have, kept by name.
@@ -430,12 +430,12 @@ impl Drop for Scope {
 pub struct Resolved {
     pub hops: u32,
     pub slot: u32,
-    pub layout: Rc<Layout>,
+    pub layout: Shared<Layout>,
 }
 
 thread_local! {
     /// What a reference to a register points at: no scope has this layout.
-    static REGISTERS: Rc<Layout> = Rc::new(Layout { names: Box::new([]) });
+    static REGISTERS: Shared<Layout> = Shared::new_kept(Layout { names: Box::new([]) });
 }
 
 impl Resolved {
@@ -447,7 +447,7 @@ impl Resolved {
         Resolved {
             hops: Resolved::REGISTER,
             slot: reg,
-            layout: REGISTERS.with(Rc::clone),
+            layout: REGISTERS.with(Shared::clone),
         }
     }
 
@@ -459,7 +459,7 @@ impl Resolved {
 }
 
 impl Scope {
-    fn make(layout: Rc<Layout>, parent: Option<Shared<Scope>>) -> Shared<Scope> {
+    fn make(layout: Shared<Layout>, parent: Option<Shared<Scope>>) -> Shared<Scope> {
         let n = layout.names.len();
         let scope = Shared::new(Scope {
             layout,
@@ -526,13 +526,13 @@ impl Scope {
         scope
     }
     pub fn root() -> Shared<Scope> {
-        Scope::make(DYNAMIC.with(Rc::clone), None)
+        Scope::make(DYNAMIC.with(Shared::clone), None)
     }
     /// A scope whose names were not worked out: everything declared in it is kept by name.
     pub fn child(parent: &Shared<Scope>) -> Shared<Scope> {
-        Scope::make(DYNAMIC.with(Rc::clone), Some(parent.clone()))
+        Scope::make(DYNAMIC.with(Shared::clone), Some(parent.clone()))
     }
-    pub fn with_layout(parent: &Shared<Scope>, layout: &Rc<Layout>) -> Shared<Scope> {
+    pub fn with_layout(parent: &Shared<Scope>, layout: &Shared<Layout>) -> Shared<Scope> {
         Scope::make(layout.clone(), Some(parent.clone()))
     }
     pub fn declare(&self, name: &Str, value: V) {
@@ -631,7 +631,7 @@ impl Scope {
             }
             scope = scope.parent.as_deref()?;
         }
-        Rc::ptr_eq(&scope.layout, &r.layout).then_some(scope)
+        crate::logic::sealed::Shared::ptr_eq(&scope.layout, &r.layout).then_some(scope)
     }
     /// The value of a resolved reference: its slot, which is `None` before its declaration has run.
     #[inline(always)]

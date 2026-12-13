@@ -649,6 +649,8 @@ fn intern_hashed(s: &str, h: u32) -> Str {
         key.keep_hash(h);
         if keys.strs.len() < INTERN_MAX {
             key.set_interned();
+            // Kept for the life of the process: counting its owners would only write its memory.
+            key.seal();
             keys.add(key.clone(), h);
         }
         key

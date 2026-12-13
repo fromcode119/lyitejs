@@ -1126,6 +1126,9 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
             eprintln!("lyite: read {} parts before forking", logic.read_all());
         }
         world.rest();
+        if std::env::var_os("LYITE_TRACK").is_some() {
+            crate::track::write("/tmp/allocs.txt");
+        }
         extern "C" {
             fn fork() -> i32;
             fn pause() -> i32;
@@ -1136,8 +1139,14 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
                 unsafe { pause() };
             }
         }
+        if std::env::var_os("LYITE_FROZEN").is_some() {
+            crate::logic::FROZEN.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if std::env::var_os("LYITE_NO_GC").is_some() {
             crate::logic::NO_GC.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if std::env::var_os("LYITE_AFRESH").is_some() {
+            crate::alloc::start_afresh();
         }
         let _ = std::fs::write("/tmp/child.pid", unsafe { getpid() }.to_string());
         if base != file {

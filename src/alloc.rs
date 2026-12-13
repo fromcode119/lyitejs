@@ -431,6 +431,28 @@ unsafe fn release_from(l: &Local) {
     unsafe { System.dealloc(table as *mut u8, layout) };
 }
 
+/// How much of the region the process this one was made from ([`start_afresh`]) had cut: its pages are shared with
+/// that process until written.
+static INHERITED: AtomicUsize = AtomicUsize::new(0);
+
+/// For a process just made from another one (`fork`) that shares its memory: blocks are cut from new pages only,
+/// and a block the other process made is not reused once freed, so the pages the two share are not written and stay
+/// shared. Call it on the one thread the new process has, before it allocates.
+pub fn start_afresh() {
+    INHERITED.store(TAKEN.load(Ordering::Relaxed), Ordering::Relaxed);
+    for head in &SHARED {
+        head.store(null_mut(), Ordering::Relaxed);
+    }
+    LOCAL.with(|l| {
+        // SAFETY: this thread's own lists; nothing else reads them.
+        unsafe { *l.lists.get() = [EMPTY; CLASSES] };
+        l.spares.set(0);
+        // The rest of the current chunk may share a page with blocks already cut.
+        l.next.set(0);
+        l.end.set(0);
+    });
+}
+
 /// Makes this thread keep small freed blocks for reuse, for the rest of its life. For a thread that renders;
 /// it has an effect only when [`Small`] is the global allocator.
 pub fn keep_freed_blocks() {
@@ -601,6 +623,11 @@ impl Small {
             return unsafe { System.dealloc(ptr, layout) };
         };
         let ours = in_region(ptr);
+        if ours && (ptr as usize) - BASE.load(Ordering::Relaxed) < INHERITED.load(Ordering::Relaxed) {
+            // A block the process it was made from cut: its page is shared with that process, and linking the block
+            // into a list would write it. It stays where it is.
+            return;
+        }
         let kept = LOCAL.with(|l| unsafe {
             if !l.on.get() {
                 return false;

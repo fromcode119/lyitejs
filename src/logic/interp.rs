@@ -438,7 +438,7 @@ impl<'p> Interp<'p> {
         v
     }
 
-    pub fn closure(&self, func: &Rc<Func>, cx: &Cx) -> V {
+    pub fn closure(&self, func: &Shared<Func>, cx: &Cx) -> V {
         let this = if func.arrow { Some(cx.this.clone()) } else { None };
         Scope::capture(&cx.scope);
         self.func_object(Closure {
@@ -939,7 +939,7 @@ impl<'p> Interp<'p> {
             // A plain name the loader placed in this very scope: its slot, as `bind` would write it.
             if let Pat::Id { r, .. } = &p.pat {
                 if let Some(r) = r.get() {
-                    if r.hops == 0 && Rc::ptr_eq(&cx.scope.layout, &r.layout) {
+                    if r.hops == 0 && crate::logic::sealed::Shared::ptr_eq(&cx.scope.layout, &r.layout) {
                         cx.scope.slots.borrow_mut()[r.slot as usize] = Some(v);
                         continue;
                     }
@@ -958,7 +958,7 @@ impl<'p> Interp<'p> {
                 if declare {
                     // The loader found the slot in this very scope: write it without searching the names.
                     match r.get() {
-                        Some(r) if r.hops == 0 && Rc::ptr_eq(&cx.scope.layout, &r.layout) => {
+                        Some(r) if r.hops == 0 && crate::logic::sealed::Shared::ptr_eq(&cx.scope.layout, &r.layout) => {
                             cx.scope.slots.borrow_mut()[r.slot as usize] = Some(v);
                         }
                         _ => cx.scope.declare(n, v),

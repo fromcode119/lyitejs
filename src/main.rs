@@ -442,6 +442,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if std::env::var_os("LYITE_TRACK").is_some() { lyite::track::ON.store(true, std::sync::atomic::Ordering::Relaxed); }
     run(&args).unwrap_or_else(|message| {
         eprintln!("{message}");
         ExitCode::FAILURE
@@ -450,4 +451,4 @@ fn main() -> ExitCode {
 
 /// Most of what a render allocates is small and short-lived: the small-block allocator reuses it.
 #[global_allocator]
-static ALLOC: lyite::alloc::Small = lyite::alloc::Small;
+static ALLOC: lyite::track::Track = lyite::track::Track;
