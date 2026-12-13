@@ -275,7 +275,7 @@ impl Program {
                 // thread keeps the small blocks its renders free, for reuse.
                 crate::alloc::keep_freed_blocks();
                 let world = logic.world(&env);
-                let mut entries: Vec<String> = logic.entries().map(str::to_string).collect();
+                let mut entries: Vec<String> = logic.entries();
                 entries.sort();
                 let _ = ready.send(Ok(entries));
                 run_loop(&world, queue);
@@ -1101,7 +1101,8 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
         crate::fetch::set_policy(policy.clone());
     }
     if let (Ok(probe), Some(file)) = (std::env::var("LYITE_FORK_PROBE"), options.program.clone()) {
-        let logic: &'static crate::logic::Logic = Box::leak(Box::new(crate::logic::Logic::from_file(&file)?));
+        let base = std::env::var("LYITE_BASE").map(PathBuf::from).unwrap_or(file.clone());
+        let logic: &'static crate::logic::Logic = Box::leak(Box::new(crate::logic::Logic::from_file(&base)?));
         crate::alloc::keep_freed_blocks();
         let world = logic.world(&options.program_env);
         let mut files: Vec<_> = std::fs::read_dir(&probe).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
@@ -1113,12 +1114,16 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
                 let headline = String::from_utf8_lossy(&text[..split]).to_string();
                 let path = headline.split(' ').nth(1).unwrap().to_string();
                 if let Some(entry) = path.strip_prefix("/logic/") {
-                    let _ = world.render_body(entry, &text[split + 1..], clock_now);
+                    let r = world.render_body(entry, &text[split + 1..], clock_now);
+                    if let Err(e) = r { eprintln!("warm {entry}: {:?}", match e { crate::logic::Unrendered::Failed(m) | crate::logic::Unrendered::Rejected(m) | crate::logic::Unrendered::NotKept(m) => m }); }
                 } else if let Some(name) = path.strip_prefix("/shared/") {
                     let _ = world.keep_body(name, &text[split + 1..]);
                 }
                 world.collect_if_grown();
             }
+        }
+        if std::env::var_os("LYITE_READ_ALL").is_some() {
+            eprintln!("lyite: read {} parts before forking", logic.read_all());
         }
         world.rest();
         extern "C" {
@@ -1135,7 +1140,12 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
             crate::logic::NO_GC.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let _ = std::fs::write("/tmp/child.pid", unsafe { getpid() }.to_string());
-        let mut entries: Vec<String> = logic.entries().map(str::to_string).collect();
+        if base != file {
+            logic.add(&file)?;
+            world.grow(&options.program_env);
+            eprintln!("lyite: added {} to {}", file.display(), base.display());
+        }
+        let mut entries: Vec<String> = logic.entries();
         entries.sort();
         let (jobs, queue) = mpsc::sync_channel::<Job>(MAX_QUEUED);
         let program = Arc::new(Program { jobs, entries });

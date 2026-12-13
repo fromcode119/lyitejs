@@ -15,7 +15,7 @@ use super::value::{Layout, Resolved};
 
 /// Lays out one declaration, when it is first used (`LazyGlobal::get`).
 pub fn global(p: &Program, g: &Global) {
-    let mut r = Resolver::new(Vec::new(), p.places.clone());
+    let mut r = Resolver::new(Vec::new(), p.places());
     if let Some(e) = &*g.init.borrow() {
         r.expr(e);
     }
@@ -29,7 +29,7 @@ pub fn global(p: &Program, g: &Global) {
 
 /// Lays out the expressions of a module's `inits` or `effects`, when they are first used.
 pub fn exprs(p: &Program, list: &[E]) {
-    let mut r = Resolver::new(Vec::new(), p.places.clone());
+    let mut r = Resolver::new(Vec::new(), p.places());
     for e in list {
         r.expr(e);
     }

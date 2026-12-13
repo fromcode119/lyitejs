@@ -3,6 +3,7 @@
 //! interpreter gives them JavaScript's meaning, as far as rendering code uses it.
 
 mod bigint;
+mod grow;
 mod builtins;
 mod collation;
 mod collator;
@@ -83,6 +84,54 @@ pub static NO_GC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// A translated program, loaded once and rendered many times.
 pub struct Logic {
     program: ir::Program,
+    /// The program files loaded, the program first and its preludes after, each as its path was found.
+    files: std::cell::RefCell<Vec<std::path::PathBuf>>,
+}
+
+/// A program file and the preludes it links, read up to one already loaded.
+struct Chain {
+    images: Vec<image::Image>,
+    metas: Vec<image::Meta>,
+    dirs: Vec<Option<(std::path::PathBuf, Option<String>)>>,
+    files: Vec<std::path::PathBuf>,
+    /// Whether the links reached a loaded file.
+    reached: bool,
+}
+
+impl Chain {
+    /// Reads `path` and the preludes it links, nearest first, stopping at one of `loaded`.
+    fn read(path: &std::path::Path, loaded: &[std::path::PathBuf]) -> Result<Chain, String> {
+        let same = |a: &std::path::Path| {
+            let a = a.canonicalize().unwrap_or_else(|_| a.to_path_buf());
+            loaded.iter().any(|b| b.canonicalize().unwrap_or_else(|_| b.clone()) == a)
+        };
+        let mut chain = Chain {
+            images: Vec::new(),
+            metas: Vec::new(),
+            dirs: Vec::new(),
+            files: Vec::new(),
+            reached: false,
+        };
+        let mut next = Some(path.to_path_buf());
+        while let Some(path) = next.take() {
+            if !loaded.is_empty() && same(&path) {
+                chain.reached = true;
+                break;
+            }
+            if chain.images.len() > 8 {
+                return Err(format!("{}: preludes linked more than 8 deep", path.display()));
+            }
+            let image = image::Image::open(&path)?;
+            let meta = image.meta().map_err(|e| format!("{}: {e}", path.display()))?;
+            let dir = path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
+            next = meta.link.as_ref().map(|link| dir.join(link));
+            chain.dirs.push(Some((dir, meta.files_dir.clone())));
+            chain.images.push(image);
+            chain.metas.push(meta);
+            chain.files.push(path);
+        }
+        Ok(chain)
+    }
 }
 
 /// What a call needs besides its arguments: `process.env` and the clock.
@@ -96,27 +145,54 @@ impl Logic {
     /// Loads a program file, with the data files the build wrote beside it.
     /// A program built against a prelude is loaded with it, as one program.
     pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Logic, String> {
-        let path = path.as_ref();
-        let (mut images, mut metas, mut dirs) = (Vec::new(), Vec::new(), Vec::new());
-        let mut next = Some(path.to_path_buf());
-        while let Some(path) = next.take() {
-            if images.len() > 8 {
-                return Err(format!("{}: preludes linked more than 8 deep", path.display()));
-            }
-            let image = image::Image::open(&path)?;
-            let meta = image.meta().map_err(|e| format!("{}: {e}", path.display()))?;
-            let dir = path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
-            next = meta.link.as_ref().map(|link| dir.join(link));
-            dirs.push(Some((dir, meta.files_dir.clone())));
-            images.push(image);
-            metas.push(meta);
-        }
-        let dir = dirs.first().cloned().flatten().map(|(d, _)| d);
-        let mut program = ir::Program::new(images, metas, dirs);
-        program.dir = dir;
+        let chain = Chain::read(path.as_ref(), &[])?;
+        let program = ir::Program::new(chain.images, chain.metas, chain.dirs);
         // Indexing a program without a current index file reads its whole text: what that left free goes back.
         release_free_memory();
-        Logic::from_program(program)
+        let logic = Logic::from_program(program)?;
+        *logic.files.borrow_mut() = chain.files;
+        Ok(logic)
+    }
+
+    /// Adds a program file built against one this holds (its prelude, or a prelude of that): what was read and
+    /// made of the loaded files is kept, and the new file and the preludes between it and them are added after.
+    /// A world of this program grows with it ([`World::grow`]).
+    ///
+    /// Refused, with nothing changed, when the new file is not built against a loaded one, or declares a part a
+    /// loaded file declares too: a program standing in for its prelude's parts is loaded whole instead
+    /// ([`Logic::from_file`]), since what the loaded files made is bound to their own.
+    pub fn add(&self, path: impl AsRef<std::path::Path>) -> Result<(), String> {
+        let path = path.as_ref();
+        let loaded = self.files.borrow().clone();
+        let chain = Chain::read(path, &loaded)?;
+        if !chain.reached {
+            return Err(format!("{}: not built against a loaded program", path.display()));
+        }
+        let version = chain.metas.first().map_or(0, |m| m.version);
+        if version != self.program.version.get() {
+            return Err(format!("{}: translated program version {version} is not the loaded one", path.display()));
+        }
+        let places = self.program.places();
+        for image in &chain.images {
+            for table in [image::Table::Globals, image::Table::Modules, image::Table::Inits, image::Table::Effects] {
+                for i in 0..image.len(table) {
+                    let name = image.name(table, i);
+                    if places.find(table, name).is_some() {
+                        return Err(format!("{}: declares {name}, which a loaded program declares", path.display()));
+                    }
+                }
+            }
+        }
+        self.program.add(chain.images, chain.metas, chain.dirs);
+        self.files.borrow_mut().splice(0..0, chain.files);
+        release_free_memory();
+        Ok(())
+    }
+
+    /// Reads every part of the program now rather than when first used: for a process that others are made from,
+    /// so they share what was read instead of each reading it again. Returns how many parts were read.
+    pub fn read_all(&self) -> usize {
+        self.program.read_all()
     }
 
     /// Loads a program from its text. Data files are not found this way: use [`Logic::from_file`] for a program
@@ -128,17 +204,20 @@ impl Logic {
     }
 
     fn from_program(program: ir::Program) -> Result<Logic, String> {
-        if program.version != 1 {
+        if program.version.get() != 1 {
             return Err(format!(
                 "translated program version {} is not supported",
-                program.version
+                program.version.get()
             ));
         }
-        Ok(Logic { program })
+        Ok(Logic {
+            program,
+            files: Default::default(),
+        })
     }
 
-    pub fn entries(&self) -> impl Iterator<Item = &str> {
-        self.program.entries.keys().map(String::as_str)
+    pub fn entries(&self) -> Vec<String> {
+        self.program.entry_names()
     }
 
     /// Calls an exported function with JSON arguments and writes what it returns as React would, in a world of
@@ -409,6 +488,19 @@ impl World<'_> {
         self.interp.seal()
     }
 
+    /// Makes room for the declarations of a program added since the world was made ([`Logic::add`]), and gives
+    /// `process.env` the values `env` has, in place of those it had.
+    pub fn grow(&self, env: &serde_json::Value) {
+        let _current = Heap::enter(&self.heap);
+        let count = self.interp.prog.global_count();
+        let mut globals = self.interp.globals.borrow_mut();
+        if globals.len() < count {
+            globals.resize(count, None);
+        }
+        drop(globals);
+        self.interp.replace_env(env);
+    }
+
     /// Objects and scopes the world currently tracks.
     pub fn heap_size(&self) -> usize {
         self.heap.len()
@@ -485,9 +577,9 @@ fn call_values(interp: &Interp, entry: &str, args: Vec<V>) -> Result<String, Str
     interp.unwind_abandoned();
     let id = interp
         .prog
-        .entries
-        .get(entry)
+        .entry(entry)
         .ok_or_else(|| format!("{entry} is not an entry of this program"))?;
+    let id = &id;
     let run = || -> Result<String, Ctl> {
         interp.boot(entry)?;
         let f = interp.global(id)?;

@@ -8,6 +8,7 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use super::grow::Grow;
 use super::image::{Image, Meta, Places, Table};
 use super::lazy::{Context, Lazy};
 use super::value::{Layout, Resolved, V};
@@ -16,30 +17,31 @@ use super::value::{Layout, Resolved, V};
 pub type Lay = OnceCell<Rc<Layout>>;
 
 pub struct Program {
-    pub version: u32,
-    pub entries: HashMap<String, String>,
+    pub version: std::cell::Cell<u32>,
+    /// The entries a render can call: the program's own, then those of its preludes it does not have.
+    entries: RefCell<HashMap<String, String>>,
     /// Where each declaration, module namespace, `inits` and `effects` list is, in the program file and the
     /// preludes it is built against (`image.rs`); a global's place among them is its place among the interpreter's
     /// module values.
-    pub places: Rc<Places>,
+    places: RefCell<Rc<Places>>,
     /// Each declaration, read and laid out (`resolve.rs`) the first time it is used, by its place.
-    decls: Box<[Ready<Box<Parsed<Global>>>]>,
+    decls: Grow<Ready<Box<Parsed<Global>>>>,
     /// Module namespaces (`import * as m`, `import()`), by place: each export and the value it stands for.
-    modules: Box<[Ready<Parsed<Exports>>]>,
-    pub problems: Vec<String>,
+    modules: Grow<Ready<Parsed<Exports>>>,
+    pub problems: RefCell<Vec<String>>,
     /// For each entry, the modules whose `effects` run before its first call, in evaluation order.
-    pub boot: HashMap<String, Vec<String>>,
+    boot: RefCell<HashMap<String, Vec<String>>>,
     /// Where the build shipped the files the program's modules read beside themselves
     /// (`readFileSync(new URL("./x.json", import.meta.url))`), relative to the program file.
-    pub files_dir: Option<String>,
+    files_dir: RefCell<Option<String>>,
     /// The directory of the program file, where data written beside it ([`Lit::file`]) is read from.
-    pub dir: Option<std::path::PathBuf>,
+    dir: RefCell<Option<std::path::PathBuf>>,
     /// The directories and shipped files of the preludes loaded with this program, nearest first: what this
     /// program's own directory does not hold is read from them.
-    pub linked: Vec<(std::path::PathBuf, Option<String>)>,
+    linked: RefCell<Vec<(std::path::PathBuf, Option<String>)>>,
     /// The sources of this program and of each prelude loaded with it, by [`Src::set`] (its place in `places`):
     /// where their files are read from, and each text once it has been read.
-    source_sets: Box<[SourceSet]>,
+    source_sets: Grow<SourceSet>,
 }
 
 /// A module's text, as the program holds it.
@@ -100,8 +102,9 @@ impl Program {
     /// The text of a function or class, as it was written; `None` when the program does not carry it.
     pub fn source_text(&self, src: Src) -> Option<Str> {
         let set = self.source_sets.get(src.set as usize)?;
+        let places = self.places();
         let texts = set.texts.get_or_init(|| {
-            let image = &self.places.images()[src.set as usize];
+            let image = &places.images()[src.set as usize];
             let sources = image.meta().ok().and_then(|m| m.sources);
             sources
                 .and_then(|(at, len)| image.source().parse(at, len as usize).ok())
@@ -136,8 +139,8 @@ type Parsed<T> = Result<T, String>;
 pub type Exports = IndexMap<String, E>;
 
 /// A part of the program read the first time it is used.
-fn cells<T>(n: usize) -> Box<[OnceCell<T>]> {
-    (0..n).map(|_| OnceCell::new()).collect()
+fn cells<T>(n: usize) -> impl Iterator<Item = OnceCell<T>> {
+    (0..n).map(|_| OnceCell::new())
 }
 
 impl Program {
@@ -148,55 +151,131 @@ impl Program {
         metas: Vec<Meta>,
         dirs: Vec<Option<(std::path::PathBuf, Option<String>)>>,
     ) -> Program {
-        // The preludes are laid out first, the deepest one first, and the program last: a prelude's declarations
-        // then have the same places whatever program is built against it, so what was made from them can be
-        // shared by every program that loads it ([`Places::find`] still looks in the program first).
+        let program = Program {
+            version: std::cell::Cell::new(0),
+            entries: RefCell::default(),
+            places: RefCell::new(Rc::new(Places::new(Vec::new()))),
+            decls: Grow::new(cells(0)),
+            modules: Grow::new(cells(0)),
+            problems: RefCell::default(),
+            boot: RefCell::default(),
+            files_dir: RefCell::default(),
+            dir: RefCell::default(),
+            source_sets: Grow::new([]),
+            linked: RefCell::default(),
+        };
+        program.add(images, metas, dirs);
+        program
+    }
+
+    /// Adds a program built against what this one holds: `images` are its file and the preludes it links that are
+    /// not loaded yet, nearest first. What was read of this one stays as it is, at the places it has: the new
+    /// files' declarations are laid out after it, the deepest first and the program last, so a prelude's
+    /// declarations have the same places whatever program is built against it. The new program's own entries come
+    /// first; this one's stay where the new one has none.
+    pub fn add(
+        &self,
+        images: Vec<Image>,
+        metas: Vec<Meta>,
+        dirs: Vec<Option<(std::path::PathBuf, Option<String>)>>,
+    ) {
         let mut images = images;
         images.reverse();
-        let places = Rc::new(Places::new(images));
+        let places = Rc::new(self.places().with(images));
+        self.decls.extend(cells(places.count(Table::Globals) - self.decls.len()));
+        self.modules.extend(cells(places.count(Table::Modules) - self.modules.len()));
+        self.source_sets.extend(dirs.iter().rev().map(|d| SourceSet {
+            dir: d.as_ref().map(|(dir, _)| dir.clone()),
+            texts: OnceCell::new(),
+            read: RefCell::new(HashMap::new()),
+        }));
+        *self.places.borrow_mut() = places;
         let mut metas = metas.into_iter();
         let own = metas.next().unwrap_or_default();
-        let mut program = Program {
-            version: own.version,
-            entries: own.entries,
-            decls: cells(places.count(Table::Globals)),
-            modules: cells(places.count(Table::Modules)),
-            places,
-            problems: own.problems,
-            boot: own.boot,
-            files_dir: own.files_dir,
-            dir: None,
-            source_sets: dirs
-                .iter()
-                .rev()
-                .map(|d| SourceSet {
-                    dir: d.as_ref().map(|(dir, _)| dir.clone()),
-                    texts: OnceCell::new(),
-                    read: RefCell::new(HashMap::new()),
-                })
-                .collect(),
-            linked: dirs.into_iter().skip(1).flatten().collect(),
-        };
+        if self.version.get() == 0 {
+            self.version.set(own.version);
+        }
+        let (mut entries, mut boot) = (own.entries, own.boot);
+        let mut problems = own.problems;
         for prelude in metas {
             for (name, id) in prelude.entries {
-                program.entries.entry(name.clone()).or_insert(id);
-                if let Some(boot) = prelude.boot.get(&name) {
-                    program.boot.entry(name).or_insert_with(|| boot.clone());
+                entries.entry(name.clone()).or_insert(id);
+                if let Some(b) = prelude.boot.get(&name) {
+                    boot.entry(name).or_insert_with(|| b.clone());
                 }
             }
-            program.problems.extend(prelude.problems);
+            problems.extend(prelude.problems);
         }
-        program
+        // What this program held is now a prelude of the new one: its entries stay where the new one has none.
+        for (name, id) in self.entries.take() {
+            if let Some(b) = self.boot.borrow_mut().remove(&name) {
+                boot.entry(name.clone()).or_insert(b);
+            }
+            entries.entry(name).or_insert(id);
+        }
+        *self.entries.borrow_mut() = entries;
+        *self.boot.borrow_mut() = boot;
+        self.problems.borrow_mut().extend(problems);
+        let mut linked: Vec<_> = dirs.iter().skip(1).flatten().cloned().collect();
+        if let Some(own) = self.dir.borrow().clone() {
+            linked.push((own, self.files_dir.borrow().clone()));
+        }
+        linked.extend(self.linked.take());
+        *self.linked.borrow_mut() = linked;
+        *self.files_dir.borrow_mut() = own.files_dir;
+        *self.dir.borrow_mut() = dirs.first().cloned().flatten().map(|(d, _)| d);
+    }
+
+    /// Where each declaration and module is: a snapshot, as the program may be extended ([`Program::add`]).
+    pub fn places(&self) -> Rc<Places> {
+        self.places.borrow().clone()
+    }
+
+    /// Reads and lays out every declaration and module namespace not read yet, so that what is made of them is in
+    /// place before the program is shared ([`super::Logic::read_all`]). Returns how many were read.
+    pub fn read_all(&self) -> usize {
+        let places = self.places();
+        let mut read = 0;
+        for i in 0..self.decls.len() {
+            if self.decls[i].get().is_none() {
+                let _ = self.decl(i);
+                read += 1;
+            }
+        }
+        for i in 0..self.modules.len() {
+            let (_, image, j) = places.at(Table::Modules, i);
+            let name = image.name(Table::Modules, j).to_string();
+            if self.modules[i].get().is_none() {
+                let _ = self.module(&name);
+                read += 1;
+            }
+        }
+        read
+    }
+
+    /// The names of the entries a render can call.
+    pub fn entry_names(&self) -> Vec<String> {
+        self.entries.borrow().keys().cloned().collect()
+    }
+
+    /// The global an entry calls.
+    pub fn entry(&self, name: &str) -> Option<String> {
+        self.entries.borrow().get(name).cloned()
+    }
+
+    /// The modules whose `effects` run before entry `name` is first called, in evaluation order.
+    pub fn boot_of(&self, name: &str) -> Option<Vec<String>> {
+        self.boot.borrow().get(name).cloned()
     }
 
     /// How many module values the program has places for.
     pub fn global_count(&self) -> usize {
-        self.places.count(Table::Globals)
+        self.places().count(Table::Globals)
     }
 
     /// A global's place among the module values.
     pub fn global_place(&self, id: &str) -> Option<usize> {
-        self.places.global(id)
+        self.places().global(id)
     }
 
     /// The declaration of a global, read and laid out the first time it is asked for.
@@ -209,7 +288,8 @@ impl Program {
         self.decls[i]
             .get_or_init(|| {
                 Box::new((|| {
-                    let (set, image, j) = self.places.at(Table::Globals, i);
+                    let places = self.places();
+                    let (set, image, j) = places.at(Table::Globals, i);
                     let (at, len) = image.place(Table::Globals, j);
                     let global: Global = in_set(set, || image.source().parse(at, len))
                         .map_err(|e| format!("a declaration of the program: {e}"))?;
@@ -228,7 +308,8 @@ impl Program {
         let Some(i) = self.global_place(id) else {
             return Ok(None);
         };
-        let (set, image, j) = self.places.at(Table::Globals, i);
+        let places = self.places();
+                    let (set, image, j) = places.at(Table::Globals, i);
         let (at, len) = image.place(Table::Globals, j);
         let global: Global =
             in_set(set, || image.source().parse(at, len)).map_err(|e| format!("a declaration of the program: {e}"))?;
@@ -238,9 +319,10 @@ impl Program {
 
     /// A module's namespace: each export and the value it stands for, read and laid out the first time it is used.
     pub fn module(&self, id: &str) -> Option<Result<&IndexMap<String, E>, String>> {
-        let i = self.places.find(Table::Modules, id)?;
+        let i = self.places().find(Table::Modules, id)?;
         let ready = self.modules[i].get_or_init(|| {
-            let (set, image, j) = self.places.at(Table::Modules, i);
+            let places = self.places();
+                    let (set, image, j) = places.at(Table::Modules, i);
             let (at, len) = image.place(Table::Modules, j);
             let exports: IndexMap<String, E> =
                 in_set(set, || image.source().parse(at, len)).map_err(|e| format!("a module of the program: {e}"))?;
@@ -265,8 +347,9 @@ impl Program {
     }
 
     fn exprs(&self, table: Table, id: &str) -> Option<Result<Vec<E>, String>> {
-        let i = self.places.find(table, id)?;
-        let (set, image, j) = self.places.at(table, i);
+        let i = self.places().find(table, id)?;
+        let places = self.places();
+                    let (set, image, j) = places.at(table, i);
         let (at, len) = image.place(table, j);
         let list: Result<Vec<E>, String> =
             in_set(set, || image.source().parse(at, len)).map_err(|e| format!("a module of the program: {e}"));
@@ -279,9 +362,10 @@ impl Program {
     /// Reads a file a module shipped beside itself, by its path from the program's root. Nothing outside the
     /// shipped files can be named: no absolute path, no `..`.
     pub fn read_file(&self, path: &str) -> Result<String, String> {
-        let own = self.dir.clone().map(|dir| (dir, self.files_dir.clone()));
+        let own = self.dir.borrow().clone().map(|dir| (dir, self.files_dir.borrow().clone()));
+        let linked = self.linked.borrow();
         let mut last = Err(format!("{path}: this program ships no files"));
-        for (dir, files) in own.iter().chain(self.linked.iter()) {
+        for (dir, files) in own.iter().chain(linked.iter()) {
             if let Some(files) = files {
                 last = Program::read_shipped(dir, files, path);
                 if last.is_ok() {
@@ -322,8 +406,8 @@ impl Program {
     /// Reads a data file written beside the program.
     /// A prelude's data is read from the prelude's directory.
     pub fn read_data(&self, file: &str) -> Result<String, String> {
-        let dir = self
-            .dir
+        let dir = self.dir.borrow().clone();
+        let dir = dir
             .as_ref()
             .ok_or_else(|| format!("data file {file}: a program with data files is loaded from its file"))?;
         let path = dir.join(file);
@@ -331,7 +415,7 @@ impl Program {
         if first.is_ok() {
             return first;
         }
-        for (dir, _) in &self.linked {
+        for (dir, _) in self.linked.borrow().iter() {
             if let Ok(text) = std::fs::read_to_string(dir.join(file)) {
                 return Ok(text);
             }

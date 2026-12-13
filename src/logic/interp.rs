@@ -209,6 +209,18 @@ impl<'p> Interp<'p> {
             .map_err(|e| Ctl::Throw(self.error("SyntaxError", &format!("data in the program: {e}"))))
     }
 
+    /// Gives `process.env` the values of `env` in place of those it has: the same object, so what holds it sees them.
+    pub fn replace_env(&self, env: &serde_json::Value) {
+        if let V::Obj(o) = &self.env {
+            o.0.borrow_mut().props = Default::default();
+        }
+        if let Some(values) = env.as_object() {
+            for (k, v) in values {
+                let _ = self.set(&self.env, k, V::from_json(v));
+            }
+        }
+    }
+
     pub fn new(prog: &'p Program, env: V, now: f64) -> Self {
         Interp {
             prog,
@@ -3409,7 +3421,7 @@ impl<'p> Interp<'p> {
     /// statements run, in source order.
     /// Runs the top-level statements of the modules an entry imports, once each, as evaluating them would.
     pub fn boot(&self, entry: &str) -> R<()> {
-        let Some(order) = self.prog.boot.get(entry) else {
+        let Some(order) = self.prog.boot_of(entry) else {
             return Ok(());
         };
         let cx = Cx {
@@ -3422,7 +3434,7 @@ impl<'p> Interp<'p> {
             if !self.evaluated.borrow_mut().insert(id.to_string()) {
                 continue;
             }
-            let Some(list) = self.prog.effects(id) else {
+            let Some(list) = self.prog.effects(&id) else {
                 continue;
             };
             self.booting.set(self.booting.get() + 1);

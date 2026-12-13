@@ -551,7 +551,8 @@ fn fingerprint(text: &[u8]) -> u64 {
 /// program's own when it has it, a prelude's otherwise, as the program's own declaration comes first.
 #[derive(Default)]
 pub struct Places {
-    images: Vec<Image>,
+    /// The program files, the deepest prelude first and the program last.
+    images: Vec<Rc<Image>>,
     /// Where each image's entries begin among all of them, per table.
     bases: [Vec<usize>; TABLES],
     totals: [usize; TABLES],
@@ -559,6 +560,10 @@ pub struct Places {
 
 impl Places {
     pub fn new(images: Vec<Image>) -> Places {
+        Places::of(images.into_iter().map(Rc::new).collect())
+    }
+
+    fn of(images: Vec<Rc<Image>>) -> Places {
         let mut bases: [Vec<usize>; TABLES] = Default::default();
         let mut totals = [0; TABLES];
         for t in [Table::Globals, Table::Modules, Table::Inits, Table::Effects] {
@@ -570,7 +575,12 @@ impl Places {
         Places { images, bases, totals }
     }
 
-    pub fn images(&self) -> &[Image] {
+    /// These places and `more` after them: every entry these have keeps its place.
+    pub fn with(&self, more: Vec<Image>) -> Places {
+        Places::of(self.images.iter().cloned().chain(more.into_iter().map(Rc::new)).collect())
+    }
+
+    pub fn images(&self) -> &[Rc<Image>] {
         &self.images
     }
 
