@@ -6,7 +6,7 @@
 //!
 //! - `{"op":"start","id":"a","args":["serve","<dir>","--program","<program.json>",...]}` makes a server from the
 //!   parent and starts it with the arguments `lyite serve` takes. Optional: `"uid"` and `"gid"` to run it as
-//!   (required when the parent runs as root, and never 0), `"max_tasks"` (a process limit it cannot raise), `"cwd"`,
+//!   (required when the parent runs as root, and never 0), `"max_tasks"` (a positive process limit it cannot raise), `"cwd"`,
 //!   and `"env"` (an object of strings: the only variables it sees). Answer: `{"id":"a","ok":true,"pid":123}`.
 //! - `{"op":"stop","id":"a"}` stops it. Answer: `{"id":"a","ok":true,"stopped":true}`.
 //!
@@ -249,7 +249,16 @@ mod linux {
             args,
             uid: id_of("uid")?,
             gid: id_of("gid")?,
-            max_tasks: order["max_tasks"].as_u64().filter(|n| *n > 0),
+            // A limit that is not a positive number is refused, never read as no limit.
+            max_tasks: match &order["max_tasks"] {
+                Value::Null => None,
+                value => Some(
+                    value
+                        .as_u64()
+                        .filter(|n| *n > 0)
+                        .ok_or("max_tasks must be a positive number")?,
+                ),
+            },
             cwd: order["cwd"].as_str().map(str::to_string),
             env,
         })

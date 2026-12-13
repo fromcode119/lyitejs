@@ -75,7 +75,7 @@ line `{"ready": true, "pid": <pid>}`:
 - `{"op": "start", "id": "a", "args": ["serve", "<dir>", "--program", "<program.json>", ...]}` makes a server from
   the parent and starts it with the arguments `lyite serve` takes. A program not built on the parent's is loaded by
   the server on its own. Optional: `"uid"` and `"gid"` (required, and never 0, when the parent runs as root),
-  `"max_tasks"` (a process limit the server cannot raise), `"cwd"`, and `"env"` (an object of strings: the only
+  `"max_tasks"` (a process limit the server cannot raise: a positive number; anything else refuses the order), `"cwd"`, and `"env"` (an object of strings: the only
   variables the server sees). Answer: `{"id": "a", "ok": true, "pid": <pid>}`.
 - `{"op": "stop", "id": "a"}` stops it. Answer: `{"id": "a", "ok": true, "stopped": true}`.
 - When a server ends, the parent says `{"id": "a", "exited": <code>}` (a signal is 128 plus its number). What a server

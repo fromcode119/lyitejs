@@ -100,6 +100,12 @@ fn servers_are_made_from_the_parent_and_reported_when_they_end() {
 
     let twice = answer(Some(start("app", args("app.json"))));
     assert_eq!(twice["ok"], json!(false), "{twice}");
+    for limit in [json!("64"), json!(-1), json!(0)] {
+        let mut order = start("limited", args("app.json"));
+        order["max_tasks"] = limit;
+        let refused = answer(Some(order));
+        assert_eq!(refused["ok"], json!(false), "{refused}");
+    }
     let unknown = answer(Some(json!({ "op": "restart", "id": "app" })));
     assert_eq!(unknown["ok"], json!(false), "{unknown}");
     let stopped = answer(Some(json!({ "op": "stop", "id": "app" })));
