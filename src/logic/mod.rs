@@ -192,7 +192,25 @@ impl Logic {
     /// Reads every part of the program now rather than when first used: for a process that others are made from,
     /// so they share what was read instead of each reading it again. Returns how many parts were read.
     pub fn read_all(&self) -> usize {
-        self.program.read_all()
+        resolve::DEEP.with(|d| d.set(std::env::var_os("LYITE_DEEP").is_some()));
+        let mut n = self.program.read_all();
+        loop {
+            let seen = resolve::SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()));
+            if seen.is_empty() {
+                break;
+            }
+            for f in seen {
+                // SAFETY: a function of a declaration the program keeps; declarations never move (`grow.rs`).
+                let f = unsafe { &*f };
+                let _ = f.layout();
+                if f.vm.get().is_none() && !f.no_vm.get() {
+                    let _ = compile::Body::of_func(f);
+                }
+                n += 1;
+            }
+        }
+        resolve::DEEP.with(|d| d.set(false));
+        n
     }
 
     /// Loads a program from its text. Data files are not found this way: use [`Logic::from_file`] for a program

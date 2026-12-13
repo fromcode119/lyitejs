@@ -6,6 +6,13 @@
 //! a `for` head, a `catch`, a `switch`, a class's static block. Whatever is not laid out (or is laid out wrongly)
 //! falls back to the lookup by name, which the interpreter checks before trusting a position.
 
+thread_local! {
+    /// Whether functions seen are collected to be laid out by a deep read.
+    pub(crate) static DEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The functions seen during a deep read, to be laid out.
+    pub(crate) static SEEN: std::cell::RefCell<Vec<*const Func>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 use crate::logic::jstr::Str;
 use std::rc::Rc;
 
@@ -248,6 +255,10 @@ impl Resolver {
             })
             .clone();
         f.set_context(Some(context));
+        if DEEP.with(|d| d.get()) {
+            // Laid out once the scopes around it are, by whoever asked for the deep read.
+            SEEN.with(|s| s.borrow_mut().push(f as *const Func));
+        }
     }
 
     fn func_now(&mut self, f: &Func, params: &[Param], body: &[S]) {
