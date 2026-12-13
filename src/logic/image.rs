@@ -579,11 +579,13 @@ impl Places {
         self.totals[table as usize]
     }
 
-    /// The place among all entries of `table` of the one named `name`.
+    /// The place among all entries of `table` of the one named `name`: the program's own first, then each prelude's,
+    /// the nearest first, so a program can stand in for what a prelude declares.
     pub fn find(&self, table: Table, name: &str) -> Option<usize> {
         self.images
             .iter()
             .enumerate()
+            .rev()
             .find_map(|(k, image)| image.find(table, name).map(|j| self.bases[table as usize][k] + j))
     }
 

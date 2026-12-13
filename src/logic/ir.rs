@@ -57,8 +57,8 @@ struct SourceSet {
     read: RefCell<HashMap<u32, Str>>,
 }
 
-/// Where a function's or class's text is: the program file it came from (0 for the program, 1 for its prelude, and
-/// so on), its module there, and the UTF-8 byte range in that module's text.
+/// Where a function's or class's text is: the program file it came from (its place in [`Places`], the deepest
+/// prelude first and the program last), its module there, and the UTF-8 byte range in that module's text.
 #[derive(Clone, Copy)]
 pub struct Src {
     pub set: u16,
@@ -148,6 +148,11 @@ impl Program {
         metas: Vec<Meta>,
         dirs: Vec<Option<(std::path::PathBuf, Option<String>)>>,
     ) -> Program {
+        // The preludes are laid out first, the deepest one first, and the program last: a prelude's declarations
+        // then have the same places whatever program is built against it, so what was made from them can be
+        // shared by every program that loads it ([`Places::find`] still looks in the program first).
+        let mut images = images;
+        images.reverse();
         let places = Rc::new(Places::new(images));
         let mut metas = metas.into_iter();
         let own = metas.next().unwrap_or_default();
@@ -163,6 +168,7 @@ impl Program {
             dir: None,
             source_sets: dirs
                 .iter()
+                .rev()
                 .map(|d| SourceSet {
                     dir: d.as_ref().map(|(dir, _)| dir.clone()),
                     texts: OnceCell::new(),
