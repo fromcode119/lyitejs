@@ -3320,6 +3320,12 @@ pub fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 
 impl<'p> Interp<'p> {
     /// A string's UTF-16 units, kept for the few strings read last: the same string read again is not converted again.
+    /// Forgets the long strings kept as UTF-16 for the next search in them: what a render searched in, kept for
+    /// as long as the world rests, would hold its memory for nothing.
+    pub(crate) fn forget_units(&self) {
+        self.units.borrow_mut().clear();
+    }
+
     pub(crate) fn units_of(&self, s: &Str) -> Rc<[u16]> {
         const KEPT: usize = 4;
         // A short string converts faster than it is looked up.
