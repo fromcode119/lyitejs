@@ -124,8 +124,15 @@ impl Interp<'_> {
                     }
                     // SAFETY: as for a sealed object above.
                     let (slots, extra) = unsafe { (s.slots.try_borrow_unguarded(), s.extra.try_borrow_unguarded()) };
-                    slots.expect("a scope borrowed").iter().flatten().for_each(|v| push(&mut values, v, epoch));
-                    extra.expect("a scope borrowed").iter().for_each(|(_, v)| push(&mut values, v, epoch));
+                    slots
+                        .expect("a scope borrowed")
+                        .iter()
+                        .flatten()
+                        .for_each(|v| push(&mut values, v, epoch));
+                    extra
+                        .expect("a scope borrowed")
+                        .iter()
+                        .for_each(|(_, v)| push(&mut values, v, epoch));
                 } else {
                     if s.mark.replace(epoch) == epoch {
                         continue;

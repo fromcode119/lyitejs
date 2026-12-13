@@ -289,44 +289,44 @@ impl Program {
 }
 
 fn run_loop(world: &crate::logic::World<'_>, queue: mpsc::Receiver<Job>) {
-// Whether the thread has worked since it last rested.
-let mut worked = false;
-loop {
-    let job = if worked {
-        match queue.recv_timeout(REST_AFTER) {
-            Ok(job) => job,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                world.rest();
-                worked = false;
-                continue;
+    // Whether the thread has worked since it last rested.
+    let mut worked = false;
+    loop {
+        let job = if worked {
+            match queue.recv_timeout(REST_AFTER) {
+                Ok(job) => job,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    world.rest();
+                    worked = false;
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-    } else {
-        match queue.recv() {
-            Ok(job) => job,
-            Err(mpsc::RecvError) => break,
-        }
-    };
-    // A request that stopped waiting (it was answered 503) is not rendered.
-    if job.answer.send(Progress::Started).is_ok() {
-        let answer = match job.work {
-            Work::Render { entry, body } => match world.render_body(&entry, &body, clock_now) {
-                Ok(html) => Progress::Done(Ok(html)),
-                Err(crate::logic::Unrendered::NotKept(name)) => Progress::NotKept(name),
-                Err(crate::logic::Unrendered::Failed(message)) => Progress::Done(Err(message)),
-                Err(crate::logic::Unrendered::Rejected(message)) => Progress::Rejected(message),
-            },
-            Work::Keep { name, body } => match world.keep_body(&name, &body) {
-                Ok(()) => Progress::Kept,
-                Err(message) => Progress::Rejected(message),
-            },
+        } else {
+            match queue.recv() {
+                Ok(job) => job,
+                Err(mpsc::RecvError) => break,
+            }
         };
-        let _ = job.answer.send(answer);
-        world.collect_if_grown();
-        worked = true;
+        // A request that stopped waiting (it was answered 503) is not rendered.
+        if job.answer.send(Progress::Started).is_ok() {
+            let answer = match job.work {
+                Work::Render { entry, body } => match world.render_body(&entry, &body, clock_now) {
+                    Ok(html) => Progress::Done(Ok(html)),
+                    Err(crate::logic::Unrendered::NotKept(name)) => Progress::NotKept(name),
+                    Err(crate::logic::Unrendered::Failed(message)) => Progress::Done(Err(message)),
+                    Err(crate::logic::Unrendered::Rejected(message)) => Progress::Rejected(message),
+                },
+                Work::Keep { name, body } => match world.keep_body(&name, &body) {
+                    Ok(()) => Progress::Kept,
+                    Err(message) => Progress::Rejected(message),
+                },
+            };
+            let _ = job.answer.send(answer);
+            world.collect_if_grown();
+            worked = true;
+        }
     }
-}
 }
 
 /// `POST /logic/<entry>` with `{"args": [...], "now": <ms since 1970>}` answers what the entry returns: the HTML
@@ -1100,76 +1100,111 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
     if let Some(policy) = &options.fetch {
         crate::fetch::set_policy(policy.clone());
     }
-    if let (Ok(probe), Some(file)) = (std::env::var("LYITE_FORK_PROBE"), options.program.clone()) {
-        let base = std::env::var("LYITE_BASE").map(PathBuf::from).unwrap_or(file.clone());
-        let logic: &'static crate::logic::Logic = Box::leak(Box::new(crate::logic::Logic::from_file(&base)?));
-        crate::alloc::keep_freed_blocks();
-        let world = logic.world(&options.program_env);
-        let mut files: Vec<_> = std::fs::read_dir(&probe).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
-        files.sort();
-        for _ in 0..3 {
-            for f in &files {
-                let text = std::fs::read(f).map_err(|e| e.to_string())?;
-                let split = text.iter().position(|&b| b == b'\n').unwrap();
-                let headline = String::from_utf8_lossy(&text[..split]).to_string();
-                let path = headline.split(' ').nth(1).unwrap().to_string();
-                if let Some(entry) = path.strip_prefix("/logic/") {
-                    let r = world.render_body(entry, &text[split + 1..], clock_now);
-                    if let Err(e) = r { eprintln!("warm {entry}: {:?}", match e { crate::logic::Unrendered::Failed(m) | crate::logic::Unrendered::Rejected(m) | crate::logic::Unrendered::NotKept(m) => m }); }
-                } else if let Some(name) = path.strip_prefix("/shared/") {
-                    let _ = world.keep_body(name, &text[split + 1..]);
-                }
-                world.collect_if_grown();
-            }
-        }
-        if std::env::var_os("LYITE_READ_ALL").is_some() {
-            eprintln!("lyite: read {} parts before forking", logic.read_all());
-        }
-        world.rest();
-        if std::env::var_os("LYITE_TRACK").is_some() {
-            crate::track::write("/tmp/allocs.txt");
-        }
-        extern "C" {
-            fn fork() -> i32;
-            fn pause() -> i32;
-            fn getpid() -> i32;
-        }
-        if unsafe { fork() } != 0 {
-            loop {
-                unsafe { pause() };
-            }
-        }
-        if std::env::var_os("LYITE_FROZEN").is_some() {
-            crate::logic::FROZEN.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        if std::env::var_os("LYITE_NO_GC").is_some() {
-            crate::logic::NO_GC.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        if std::env::var_os("LYITE_AFRESH").is_some() {
-            crate::alloc::start_afresh();
-        }
-        let _ = std::fs::write("/tmp/child.pid", unsafe { getpid() }.to_string());
-        if base != file {
-            logic.add(&file)?;
-            world.grow(&options.program_env);
-            eprintln!("lyite: added {} to {}", file.display(), base.display());
-        }
-        let mut entries: Vec<String> = logic.entries();
-        entries.sort();
-        let (jobs, queue) = mpsc::sync_channel::<Job>(MAX_QUEUED);
-        let program = Arc::new(Program { jobs, entries });
-        std::thread::spawn(move || {
-            let _ = serve_rest(options, Some(program));
-            std::process::exit(1)
-        });
-        run_loop(&world, queue);
-        return Ok(());
-    }
     let program: Option<Arc<Program>> = match &options.program {
         Some(file) => Some(Arc::new(Program::start(file, options.program_env.clone())?)),
         None => None,
     };
     serve_rest(options, program)
+}
+
+/// A program loaded, run and read whole by a process that others are made from (`lyite parent`), so that each of
+/// them starts with it and shares its memory instead of loading it again ([`serve_from`]).
+pub struct Base {
+    logic: &'static crate::logic::Logic,
+    world: crate::logic::World<'static>,
+    file: PathBuf,
+}
+
+impl Base {
+    /// Loads `file` with `env` as its `process.env`, answers each request of `warm` once (a file holding a request
+    /// line, `POST /logic/<entry>` or `PUT /shared/<name>`, then the body), so what the first render makes is made
+    /// here, and with `read_all` reads the rest of the program ([`crate::logic::Logic::read_all`]).
+    pub fn load(file: &Path, env: &serde_json::Value, warm: &[PathBuf], read_all: bool) -> Result<Base, String> {
+        // Kept for the life of the process, as is everything made from it.
+        let logic: &'static crate::logic::Logic = Box::leak(Box::new(crate::logic::Logic::from_file(file)?));
+        crate::alloc::keep_freed_blocks();
+        let world = logic.world(env);
+        for request in warm {
+            let text = std::fs::read(request).map_err(|e| format!("{}: {e}", request.display()))?;
+            let split = text.iter().position(|&b| b == b'\n').unwrap_or(text.len());
+            let line = String::from_utf8_lossy(&text[..split]).to_string();
+            let body = text.get(split + 1..).unwrap_or_default();
+            match line.split_once(' ') {
+                Some(("POST", path)) if path.starts_with("/logic/") => {
+                    world
+                        .render_body(&path["/logic/".len()..], body, clock_now)
+                        .map_err(|e| {
+                            format!(
+                                "{}: {}",
+                                request.display(),
+                                match e {
+                                    crate::logic::Unrendered::Failed(m)
+                                    | crate::logic::Unrendered::Rejected(m)
+                                    | crate::logic::Unrendered::NotKept(m) => m,
+                                }
+                            )
+                        })?;
+                }
+                Some(("PUT", path)) if path.starts_with("/shared/") => {
+                    world
+                        .keep_body(&path["/shared/".len()..], body)
+                        .map_err(|e| format!("{}: {e}", request.display()))?;
+                }
+                _ => {
+                    return Err(format!(
+                        "{}: the first line is not POST /logic/<entry> or PUT /shared/<name>",
+                        request.display()
+                    ))
+                }
+            }
+            world.collect_if_grown();
+        }
+        if read_all {
+            logic.read_all();
+        }
+        world.rest();
+        Ok(Base {
+            logic,
+            world,
+            file: file.to_path_buf(),
+        })
+    }
+}
+
+/// [`serve`] in a process made from one holding `base`: the program of `options` is added to the base's, which it
+/// shares; one not built on what the base loaded is loaded on its own, as by [`serve`]. Call it on the process's only
+/// thread.
+pub fn serve_from(base: &Base, options: ServeOptions) -> Result<(), String> {
+    // The code the base ran is shared with every process made from it: a call keeps no spare scope in it.
+    crate::logic::FROZEN.store(true, Ordering::Relaxed);
+    let Some(file) = options.program.clone() else {
+        return serve(options);
+    };
+    if file != base.file {
+        if let Err(message) = base.logic.add(&file) {
+            eprintln!("lyite: {message}; loading {} on its own", file.display());
+            return serve(options);
+        }
+    }
+    if let Some(policy) = &options.fetch {
+        crate::fetch::set_policy(policy.clone());
+    }
+    base.world.grow(&options.program_env);
+    let mut entries: Vec<String> = base.logic.entries();
+    entries.sort();
+    let (jobs, queue) = mpsc::sync_channel::<Job>(MAX_QUEUED);
+    let program = Arc::new(Program { jobs, entries });
+    std::thread::Builder::new()
+        .name("serve".into())
+        .spawn(move || {
+            if let Err(message) = serve_rest(options, Some(program)) {
+                eprintln!("{message}");
+            }
+            std::process::exit(1)
+        })
+        .map_err(|e| format!("cannot start the server's thread: {e}"))?;
+    run_loop(&base.world, queue);
+    Ok(())
 }
 
 fn serve_rest(options: ServeOptions, program: Option<Arc<Program>>) -> Result<(), String> {

@@ -228,7 +228,9 @@ fn exec(
                 let v = r!(s).clone();
                 match pat {
                     Pat::Id { r: res, .. } => match res.get() {
-                        Some(rr) if rr.hops == 0 && crate::logic::sealed::Shared::ptr_eq(&cx.scope.layout, &rr.layout) => {
+                        Some(rr)
+                            if rr.hops == 0 && crate::logic::sealed::Shared::ptr_eq(&cx.scope.layout, &rr.layout) =>
+                        {
                             cx.scope.slots.borrow_mut()[rr.slot as usize] = Some(v);
                         }
                         _ => it.bind(pat, v, cx, true)?,

@@ -174,17 +174,14 @@ impl Program {
     /// files' declarations are laid out after it, the deepest first and the program last, so a prelude's
     /// declarations have the same places whatever program is built against it. The new program's own entries come
     /// first; this one's stay where the new one has none.
-    pub fn add(
-        &self,
-        images: Vec<Image>,
-        metas: Vec<Meta>,
-        dirs: Vec<Option<(std::path::PathBuf, Option<String>)>>,
-    ) {
+    pub fn add(&self, images: Vec<Image>, metas: Vec<Meta>, dirs: Vec<Option<(std::path::PathBuf, Option<String>)>>) {
         let mut images = images;
         images.reverse();
         let places = Rc::new(self.places().with(images));
-        self.decls.extend(cells(places.count(Table::Globals) - self.decls.len()));
-        self.modules.extend(cells(places.count(Table::Modules) - self.modules.len()));
+        self.decls
+            .extend(cells(places.count(Table::Globals) - self.decls.len()));
+        self.modules
+            .extend(cells(places.count(Table::Modules) - self.modules.len()));
         self.source_sets.extend(dirs.iter().rev().map(|d| SourceSet {
             dir: d.as_ref().map(|(dir, _)| dir.clone()),
             texts: OnceCell::new(),
@@ -310,7 +307,7 @@ impl Program {
             return Ok(None);
         };
         let places = self.places();
-                    let (set, image, j) = places.at(Table::Globals, i);
+        let (set, image, j) = places.at(Table::Globals, i);
         let (at, len) = image.place(Table::Globals, j);
         let global: Global =
             in_set(set, || image.source().parse(at, len)).map_err(|e| format!("a declaration of the program: {e}"))?;
@@ -323,7 +320,7 @@ impl Program {
         let i = self.places().find(Table::Modules, id)?;
         let ready = self.modules[i].get_or_init(|| {
             let places = self.places();
-                    let (set, image, j) = places.at(Table::Modules, i);
+            let (set, image, j) = places.at(Table::Modules, i);
             let (at, len) = image.place(Table::Modules, j);
             let exports: IndexMap<String, E> =
                 in_set(set, || image.source().parse(at, len)).map_err(|e| format!("a module of the program: {e}"))?;
@@ -350,7 +347,7 @@ impl Program {
     fn exprs(&self, table: Table, id: &str) -> Option<Result<Vec<E>, String>> {
         let i = self.places().find(table, id)?;
         let places = self.places();
-                    let (set, image, j) = places.at(table, i);
+        let (set, image, j) = places.at(table, i);
         let (at, len) = image.place(table, j);
         let list: Result<Vec<E>, String> =
             in_set(set, || image.source().parse(at, len)).map_err(|e| format!("a module of the program: {e}"));
@@ -363,7 +360,11 @@ impl Program {
     /// Reads a file a module shipped beside itself, by its path from the program's root. Nothing outside the
     /// shipped files can be named: no absolute path, no `..`.
     pub fn read_file(&self, path: &str) -> Result<String, String> {
-        let own = self.dir.borrow().clone().map(|dir| (dir, self.files_dir.borrow().clone()));
+        let own = self
+            .dir
+            .borrow()
+            .clone()
+            .map(|dir| (dir, self.files_dir.borrow().clone()));
         let linked = self.linked.borrow();
         let mut last = Err(format!("{path}: this program ships no files"));
         for (dir, files) in own.iter().chain(linked.iter()) {

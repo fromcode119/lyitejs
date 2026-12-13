@@ -54,7 +54,7 @@ impl<T> Grow<T> {
             let starts = &*self.starts.get();
             let k = starts.partition_point(|&s| s <= i) - 1;
             let blocks: &Vec<Box<[T]>> = &*self.blocks.get();
-            let block: &Box<[T]> = &blocks[k];
+            let block: &[T] = &blocks[k];
             Some(&*(&block[i - starts[k]] as *const T))
         }
     }

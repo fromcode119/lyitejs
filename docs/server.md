@@ -53,3 +53,36 @@ A large part of the arguments that rarely changes, such as a dictionary of trans
 - A render that runs longer than `--timeout` holds that thread, so the process exits, for whoever started it to start it again.
 - After two seconds with nothing to render, the server frees what its renders left behind and gives that memory back to the system, so an idle process is as small as what the app keeps.
 - `/health` lists the program's entries.
+
+## Many servers from one parent
+
+Servers of programs built on one prelude can be made from one process that loads the prelude once, instead of each
+loading it again. The servers share the memory of what the parent loaded and ran; each holds only its own program
+and what its renders keep. On Linux:
+
+```terminal
+$ lyite parent --program prelude.json [--program-env env.json] [--warm request]... [--read-all]
+```
+
+- `--warm <file>` is a request the parent answers once before any server is made, so what a first render makes is
+  made once, in the parent: the first line is `POST /logic/<entry>` or `PUT /shared/<name>`, the rest is the body.
+- `--read-all` reads the whole shared program before any server is made. It helps when the servers use most of it;
+  when each uses a little, the parent holds more than the servers save.
+
+The parent takes one JSON order a line on its standard input and answers each on its standard output, after a first
+line `{"ready": true, "pid": <pid>}`:
+
+- `{"op": "start", "id": "a", "args": ["serve", "<dir>", "--program", "<program.json>", ...]}` makes a server from
+  the parent and starts it with the arguments `lyite serve` takes. A program not built on the parent's is loaded by
+  the server on its own. Optional: `"uid"` and `"gid"` (required, and never 0, when the parent runs as root),
+  `"max_tasks"` (a process limit the server cannot raise), `"cwd"`, and `"env"` (an object of strings: the only
+  variables the server sees). Answer: `{"id": "a", "ok": true, "pid": <pid>}`.
+- `{"op": "stop", "id": "a"}` stops it. Answer: `{"id": "a", "ok": true, "stopped": true}`.
+- When a server ends, the parent says `{"id": "a", "exited": <code>}` (a signal is 128 plus its number). What a server
+  writes goes to the parent's standard error, each line after `[a] `.
+- A server takes its user, groups, limit and directory before it reads its arguments or its program. It does not
+  get the parent's other open pipes, and it ends with the parent. When the parent's standard input closes, it
+  stops every server and ends.
+- The parent answers no request itself and runs no server's program, so a program a server runs cannot reach the
+  parent or another server. They share one memory layout, as processes started from one zygote do.
+

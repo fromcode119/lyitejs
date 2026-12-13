@@ -3,12 +3,12 @@
 //! interpreter gives them JavaScript's meaning, as far as rendering code uses it.
 
 mod bigint;
-mod grow;
 mod builtins;
 mod collation;
 mod collator;
 mod collection;
 mod compile;
+mod grow;
 pub(crate) use compile::whole_text;
 mod date_format;
 mod fetch;
@@ -99,8 +99,6 @@ pub(crate) fn spare_put(c: &Cell<Option<sealed::Shared<value::Scope>>>, s: seale
     }
 }
 
-pub static NO_GC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// A translated program, loaded once and rendered many times.
 pub struct Logic {
     program: ir::Program,
@@ -123,7 +121,9 @@ impl Chain {
     fn read(path: &std::path::Path, loaded: &[std::path::PathBuf]) -> Result<Chain, String> {
         let same = |a: &std::path::Path| {
             let a = a.canonicalize().unwrap_or_else(|_| a.to_path_buf());
-            loaded.iter().any(|b| b.canonicalize().unwrap_or_else(|_| b.clone()) == a)
+            loaded
+                .iter()
+                .any(|b| b.canonicalize().unwrap_or_else(|_| b.clone()) == a)
         };
         let mut chain = Chain {
             images: Vec::new(),
@@ -190,15 +190,26 @@ impl Logic {
         }
         let version = chain.metas.first().map_or(0, |m| m.version);
         if version != self.program.version.get() {
-            return Err(format!("{}: translated program version {version} is not the loaded one", path.display()));
+            return Err(format!(
+                "{}: translated program version {version} is not the loaded one",
+                path.display()
+            ));
         }
         let places = self.program.places();
         for image in &chain.images {
-            for table in [image::Table::Globals, image::Table::Modules, image::Table::Inits, image::Table::Effects] {
+            for table in [
+                image::Table::Globals,
+                image::Table::Modules,
+                image::Table::Inits,
+                image::Table::Effects,
+            ] {
                 for i in 0..image.len(table) {
                     let name = image.name(table, i);
                     if places.find(table, name).is_some() {
-                        return Err(format!("{}: declares {name}, which a loaded program declares", path.display()));
+                        return Err(format!(
+                            "{}: declares {name}, which a loaded program declares",
+                            path.display()
+                        ));
                     }
                 }
             }
@@ -211,10 +222,12 @@ impl Logic {
 
     /// Reads every part of the program now rather than when first used: for a process that others are made from,
     /// so they share what was read instead of each reading it again. Returns how many parts were read.
+    ///
+    /// Every function is read to the end too (its scopes laid out, its code made), and what is read is sealed: kept
+    /// for the life of the process, it is never counted, so running it writes none of the memory it is in.
     pub fn read_all(&self) -> usize {
-        let deep = std::env::var_os("LYITE_DEEP").is_some();
-        resolve::DEEP.with(|d| d.set(deep));
-        sealed::SEAL_NEW.with(|s| s.set(deep));
+        resolve::DEEP.with(|d| d.set(true));
+        sealed::SEAL_NEW.with(|s| s.set(true));
         let mut n = self.program.read_all();
         loop {
             let seen = resolve::SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()));
@@ -513,9 +526,6 @@ impl World<'_> {
 
     /// Frees everything no longer reachable from the world. Returns how many objects and scopes went.
     pub fn collect(&self) -> usize {
-        if NO_GC.load(std::sync::atomic::Ordering::Relaxed) {
-            return 0;
-        }
         // What the collection frees gives its place in the heap back, so the heap is the current one.
         let _current = Heap::enter(&self.heap);
         let freed = self.interp.collect(&self.heap);

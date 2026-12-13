@@ -244,7 +244,10 @@ fn plain_params(func: &Func) -> Option<Params> {
     let mut tdz = false;
     for (i, p) in func.params().iter().enumerate() {
         let Pat::Id { r, .. } = &p.pat else { return None };
-        let slot = r.get().filter(|r| r.hops == 0 && crate::logic::sealed::Shared::ptr_eq(&r.layout, layout))?.slot;
+        let slot = r
+            .get()
+            .filter(|r| r.hops == 0 && crate::logic::sealed::Shared::ptr_eq(&r.layout, layout))?
+            .slot;
         if p.rest {
             // Only the last parameter can be a rest one, and it has no default.
             if i + 1 != func.params().len() || p.def.is_some() {

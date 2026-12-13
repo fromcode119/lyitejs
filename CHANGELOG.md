@@ -4,6 +4,15 @@ What changed in each version of lyite.js, newest first.
 
 ## Unreleased
 
+- `lyite parent` loads a program once and makes servers from it (`fork`), each started by an order on its standard
+  input with the arguments `lyite serve` takes, as its own user. A server of a program built on that prelude adds
+  only its own program to what the parent loaded, and shares the rest: a small app's server holds 4.3 MB of its
+  own, against 5.7 MB started alone. A server made this way allocates only on pages of its own and keeps no spare
+  scope in the code it shares, so the pages it shares with the parent stay shared while it renders.
+- A program can be added to one already loaded when it is built on it (`Logic::add`, `World::grow`); a program
+  that declares what the loaded one declares is refused.
+- Property names and the names in a program are kept for the life of the process and are no longer counted, so
+  reading them writes nothing.
 - A value kept with `PUT /shared/<name>`, and a request's arguments, take no spare room: each object and array
   read from JSON is cut to the size it ended at. A server of a large app with large dictionaries holds about
   0.4 MB less.

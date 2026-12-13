@@ -577,7 +577,13 @@ impl Places {
 
     /// These places and `more` after them: every entry these have keeps its place.
     pub fn with(&self, more: Vec<Image>) -> Places {
-        Places::of(self.images.iter().cloned().chain(more.into_iter().map(Rc::new)).collect())
+        Places::of(
+            self.images
+                .iter()
+                .cloned()
+                .chain(more.into_iter().map(Rc::new))
+                .collect(),
+        )
     }
 
     pub fn images(&self) -> &[Rc<Image>] {
