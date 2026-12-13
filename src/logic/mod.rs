@@ -382,7 +382,9 @@ impl World<'_> {
             self.collect();
         }
         self.unreleased.set(0);
+        self.interp.forget_units();
         release_free_memory();
+        release_unused_stack();
     }
 
     /// Frees everything no longer reachable from the world. Returns how many objects and scopes went.
@@ -422,6 +424,49 @@ fn release_free_memory() {
         // SAFETY: glibc's own call; it only releases pages its allocator holds free.
         unsafe {
             malloc_trim(0);
+        }
+    }
+}
+
+/// Gives the system back the pages of this thread's stack below where it is now. A render can go deep (a
+/// large component tree, a long chain of calls) and every page it reached stays resident after, as much as the
+/// whole stack, though nothing is on it any more; given back, a page is read as zeros the next time it is used.
+fn release_unused_stack() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        #[repr(C, align(16))]
+        struct Attr([u8; 128]);
+        extern "C" {
+            fn pthread_self() -> usize;
+            fn pthread_getattr_np(thread: usize, attr: *mut Attr) -> i32;
+            fn pthread_attr_getstack(attr: *const Attr, addr: *mut *mut u8, size: *mut usize) -> i32;
+            fn pthread_attr_destroy(attr: *mut Attr) -> i32;
+            fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
+        }
+        const MADV_DONTNEED: i32 = 4;
+        const PAGE: usize = 4096;
+        // What this call and the ones it makes may still use below the current frame.
+        const KEEP: usize = 64 * 1024;
+        let marker = 0u8;
+        let here = std::hint::black_box(&marker) as *const u8 as usize;
+        let mut attr = Attr([0; 128]);
+        let (mut low, mut size) = (std::ptr::null_mut::<u8>(), 0usize);
+        // SAFETY: glibc's calls on this thread's own attributes; the range given back is this thread's stack, below
+        // the frames in use, past the guard page.
+        unsafe {
+            if pthread_getattr_np(pthread_self(), &mut attr) != 0 {
+                return;
+            }
+            let found = pthread_attr_getstack(&attr, &mut low, &mut size) == 0;
+            pthread_attr_destroy(&mut attr);
+            if !found || low.is_null() {
+                return;
+            }
+            let start = (low as usize + PAGE).next_multiple_of(PAGE);
+            let end = here.saturating_sub(KEEP) / PAGE * PAGE;
+            if end > start && here < low as usize + size {
+                madvise(start as *mut u8, end - start, MADV_DONTNEED);
+            }
         }
     }
 }
