@@ -42,7 +42,81 @@ impl Clone for V {
 }
 
 #[derive(Clone)]
-pub struct O(pub Shared<RefCell<Data>>);
+pub struct O(pub Shared<DataCell>);
+
+/// What an object holds. Read as a `RefCell` is, except that a sealed object ([`Shared::seal`]) is read without
+/// counting the read: such an object is kept by a world, or by the process a server was made from, and every page
+/// it is on stays as it was. A write while a read is open is still not allowed; for a sealed object nothing checks
+/// it, and nothing in the code does it (a count would have stopped the process there).
+pub struct DataCell(RefCell<Data>);
+
+/// A read of a [`DataCell`].
+pub enum DataRef<'a> {
+    Counted(std::cell::Ref<'a, Data>),
+    Kept(&'a Data),
+}
+
+impl std::ops::Deref for DataRef<'_> {
+    type Target = Data;
+    #[inline]
+    fn deref(&self) -> &Data {
+        match self {
+            DataRef::Counted(d) => d,
+            DataRef::Kept(d) => d,
+        }
+    }
+}
+
+impl DataCell {
+    #[inline]
+    fn new(data: Data) -> DataCell {
+        DataCell(RefCell::new(data))
+    }
+
+    #[inline]
+    fn sealed(&self) -> bool {
+        // SAFETY: a `DataCell` is only ever made inside a `Shared` (`O::new`, `O::plain`).
+        unsafe { Shared::holds_sealed(self) }
+    }
+
+    #[inline]
+    pub fn borrow(&self) -> DataRef<'_> {
+        if self.sealed() {
+            // SAFETY: reads only, and no write is open (checked).
+            return DataRef::Kept(
+                unsafe { self.0.try_borrow_unguarded() }.expect("an object read while it is written"),
+            );
+        }
+        DataRef::Counted(self.0.borrow())
+    }
+
+    #[inline]
+    pub fn try_borrow(&self) -> Result<DataRef<'_>, std::cell::BorrowError> {
+        if self.sealed() {
+            // SAFETY: as for `borrow`.
+            return unsafe { self.0.try_borrow_unguarded() }.map(DataRef::Kept);
+        }
+        self.0.try_borrow().map(DataRef::Counted)
+    }
+
+    #[inline]
+    pub fn borrow_mut(&self) -> std::cell::RefMut<'_, Data> {
+        self.0.borrow_mut()
+    }
+
+    #[inline]
+    pub fn try_borrow_mut(&self) -> Result<std::cell::RefMut<'_, Data>, std::cell::BorrowMutError> {
+        self.0.try_borrow_mut()
+    }
+
+    /// # Safety
+    ///
+    /// As `RefCell::try_borrow_unguarded`.
+    #[inline]
+    pub unsafe fn try_borrow_unguarded(&self) -> Result<&Data, std::cell::BorrowError> {
+        unsafe { self.0.try_borrow_unguarded() }
+    }
+}
 
 pub struct Data {
     pub kind: Kind,
@@ -321,8 +395,8 @@ impl LastIndex {
 pub enum Kind {
     Plain,
     Array(Vec<V>),
-    Func(Rc<Closure>),
-    Class(Rc<ClassData>),
+    Func(Shared<Closure>),
+    Class(Shared<ClassData>),
     /// A built-in function, with the value it was read from when it is a method.
     Native(&'static str, Option<V>),
     /// A bound function: what it calls, the `this` and the arguments it was bound with.
@@ -672,7 +746,7 @@ impl Scope {
 
 impl O {
     pub fn new(kind: Kind, proto: Option<O>) -> O {
-        Heap::object(O(Shared::new(RefCell::new(Data {
+        Heap::object(O(Shared::new(DataCell::new(Data {
             kind,
             props: Default::default(),
             proto,
@@ -687,7 +761,7 @@ impl O {
     }
     /// A plain object with these properties and this prototype.
     pub fn plain(props: Props, proto: Option<O>) -> O {
-        Heap::object(O(Shared::new(RefCell::new(Data {
+        Heap::object(O(Shared::new(DataCell::new(Data {
             kind: Kind::Plain,
             props,
             proto,
@@ -857,7 +931,7 @@ impl O {
 /// address always has the same keys.
 pub struct PropCache {
     shape: Cell<*const Shape>,
-    holder: Cell<*const RefCell<Data>>,
+    holder: Cell<*const DataCell>,
     holder_shape: Cell<*const Shape>,
     index: Cell<u32>,
     fills: Cell<u32>,
@@ -869,7 +943,11 @@ pub struct PropCache {
 
 /// What a [`PropCache`] names, held so its address stays what it was; only ever dropped, never read.
 #[allow(dead_code)]
-struct Kept(Option<Rc<Shape>>, Option<Rc<Shape>>, Option<SharedWeak<RefCell<Data>>>);
+struct Kept(
+    Option<Shared<Shape>>,
+    Option<Shared<Shape>>,
+    Option<SharedWeak<DataCell>>,
+);
 
 /// How many times a cache is filled before its place in the code counts as seeing too many shapes to be worth it.
 const MAX_FILLS: u32 = 256;
@@ -950,8 +1028,8 @@ impl PropCache {
         }
     }
 
-    fn set(&self, shape: Option<&Rc<Shape>>, index: usize, holder: Option<(&O, Option<&Rc<Shape>>)>) {
-        let ptr = |s: Option<&Rc<Shape>>| s.map_or(std::ptr::null(), Rc::as_ptr);
+    fn set(&self, shape: Option<&Shared<Shape>>, index: usize, holder: Option<(&O, Option<&Shared<Shape>>)>) {
+        let ptr = |s: Option<&Shared<Shape>>| s.map_or(std::ptr::null(), Shared::as_ptr);
         self.shape.set(ptr(shape));
         self.index.set(index as u32);
         self.holder
@@ -1142,10 +1220,10 @@ pub fn same_value_zero(a: &V, b: &V) -> bool {
 /// refers to itself in a cycle (a closure and the scope it closes over), which reference counting alone never frees.
 #[derive(Default)]
 pub struct Heap {
-    pub objects: RefCell<Registry<RefCell<Data>>>,
+    pub objects: RefCell<Registry<DataCell>>,
     pub scopes: RefCell<Registry<Scope>>,
     /// The `WeakMap`s and `WeakSet`s: an entry stays only while its key is reachable some other way.
-    pub weak: RefCell<Vec<SharedWeak<RefCell<Data>>>>,
+    pub weak: RefCell<Vec<SharedWeak<DataCell>>>,
     /// The number of the current collection; what carries it in `mark` was reached by it.
     pub epoch: Cell<u32>,
 }

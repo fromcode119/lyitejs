@@ -465,7 +465,7 @@ impl<'p> Interp<'p> {
         };
         let prototype = O::new(Kind::Plain, parent_proto);
         Scope::capture(&cx.scope);
-        let data = Rc::new(ClassData {
+        let data = Shared::new(ClassData {
             cls: c.clone(),
             env: cx.scope.clone(),
             parent: parent.clone(),
@@ -499,7 +499,7 @@ impl<'p> Interp<'p> {
             };
             prototype.0.borrow_mut().props.insert(
                 super::props::intern(g),
-                Slot::accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None),
+                Slot::accessor(Some(V::Obj(O::new(Kind::Func(Shared::new(clo)), None))), None),
             );
         }
         for (m, f) in &c.statics {
@@ -520,7 +520,7 @@ impl<'p> Interp<'p> {
             };
             class_obj.0.borrow_mut().props.insert(
                 super::props::intern(g),
-                Slot::accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None),
+                Slot::accessor(Some(V::Obj(O::new(Kind::Func(Shared::new(clo)), None))), None),
             );
         }
         // A setter joins the getter of the same name, if there is one.
@@ -532,7 +532,7 @@ impl<'p> Interp<'p> {
                     this: None,
                     home: Some(home.clone()),
                 };
-                let set = V::Obj(O::new(Kind::Func(Rc::new(clo)), None));
+                let set = V::Obj(O::new(Kind::Func(Shared::new(clo)), None));
                 let get = match home.own(n) {
                     Some(Slot::Accessor(a)) => a.0,
                     _ => None,
@@ -557,7 +557,7 @@ impl<'p> Interp<'p> {
             let slot = match &*m.kind {
                 "m" => Slot::Data(self.func_object(clo)),
                 kind => {
-                    let f = V::Obj(O::new(Kind::Func(Rc::new(clo)), None));
+                    let f = V::Obj(O::new(Kind::Func(Shared::new(clo)), None));
                     let (get, set) = match home.own(&key) {
                         Some(Slot::Accessor(a)) => *a,
                         _ => (None, None),
@@ -1709,7 +1709,7 @@ impl<'p> Interp<'p> {
                                 this: None,
                                 home: None,
                             };
-                            let f = V::Obj(O::new(Kind::Func(Rc::new(clo)), None));
+                            let f = V::Obj(O::new(Kind::Func(Shared::new(clo)), None));
                             // `get x()` and `set x(v)` of one literal make one property with both.
                             let (mut get, mut set) = match o.0.borrow().props.get(&k) {
                                 Some(Slot::Accessor(a)) => (**a).clone(),

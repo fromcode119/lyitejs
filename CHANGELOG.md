@@ -6,9 +6,15 @@ What changed in each version of lyite.js, newest first.
 
 - `lyite parent` loads a program once and makes servers from it (`fork`), each started by an order on its standard
   input with the arguments `lyite serve` takes, as its own user. A server of a program built on that prelude adds
-  only its own program to what the parent loaded, and shares the rest: a small app's server holds 4.3 MB of its
-  own, against 5.7 MB started alone. A server made this way allocates only on pages of its own and keeps no spare
-  scope in the code it shares, so the pages it shares with the parent stay shared while it renders.
+  only its own program to what the parent loaded, and shares the rest: a small app's server holds 3.8 MB of its
+  own, against 5.6 MB started alone. A server made this way allocates only on pages of its own, keeps no spare
+  scope in the code it shares, and only reads the objects, property shapes, functions and names the parent made
+  (its new names and shapes are kept apart), so the pages it shares with the parent stay shared while it renders.
+- What a world holds after its first render is read without being counted: its objects, the shapes of their
+  properties, and its functions and classes. A read of them writes none of their memory.
+- A thread that renders cuts blocks of up to 64 KiB from its own region, not only those up to 256 bytes, and a
+  server's threads share one arena of the system's allocator. A small app's server started alone holds 5.4 MB,
+  0.2 MB less, and renders in the same time.
 - A program can be added to one already loaded when it is built on it (`Logic::add`, `World::grow`); a program
   that declares what the loaded one declares is refused.
 - Property names and the names in a program are kept for the life of the process and are no longer counted, so

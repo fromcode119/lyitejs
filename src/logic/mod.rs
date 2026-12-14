@@ -672,3 +672,19 @@ fn call_values(interp: &Interp, entry: &str, args: Vec<V>) -> Result<String, Str
         Ctl::Ret(_) | Ctl::Brk(_) | Ctl::Cont(_) | Ctl::Abandon => "control flow escaped a function".into(),
     })
 }
+
+/// While it lives, what is read of a program is sealed as it is made ([`sealed::SEAL_NEW`]): for a process that keeps
+/// what it reads for its whole life and shares it with the processes made from it.
+pub struct KeepRead(bool);
+
+impl KeepRead {
+    pub fn start() -> KeepRead {
+        KeepRead(sealed::SEAL_NEW.with(|s| s.replace(true)))
+    }
+}
+
+impl Drop for KeepRead {
+    fn drop(&mut self) {
+        sealed::SEAL_NEW.with(|s| s.set(self.0));
+    }
+}

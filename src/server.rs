@@ -1120,9 +1120,10 @@ impl Base {
     /// line, `POST /logic/<entry>` or `PUT /shared/<name>`, then the body), so what the first render makes is made
     /// here, and with `read_all` reads the rest of the program ([`crate::logic::Logic::read_all`]).
     pub fn load(file: &Path, env: &serde_json::Value, warm: &[PathBuf], read_all: bool) -> Result<Base, String> {
-        // Kept for the life of the process, as is everything made from it.
-        let logic: &'static crate::logic::Logic = Box::leak(Box::new(crate::logic::Logic::from_file(file)?));
+        // Kept for the life of the process, as is everything made from it: what is read of the program here is sealed.
+        let _kept = crate::logic::KeepRead::start();
         crate::alloc::keep_freed_blocks();
+        let logic: &'static crate::logic::Logic = Box::leak(Box::new(crate::logic::Logic::from_file(file)?));
         let world = logic.world(env);
         for request in warm {
             let text = std::fs::read(request).map_err(|e| format!("{}: {e}", request.display()))?;
@@ -1162,6 +1163,9 @@ impl Base {
         if read_all {
             logic.read_all();
         }
+        // Everything held now is kept for the life of the process: sealed, servers made from it read it without
+        // writing it.
+        world.seal();
         world.rest();
         Ok(Base {
             logic,

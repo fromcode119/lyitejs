@@ -269,6 +269,7 @@ impl Interp<'_> {
     /// evaluated its modules: what is reachable then is what every render reads. Returns how many objects and
     /// scopes were sealed.
     pub fn seal(&self) -> usize {
+        super::props::seal_shapes();
         let mut values: Vec<V> = Vec::new();
         let mut scopes: Vec<Shared<Scope>> = vec![self.root.clone()];
         self.roots(&mut values);
@@ -299,11 +300,13 @@ impl Interp<'_> {
                     Kind::Set(items) => values.extend(items.iter().cloned()),
                     Kind::Map(pairs) => pairs.iter().for_each(|(k, v)| values.extend([k.clone(), v.clone()])),
                     Kind::Func(c) => {
+                        Shared::seal(c);
                         scopes.push(c.env.clone());
                         values.extend(c.this.iter().cloned());
                         values.extend(c.home.iter().map(|h| V::Obj(h.clone())));
                     }
                     Kind::Class(c) => {
+                        Shared::seal(c);
                         scopes.push(c.env.clone());
                         values.extend(c.parent.iter().cloned());
                         values.push(V::Obj(c.prototype.clone()));

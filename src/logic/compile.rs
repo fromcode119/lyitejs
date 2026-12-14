@@ -292,7 +292,7 @@ fn may_read(e: &E, names: &[&str]) -> bool {
 
 /// What a call from compiled code calls, read from the function object before anything runs.
 enum Target {
-    Closure(Rc<Closure>),
+    Closure(Shared<Closure>),
     Native(&'static str, Option<V>),
     Other,
 }

@@ -109,6 +109,22 @@ impl<T> Shared<T> {
         this.inner().strong.get() == SEALED
     }
 
+    /// [`Shared::is_sealed`] of the `Shared` that holds `value`.
+    ///
+    /// # Safety
+    ///
+    /// `value` is the value of a live `Shared<T>`.
+    #[inline]
+    pub unsafe fn holds_sealed(value: &T) -> bool {
+        // SAFETY: `Inner` is laid out as written (`repr(C)`), and `value` is its last field.
+        unsafe {
+            let inner = (value as *const T)
+                .byte_sub(std::mem::offset_of!(Inner<T>, value))
+                .cast::<Inner<T>>();
+            (*inner).strong.get() == SEALED
+        }
+    }
+
     /// The last owner is letting go: drops the value, then frees the memory unless a [`SharedWeak`] is left.
     #[cold]
     fn free(&mut self) {

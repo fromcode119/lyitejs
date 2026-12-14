@@ -16,7 +16,6 @@ mod run;
 use crate::logic::jstr::Str;
 use crate::logic::sealed::Shared;
 use std::cell::{Cell, OnceCell};
-use std::rc::Rc;
 
 pub use plan::{enabled, plan, Plan};
 
@@ -80,7 +79,7 @@ pub(crate) enum Exit {
 }
 
 /// The keys of an object literal, and the shape every object made there has, once worked out.
-pub(crate) type ShapeK = (Box<[Str]>, OnceCell<Option<Rc<super::props::Shape>>>);
+pub(crate) type ShapeK = (Box<[Str]>, OnceCell<Option<super::sealed::Shared<super::props::Shape>>>);
 
 /// A property name written in the code and the cache of the place that reads it.
 pub(crate) struct KeyCache {

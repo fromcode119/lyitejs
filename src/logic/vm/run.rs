@@ -2,7 +2,6 @@
 //! helpers.
 
 use crate::logic::jstr::Str;
-use std::rc::Rc;
 
 use super::{Code, Exit, Pending, I, K, NONE};
 use crate::logic::compile::{join, push_num, whole_text, Body};
@@ -32,7 +31,7 @@ fn items_of(list: &V) -> Vec<V> {
 
 pub(crate) fn call(it: &Interp<'_>, f: &V, this: V, args: &mut [V]) -> R<V> {
     enum Target {
-        Closure(Rc<crate::logic::value::Closure>),
+        Closure(crate::logic::sealed::Shared<crate::logic::value::Closure>),
         Native(&'static str, Option<V>),
         Other,
     }
