@@ -139,6 +139,16 @@ impl Made {
     }
 }
 
+/// A value a host stored by name (see `World::keep`).
+pub struct Kept {
+    pub name: String,
+    pub value: V,
+    /// The size of the JSON text it was read from.
+    pub bytes: usize,
+    /// The render that used it last, or that was the latest when it was stored (`Interp::kept_tick`).
+    pub used: Cell<u64>,
+}
+
 pub struct Interp<'p> {
     pub prog: &'p Program,
     /// Module values, by `Program::global_index`; `None` until first read.
@@ -183,7 +193,13 @@ pub struct Interp<'p> {
     /// (`charCodeAt(i)`, `slice`, `length`) does not convert the whole string at every step.
     units: RefCell<Vec<KeptUnits>>,
     /// Values a host stored by name to pass to later renders without sending them again (see `World::keep`).
-    pub kept: RefCell<Vec<(String, V)>>,
+    pub kept: RefCell<Vec<Kept>>,
+    /// The most bytes of JSON text kept at once (see `World::limit_kept`).
+    pub kept_limit: Cell<usize>,
+    /// Counts renders: a kept value is marked with the count of the last one that used it.
+    pub kept_tick: Cell<u64>,
+    /// The names the latest render that named kept values asked for, found or not.
+    pub kept_named: RefCell<Vec<String>>,
     /// Whether the program has changed a built-in prototype (see `intrinsics`).
     pub(crate) patched: Cell<bool>,
     /// How many times a built-in prototype has been changed.
@@ -248,6 +264,9 @@ impl<'p> Interp<'p> {
             lits: RefCell::new(HashMap::default()),
             units: RefCell::new(Vec::new()),
             kept: RefCell::new(Vec::new()),
+            kept_limit: Cell::new(usize::MAX),
+            kept_tick: Cell::new(0),
+            kept_named: RefCell::new(Vec::new()),
             patched: Cell::new(false),
             proto_epoch: Cell::new(0),
             regexp_checked: Cell::new(0),
@@ -265,7 +284,7 @@ impl<'p> Interp<'p> {
         out.extend(self.visiting.borrow().iter().map(|o| V::Obj(o.clone())));
         out.push(self.env.clone());
         out.push(V::Obj(self.global_this.clone()));
-        out.extend(self.kept.borrow().iter().map(|(_, v)| v.clone()));
+        out.extend(self.kept.borrow().iter().map(|k| k.value.clone()));
         self.jobs.trace(out);
         self.react.trace(out);
     }

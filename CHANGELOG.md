@@ -4,6 +4,10 @@ What changed in each version of lyite.js, newest first.
 
 ## Unreleased
 
+- A server that runs a program keeps at most `--max-shared-bytes` of the JSON text of its stored values, not only
+  the 16 most recent: storing one more forgets the one a render used longest ago, sparing those the latest render
+  that named stored values asked for. A server that rendered a site in 16 languages and kept every dictionary holds
+  10.2 MB; with a limit of 256 KiB it holds 6.3 MB, and a language asked for again is stored again (`409`).
 - A program added to a loaded one (`lyite parent`) may declare parts the loaded one declares the same way, as when
   both translated one library file: the loaded parts are used. Before, such a program was loaded whole.
 - A server made by `lyite parent` draws `Math.random()` from its own state, read from the system when it starts:

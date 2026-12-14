@@ -257,7 +257,7 @@ struct Program {
 }
 
 impl Program {
-    fn start(file: &Path, env: serde_json::Value) -> Result<Program, String> {
+    fn start(file: &Path, env: serde_json::Value, max_shared_bytes: usize) -> Result<Program, String> {
         let (jobs, queue) = mpsc::sync_channel::<Job>(MAX_QUEUED);
         let (ready, started) = mpsc::channel::<Result<Vec<String>, String>>();
         let file = file.to_path_buf();
@@ -275,6 +275,7 @@ impl Program {
                 // thread keeps the small blocks its renders free, for reuse.
                 crate::alloc::keep_freed_blocks();
                 let world = logic.world(&env);
+                world.limit_kept(max_shared_bytes);
                 let mut entries: Vec<String> = logic.entries();
                 entries.sort();
                 let _ = ready.send(Ok(entries));
@@ -1101,7 +1102,11 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
         crate::fetch::set_policy(policy.clone());
     }
     let program: Option<Arc<Program>> = match &options.program {
-        Some(file) => Some(Arc::new(Program::start(file, options.program_env.clone())?)),
+        Some(file) => Some(Arc::new(Program::start(
+            file,
+            options.program_env.clone(),
+            options.max_shared_bytes,
+        )?)),
         None => None,
     };
     serve_rest(options, program)
@@ -1194,6 +1199,7 @@ pub fn serve_from(base: &Base, options: ServeOptions) -> Result<(), String> {
         crate::fetch::set_policy(policy.clone());
     }
     base.world.grow(&options.program_env);
+    base.world.limit_kept(options.max_shared_bytes);
     let mut entries: Vec<String> = base.logic.entries();
     entries.sort();
     let (jobs, queue) = mpsc::sync_channel::<Job>(MAX_QUEUED);
