@@ -729,9 +729,10 @@ fn a_program_is_added_to_the_prelude_it_is_built_against() {
         "alone.json",
         json!({ "version": 1, "entries": { "hello": "o#hello@0" }, "globals": { "o#hello@0": hello } }),
     );
+    let other = json!({ "fn": { "params": [], "body": [{ "k": "ret", "v": { "k": "lit", "v": "from another" } }] } });
     write(
         "clash.json",
-        json!({ "version": 1, "link": "prelude.json", "entries": {}, "globals": { "p#word@0": word } }),
+        json!({ "version": 1, "link": "prelude.json", "entries": {}, "globals": { "p#word@0": other } }),
     );
     let host = Host {
         env: json!({}),
@@ -742,7 +743,10 @@ fn a_program_is_added_to_the_prelude_it_is_built_against() {
     let alone = base.add(dir.join("alone.json")).unwrap_err();
     assert!(alone.contains("not built against a loaded program"), "{alone}");
     let clash = base.add(dir.join("clash.json")).unwrap_err();
-    assert!(clash.contains("declares p#word@0"), "{clash}");
+    assert!(
+        clash.contains("declares p#word@0, which a loaded program declares otherwise"),
+        "{clash}"
+    );
     base.add(dir.join("app.json")).unwrap();
     assert_eq!(base.entries(), vec!["hello".to_string()]);
     // A world made before the program was added runs it once it has grown to it, as a new one does.
@@ -751,5 +755,40 @@ fn a_program_is_added_to_the_prelude_it_is_built_against() {
     assert_eq!(base.render("hello", &[json!(1)], &host).unwrap(), "from the prelude");
     let whole = Logic::from_file(dir.join("app.json")).unwrap();
     assert_eq!(whole.render("hello", &[json!(1)], &host).unwrap(), "from the prelude");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A program built against a prelude may translate a library file the prelude translated too: the same parts, but for
+/// each program's own numbering of its source files. Added to the loaded prelude, it uses the loaded parts, and what
+/// they hold, rather than its own copies.
+#[test]
+fn a_part_an_added_program_declares_as_the_prelude_does_is_the_preludes() {
+    let dir = std::env::temp_dir().join(format!("lyite-add-same-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let count = |file: u32| json!({ "fn": { "params": [], "src": [file, 0, 9], "body": [{ "k": "ret", "v": { "k": "update", "op": "++", "prefix": true, "t": { "k": "ref", "id": "lib.js#n@0" } } }] } });
+    let n = json!({ "init": { "k": "lit", "v": 0 } });
+    let call = |id: &str| json!({ "fn": { "params": [], "body": [{ "k": "ret", "v": { "k": "call", "f": { "k": "ref", "id": id }, "a": [] } }] } });
+    let write = |name: &str, program: Value| std::fs::write(dir.join(name), program.to_string()).unwrap();
+    write(
+        "prelude.json",
+        json!({ "version": 1, "entries": { "count": "lib.js#count@0" }, "globals": { "lib.js#n@0": n, "lib.js#count@0": count(4) } }),
+    );
+    write(
+        "app.json",
+        json!({ "version": 1, "link": "prelude.json", "entries": { "again": "a#again@0" },
+                "globals": { "lib.js#n@0": n, "lib.js#count@0": count(0), "a#again@0": call("lib.js#count@0") } }),
+    );
+    let base = Logic::from_file(dir.join("prelude.json")).unwrap();
+    let world = base.world(&json!({}));
+    assert_eq!(world.render("count", &[], 0.0).unwrap(), "1");
+    base.add(dir.join("app.json")).unwrap();
+    world.grow(&json!({}));
+    // The count the prelude's part kept goes on: the program's copy of it, which would start again, is not used.
+    assert_eq!(world.render("again", &[], 0.0).unwrap(), "2");
+    assert_eq!(world.render("count", &[], 0.0).unwrap(), "3");
+    // Loaded whole, the program runs as it is.
+    let whole = Logic::from_file(dir.join("app.json")).unwrap();
+    let world = whole.world(&json!({}));
+    assert_eq!(world.render("again", &[], 0.0).unwrap(), "1");
     std::fs::remove_dir_all(&dir).unwrap();
 }

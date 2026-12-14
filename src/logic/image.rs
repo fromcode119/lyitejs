@@ -52,6 +52,18 @@ pub enum Source {
 }
 
 impl Source {
+    /// The text of the part at `at`, `len` bytes long, as it is written.
+    pub fn text(&self, at: u64, len: usize) -> Result<Vec<u8>, String> {
+        match self {
+            Source::File(file) => super::lazy::read_at(file, at, len),
+            Source::Text(text) => text
+                .as_bytes()
+                .get(at as usize..at as usize + len)
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| "a place outside the program text".to_string()),
+        }
+    }
+
     /// Parses the part of the source at `at`, `len` bytes long. Read from a file, the functions in it stay there
     /// until they are first called (`lazy.rs`).
     pub fn parse<T: serde::de::DeserializeOwned>(&self, at: u64, len: usize) -> Result<T, String> {
@@ -556,6 +568,8 @@ pub struct Places {
     /// Where each image's entries begin among all of them, per table.
     bases: [Vec<usize>; TABLES],
     totals: [usize; TABLES],
+    /// Where each set of images added together begins: a program loaded, then each added to it ([`Places::with`]).
+    tiers: Vec<usize>,
 }
 
 impl Places {
@@ -572,18 +586,31 @@ impl Places {
                 totals[t as usize] += image.len(t);
             }
         }
-        Places { images, bases, totals }
+        let tiers = if images.is_empty() { Vec::new() } else { vec![0] };
+        Places {
+            images,
+            bases,
+            totals,
+            tiers,
+        }
     }
 
-    /// These places and `more` after them: every entry these have keeps its place.
+    /// These places and `more` after them: every entry these have keeps its place. A name both declare is found
+    /// where these have it: what is added declares only such parts as these do ([`super::Logic::add`]).
     pub fn with(&self, more: Vec<Image>) -> Places {
-        Places::of(
+        let mut tiers = self.tiers.clone();
+        if !more.is_empty() {
+            tiers.push(self.images.len());
+        }
+        let mut places = Places::of(
             self.images
                 .iter()
                 .cloned()
                 .chain(more.into_iter().map(Rc::new))
                 .collect(),
-        )
+        );
+        places.tiers = tiers;
+        places
     }
 
     pub fn images(&self) -> &[Rc<Image>] {
@@ -596,13 +623,17 @@ impl Places {
     }
 
     /// The place among all entries of `table` of the one named `name`: the program's own first, then each prelude's,
-    /// the nearest first, so a program can stand in for what a prelude declares.
+    /// the nearest first, so a program can stand in for what a prelude declares. Of programs added to a loaded one,
+    /// the one loaded first has it: one added declares only parts the same as those loaded.
     pub fn find(&self, table: Table, name: &str) -> Option<usize> {
-        self.images
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(k, image)| image.find(table, name).map(|j| self.bases[table as usize][k] + j))
+        let ends = self.tiers.iter().skip(1).copied().chain([self.images.len()]);
+        self.tiers.iter().zip(ends).find_map(|(&start, end)| {
+            (start..end).rev().find_map(|k| {
+                self.images[k]
+                    .find(table, name)
+                    .map(|j| self.bases[table as usize][k] + j)
+            })
+        })
     }
 
     /// A global's place, by its id.

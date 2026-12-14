@@ -4,6 +4,8 @@ What changed in each version of lyite.js, newest first.
 
 ## Unreleased
 
+- A program added to a loaded one (`lyite parent`) may declare parts the loaded one declares the same way, as when
+  both translated one library file: the loaded parts are used. Before, such a program was loaded whole.
 - A server made by `lyite parent` draws `Math.random()` from its own state, read from the system when it starts:
   before, every server made from one parent drew the same numbers.
 - `lyite parent` loads a program once and makes servers from it (`fork`), each started by an order on its standard
