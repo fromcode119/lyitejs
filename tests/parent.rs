@@ -124,3 +124,53 @@ fn servers_are_made_from_the_parent_and_reported_when_they_end() {
     assert!(log.contains("[bad] unknown flag --no-such-flag"), "{log}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Servers made from one parent share what it loaded, never its random numbers: each draws its own `Math.random()`.
+#[test]
+fn servers_made_from_one_parent_draw_their_own_random_numbers() {
+    let dir = std::env::temp_dir().join(format!("lyite-parent-random-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let random = json!({ "k": "call", "f": { "k": "get", "o": { "k": "global", "n": "Math" }, "p": { "k": "lit", "v": "random" }, "opt": false, "chain": false }, "a": [] });
+    let program = json!({ "version": 1, "entries": { "draw": "p#draw@0" }, "globals": { "p#draw@0": { "fn": { "params": [], "body": [{ "k": "ret", "v": random }] } } } });
+    std::fs::write(dir.join("program.json"), program.to_string()).unwrap();
+    std::fs::write(dir.join("warm"), "POST /logic/draw\n{\"args\":[]}").unwrap();
+    let mut parent = Command::new(env!("CARGO_BIN_EXE_lyite"))
+        .args(["parent", "--program"])
+        .arg(dir.join("program.json"))
+        .arg("--warm")
+        .arg(dir.join("warm"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut orders = parent.stdin.take().unwrap();
+    let mut answers = BufReader::new(parent.stdout.take().unwrap()).lines();
+    assert_eq!(
+        serde_json::from_str::<Value>(&answers.next().unwrap().unwrap()).unwrap()["ready"],
+        json!(true)
+    );
+    let root = unsafe { geteuid() } == 0;
+    if root {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    }
+    let mut drawn = Vec::new();
+    for id in ["a", "b"] {
+        let socket = dir.join(format!("{id}.sock")).to_string_lossy().to_string();
+        let mut order = json!({ "op": "start", "id": id, "args": ["serve", dir.join("none"), "--program", dir.join("program.json"), "--listen", format!("unix:{socket}")] });
+        if root {
+            order["uid"] = json!(65534);
+            order["gid"] = json!(65534);
+        }
+        writeln!(orders, "{order}").unwrap();
+        let started: Value = serde_json::from_str(&answers.next().unwrap().unwrap()).unwrap();
+        assert_eq!(started["ok"], json!(true), "{started}");
+        let response = post(&socket, "/logic/draw", r#"{"args":[]}"#);
+        drawn.push(response.rsplit("\r\n\r\n").next().unwrap().to_string());
+    }
+    assert_ne!(drawn[0], drawn[1], "two servers drew the same number: {drawn:?}");
+    drop(orders);
+    parent.wait().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

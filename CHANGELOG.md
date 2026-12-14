@@ -4,6 +4,8 @@ What changed in each version of lyite.js, newest first.
 
 ## Unreleased
 
+- A server made by `lyite parent` draws `Math.random()` from its own state, read from the system when it starts:
+  before, every server made from one parent drew the same numbers.
 - `lyite parent` loads a program once and makes servers from it (`fork`), each started by an order on its standard
   input with the arguments `lyite serve` takes, as its own user. A server of a program built on that prelude adds
   only its own program to what the parent loaded, and shares the rest: a small app's server holds 3.8 MB of its
