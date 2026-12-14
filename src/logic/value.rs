@@ -44,16 +44,26 @@ impl Clone for V {
 #[derive(Clone)]
 pub struct O(pub Shared<DataCell>);
 
-/// What an object holds. Read as a `RefCell` is, except that a sealed object ([`Shared::seal`]) is read without
-/// counting the read: such an object is kept by a world, or by the process a server was made from, and every page
-/// it is on stays as it was. A write while a read is open is still not allowed; for a sealed object nothing checks
-/// it, and nothing in the code does it (a count would have stopped the process there).
+/// What an object holds. Read as a `RefCell` is, except that a read of a sealed object ([`Shared::seal`]) writes
+/// nothing to it: such an object is kept by a world, or by the process a server was made from, and every page it is
+/// on stays as it was. Its open reads are listed by the thread instead ([`OPEN`]), so a write while one is open is
+/// refused as `RefCell` refuses it.
 pub struct DataCell(RefCell<Data>);
+
+/// How many reads of sealed objects a thread lists at once; a read past it is counted in the object, as any other.
+const OPEN_MAX: usize = 32;
+
+thread_local! {
+    /// The sealed objects this thread is reading now, by address, the latest last.
+    static OPEN: (Cell<usize>, std::cell::UnsafeCell<[usize; OPEN_MAX]>) =
+        const { (Cell::new(0), std::cell::UnsafeCell::new([0; OPEN_MAX])) };
+}
 
 /// A read of a [`DataCell`].
 pub enum DataRef<'a> {
     Counted(std::cell::Ref<'a, Data>),
-    Kept(&'a Data),
+    /// A read of a sealed object, listed in [`OPEN`] until it ends.
+    Kept(&'a Data, *const DataCell),
 }
 
 impl std::ops::Deref for DataRef<'_> {
@@ -62,7 +72,26 @@ impl std::ops::Deref for DataRef<'_> {
     fn deref(&self) -> &Data {
         match self {
             DataRef::Counted(d) => d,
-            DataRef::Kept(d) => d,
+            DataRef::Kept(d, _) => d,
+        }
+    }
+}
+
+impl Drop for DataRef<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let DataRef::Kept(_, cell) = self {
+            let cell = *cell as usize;
+            OPEN.with(|(len, list)| {
+                // SAFETY: only this thread touches its list, and nothing here calls out.
+                let list = unsafe { &mut *list.get() };
+                let n = len.get();
+                // Reads end in the order they began, nearly always: the last is looked at first.
+                if let Some(i) = (0..n).rev().find(|&i| list[i] == cell) {
+                    list[i] = list[n - 1];
+                    len.set(n - 1);
+                }
+            });
         }
     }
 }
@@ -79,13 +108,41 @@ impl DataCell {
         unsafe { Shared::holds_sealed(self) }
     }
 
+    /// A read of this sealed object, listed in [`OPEN`]; `None` when the list is full or a write is open.
+    #[inline]
+    fn kept(&self) -> Option<DataRef<'_>> {
+        // SAFETY: a read; the cell refuses it while a write is open.
+        let data = unsafe { self.0.try_borrow_unguarded() }.ok()?;
+        let me = self as *const DataCell;
+        OPEN.with(|(len, list)| {
+            let n = len.get();
+            if n == OPEN_MAX {
+                return None;
+            }
+            // SAFETY: only this thread touches its list, and nothing here calls out.
+            unsafe { (*list.get())[n] = me as usize };
+            len.set(n + 1);
+            Some(DataRef::Kept(data, me))
+        })
+    }
+
+    /// Whether this thread has a read of this object open without a count.
+    #[inline]
+    fn read_open(&self) -> bool {
+        let me = self as *const DataCell as usize;
+        OPEN.with(|(len, list)| {
+            // SAFETY: only this thread touches its list.
+            let list = unsafe { &*list.get() };
+            list[..len.get()].contains(&me)
+        })
+    }
+
     #[inline]
     pub fn borrow(&self) -> DataRef<'_> {
         if self.sealed() {
-            // SAFETY: reads only, and no write is open (checked).
-            return DataRef::Kept(
-                unsafe { self.0.try_borrow_unguarded() }.expect("an object read while it is written"),
-            );
+            if let Some(read) = self.kept() {
+                return read;
+            }
         }
         DataRef::Counted(self.0.borrow())
     }
@@ -93,19 +150,28 @@ impl DataCell {
     #[inline]
     pub fn try_borrow(&self) -> Result<DataRef<'_>, std::cell::BorrowError> {
         if self.sealed() {
-            // SAFETY: as for `borrow`.
-            return unsafe { self.0.try_borrow_unguarded() }.map(DataRef::Kept);
+            if let Some(read) = self.kept() {
+                return Ok(read);
+            }
         }
         self.0.try_borrow().map(DataRef::Counted)
     }
 
     #[inline]
     pub fn borrow_mut(&self) -> std::cell::RefMut<'_, Data> {
+        if self.sealed() && self.read_open() {
+            panic!("already borrowed: an object written while it is read");
+        }
         self.0.borrow_mut()
     }
 
     #[inline]
     pub fn try_borrow_mut(&self) -> Result<std::cell::RefMut<'_, Data>, std::cell::BorrowMutError> {
+        if self.sealed() && self.read_open() {
+            // The cell's own refusal: a counted read held while asking.
+            let _read = self.0.borrow();
+            return self.0.try_borrow_mut();
+        }
         self.0.try_borrow_mut()
     }
 
@@ -1374,5 +1440,51 @@ mod size {
         assert!(std::mem::size_of::<Kind>() <= 32);
         assert!(std::mem::size_of::<Props>() <= 32);
         assert!(std::mem::size_of::<Data>() <= 88);
+    }
+}
+
+#[cfg(test)]
+mod sealed_reads {
+    use super::*;
+
+    fn object() -> O {
+        O(Shared::new(DataCell::new(Data {
+            kind: Kind::Plain,
+            props: Default::default(),
+            proto: None,
+            mark: Cell::new(0),
+            attrs: None,
+            bits: Cell::new(PLACE),
+        })))
+    }
+
+    /// A read of a sealed object writes nothing to it, and a write while it is open is refused as a counted one is.
+    #[test]
+    fn a_write_is_refused_while_a_sealed_object_is_read() {
+        let o = object();
+        Shared::seal(&o.0);
+        let other = object();
+        Shared::seal(&other.0);
+        {
+            let read = o.0.borrow();
+            assert!(matches!(read, DataRef::Kept(..)));
+            assert!(o.0.try_borrow_mut().is_err());
+            // Another object is not this one's read.
+            drop(other.0.try_borrow_mut().expect("another object is written"));
+            let again = o.0.borrow();
+            drop(read);
+            assert!(o.0.try_borrow_mut().is_err());
+            drop(again);
+        }
+        drop(o.0.try_borrow_mut().expect("written once no read is open"));
+        let read = o.0.borrow();
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(o.0.borrow_mut())));
+        assert!(refused.is_err());
+        drop(read);
+        // An object not sealed is counted as before.
+        let plain = object();
+        let read = plain.0.borrow();
+        assert!(matches!(read, DataRef::Counted(_)));
+        assert!(plain.0.try_borrow_mut().is_err());
     }
 }
