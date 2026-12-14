@@ -24,7 +24,8 @@ const USAGE: &str = "usage:
   lyite build [app dir | build.json] [--allow-problems] [--max-memory <MB>]
   lyite dev   [app dir] [--listen host:port]
   lyite serve <app dir> [--allow-problems] [--listen host:port] [--timeout seconds] [--origin url] [--fetch-base url] [--fetch-allow host[:port],...] [--fetch-timeout seconds] [--fetch-ca file.pem]
-  lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--max-shared-bytes n] [--write-token-file path] [--program program.json] [--program-env env.json]";
+  lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--max-shared-bytes n] [--write-token-file path] [--program program.json] [--program-env env.json]
+  lyite parent --program program.json [--program-env env.json] [--warm request]... [--read-all]   (orders on standard input)";
 
 fn render(dir: &str, template: &str, data_path: &str) -> Result<(lyite::Renderer, serde_json::Value, String), String> {
     let renderer = lyite::Renderer::builder()
@@ -330,102 +331,133 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         }
         ("serve", [dir, rest @ ..]) => {
             lyite::alloc::return_memory_to_system();
-            let app = std::path::Path::new(dir);
-            let is_app = lyite::app::is_app(app);
-            let mut options = ServeOptions {
-                templates: dir.into(),
-                ..ServeOptions::default()
-            };
-            let mut fetch = lyite::fetch::Policy::new(std::time::Duration::from_secs(5), 8 << 20);
-            if is_app {
-                if lyite::app::is_stale(app) {
-                    lyite::app::build(app, rest.iter().any(|a| a == "--allow-problems"))?;
-                }
-                options.templates = app.join(lyite::app::OUT).join("no-templates");
-                options.program = Some(app.join(lyite::app::OUT).join("program.json"));
-                options.app = Some(lyite::app::site::Site::load(app)?);
-                options.listen = "127.0.0.1:3000".into();
-            }
-            let mut flags = rest.iter();
-            while let Some(flag) = flags.next() {
-                let mut value = || flags.next().cloned().ok_or(format!("{flag} needs a value"));
-                match flag.as_str() {
-                    "--allow-problems" => {}
-                    "--listen" => options.listen = value()?,
-                    "--max-connections" => {
-                        options.max_connections = value()?.parse().map_err(|_| "--max-connections must be a number")?
-                    }
-                    "--timeout" => {
-                        let seconds: f64 = value()?.parse().map_err(|_| "--timeout must be a number of seconds")?;
-                        options.request_timeout = std::time::Duration::from_secs_f64(seconds.max(0.1));
-                    }
-                    "--max-body" => options.max_body = value()?.parse().map_err(|_| "--max-body must be a number")?,
-                    "--watch" => options.watch = true,
-                    "--pages" => options.pages = Some(value()?.into()),
-                    "--write-token-file" => {
-                        let file = value()?;
-                        let token = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
-                        options.write_token = Some(token.trim().to_string());
-                    }
-                    "--max-shared-bytes" => {
-                        options.max_shared_bytes =
-                            value()?.parse().map_err(|_| "--max-shared-bytes must be a number")?
-                    }
-                    "--max-results" => {
-                        options.max_results = value()?.parse().map_err(|_| "--max-results must be a number")?
-                    }
-                    "--socket-mode" => {
-                        let mode = value()?;
-                        options.socket_mode = Some(
-                            u32::from_str_radix(mode.trim_start_matches("0o"), 8)
-                                .ok()
-                                .filter(|m| *m <= 0o777)
-                                .ok_or("--socket-mode takes octal permission bits, like 666")?,
-                        )
-                    }
-                    "--fetch-base" => fetch.base = Some(value()?),
-                    "--fetch-allow" => fetch.allow.extend(
-                        value()?
-                            .split(',')
-                            .map(|h| h.trim().to_string())
-                            .filter(|h| !h.is_empty()),
-                    ),
-                    "--fetch-timeout" => {
-                        let seconds: f64 = value()?
-                            .parse()
-                            .map_err(|_| "--fetch-timeout must be a number of seconds")?;
-                        fetch.timeout = std::time::Duration::from_secs_f64(seconds.max(0.1));
-                    }
-                    "--fetch-ca" => {
-                        let file = value()?;
-                        let text = std::fs::read(&file).map_err(|e| format!("{file}: {e}"))?;
-                        fetch
-                            .ca
-                            .extend(lyite::fetch::read_pem_certificates(&text).map_err(|e| format!("{file}: {e}"))?);
-                    }
-                    "--origin" => options.origin = Some(value()?),
-                    "--program" => options.program = Some(value()?.into()),
-                    "--program-env" => {
-                        let file = value()?;
-                        let text = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
-                        options.program_env = serde_json::from_str(&text).map_err(|e| format!("{file}: {e}"))?;
-                    }
-                    "--mount" => {
-                        let mount = value()?;
-                        let (prefix, dir) = mount.split_once('=').ok_or("--mount takes prefix=dir")?;
-                        options.mounts.push((prefix.to_string(), dir.into()));
-                    }
-                    other => return Err(format!("unknown flag {other}\n{USAGE}")),
-                }
-            }
-            if fetch.base.is_some() || !fetch.allow.is_empty() {
-                options.fetch = Some(fetch);
-            }
-            serve(options)?;
+            serve(serve_options(dir, rest)?)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        ("parent", rest) => {
+            lyite::alloc::return_memory_to_system();
+            lyite::parent::run(&parent_options(rest)?, &|args: &[String]| match args {
+                [serve, dir, rest @ ..] if serve == "serve" => serve_options(dir, rest),
+                _ => Err("a server is started with serve <dir> [flags], as `lyite serve` takes them".into()),
+            })?;
             Ok(ExitCode::SUCCESS)
         }
         _ => Err(USAGE.into()),
     }
+}
+
+/// The options of `lyite serve <dir> [flags]`.
+fn serve_options(dir: &str, rest: &[String]) -> Result<ServeOptions, String> {
+    let app = std::path::Path::new(dir);
+    let is_app = lyite::app::is_app(app);
+    let mut options = ServeOptions {
+        templates: dir.into(),
+        ..ServeOptions::default()
+    };
+    let mut fetch = lyite::fetch::Policy::new(std::time::Duration::from_secs(5), 8 << 20);
+    if is_app {
+        if lyite::app::is_stale(app) {
+            lyite::app::build(app, rest.iter().any(|a| a == "--allow-problems"))?;
+        }
+        options.templates = app.join(lyite::app::OUT).join("no-templates");
+        options.program = Some(app.join(lyite::app::OUT).join("program.json"));
+        options.app = Some(lyite::app::site::Site::load(app)?);
+        options.listen = "127.0.0.1:3000".into();
+    }
+    let mut flags = rest.iter();
+    while let Some(flag) = flags.next() {
+        let mut value = || flags.next().cloned().ok_or(format!("{flag} needs a value"));
+        match flag.as_str() {
+            "--allow-problems" => {}
+            "--listen" => options.listen = value()?,
+            "--max-connections" => {
+                options.max_connections = value()?.parse().map_err(|_| "--max-connections must be a number")?
+            }
+            "--timeout" => {
+                let seconds: f64 = value()?.parse().map_err(|_| "--timeout must be a number of seconds")?;
+                options.request_timeout = std::time::Duration::from_secs_f64(seconds.max(0.1));
+            }
+            "--max-body" => options.max_body = value()?.parse().map_err(|_| "--max-body must be a number")?,
+            "--watch" => options.watch = true,
+            "--pages" => options.pages = Some(value()?.into()),
+            "--write-token-file" => {
+                let file = value()?;
+                let token = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
+                options.write_token = Some(token.trim().to_string());
+            }
+            "--max-shared-bytes" => {
+                options.max_shared_bytes = value()?.parse().map_err(|_| "--max-shared-bytes must be a number")?
+            }
+            "--max-results" => options.max_results = value()?.parse().map_err(|_| "--max-results must be a number")?,
+            "--socket-mode" => {
+                let mode = value()?;
+                options.socket_mode = Some(
+                    u32::from_str_radix(mode.trim_start_matches("0o"), 8)
+                        .ok()
+                        .filter(|m| *m <= 0o777)
+                        .ok_or("--socket-mode takes octal permission bits, like 666")?,
+                )
+            }
+            "--fetch-base" => fetch.base = Some(value()?),
+            "--fetch-allow" => fetch.allow.extend(
+                value()?
+                    .split(',')
+                    .map(|h| h.trim().to_string())
+                    .filter(|h| !h.is_empty()),
+            ),
+            "--fetch-timeout" => {
+                let seconds: f64 = value()?
+                    .parse()
+                    .map_err(|_| "--fetch-timeout must be a number of seconds")?;
+                fetch.timeout = std::time::Duration::from_secs_f64(seconds.max(0.1));
+            }
+            "--fetch-ca" => {
+                let file = value()?;
+                let text = std::fs::read(&file).map_err(|e| format!("{file}: {e}"))?;
+                fetch
+                    .ca
+                    .extend(lyite::fetch::read_pem_certificates(&text).map_err(|e| format!("{file}: {e}"))?);
+            }
+            "--origin" => options.origin = Some(value()?),
+            "--program" => options.program = Some(value()?.into()),
+            "--program-env" => {
+                let file = value()?;
+                let text = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
+                options.program_env = serde_json::from_str(&text).map_err(|e| format!("{file}: {e}"))?;
+            }
+            "--mount" => {
+                let mount = value()?;
+                let (prefix, dir) = mount.split_once('=').ok_or("--mount takes prefix=dir")?;
+                options.mounts.push((prefix.to_string(), dir.into()));
+            }
+            other => return Err(format!("unknown flag {other}\n{USAGE}")),
+        }
+    }
+    if fetch.base.is_some() || !fetch.allow.is_empty() {
+        options.fetch = Some(fetch);
+    }
+    Ok(options)
+}
+
+/// The options of `lyite parent [flags]`.
+fn parent_options(rest: &[String]) -> Result<lyite::parent::Options, String> {
+    let mut options = lyite::parent::Options::default();
+    let mut flags = rest.iter();
+    while let Some(flag) = flags.next() {
+        let mut value = || flags.next().cloned().ok_or(format!("{flag} needs a value"));
+        match flag.as_str() {
+            "--program" => options.program = Some(value()?.into()),
+            "--program-env" => {
+                let file = value()?;
+                let text = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
+                options.program_env = serde_json::from_str(&text).map_err(|e| format!("{file}: {e}"))?;
+            }
+            "--warm" => options.warm.push(value()?.into()),
+            "--read-all" => options.read_all = true,
+            other => return Err(format!("unknown flag {other}\n{USAGE}")),
+        }
+    }
+    Ok(options)
 }
 
 fn main() -> ExitCode {

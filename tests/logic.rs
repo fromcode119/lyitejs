@@ -705,3 +705,51 @@ fn a_module_value_is_made_again_by_a_second_world_after_the_first_let_its_initia
         }
     }
 }
+
+#[test]
+fn a_program_is_added_to_the_prelude_it_is_built_against() {
+    let dir = std::env::temp_dir().join(format!("lyite-add-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let word =
+        json!({ "fn": { "params": [], "body": [{ "k": "ret", "v": { "k": "lit", "v": "from the prelude" } }] } });
+    let hello = json!({ "fn": {
+        "params": [{ "pat": { "k": "id", "n": "x" } }],
+        "body": [{ "k": "ret", "v": { "k": "call", "f": { "k": "ref", "id": "p#word@0" }, "a": [] } }]
+    } });
+    let write = |name: &str, program: Value| std::fs::write(dir.join(name), program.to_string()).unwrap();
+    write(
+        "prelude.json",
+        json!({ "version": 1, "entries": {}, "globals": { "p#word@0": word } }),
+    );
+    write(
+        "app.json",
+        json!({ "version": 1, "link": "prelude.json", "entries": { "hello": "a#hello@0" }, "globals": { "a#hello@0": hello } }),
+    );
+    write(
+        "alone.json",
+        json!({ "version": 1, "entries": { "hello": "o#hello@0" }, "globals": { "o#hello@0": hello } }),
+    );
+    write(
+        "clash.json",
+        json!({ "version": 1, "link": "prelude.json", "entries": {}, "globals": { "p#word@0": word } }),
+    );
+    let host = Host {
+        env: json!({}),
+        now: 0.0,
+    };
+    let base = Logic::from_file(dir.join("prelude.json")).unwrap();
+    let world = base.world(&json!({}));
+    let alone = base.add(dir.join("alone.json")).unwrap_err();
+    assert!(alone.contains("not built against a loaded program"), "{alone}");
+    let clash = base.add(dir.join("clash.json")).unwrap_err();
+    assert!(clash.contains("declares p#word@0"), "{clash}");
+    base.add(dir.join("app.json")).unwrap();
+    assert_eq!(base.entries(), vec!["hello".to_string()]);
+    // A world made before the program was added runs it once it has grown to it, as a new one does.
+    world.grow(&json!({}));
+    assert_eq!(world.render("hello", &[json!(1)], 0.0).unwrap(), "from the prelude");
+    assert_eq!(base.render("hello", &[json!(1)], &host).unwrap(), "from the prelude");
+    let whole = Logic::from_file(dir.join("app.json")).unwrap();
+    assert_eq!(whole.render("hello", &[json!(1)], &host).unwrap(), "from the prelude");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -6,6 +6,14 @@
 //! a `for` head, a `catch`, a `switch`, a class's static block. Whatever is not laid out (or is laid out wrongly)
 //! falls back to the lookup by name, which the interpreter checks before trusting a position.
 
+thread_local! {
+    /// Whether functions seen are collected to be laid out by a deep read.
+    pub(crate) static DEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The functions seen during a deep read, to be laid out.
+    pub(crate) static SEEN: std::cell::RefCell<Vec<*const Func>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+use super::sealed::Shared;
 use crate::logic::jstr::Str;
 use std::rc::Rc;
 
@@ -15,7 +23,7 @@ use super::value::{Layout, Resolved};
 
 /// Lays out one declaration, when it is first used (`LazyGlobal::get`).
 pub fn global(p: &Program, g: &Global) {
-    let mut r = Resolver::new(Vec::new(), p.places.clone());
+    let mut r = Resolver::new(Vec::new(), p.places());
     if let Some(e) = &*g.init.borrow() {
         r.expr(e);
     }
@@ -29,7 +37,7 @@ pub fn global(p: &Program, g: &Global) {
 
 /// Lays out the expressions of a module's `inits` or `effects`, when they are first used.
 pub fn exprs(p: &Program, list: &[E]) {
-    let mut r = Resolver::new(Vec::new(), p.places.clone());
+    let mut r = Resolver::new(Vec::new(), p.places());
     for e in list {
         r.expr(e);
     }
@@ -39,7 +47,7 @@ struct Resolver {
     index: Rc<super::image::Places>,
     /// The layouts of the scopes around the code being walked, outermost first; only those that declare names,
     /// because only those become scopes.
-    stack: Vec<Rc<Layout>>,
+    stack: Vec<Shared<Layout>>,
     /// The scopes as they are now, for the functions found here (shared by those in the same scopes); `None` when
     /// they have changed since it was made.
     context: Option<Rc<Context>>,
@@ -125,7 +133,7 @@ fn body_names(body: &[S], out: &mut Vec<Str>) {
 }
 
 impl Resolver {
-    fn new(stack: Vec<Rc<Layout>>, index: Rc<super::image::Places>) -> Resolver {
+    fn new(stack: Vec<Shared<Layout>>, index: Rc<super::image::Places>) -> Resolver {
         Resolver {
             stack,
             index,
@@ -159,7 +167,7 @@ impl Resolver {
             }
             _ => names,
         };
-        let layout = Rc::new(Layout {
+        let layout = Shared::new_kept(Layout {
             names: names.into_boxed_slice(),
         });
         let _ = lay.set(layout.clone());
@@ -248,6 +256,10 @@ impl Resolver {
             })
             .clone();
         f.set_context(Some(context));
+        if DEEP.with(|d| d.get()) {
+            // Laid out once the scopes around it are, by whoever asked for the deep read.
+            SEEN.with(|s| s.borrow_mut().push(f as *const Func));
+        }
     }
 
     fn func_now(&mut self, f: &Func, params: &[Param], body: &[S]) {

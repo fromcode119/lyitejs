@@ -16,7 +16,6 @@ mod run;
 use crate::logic::jstr::Str;
 use crate::logic::sealed::Shared;
 use std::cell::{Cell, OnceCell};
-use std::rc::Rc;
 
 pub use plan::{enabled, plan, Plan};
 
@@ -48,7 +47,7 @@ pub(crate) enum K {
     Name(&'static Str),
     /// A name asked about with `typeof`, and where the loader found it, if it did.
     TypeName(&'static Str, &'static OnceCell<Resolved>),
-    Func(&'static Rc<Func>),
+    Func(&'static crate::logic::sealed::Shared<Func>),
     /// A binary operator: what it computes, and its text for the general case.
     BinOp(OpCode, &'static str),
     /// A node for an error message, or the place an assignment writes.
@@ -80,7 +79,7 @@ pub(crate) enum Exit {
 }
 
 /// The keys of an object literal, and the shape every object made there has, once worked out.
-pub(crate) type ShapeK = (Box<[Str]>, OnceCell<Option<Rc<super::props::Shape>>>);
+pub(crate) type ShapeK = (Box<[Str]>, OnceCell<Option<super::sealed::Shared<super::props::Shape>>>);
 
 /// A property name written in the code and the cache of the place that reads it.
 pub(crate) struct KeyCache {
@@ -294,7 +293,7 @@ pub(crate) struct Code {
     /// The register of the rest parameter's array.
     pub rest: Option<u32>,
     /// The layout of the scope a call makes for the names kept in one; `None` when the function keeps none.
-    pub layout: Option<Rc<Layout>>,
+    pub layout: Option<crate::logic::sealed::Shared<Layout>>,
     /// The scope of a call that returned with nothing keeping it, for the next call.
     pub spare: Cell<Option<Shared<Scope>>>,
 }
@@ -318,6 +317,13 @@ pub(crate) enum Pending {
     Known(super::builtins::Group, &'static str),
 }
 
+/// Emits the machine code of `func` now, if the machine runs it, rather than at its first call.
+pub(crate) fn prepare(func: &Func) {
+    if let Some(plan) = func.vm.get() {
+        plan.code.get_or_init(|| Box::new(emit::code(func, plan)));
+    }
+}
+
 /// A call of `clo`, which the machine runs, with its arguments (taken from the list).
 pub(crate) fn invoke(it: &Interp<'_>, clo: &Closure, this: V, args: &mut [V]) -> R<V> {
     let plan = clo.func.vm.get().expect("a function the machine runs");
@@ -339,7 +345,7 @@ pub(crate) fn invoke(it: &Interp<'_>, clo: &Closure, this: V, args: &mut [V]) ->
         unsafe { *regs.add(r as usize) = V::Obj(O::new(Kind::Array(rest), None)) };
     }
     let scope = match &code.layout {
-        Some(l) => match code.spare.take() {
+        Some(l) => match crate::logic::spare_take(&code.spare) {
             Some(s) => Scope::reuse(s, &clo.env),
             None => Scope::with_layout(&clo.env, l),
         },
@@ -358,7 +364,7 @@ pub(crate) fn invoke(it: &Interp<'_>, clo: &Closure, this: V, args: &mut [V]) ->
     drop(frame);
     if code.layout.is_some() {
         if let Some(s) = Scope::recycle(cx.scope) {
-            code.spare.set(Some(s));
+            crate::logic::spare_put(&code.spare, s);
         }
     }
     result

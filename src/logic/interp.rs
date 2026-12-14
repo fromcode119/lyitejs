@@ -209,6 +209,18 @@ impl<'p> Interp<'p> {
             .map_err(|e| Ctl::Throw(self.error("SyntaxError", &format!("data in the program: {e}"))))
     }
 
+    /// Gives `process.env` the values of `env` in place of those it has: the same object, so what holds it sees them.
+    pub fn replace_env(&self, env: &serde_json::Value) {
+        if let V::Obj(o) = &self.env {
+            o.0.borrow_mut().props = Default::default();
+        }
+        if let Some(values) = env.as_object() {
+            for (k, v) in values {
+                let _ = self.set(&self.env, k, V::from_json(v));
+            }
+        }
+    }
+
     pub fn new(prog: &'p Program, env: V, now: f64) -> Self {
         Interp {
             prog,
@@ -426,7 +438,7 @@ impl<'p> Interp<'p> {
         v
     }
 
-    pub fn closure(&self, func: &Rc<Func>, cx: &Cx) -> V {
+    pub fn closure(&self, func: &Shared<Func>, cx: &Cx) -> V {
         let this = if func.arrow { Some(cx.this.clone()) } else { None };
         Scope::capture(&cx.scope);
         self.func_object(Closure {
@@ -453,7 +465,7 @@ impl<'p> Interp<'p> {
         };
         let prototype = O::new(Kind::Plain, parent_proto);
         Scope::capture(&cx.scope);
-        let data = Rc::new(ClassData {
+        let data = Shared::new(ClassData {
             cls: c.clone(),
             env: cx.scope.clone(),
             parent: parent.clone(),
@@ -487,7 +499,7 @@ impl<'p> Interp<'p> {
             };
             prototype.0.borrow_mut().props.insert(
                 super::props::intern(g),
-                Slot::accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None),
+                Slot::accessor(Some(V::Obj(O::new(Kind::Func(Shared::new(clo)), None))), None),
             );
         }
         for (m, f) in &c.statics {
@@ -508,7 +520,7 @@ impl<'p> Interp<'p> {
             };
             class_obj.0.borrow_mut().props.insert(
                 super::props::intern(g),
-                Slot::accessor(Some(V::Obj(O::new(Kind::Func(Rc::new(clo)), None))), None),
+                Slot::accessor(Some(V::Obj(O::new(Kind::Func(Shared::new(clo)), None))), None),
             );
         }
         // A setter joins the getter of the same name, if there is one.
@@ -520,7 +532,7 @@ impl<'p> Interp<'p> {
                     this: None,
                     home: Some(home.clone()),
                 };
-                let set = V::Obj(O::new(Kind::Func(Rc::new(clo)), None));
+                let set = V::Obj(O::new(Kind::Func(Shared::new(clo)), None));
                 let get = match home.own(n) {
                     Some(Slot::Accessor(a)) => a.0,
                     _ => None,
@@ -545,7 +557,7 @@ impl<'p> Interp<'p> {
             let slot = match &*m.kind {
                 "m" => Slot::Data(self.func_object(clo)),
                 kind => {
-                    let f = V::Obj(O::new(Kind::Func(Rc::new(clo)), None));
+                    let f = V::Obj(O::new(Kind::Func(Shared::new(clo)), None));
                     let (get, set) = match home.own(&key) {
                         Some(Slot::Accessor(a)) => *a,
                         _ => (None, None),
@@ -927,7 +939,7 @@ impl<'p> Interp<'p> {
             // A plain name the loader placed in this very scope: its slot, as `bind` would write it.
             if let Pat::Id { r, .. } = &p.pat {
                 if let Some(r) = r.get() {
-                    if r.hops == 0 && Rc::ptr_eq(&cx.scope.layout, &r.layout) {
+                    if r.hops == 0 && crate::logic::sealed::Shared::ptr_eq(&cx.scope.layout, &r.layout) {
                         cx.scope.slots.borrow_mut()[r.slot as usize] = Some(v);
                         continue;
                     }
@@ -946,7 +958,7 @@ impl<'p> Interp<'p> {
                 if declare {
                     // The loader found the slot in this very scope: write it without searching the names.
                     match r.get() {
-                        Some(r) if r.hops == 0 && Rc::ptr_eq(&cx.scope.layout, &r.layout) => {
+                        Some(r) if r.hops == 0 && crate::logic::sealed::Shared::ptr_eq(&cx.scope.layout, &r.layout) => {
                             cx.scope.slots.borrow_mut()[r.slot as usize] = Some(v);
                         }
                         _ => cx.scope.declare(n, v),
@@ -1458,15 +1470,21 @@ impl<'p> Interp<'p> {
             // A primitive is shared by every world; an object belongs to this one, so no other world can change it.
             E::Lit(Lit::Prim(v)) => Ok(v.clone()),
             E::Lit(l) => {
-                let made = match l {
+                // Found by address first: taking a hold on the literal only to look it up would write its count.
+                let key = match l {
                     Lit::Prim(v) => return Ok(v.clone()),
-                    Lit::Text(t) | Lit::File(t) => Made::Text(t.clone()),
-                    Lit::Data(d) => Made::Data(d.clone()),
+                    Lit::Text(t) | Lit::File(t) => Rc::as_ptr(t) as *const u8 as usize,
+                    Lit::Data(d) => Rc::as_ptr(d) as usize,
                 };
-                let key = made.key();
                 if let Some((o, _)) = self.lits.borrow().get(&key) {
                     return Ok(o.clone());
                 }
+                let made = match l {
+                    Lit::Text(t) | Lit::File(t) => Made::Text(t.clone()),
+                    Lit::Data(d) => Made::Data(d.clone()),
+                    Lit::Prim(_) => unreachable!(),
+                };
+                debug_assert_eq!(made.key(), key);
                 let o = match l {
                     Lit::Text(text) => V::from_json(&self.data(text)?),
                     Lit::File(file) => {
@@ -1691,7 +1709,7 @@ impl<'p> Interp<'p> {
                                 this: None,
                                 home: None,
                             };
-                            let f = V::Obj(O::new(Kind::Func(Rc::new(clo)), None));
+                            let f = V::Obj(O::new(Kind::Func(Shared::new(clo)), None));
                             // `get x()` and `set x(v)` of one literal make one property with both.
                             let (mut get, mut set) = match o.0.borrow().props.get(&k) {
                                 Some(Slot::Accessor(a)) => (**a).clone(),
@@ -3409,7 +3427,7 @@ impl<'p> Interp<'p> {
     /// statements run, in source order.
     /// Runs the top-level statements of the modules an entry imports, once each, as evaluating them would.
     pub fn boot(&self, entry: &str) -> R<()> {
-        let Some(order) = self.prog.boot.get(entry) else {
+        let Some(order) = self.prog.boot_of(entry) else {
             return Ok(());
         };
         let cx = Cx {
@@ -3422,7 +3440,7 @@ impl<'p> Interp<'p> {
             if !self.evaluated.borrow_mut().insert(id.to_string()) {
                 continue;
             }
-            let Some(list) = self.prog.effects(id) else {
+            let Some(list) = self.prog.effects(&id) else {
                 continue;
             };
             self.booting.set(self.booting.get() + 1);

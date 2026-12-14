@@ -275,53 +275,57 @@ impl Program {
                 // thread keeps the small blocks its renders free, for reuse.
                 crate::alloc::keep_freed_blocks();
                 let world = logic.world(&env);
-                let mut entries: Vec<String> = logic.entries().map(str::to_string).collect();
+                let mut entries: Vec<String> = logic.entries();
                 entries.sort();
                 let _ = ready.send(Ok(entries));
-                // Whether the thread has worked since it last rested.
-                let mut worked = false;
-                loop {
-                    let job = if worked {
-                        match queue.recv_timeout(REST_AFTER) {
-                            Ok(job) => job,
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                world.rest();
-                                worked = false;
-                                continue;
-                            }
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        }
-                    } else {
-                        match queue.recv() {
-                            Ok(job) => job,
-                            Err(mpsc::RecvError) => break,
-                        }
-                    };
-                    // A request that stopped waiting (it was answered 503) is not rendered.
-                    if job.answer.send(Progress::Started).is_ok() {
-                        let answer = match job.work {
-                            Work::Render { entry, body } => match world.render_body(&entry, &body, clock_now) {
-                                Ok(html) => Progress::Done(Ok(html)),
-                                Err(crate::logic::Unrendered::NotKept(name)) => Progress::NotKept(name),
-                                Err(crate::logic::Unrendered::Failed(message)) => Progress::Done(Err(message)),
-                                Err(crate::logic::Unrendered::Rejected(message)) => Progress::Rejected(message),
-                            },
-                            Work::Keep { name, body } => match world.keep_body(&name, &body) {
-                                Ok(()) => Progress::Kept,
-                                Err(message) => Progress::Rejected(message),
-                            },
-                        };
-                        let _ = job.answer.send(answer);
-                        world.collect_if_grown();
-                        worked = true;
-                    }
-                }
+                run_loop(&world, queue);
             })
             .map_err(|e| format!("cannot start the program's thread: {e}"))?;
         let entries = started
             .recv()
             .map_err(|_| "the program's thread stopped while loading".to_string())??;
         Ok(Program { jobs, entries })
+    }
+}
+
+fn run_loop(world: &crate::logic::World<'_>, queue: mpsc::Receiver<Job>) {
+    // Whether the thread has worked since it last rested.
+    let mut worked = false;
+    loop {
+        let job = if worked {
+            match queue.recv_timeout(REST_AFTER) {
+                Ok(job) => job,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    world.rest();
+                    worked = false;
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match queue.recv() {
+                Ok(job) => job,
+                Err(mpsc::RecvError) => break,
+            }
+        };
+        // A request that stopped waiting (it was answered 503) is not rendered.
+        if job.answer.send(Progress::Started).is_ok() {
+            let answer = match job.work {
+                Work::Render { entry, body } => match world.render_body(&entry, &body, clock_now) {
+                    Ok(html) => Progress::Done(Ok(html)),
+                    Err(crate::logic::Unrendered::NotKept(name)) => Progress::NotKept(name),
+                    Err(crate::logic::Unrendered::Failed(message)) => Progress::Done(Err(message)),
+                    Err(crate::logic::Unrendered::Rejected(message)) => Progress::Rejected(message),
+                },
+                Work::Keep { name, body } => match world.keep_body(&name, &body) {
+                    Ok(()) => Progress::Kept,
+                    Err(message) => Progress::Rejected(message),
+                },
+            };
+            let _ = job.answer.send(answer);
+            world.collect_if_grown();
+            worked = true;
+        }
     }
 }
 
@@ -1096,13 +1100,121 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
     if let Some(policy) = &options.fetch {
         crate::fetch::set_policy(policy.clone());
     }
-    let state = Arc::new(RwLock::new(load(&options)?));
-    let shared = Arc::new(RwLock::new(Shared::default()));
-    let pages: Arc<Pages> = Arc::new(RwLock::new(load_pages(&options)?));
     let program: Option<Arc<Program>> = match &options.program {
         Some(file) => Some(Arc::new(Program::start(file, options.program_env.clone())?)),
         None => None,
     };
+    serve_rest(options, program)
+}
+
+/// A program loaded, run and read whole by a process that others are made from (`lyite parent`), so that each of
+/// them starts with it and shares its memory instead of loading it again ([`serve_from`]).
+pub struct Base {
+    logic: &'static crate::logic::Logic,
+    world: crate::logic::World<'static>,
+    file: PathBuf,
+}
+
+impl Base {
+    /// Loads `file` with `env` as its `process.env`, answers each request of `warm` once (a file holding a request
+    /// line, `POST /logic/<entry>` or `PUT /shared/<name>`, then the body), so what the first render makes is made
+    /// here, and with `read_all` reads the rest of the program ([`crate::logic::Logic::read_all`]).
+    pub fn load(file: &Path, env: &serde_json::Value, warm: &[PathBuf], read_all: bool) -> Result<Base, String> {
+        // Kept for the life of the process, as is everything made from it: what is read of the program here is sealed.
+        let _kept = crate::logic::KeepRead::start();
+        crate::alloc::keep_freed_blocks();
+        let logic: &'static crate::logic::Logic = Box::leak(Box::new(crate::logic::Logic::from_file(file)?));
+        let world = logic.world(env);
+        for request in warm {
+            let text = std::fs::read(request).map_err(|e| format!("{}: {e}", request.display()))?;
+            let split = text.iter().position(|&b| b == b'\n').unwrap_or(text.len());
+            let line = String::from_utf8_lossy(&text[..split]).to_string();
+            let body = text.get(split + 1..).unwrap_or_default();
+            match line.split_once(' ') {
+                Some(("POST", path)) if path.starts_with("/logic/") => {
+                    world
+                        .render_body(&path["/logic/".len()..], body, clock_now)
+                        .map_err(|e| {
+                            format!(
+                                "{}: {}",
+                                request.display(),
+                                match e {
+                                    crate::logic::Unrendered::Failed(m)
+                                    | crate::logic::Unrendered::Rejected(m)
+                                    | crate::logic::Unrendered::NotKept(m) => m,
+                                }
+                            )
+                        })?;
+                }
+                Some(("PUT", path)) if path.starts_with("/shared/") => {
+                    world
+                        .keep_body(&path["/shared/".len()..], body)
+                        .map_err(|e| format!("{}: {e}", request.display()))?;
+                }
+                _ => {
+                    return Err(format!(
+                        "{}: the first line is not POST /logic/<entry> or PUT /shared/<name>",
+                        request.display()
+                    ))
+                }
+            }
+            world.collect_if_grown();
+        }
+        if read_all {
+            logic.read_all();
+        }
+        // Everything held now is kept for the life of the process: sealed, servers made from it read it without
+        // writing it.
+        world.seal();
+        world.rest();
+        Ok(Base {
+            logic,
+            world,
+            file: file.to_path_buf(),
+        })
+    }
+}
+
+/// [`serve`] in a process made from one holding `base`: the program of `options` is added to the base's, which it
+/// shares; one not built on what the base loaded is loaded on its own, as by [`serve`]. Call it on the process's only
+/// thread.
+pub fn serve_from(base: &Base, options: ServeOptions) -> Result<(), String> {
+    // The code the base ran is shared with every process made from it: a call keeps no spare scope in it.
+    crate::logic::FROZEN.store(true, Ordering::Relaxed);
+    let Some(file) = options.program.clone() else {
+        return serve(options);
+    };
+    if file != base.file {
+        if let Err(message) = base.logic.add(&file) {
+            eprintln!("lyite: {message}; loading {} on its own", file.display());
+            return serve(options);
+        }
+    }
+    if let Some(policy) = &options.fetch {
+        crate::fetch::set_policy(policy.clone());
+    }
+    base.world.grow(&options.program_env);
+    let mut entries: Vec<String> = base.logic.entries();
+    entries.sort();
+    let (jobs, queue) = mpsc::sync_channel::<Job>(MAX_QUEUED);
+    let program = Arc::new(Program { jobs, entries });
+    std::thread::Builder::new()
+        .name("serve".into())
+        .spawn(move || {
+            if let Err(message) = serve_rest(options, Some(program)) {
+                eprintln!("{message}");
+            }
+            std::process::exit(1)
+        })
+        .map_err(|e| format!("cannot start the server's thread: {e}"))?;
+    run_loop(&base.world, queue);
+    Ok(())
+}
+
+fn serve_rest(options: ServeOptions, program: Option<Arc<Program>>) -> Result<(), String> {
+    let state = Arc::new(RwLock::new(load(&options)?));
+    let shared = Arc::new(RwLock::new(Shared::default()));
+    let pages: Arc<Pages> = Arc::new(RwLock::new(load_pages(&options)?));
     let listener = Listener::bind(&options.listen, options.socket_mode)?;
     let options = Arc::new(options);
     let open = Arc::new(AtomicUsize::new(0));

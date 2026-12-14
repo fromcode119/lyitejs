@@ -551,7 +551,8 @@ fn fingerprint(text: &[u8]) -> u64 {
 /// program's own when it has it, a prelude's otherwise, as the program's own declaration comes first.
 #[derive(Default)]
 pub struct Places {
-    images: Vec<Image>,
+    /// The program files, the deepest prelude first and the program last.
+    images: Vec<Rc<Image>>,
     /// Where each image's entries begin among all of them, per table.
     bases: [Vec<usize>; TABLES],
     totals: [usize; TABLES],
@@ -559,6 +560,10 @@ pub struct Places {
 
 impl Places {
     pub fn new(images: Vec<Image>) -> Places {
+        Places::of(images.into_iter().map(Rc::new).collect())
+    }
+
+    fn of(images: Vec<Rc<Image>>) -> Places {
         let mut bases: [Vec<usize>; TABLES] = Default::default();
         let mut totals = [0; TABLES];
         for t in [Table::Globals, Table::Modules, Table::Inits, Table::Effects] {
@@ -570,7 +575,18 @@ impl Places {
         Places { images, bases, totals }
     }
 
-    pub fn images(&self) -> &[Image] {
+    /// These places and `more` after them: every entry these have keeps its place.
+    pub fn with(&self, more: Vec<Image>) -> Places {
+        Places::of(
+            self.images
+                .iter()
+                .cloned()
+                .chain(more.into_iter().map(Rc::new))
+                .collect(),
+        )
+    }
+
+    pub fn images(&self) -> &[Rc<Image>] {
         &self.images
     }
 
@@ -579,11 +595,13 @@ impl Places {
         self.totals[table as usize]
     }
 
-    /// The place among all entries of `table` of the one named `name`.
+    /// The place among all entries of `table` of the one named `name`: the program's own first, then each prelude's,
+    /// the nearest first, so a program can stand in for what a prelude declares.
     pub fn find(&self, table: Table, name: &str) -> Option<usize> {
         self.images
             .iter()
             .enumerate()
+            .rev()
             .find_map(|(k, image)| image.find(table, name).map(|j| self.bases[table as usize][k] + j))
     }
 

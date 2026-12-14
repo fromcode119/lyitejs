@@ -15,6 +15,7 @@ pub mod app;
 pub mod fetch;
 pub mod frozen;
 pub mod logic;
+pub mod parent;
 pub mod program;
 pub mod react;
 pub mod report;

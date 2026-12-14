@@ -5,7 +5,7 @@ description: The lyite command: render, parity, bench, serve, the compiled page 
 
 # Command line
 
-One command line tool, `lyite`, with nine commands: four for templates, three for compiled pages, one for translated apps, and one that says which JavaScript built-ins the runtime has.
+One command line tool, `lyite`, with ten commands: four for templates, three for compiled pages, one for translated apps, one that makes many servers from one process, and one that says which JavaScript built-ins the runtime has.
 
 ## Commands
 
@@ -18,6 +18,7 @@ $ lyite build [app dir | build.json] [--allow-problems] [--max-memory <MB>]  # a
 $ lyite dev   [app dir] [--listen host:port]
 $ lyite serve <app dir> [--listen host:port] [--timeout seconds]
 $ lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--max-shared-bytes n] [--program program.json]
+$ lyite parent --program prelude.json [--program-env env.json] [--warm request]... [--read-all]   # orders on standard input
 $ lyite page        <page dir> [data.json]                    # a compiled page's HTML
 $ lyite page-parity <page dir> <data.json> <expected.html>
 $ lyite page-bench  <page dir> <runs>
@@ -35,6 +36,7 @@ $ lyite builtins <candidates.json|->                               # which of th
 | `parity` | renders and compares with the expected HTML; exits 1 and prints the first difference |
 | `bench` | renders the same page the given number of times and reports the timing |
 | `serve` | runs the HTTP server; see [Server](server.md) |
+| `parent` | loads a program once and makes servers from it on order, each sharing what it loaded (Linux); see [Many servers from one parent](server.md#many-servers-from-one-parent) |
 | `page` | prints a [compiled page](compiled-pages.md)'s HTML, with the data it was published with or with a data file |
 | `page-parity` | renders a compiled page with a data file and compares with the expected HTML |
 | `page-bench` | renders a compiled page the given number of times and reports the timing |

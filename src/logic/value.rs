@@ -42,7 +42,147 @@ impl Clone for V {
 }
 
 #[derive(Clone)]
-pub struct O(pub Shared<RefCell<Data>>);
+pub struct O(pub Shared<DataCell>);
+
+/// What an object holds. Read as a `RefCell` is, except that a read of a sealed object ([`Shared::seal`]) writes
+/// nothing to it: such an object is kept by a world, or by the process a server was made from, and every page it is
+/// on stays as it was. Its open reads are listed by the thread instead ([`OPEN`]), so a write while one is open is
+/// refused as `RefCell` refuses it.
+pub struct DataCell(RefCell<Data>);
+
+/// How many reads of sealed objects a thread lists at once; a read past it is counted in the object, as any other.
+const OPEN_MAX: usize = 32;
+
+thread_local! {
+    /// The sealed objects this thread is reading now, by address, the latest last.
+    static OPEN: (Cell<usize>, std::cell::UnsafeCell<[usize; OPEN_MAX]>) =
+        const { (Cell::new(0), std::cell::UnsafeCell::new([0; OPEN_MAX])) };
+}
+
+/// A read of a [`DataCell`].
+pub enum DataRef<'a> {
+    Counted(std::cell::Ref<'a, Data>),
+    /// A read of a sealed object, listed in [`OPEN`] until it ends.
+    Kept(&'a Data, *const DataCell),
+}
+
+impl std::ops::Deref for DataRef<'_> {
+    type Target = Data;
+    #[inline]
+    fn deref(&self) -> &Data {
+        match self {
+            DataRef::Counted(d) => d,
+            DataRef::Kept(d, _) => d,
+        }
+    }
+}
+
+impl Drop for DataRef<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let DataRef::Kept(_, cell) = self {
+            let cell = *cell as usize;
+            OPEN.with(|(len, list)| {
+                // SAFETY: only this thread touches its list, and nothing here calls out.
+                let list = unsafe { &mut *list.get() };
+                let n = len.get();
+                // Reads end in the order they began, nearly always: the last is looked at first.
+                if let Some(i) = (0..n).rev().find(|&i| list[i] == cell) {
+                    list[i] = list[n - 1];
+                    len.set(n - 1);
+                }
+            });
+        }
+    }
+}
+
+impl DataCell {
+    #[inline]
+    fn new(data: Data) -> DataCell {
+        DataCell(RefCell::new(data))
+    }
+
+    #[inline]
+    fn sealed(&self) -> bool {
+        // SAFETY: a `DataCell` is only ever made inside a `Shared` (`O::new`, `O::plain`).
+        unsafe { Shared::holds_sealed(self) }
+    }
+
+    /// A read of this sealed object, listed in [`OPEN`]; `None` when the list is full or a write is open.
+    #[inline]
+    fn kept(&self) -> Option<DataRef<'_>> {
+        // SAFETY: a read; the cell refuses it while a write is open.
+        let data = unsafe { self.0.try_borrow_unguarded() }.ok()?;
+        let me = self as *const DataCell;
+        OPEN.with(|(len, list)| {
+            let n = len.get();
+            if n == OPEN_MAX {
+                return None;
+            }
+            // SAFETY: only this thread touches its list, and nothing here calls out.
+            unsafe { (*list.get())[n] = me as usize };
+            len.set(n + 1);
+            Some(DataRef::Kept(data, me))
+        })
+    }
+
+    /// Whether this thread has a read of this object open without a count.
+    #[inline]
+    fn read_open(&self) -> bool {
+        let me = self as *const DataCell as usize;
+        OPEN.with(|(len, list)| {
+            // SAFETY: only this thread touches its list.
+            let list = unsafe { &*list.get() };
+            list[..len.get()].contains(&me)
+        })
+    }
+
+    #[inline]
+    pub fn borrow(&self) -> DataRef<'_> {
+        if self.sealed() {
+            if let Some(read) = self.kept() {
+                return read;
+            }
+        }
+        DataRef::Counted(self.0.borrow())
+    }
+
+    #[inline]
+    pub fn try_borrow(&self) -> Result<DataRef<'_>, std::cell::BorrowError> {
+        if self.sealed() {
+            if let Some(read) = self.kept() {
+                return Ok(read);
+            }
+        }
+        self.0.try_borrow().map(DataRef::Counted)
+    }
+
+    #[inline]
+    pub fn borrow_mut(&self) -> std::cell::RefMut<'_, Data> {
+        if self.sealed() && self.read_open() {
+            panic!("already borrowed: an object written while it is read");
+        }
+        self.0.borrow_mut()
+    }
+
+    #[inline]
+    pub fn try_borrow_mut(&self) -> Result<std::cell::RefMut<'_, Data>, std::cell::BorrowMutError> {
+        if self.sealed() && self.read_open() {
+            // The cell's own refusal: a counted read held while asking.
+            let _read = self.0.borrow();
+            return self.0.try_borrow_mut();
+        }
+        self.0.try_borrow_mut()
+    }
+
+    /// # Safety
+    ///
+    /// As `RefCell::try_borrow_unguarded`.
+    #[inline]
+    pub unsafe fn try_borrow_unguarded(&self) -> Result<&Data, std::cell::BorrowError> {
+        unsafe { self.0.try_borrow_unguarded() }
+    }
+}
 
 pub struct Data {
     pub kind: Kind,
@@ -254,7 +394,7 @@ impl Slot {
 }
 
 pub struct Closure {
-    pub func: Rc<Func>,
+    pub func: Shared<Func>,
     pub env: Shared<Scope>,
     /// An arrow function's `this`, fixed where it was created.
     pub this: Option<V>,
@@ -321,8 +461,8 @@ impl LastIndex {
 pub enum Kind {
     Plain,
     Array(Vec<V>),
-    Func(Rc<Closure>),
-    Class(Rc<ClassData>),
+    Func(Shared<Closure>),
+    Class(Shared<ClassData>),
     /// A built-in function, with the value it was read from when it is a method.
     Native(&'static str, Option<V>),
     /// A bound function: what it calls, the `this` and the arguments it was bound with.
@@ -396,11 +536,11 @@ impl Layout {
 
 thread_local! {
     /// The layout of a scope nothing was worked out for: every name it gets is kept by name.
-    static DYNAMIC: Rc<Layout> = Rc::new(Layout { names: Box::new([]) });
+    static DYNAMIC: Shared<Layout> = Shared::new_kept(Layout { names: Box::new([]) });
 }
 
 pub struct Scope {
-    pub layout: Rc<Layout>,
+    pub layout: Shared<Layout>,
     /// One value per name of the layout; `None` until its declaration has run.
     pub slots: RefCell<SmallVec<[Option<V>; 4]>>,
     /// Names the layout does not have, kept by name.
@@ -430,12 +570,12 @@ impl Drop for Scope {
 pub struct Resolved {
     pub hops: u32,
     pub slot: u32,
-    pub layout: Rc<Layout>,
+    pub layout: Shared<Layout>,
 }
 
 thread_local! {
     /// What a reference to a register points at: no scope has this layout.
-    static REGISTERS: Rc<Layout> = Rc::new(Layout { names: Box::new([]) });
+    static REGISTERS: Shared<Layout> = Shared::new_kept(Layout { names: Box::new([]) });
 }
 
 impl Resolved {
@@ -447,7 +587,7 @@ impl Resolved {
         Resolved {
             hops: Resolved::REGISTER,
             slot: reg,
-            layout: REGISTERS.with(Rc::clone),
+            layout: REGISTERS.with(Shared::clone),
         }
     }
 
@@ -459,7 +599,7 @@ impl Resolved {
 }
 
 impl Scope {
-    fn make(layout: Rc<Layout>, parent: Option<Shared<Scope>>) -> Shared<Scope> {
+    fn make(layout: Shared<Layout>, parent: Option<Shared<Scope>>) -> Shared<Scope> {
         let n = layout.names.len();
         let scope = Shared::new(Scope {
             layout,
@@ -526,13 +666,13 @@ impl Scope {
         scope
     }
     pub fn root() -> Shared<Scope> {
-        Scope::make(DYNAMIC.with(Rc::clone), None)
+        Scope::make(DYNAMIC.with(Shared::clone), None)
     }
     /// A scope whose names were not worked out: everything declared in it is kept by name.
     pub fn child(parent: &Shared<Scope>) -> Shared<Scope> {
-        Scope::make(DYNAMIC.with(Rc::clone), Some(parent.clone()))
+        Scope::make(DYNAMIC.with(Shared::clone), Some(parent.clone()))
     }
-    pub fn with_layout(parent: &Shared<Scope>, layout: &Rc<Layout>) -> Shared<Scope> {
+    pub fn with_layout(parent: &Shared<Scope>, layout: &Shared<Layout>) -> Shared<Scope> {
         Scope::make(layout.clone(), Some(parent.clone()))
     }
     pub fn declare(&self, name: &Str, value: V) {
@@ -631,7 +771,7 @@ impl Scope {
             }
             scope = scope.parent.as_deref()?;
         }
-        Rc::ptr_eq(&scope.layout, &r.layout).then_some(scope)
+        crate::logic::sealed::Shared::ptr_eq(&scope.layout, &r.layout).then_some(scope)
     }
     /// The value of a resolved reference: its slot, which is `None` before its declaration has run.
     #[inline(always)]
@@ -672,7 +812,7 @@ impl Scope {
 
 impl O {
     pub fn new(kind: Kind, proto: Option<O>) -> O {
-        Heap::object(O(Shared::new(RefCell::new(Data {
+        Heap::object(O(Shared::new(DataCell::new(Data {
             kind,
             props: Default::default(),
             proto,
@@ -687,7 +827,7 @@ impl O {
     }
     /// A plain object with these properties and this prototype.
     pub fn plain(props: Props, proto: Option<O>) -> O {
-        Heap::object(O(Shared::new(RefCell::new(Data {
+        Heap::object(O(Shared::new(DataCell::new(Data {
             kind: Kind::Plain,
             props,
             proto,
@@ -857,7 +997,7 @@ impl O {
 /// address always has the same keys.
 pub struct PropCache {
     shape: Cell<*const Shape>,
-    holder: Cell<*const RefCell<Data>>,
+    holder: Cell<*const DataCell>,
     holder_shape: Cell<*const Shape>,
     index: Cell<u32>,
     fills: Cell<u32>,
@@ -869,7 +1009,11 @@ pub struct PropCache {
 
 /// What a [`PropCache`] names, held so its address stays what it was; only ever dropped, never read.
 #[allow(dead_code)]
-struct Kept(Option<Rc<Shape>>, Option<Rc<Shape>>, Option<SharedWeak<RefCell<Data>>>);
+struct Kept(
+    Option<Shared<Shape>>,
+    Option<Shared<Shape>>,
+    Option<SharedWeak<DataCell>>,
+);
 
 /// How many times a cache is filled before its place in the code counts as seeing too many shapes to be worth it.
 const MAX_FILLS: u32 = 256;
@@ -950,8 +1094,8 @@ impl PropCache {
         }
     }
 
-    fn set(&self, shape: Option<&Rc<Shape>>, index: usize, holder: Option<(&O, Option<&Rc<Shape>>)>) {
-        let ptr = |s: Option<&Rc<Shape>>| s.map_or(std::ptr::null(), Rc::as_ptr);
+    fn set(&self, shape: Option<&Shared<Shape>>, index: usize, holder: Option<(&O, Option<&Shared<Shape>>)>) {
+        let ptr = |s: Option<&Shared<Shape>>| s.map_or(std::ptr::null(), Shared::as_ptr);
         self.shape.set(ptr(shape));
         self.index.set(index as u32);
         self.holder
@@ -1142,10 +1286,10 @@ pub fn same_value_zero(a: &V, b: &V) -> bool {
 /// refers to itself in a cycle (a closure and the scope it closes over), which reference counting alone never frees.
 #[derive(Default)]
 pub struct Heap {
-    pub objects: RefCell<Registry<RefCell<Data>>>,
+    pub objects: RefCell<Registry<DataCell>>,
     pub scopes: RefCell<Registry<Scope>>,
     /// The `WeakMap`s and `WeakSet`s: an entry stays only while its key is reachable some other way.
-    pub weak: RefCell<Vec<SharedWeak<RefCell<Data>>>>,
+    pub weak: RefCell<Vec<SharedWeak<DataCell>>>,
     /// The number of the current collection; what carries it in `mark` was reached by it.
     pub epoch: Cell<u32>,
 }
@@ -1296,5 +1440,51 @@ mod size {
         assert!(std::mem::size_of::<Kind>() <= 32);
         assert!(std::mem::size_of::<Props>() <= 32);
         assert!(std::mem::size_of::<Data>() <= 88);
+    }
+}
+
+#[cfg(test)]
+mod sealed_reads {
+    use super::*;
+
+    fn object() -> O {
+        O(Shared::new(DataCell::new(Data {
+            kind: Kind::Plain,
+            props: Default::default(),
+            proto: None,
+            mark: Cell::new(0),
+            attrs: None,
+            bits: Cell::new(PLACE),
+        })))
+    }
+
+    /// A read of a sealed object writes nothing to it, and a write while it is open is refused as a counted one is.
+    #[test]
+    fn a_write_is_refused_while_a_sealed_object_is_read() {
+        let o = object();
+        Shared::seal(&o.0);
+        let other = object();
+        Shared::seal(&other.0);
+        {
+            let read = o.0.borrow();
+            assert!(matches!(read, DataRef::Kept(..)));
+            assert!(o.0.try_borrow_mut().is_err());
+            // Another object is not this one's read.
+            drop(other.0.try_borrow_mut().expect("another object is written"));
+            let again = o.0.borrow();
+            drop(read);
+            assert!(o.0.try_borrow_mut().is_err());
+            drop(again);
+        }
+        drop(o.0.try_borrow_mut().expect("written once no read is open"));
+        let read = o.0.borrow();
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(o.0.borrow_mut())));
+        assert!(refused.is_err());
+        drop(read);
+        // An object not sealed is counted as before.
+        let plain = object();
+        let read = plain.0.borrow();
+        assert!(matches!(read, DataRef::Counted(_)));
+        assert!(plain.0.try_borrow_mut().is_err());
     }
 }

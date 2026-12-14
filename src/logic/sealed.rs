@@ -16,6 +16,13 @@ use std::cell::Cell;
 use std::ops::Deref;
 use std::ptr::NonNull;
 
+thread_local! {
+    /// Whether what is made now is kept for the life of the process, and so sealed as it is made
+    /// ([`Shared::new_kept`], and every [`Shared`] read from a program): set while a process reads the code it will
+    /// share with the processes made from it.
+    pub static SEAL_NEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The count of a sealed value.
 pub(super) const SEALED: u32 = u32::MAX;
 
@@ -102,6 +109,22 @@ impl<T> Shared<T> {
         this.inner().strong.get() == SEALED
     }
 
+    /// [`Shared::is_sealed`] of the `Shared` that holds `value`.
+    ///
+    /// # Safety
+    ///
+    /// `value` is the value of a live `Shared<T>`.
+    #[inline]
+    pub unsafe fn holds_sealed(value: &T) -> bool {
+        // SAFETY: `Inner` is laid out as written (`repr(C)`), and `value` is its last field.
+        unsafe {
+            let inner = (value as *const T)
+                .byte_sub(std::mem::offset_of!(Inner<T>, value))
+                .cast::<Inner<T>>();
+            (*inner).strong.get() == SEALED
+        }
+    }
+
     /// The last owner is letting go: drops the value, then frees the memory unless a [`SharedWeak`] is left.
     #[cold]
     fn free(&mut self) {
@@ -129,6 +152,23 @@ unsafe fn release_weak<T>(p: NonNull<Inner<T>>) {
     if n == 0 {
         // SAFETY: no owner and no handle is left; the allocation was made with this layout.
         unsafe { dealloc(p.as_ptr().cast::<u8>(), Layout::new::<Inner<T>>()) };
+    }
+}
+
+impl<T> Shared<T> {
+    /// [`Shared::new`], sealed when what is made now is kept ([`SEAL_NEW`]).
+    pub fn new_kept(value: T) -> Shared<T> {
+        let made = Shared::new(value);
+        if SEAL_NEW.with(|s| s.get()) {
+            Shared::seal(&made);
+        }
+        made
+    }
+}
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Shared<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Shared<T>, D::Error> {
+        Ok(Shared::new_kept(T::deserialize(d)?))
     }
 }
 

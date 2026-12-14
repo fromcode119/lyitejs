@@ -2,7 +2,7 @@
 //!
 //! A render allocates and frees a great many small blocks: values, objects, scopes, short strings. On a thread
 //! that has called [`keep_freed_blocks`] (one that runs renders, a world, for its whole life) a freed block of
-//! up to 256 bytes goes on that thread's list for its 16-byte size class, and the next allocation of that class
+//! up to 256 bytes goes on that thread's list for its 8-byte size class, and the next allocation of that class
 //! takes it back without asking the system. Every other thread, and every larger block, uses the system
 //! allocator as if this one were not there.
 //!
@@ -19,6 +19,11 @@
 //! render ever held. A block the system made (on a thread
 //! that does not keep, or once the region is used up) is given back past [`KEEP`] free blocks per class, as before.
 //!
+//! Past 256 bytes, up to 64 KiB, a keeping thread cuts blocks from the region too, in four classes to each doubling
+//! of size; on any other thread, or once the region is used up, such a block is the system's, at its own size, and
+//! never kept on a list. So a keeping thread leaves the system's allocator nearly alone, and a process made from it
+//! ([`start_afresh`]) does not write the pages of that allocator it shares.
+//!
 //! Opt in from a binary: `#[global_allocator] static A: lyite::alloc::Small = lyite::alloc::Small;`, then
 //! `lyite::alloc::keep_freed_blocks()` on each thread that renders.
 
@@ -27,8 +32,15 @@ use std::cell::{Cell, UnsafeCell};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicUsize, Ordering};
 
-const CLASSES: usize = 32;
+/// Classes of small blocks, 8 bytes apart up to [`SMALL`]; past it, four classes to each doubling up to [`LARGEST`].
+const SMALL_CLASSES: usize = 32;
 const STEP: usize = 8;
+const SMALL: usize = SMALL_CLASSES * STEP;
+/// Classes to each doubling past [`SMALL`].
+const PER: usize = 4;
+/// The largest block cut from the region.
+const LARGEST: usize = 1 << 16;
+const CLASSES: usize = SMALL_CLASSES + PER * (LARGEST.trailing_zeros() - SMALL.trailing_zeros()) as usize;
 /// The most free blocks of one class a thread keeps that the system made; past it, a freed block goes back to the
 /// system.
 pub const KEEP: usize = 65_536;
@@ -248,7 +260,7 @@ pub unsafe fn release_pages(p: *mut u8, len: usize) {
 /// up.
 #[inline]
 fn cut(l: &Local, c: usize) -> Option<*mut u8> {
-    let size = (c + 1) * STEP;
+    let size = class_size(c);
     let at = l.next.get();
     if at + size <= l.end.get() {
         l.next.set(at + size);
@@ -261,10 +273,12 @@ fn cut(l: &Local, c: usize) -> Option<*mut u8> {
 fn cut_slow(l: &Local, size: usize) -> Option<*mut u8> {
     // A run given back to the system comes first: its pages are memory again only once a block is cut from them.
     let n = l.spares.get();
-    if n > 0 {
-        let (start, end) = unsafe { (*l.spare.get())[n - 1] };
+    // SAFETY: this thread's own runs.
+    let spare = unsafe { &mut *l.spare.get() };
+    if let Some(k) = (0..n).rev().find(|&k| spare[k].1 - spare[k].0 >= size) {
+        let (start, end) = spare[k];
+        spare[k] = spare[n - 1];
         l.spares.set(n - 1);
-        // Every run is longer than a page, so longer than any block.
         l.next.set(start + size);
         l.end.set(end);
         return Some(start as *mut u8);
@@ -295,10 +309,14 @@ pub fn return_memory_to_system() {
         }
         const M_TRIM_THRESHOLD: i32 = -1;
         const M_MMAP_THRESHOLD: i32 = -3;
-        // SAFETY: `mallopt` only sets two tuning values of the allocator.
+        const M_ARENA_MAX: i32 = -8;
+        // SAFETY: `mallopt` only sets tuning values of the allocator.
         unsafe {
             mallopt(M_MMAP_THRESHOLD, 128 << 10);
             mallopt(M_TRIM_THRESHOLD, 256 << 10);
+            // A second thread otherwise gets an arena of its own, a few hundred kilobytes for the little a server's
+            // threads allocate apart from the renders, which cut theirs from the region.
+            mallopt(M_ARENA_MAX, 1);
         }
     }
 }
@@ -363,7 +381,7 @@ unsafe fn release_from(l: &Local) {
         let mut p = list.head;
         while !p.is_null() {
             if in_region(p) {
-                blocks[n] = (p as usize, (c + 1) * STEP);
+                blocks[n] = (p as usize, class_size(c));
                 n += 1;
             }
             p = unsafe { *(p as *mut *mut u8) };
@@ -431,6 +449,67 @@ unsafe fn release_from(l: &Local) {
     unsafe { System.dealloc(table as *mut u8, layout) };
 }
 
+/// How much of the region the process this one was made from ([`start_afresh`]) had cut: its pages are shared with
+/// that process until written.
+static INHERITED: AtomicUsize = AtomicUsize::new(0);
+/// Where the system allocator's heap ended when this process was made from another ([`start_afresh`]): a block below
+/// it that the system made is one the other process made, on a page the two share.
+static INHERITED_HEAP: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether `p`, a block the system made, is on the heap this process shares with the one it was made from.
+#[inline]
+fn inherited_from_system(p: *mut u8) -> bool {
+    (p as usize) < INHERITED_HEAP.load(Ordering::Relaxed)
+}
+
+/// Whether `p` is in memory this process shares with the one it was made from ([`start_afresh`]): something that
+/// process made, which this one should read and not write, so the page stays shared. Always `false` in a process
+/// not made that way.
+#[inline]
+pub fn inherited(p: *const u8) -> bool {
+    let heap = INHERITED_HEAP.load(Ordering::Relaxed);
+    if heap == 0 {
+        return false;
+    }
+    if in_region(p as *mut u8) {
+        return (p as usize) - BASE.load(Ordering::Relaxed) < INHERITED.load(Ordering::Relaxed);
+    }
+    (p as usize) < heap
+}
+
+#[cfg(target_os = "linux")]
+fn heap_end() -> usize {
+    extern "C" {
+        fn sbrk(increment: isize) -> *mut u8;
+    }
+    // SAFETY: asks where the heap ends and moves nothing.
+    unsafe { sbrk(0) as usize }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn heap_end() -> usize {
+    0
+}
+
+/// For a process just made from another one (`fork`) that shares its memory: blocks are cut from new pages only,
+/// and a block the other process made is not reused or given back once freed, so the pages the two share are not
+/// written and stay shared. Call it on the one thread the new process has, before it allocates.
+pub fn start_afresh() {
+    INHERITED.store(TAKEN.load(Ordering::Relaxed), Ordering::Relaxed);
+    INHERITED_HEAP.store(heap_end(), Ordering::Relaxed);
+    for head in &SHARED {
+        head.store(null_mut(), Ordering::Relaxed);
+    }
+    LOCAL.with(|l| {
+        // SAFETY: this thread's own lists; nothing else reads them.
+        unsafe { *l.lists.get() = [EMPTY; CLASSES] };
+        l.spares.set(0);
+        // The rest of the current chunk may share a page with blocks already cut.
+        l.next.set(0);
+        l.end.set(0);
+    });
+}
+
 /// Makes this thread keep small freed blocks for reuse, for the rest of its life. For a thread that renders;
 /// it has an effect only when [`Small`] is the global allocator.
 pub fn keep_freed_blocks() {
@@ -441,7 +520,28 @@ pub fn keep_freed_blocks() {
 
 #[inline]
 fn class(layout: &Layout) -> Option<usize> {
-    (layout.size() > 0 && layout.size() <= CLASSES * STEP && layout.align() <= STEP).then(|| (layout.size() - 1) / STEP)
+    let size = layout.size();
+    if size == 0 || size > LARGEST || layout.align() > STEP {
+        return None;
+    }
+    if size <= SMALL {
+        return Some((size - 1) / STEP);
+    }
+    let s = size - 1;
+    let doubling = (usize::BITS - 1 - s.leading_zeros()) as usize - SMALL.trailing_zeros() as usize;
+    let base = SMALL << doubling;
+    Some(SMALL_CLASSES + doubling * PER + (s - base) / (base / PER))
+}
+
+/// The size of a block of class `c`.
+#[inline]
+fn class_size(c: usize) -> usize {
+    if c < SMALL_CLASSES {
+        return (c + 1) * STEP;
+    }
+    let k = c - SMALL_CLASSES;
+    let base = SMALL << (k / PER);
+    base + (k % PER + 1) * (base / PER)
 }
 
 #[inline]
@@ -567,6 +667,32 @@ impl Small {
         let Some(c) = class(&layout) else {
             return unsafe { System.alloc(layout) };
         };
+        if c >= SMALL_CLASSES {
+            // A larger block comes from the region on a thread that keeps, else from the system at its own size; it is
+            // never kept on a list unless the region made it.
+            let p = LOCAL.with(|l| unsafe {
+                if !l.on.get() {
+                    return null_mut();
+                }
+                let list = &mut (*l.lists.get())[c];
+                let p = list.head;
+                if !p.is_null() {
+                    list.head = *(p as *mut *mut u8);
+                    return p;
+                }
+                let p = SHARED[c].swap(null_mut(), Ordering::Acquire);
+                if !p.is_null() {
+                    list.head = *(p as *mut *mut u8);
+                    return p;
+                }
+                cut(l, c).unwrap_or(null_mut())
+            });
+            return if p.is_null() {
+                unsafe { System.alloc(layout) }
+            } else {
+                p
+            };
+        }
         let p = LOCAL.with(|l| unsafe {
             if !l.on.get() {
                 return null_mut();
@@ -597,10 +723,23 @@ impl Small {
 
     #[inline]
     unsafe fn give(&self, ptr: *mut u8, layout: Layout) {
+        let ours = in_region(ptr);
+        if !ours && inherited_from_system(ptr) {
+            // The system allocator would write its bookkeeping into a page shared with the process this one was made
+            // from. The block stays where it is.
+            return;
+        }
         let Some(c) = class(&layout) else {
             return unsafe { System.dealloc(ptr, layout) };
         };
-        let ours = in_region(ptr);
+        if !ours && c >= SMALL_CLASSES {
+            return unsafe { System.dealloc(ptr, layout) };
+        }
+        if ours && (ptr as usize) - BASE.load(Ordering::Relaxed) < INHERITED.load(Ordering::Relaxed) {
+            // A block the process it was made from cut: its page is shared with that process, and linking the block
+            // into a list would write it. It stays where it is.
+            return;
+        }
         let kept = LOCAL.with(|l| unsafe {
             if !l.on.get() {
                 return false;

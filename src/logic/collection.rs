@@ -13,7 +13,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use super::interp::{Interp, R};
-use super::value::{Data, Kind, O, V};
+use super::value::{Kind, O, V};
 
 /// Which part of each entry an iterator gives.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,7 +38,7 @@ pub struct Cursor {
 }
 
 /// A collection and one cursor walking it, both held weakly.
-type Watch = (SharedWeak<RefCell<Data>>, Weak<Place>);
+type Watch = (SharedWeak<crate::logic::value::DataCell>, Weak<Place>);
 
 /// The cursors open on collections, so a move of a table's places can move them too.
 #[derive(Default)]

@@ -559,7 +559,7 @@ impl<'p> Interp<'p> {
     #[inline]
     pub(crate) fn func_object(&self, clo: Closure) -> V {
         if !clo.func.gen {
-            return V::Obj(O::new(Kind::Func(Rc::new(clo)), None));
+            return V::Obj(O::new(Kind::Func(Shared::new(clo)), None));
         }
         self.generator_function(clo)
     }
@@ -568,7 +568,7 @@ impl<'p> Interp<'p> {
     fn generator_function(&self, clo: Closure) -> V {
         let is_async = clo.func.is_async;
         let f = O::new(
-            Kind::Func(Rc::new(clo)),
+            Kind::Func(Shared::new(clo)),
             Some(self.generator_function_prototype(is_async)),
         );
         let objects = O::new(Kind::Plain, Some(self.generator_prototype(is_async)));
