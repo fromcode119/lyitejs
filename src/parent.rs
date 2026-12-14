@@ -131,8 +131,9 @@ mod linux {
         pid: i32,
         out: i32,
         line: Vec<u8>,
-        /// The user it runs as, which a confined parent takes to signal it.
+        /// The user it runs as, which a confined parent takes to signal it, and its group.
         uid: Option<u32>,
+        gid: Option<u32>,
     }
 
     /// Stops a server. A confined parent may signal only its own user's processes, so it takes the server's user for
@@ -505,7 +506,9 @@ mod linux {
                 .values()
                 .flat_map(|g| g.users.iter())
                 .any(|u| u.uid == ids.uid || u.gid == ids.gid)
-                || servers.values().any(|s| s.uid == Some(ids.uid))
+                || servers
+                    .values()
+                    .any(|s| s.uid == Some(ids.uid) || s.gid == Some(ids.gid))
         };
         if users.iter().any(held) {
             return Err("a user of the group is another group's or a server's".into());
@@ -747,6 +750,7 @@ mod linux {
                 out: pipe[0],
                 line: Vec::new(),
                 uid: start.uid,
+                gid: start.gid,
             },
         );
         Ok(pid)
@@ -808,15 +812,23 @@ mod linux {
                 }
             }
             let root = geteuid() == 0;
-            if let Some(gid) = start.gid {
-                if (root && setgroups(0, std::ptr::null()) != 0) || setgid(gid) != 0 {
-                    return Err(failed("gid"));
+            let change = || -> Result<(), String> {
+                if let Some(gid) = start.gid {
+                    if (root && setgroups(0, std::ptr::null()) != 0) || setgid(gid) != 0 {
+                        return Err(failed("gid"));
+                    }
                 }
-            }
-            if let Some(uid) = start.uid {
-                if setuid(uid) != 0 {
-                    return Err(failed("uid"));
+                if let Some(uid) = start.uid {
+                    if setuid(uid) != 0 {
+                        return Err(failed("uid"));
+                    }
                 }
+                Ok(())
+            };
+            // A confined parent holds the right to change user in effect only while it does.
+            match confined {
+                Some(_) => crate::confine::with_capabilities(change)?,
+                None => change()?,
             }
             if root && setuid(0) == 0 {
                 return Err("root could be taken back".into());

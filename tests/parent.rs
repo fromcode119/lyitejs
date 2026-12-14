@@ -326,8 +326,9 @@ fn a_confined_parent_becomes_only_its_servers_users() {
     let pid = ready["pid"].as_u64().unwrap();
     assert_eq!(status(pid, "Uid"), "65533\t65533\t65533\t65533");
     assert_eq!(status(pid, "Groups"), "");
-    // CAP_SETGID and CAP_SETUID, and nothing else, even in the bounding set.
-    assert_eq!(status(pid, "CapEff"), "00000000000000c0");
+    // CAP_SETGID and CAP_SETUID, and nothing else, even in the bounding set; in effect only while it changes user.
+    assert_eq!(status(pid, "CapEff"), "0000000000000000");
+    assert_eq!(status(pid, "CapPrm"), "00000000000000c0");
     assert_eq!(status(pid, "CapBnd"), "00000000000000c0");
     assert_eq!(status(pid, "NoNewPrivs"), "1");
     assert_eq!(status(pid, "Seccomp"), "2");
@@ -418,7 +419,8 @@ fn a_group_is_made_from_the_parent_and_confined_to_its_servers_users() {
     assert_eq!(made["ok"], json!(true), "{made}");
     let group_pid = made["pid"].as_u64().unwrap();
     assert_eq!(status(group_pid, "Uid"), "65531\t65531\t65531\t65531");
-    assert_eq!(status(group_pid, "CapEff"), "00000000000000c0");
+    assert_eq!(status(group_pid, "CapEff"), "0000000000000000");
+    assert_eq!(status(group_pid, "CapPrm"), "00000000000000c0");
     assert_eq!(status(group_pid, "Seccomp"), "2");
     let socket = dir.join("g.sock").to_string_lossy().to_string();
     let start = |uid: u32| {

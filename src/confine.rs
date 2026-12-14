@@ -5,7 +5,8 @@
 //! with `--add` and run by `--warm`, so that every server shares what running it made) gives that right up before
 //! it loads anything:
 //!
-//! - it becomes a user of its own (`--as`), keeping only the capabilities to change user and group;
+//! - it becomes a user of its own (`--as`), keeping only the capabilities to change user and group, and holds them
+//!   in effect only while it changes user (so, for one, it cannot claim another user's credentials on a socket);
 //! - a seccomp filter lets it change user and group only to the servers' (`--server-users`), never back to root,
 //!   gives it no supplementary groups, and refuses new user namespaces, through which the right to change user
 //!   would reach any user again;
@@ -59,7 +60,7 @@ impl Ids {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{as_user, confine, drop_capabilities};
+pub use linux::{as_user, confine, drop_capabilities, with_capabilities};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -194,8 +195,7 @@ mod linux {
                 return Err(failed("uid"));
             }
             let _ = prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0);
-            let kept = (1 << CAP_SETUID) | (1 << CAP_SETGID);
-            set_capabilities(kept, kept)?;
+            set_capabilities(0, KEPT)?;
             if prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0 {
                 return Err(failed("ambient capabilities"));
             }
@@ -217,24 +217,44 @@ mod linux {
             {
                 return Err(failed("seccomp"));
             }
-            // What the filter is for, tried: root is out of reach, and so is any user but the servers'.
-            if setresuid(0, u32::MAX, u32::MAX) == 0 || setresgid(0, u32::MAX, u32::MAX) == 0 {
-                return Err("root could be taken back".into());
-            }
-            if let Some(stranger) = (1..u32::MAX).find(|n| *n != me.uid && servers.iter().all(|s| s.uid != *n)) {
-                if setresuid(u32::MAX, stranger, u32::MAX) == 0 {
-                    return Err("a user other than the servers' could be taken".into());
+            // What the filter is for, tried with the capabilities in effect: root is out of reach, and so is any user
+            // but the servers'.
+            with_capabilities(|| {
+                if setresuid(0, u32::MAX, u32::MAX) == 0 || setresgid(0, u32::MAX, u32::MAX) == 0 {
+                    return Err("root could be taken back".to_string());
                 }
-            }
+                if let Some(stranger) = (1..u32::MAX).find(|n| *n != me.uid && servers.iter().all(|s| s.uid != *n)) {
+                    if setresuid(u32::MAX, stranger, u32::MAX) == 0 {
+                        return Err("a user other than the servers' could be taken".into());
+                    }
+                }
+                Ok(())
+            })?;
         }
         Ok(())
+    }
+
+    /// The two capabilities a confined parent keeps: permitted always, in effect only within [`with_capabilities`].
+    const KEPT: u32 = (1 << CAP_SETUID) | (1 << CAP_SETGID);
+
+    /// Runs `f` with the capabilities a confined parent keeps in effect, and puts them out of effect again after.
+    pub fn with_capabilities<T>(f: impl FnOnce() -> T) -> T {
+        if set_capabilities(KEPT, KEPT).is_err() {
+            std::process::abort();
+        }
+        let out = f();
+        // A server made in `f` has its own capabilities; this process holds them in effect no longer than it needs.
+        if set_capabilities(0, KEPT).is_err() {
+            std::process::abort();
+        }
+        out
     }
 
     /// Runs `f` with `uid` as the effective user, then takes `me` back: a confined parent signals a server this way,
     /// since a process may signal only its own user's. `uid` is a server's, which the filter lets it take, and `me`
     /// its own.
     pub fn as_user<T>(uid: u32, me: u32, f: impl FnOnce() -> T) -> T {
-        unsafe {
+        with_capabilities(|| unsafe {
             let took = setresuid(u32::MAX, uid, u32::MAX) == 0;
             let out = f();
             if took && setresuid(u32::MAX, me, u32::MAX) != 0 {
@@ -242,7 +262,7 @@ mod linux {
                 std::process::abort();
             }
             out
-        }
+        })
     }
 
     /// Gives up every capability, for a server made by a confined parent once it is its own user.
@@ -492,7 +512,11 @@ mod tests {
             if super::confine(me, &[server]).is_err() {
                 return 1;
             }
-            unsafe {
+            // Out of effect between changes of user: not even a server's group can be taken.
+            if unsafe { setresgid(u32::MAX, 31502, u32::MAX) } == 0 {
+                return 8;
+            }
+            super::with_capabilities(|| unsafe {
                 if setresuid(0, 0, 0) == 0 || setresuid(u32::MAX, 0, u32::MAX) == 0 {
                     return 2;
                 }
@@ -506,15 +530,20 @@ mod tests {
                 if unshare(CLONE_NEWUSER) == 0 {
                     return 5;
                 }
-                // A server's user and group are allowed, and the effective user can be given back.
+                // A server's user and group are allowed.
                 if setresgid(u32::MAX, 31502, u32::MAX) != 0 {
                     return 6;
                 }
+                0
+            })
+            .max(unsafe {
+                // And the effective user can be given back.
                 if !super::as_user(31501, 31400, || geteuid() == 31501) || geteuid() != 31400 {
-                    return 7;
+                    7
+                } else {
+                    0
                 }
-            }
-            0
+            })
         });
         assert_eq!(code, 0, "check {code} failed");
     }
@@ -529,10 +558,11 @@ mod tests {
             if super::confine(Ids { uid: 31400, gid: 31400 }, &[Ids { uid: 31501, gid: 31501 }]).is_err() {
                 return 1;
             }
-            unsafe {
-                if setresgid(31501, 31501, 31501) != 0 || setresuid(31501, 31501, 31501) != 0 {
-                    return 2;
-                }
+            let became = super::with_capabilities(|| unsafe {
+                setresgid(31501, 31501, 31501) == 0 && setresuid(31501, 31501, 31501) == 0
+            });
+            if !became {
+                return 2;
             }
             if super::drop_capabilities().is_err() {
                 return 3;
