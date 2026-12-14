@@ -324,7 +324,7 @@ impl Logic {
         // process that renders one call after another does not keep every one.
         let heap = Rc::new(Heap::default());
         let _current = Heap::enter(&heap);
-        let interp = Interp::new(&self.program, V::from_json(&host.env), host.now);
+        let interp = Interp::new(&self.program, env_object(&host.env), host.now);
         let answer = call(&interp, entry, args);
         interp.release_world();
         interp.collect(&heap);
@@ -337,7 +337,7 @@ impl Logic {
         let heap = Rc::new(Heap::default());
         let interp = {
             let _current = Heap::enter(&heap);
-            Interp::new(&self.program, V::from_json(env), 0.0)
+            Interp::new(&self.program, env_object(env), 0.0)
         };
         World {
             interp,
@@ -648,6 +648,17 @@ impl World<'_> {
     /// Objects and scopes the world currently tracks.
     pub fn heap_size(&self) -> usize {
         self.heap.len()
+    }
+}
+
+/// `process.env` as a program reads it: the host's values, or an empty object when the host gives none (`null`),
+/// as in Node, where `process.env` is always an object. A world keeps that object for its life and a server fills
+/// it with its own values ([`World::grow`]), so it has to be one from the start.
+fn env_object(env: &serde_json::Value) -> V {
+    if env.is_object() {
+        V::from_json(env)
+    } else {
+        V::from_json(&serde_json::json!({}))
     }
 }
 
