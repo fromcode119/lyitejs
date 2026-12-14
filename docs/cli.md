@@ -18,7 +18,7 @@ $ lyite build [app dir | build.json] [--allow-problems] [--max-memory <MB>]  # a
 $ lyite dev   [app dir] [--listen host:port]
 $ lyite serve <app dir> [--listen host:port] [--timeout seconds]
 $ lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--max-shared-bytes n] [--program program.json]
-$ lyite parent --program prelude.json [--program-env env.json] [--warm request]... [--read-all]   # orders on standard input
+$ lyite parent --program prelude.json [--program-env env.json] [--add program.json]... [--warm request]... [--read-all] [--as uid:gid --server-users uid:gid,...]   # orders on standard input
 $ lyite page        <page dir> [data.json]                    # a compiled page's HTML
 $ lyite page-parity <page dir> <data.json> <expected.html>
 $ lyite page-bench  <page dir> <runs>

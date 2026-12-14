@@ -40,6 +40,13 @@ jobs:
       - name: Test without the register machine
         run: LYITE_VM=0 cargo test --release --locked
 
+      # A confined parent changes user, which only root can do: its tests are run again as root.
+      - name: Test confinement as root
+        run: |
+          for test in $(cargo test --release --locked --lib --test parent --no-run 2>&1 | sed -n 's/.*Executable .*(\(.*\))$/\1/p'); do
+            sudo "$test" confine
+          done
+
       - name: Release build
         run: cargo build --release --locked
 

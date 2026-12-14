@@ -154,36 +154,41 @@ impl Chain {
     }
 }
 
-/// A part's text with the source file of each function in it (`"src":[file,start,end]`) left out: a program numbers
-/// the files it translated on its own, so the same part translated by two programs differs only there. The number
-/// says where a function's text is, for `toString`, and the part's name says the file.
-fn without_source_files(text: &[u8]) -> Vec<u8> {
+/// Whether two parts' texts are the same but for the source file of each function in them (`"src":[file,start,end]`):
+/// a program numbers the files it translated on its own, so the same part translated by two programs differs only
+/// there. The number says where a function's text is, for `toString`, and the part's name says the file. Compared in
+/// place: a part may be megabytes long, and a copy of it would be memory this process keeps.
+fn same_but_source_files(mut a: &[u8], mut b: &[u8]) -> bool {
     const KEY: &[u8] = b"\"src\":";
-    let mut out = Vec::with_capacity(text.len());
-    let mut i = 0;
-    while i < text.len() {
-        if text[i..].starts_with(KEY) {
-            out.extend_from_slice(KEY);
-            i += KEY.len();
-            while text.get(i).is_some_and(u8::is_ascii_whitespace) {
-                i += 1;
-            }
-            if text.get(i) == Some(&b'[') {
-                out.push(b'[');
-                i += 1;
-                while text
-                    .get(i)
-                    .is_some_and(|b| b.is_ascii_digit() || b.is_ascii_whitespace())
-                {
-                    i += 1;
-                }
-            }
-            continue;
+    let find = |t: &[u8]| t.windows(KEY.len()).position(|w| w == KEY);
+    // After the key: the white space, then of a list, its `[` and the file number in it.
+    let past = |t: &[u8]| -> (bool, usize) {
+        let mut i = t.iter().take_while(|b| b.is_ascii_whitespace()).count();
+        let list = t.get(i) == Some(&b'[');
+        if list {
+            i += 1;
+            i += t[i..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit() || b.is_ascii_whitespace())
+                .count();
         }
-        out.push(text[i]);
-        i += 1;
+        (list, i)
+    };
+    loop {
+        match (find(a), find(b)) {
+            (None, None) => return a == b,
+            (Some(x), Some(y)) if a[..x] == b[..y] => {
+                let (a_rest, b_rest) = (&a[x + KEY.len()..], &b[y + KEY.len()..]);
+                let ((a_list, i), (b_list, j)) = (past(a_rest), past(b_rest));
+                if a_list != b_list {
+                    return false;
+                }
+                a = &a_rest[i..];
+                b = &b_rest[j..];
+            }
+            _ => return false,
+        }
     }
-    out
 }
 
 /// What a call needs besides its arguments: `process.env` and the clock.
@@ -244,9 +249,9 @@ impl Logic {
                     let (_, loaded, j) = places.at(table, at);
                     let text = |image: &image::Image, k: usize| {
                         let (at, len) = image.place(table, k);
-                        image.source().text(at, len).map(|t| without_source_files(&t))
+                        image.source().text(at, len)
                     };
-                    if text(loaded, j)? != text(image, i)? {
+                    if !same_but_source_files(&text(loaded, j)?, &text(image, i)?) {
                         return Err(format!(
                             "{}: declares {name}, which a loaded program declares otherwise",
                             path.display()
@@ -261,15 +266,26 @@ impl Logic {
         Ok(())
     }
 
+    /// How many program files are loaded: the program, its preludes and every program added to it.
+    pub fn file_count(&self) -> usize {
+        self.program.image_count()
+    }
+
     /// Reads every part of the program now rather than when first used: for a process that others are made from,
     /// so they share what was read instead of each reading it again. Returns how many parts were read.
     ///
     /// Every function is read to the end too (its scopes laid out, its code made), and what is read is sealed: kept
     /// for the life of the process, it is never counted, so running it writes none of the memory it is in.
     pub fn read_all(&self) -> usize {
+        self.read_from(0)
+    }
+
+    /// [`Logic::read_all`], for the program files from `first` on only (see [`Logic::file_count`]): what was added to a
+    /// program, read whole without reading the rest. What they reach of the others is read too.
+    pub fn read_from(&self, first: usize) -> usize {
         resolve::DEEP.with(|d| d.set(true));
         sealed::SEAL_NEW.with(|s| s.set(true));
-        let mut n = self.program.read_all();
+        let mut n = self.program.read_from(first);
         loop {
             let seen = resolve::SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()));
             if seen.is_empty() {
@@ -635,14 +651,18 @@ impl World<'_> {
     /// another process's, and its numbers are its own.
     pub fn grow(&self, env: &serde_json::Value) {
         let _current = Heap::enter(&self.heap);
+        self.fit();
+        self.interp.replace_env(env);
+        self.interp.reseed_random();
+    }
+
+    /// Makes room for the declarations of programs added to the logic since the world was made.
+    pub fn fit(&self) {
         let count = self.interp.prog.global_count();
         let mut globals = self.interp.globals.borrow_mut();
         if globals.len() < count {
             globals.resize(count, None);
         }
-        drop(globals);
-        self.interp.replace_env(env);
-        self.interp.reseed_random();
     }
 
     /// Objects and scopes the world currently tracks.

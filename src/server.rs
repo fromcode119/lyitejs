@@ -1121,52 +1121,31 @@ pub struct Base {
 }
 
 impl Base {
-    /// Loads `file` with `env` as its `process.env`, answers each request of `warm` once (a file holding a request
-    /// line, `POST /logic/<entry>` or `PUT /shared/<name>`, then the body), so what the first render makes is made
-    /// here, and with `read_all` reads the rest of the program ([`crate::logic::Logic::read_all`]).
-    pub fn load(file: &Path, env: &serde_json::Value, warm: &[PathBuf], read_all: bool) -> Result<Base, String> {
+    /// Loads `file` with `env` as its `process.env`, adds each program of `add` to it, answers each request of `warm`
+    /// once (a file holding a request line, `POST /logic/<entry>` or `PUT /shared/<name>`, then the body), so what the
+    /// first render makes is made here, and reads what `add` added whole, or with `read_all` the whole program
+    /// ([`crate::logic::Logic::read_all`]). What `add` added is read, never run.
+    pub fn load(
+        file: &Path,
+        add: &[PathBuf],
+        env: &serde_json::Value,
+        warm: &[PathBuf],
+        read_all: bool,
+    ) -> Result<Base, String> {
         // Kept for the life of the process, as is everything made from it: what is read of the program here is sealed.
         let _kept = crate::logic::KeepRead::start();
         crate::alloc::keep_freed_blocks();
         let logic: &'static crate::logic::Logic = Box::leak(Box::new(crate::logic::Logic::from_file(file)?));
-        let world = logic.world(env);
-        for request in warm {
-            let text = std::fs::read(request).map_err(|e| format!("{}: {e}", request.display()))?;
-            let split = text.iter().position(|&b| b == b'\n').unwrap_or(text.len());
-            let line = String::from_utf8_lossy(&text[..split]).to_string();
-            let body = text.get(split + 1..).unwrap_or_default();
-            match line.split_once(' ') {
-                Some(("POST", path)) if path.starts_with("/logic/") => {
-                    world
-                        .render_body(&path["/logic/".len()..], body, clock_now)
-                        .map_err(|e| {
-                            format!(
-                                "{}: {}",
-                                request.display(),
-                                match e {
-                                    crate::logic::Unrendered::Failed(m)
-                                    | crate::logic::Unrendered::Rejected(m)
-                                    | crate::logic::Unrendered::NotKept(m) => m,
-                                }
-                            )
-                        })?;
-                }
-                Some(("PUT", path)) if path.starts_with("/shared/") => {
-                    world
-                        .keep_body(&path["/shared/".len()..], body)
-                        .map_err(|e| format!("{}: {e}", request.display()))?;
-                }
-                _ => {
-                    return Err(format!(
-                        "{}: the first line is not POST /logic/<entry> or PUT /shared/<name>",
-                        request.display()
-                    ))
-                }
-            }
-            world.collect_if_grown();
+        let added_from = logic.file_count();
+        for program in add {
+            logic.add(program)?;
         }
+        let world = logic.world(env);
+        warm_with(&world, warm)?;
         if read_all {
             logic.read_all();
+        } else if !add.is_empty() {
+            logic.read_from(added_from);
         }
         // Everything held now is kept for the life of the process: sealed, servers made from it read it without
         // writing it.
@@ -1178,6 +1157,66 @@ impl Base {
             file: file.to_path_buf(),
         })
     }
+
+    /// Adds each program of `add` to the base and answers each request of `warm`, as [`Base::load`] does, in a process
+    /// made from the one that loaded it: what this one adds, runs and reads is shared with the servers made from it,
+    /// and what it shares with the process it was made from stays shared.
+    pub fn extend(&self, add: &[PathBuf], warm: &[PathBuf]) -> Result<(), String> {
+        let _kept = crate::logic::KeepRead::start();
+        let added_from = self.logic.file_count();
+        for program in add {
+            self.logic.add(program)?;
+        }
+        self.world.fit();
+        warm_with(&self.world, warm)?;
+        if !add.is_empty() {
+            self.logic.read_from(added_from);
+        }
+        self.world.seal();
+        self.world.rest();
+        Ok(())
+    }
+}
+
+/// Answers each request of `warm` once in `world` (a file holding a request line, `POST /logic/<entry>` or
+/// `PUT /shared/<name>`, then the body).
+fn warm_with(world: &crate::logic::World<'static>, warm: &[PathBuf]) -> Result<(), String> {
+    for request in warm {
+        let text = std::fs::read(request).map_err(|e| format!("{}: {e}", request.display()))?;
+        let split = text.iter().position(|&b| b == b'\n').unwrap_or(text.len());
+        let line = String::from_utf8_lossy(&text[..split]).to_string();
+        let body = text.get(split + 1..).unwrap_or_default();
+        match line.split_once(' ') {
+            Some(("POST", path)) if path.starts_with("/logic/") => {
+                world
+                    .render_body(&path["/logic/".len()..], body, clock_now)
+                    .map_err(|e| {
+                        format!(
+                            "{}: {}",
+                            request.display(),
+                            match e {
+                                crate::logic::Unrendered::Failed(m)
+                                | crate::logic::Unrendered::Rejected(m)
+                                | crate::logic::Unrendered::NotKept(m) => m,
+                            }
+                        )
+                    })?;
+            }
+            Some(("PUT", path)) if path.starts_with("/shared/") => {
+                world
+                    .keep_body(&path["/shared/".len()..], body)
+                    .map_err(|e| format!("{}: {e}", request.display()))?;
+            }
+            _ => {
+                return Err(format!(
+                    "{}: the first line is not POST /logic/<entry> or PUT /shared/<name>",
+                    request.display()
+                ))
+            }
+        }
+        world.collect_if_grown();
+    }
+    Ok(())
 }
 
 /// [`serve`] in a process made from one holding `base`: the program of `options` is added to the base's, which it

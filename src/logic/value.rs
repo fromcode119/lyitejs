@@ -403,7 +403,7 @@ pub struct Closure {
 }
 
 pub struct ClassData {
-    pub cls: Rc<Cls>,
+    pub cls: Shared<Cls>,
     pub env: Shared<Scope>,
     pub parent: Option<V>,
     pub prototype: O,

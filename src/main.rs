@@ -25,7 +25,7 @@ const USAGE: &str = "usage:
   lyite dev   [app dir] [--listen host:port]
   lyite serve <app dir> [--allow-problems] [--listen host:port] [--timeout seconds] [--origin url] [--fetch-base url] [--fetch-allow host[:port],...] [--fetch-timeout seconds] [--fetch-ca file.pem]
   lyite serve  <templates> [--listen host:port|unix:/path] [--max-connections n] [--timeout seconds] [--mount prefix=dir]... [--watch] [--max-body bytes] [--socket-mode octal] [--pages dir] [--max-results n] [--max-shared-bytes n] [--write-token-file path] [--program program.json] [--program-env env.json]
-  lyite parent --program program.json [--program-env env.json] [--warm request]... [--read-all]   (orders on standard input)";
+  lyite parent --program program.json [--program-env env.json] [--add program.json]... [--warm request]... [--read-all] [--as uid:gid --server-users uid:gid,...]   (orders on standard input)";
 
 fn render(dir: &str, template: &str, data_path: &str) -> Result<(lyite::Renderer, serde_json::Value, String), String> {
     let renderer = lyite::Renderer::builder()
@@ -452,8 +452,11 @@ fn parent_options(rest: &[String]) -> Result<lyite::parent::Options, String> {
                 let text = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
                 options.program_env = serde_json::from_str(&text).map_err(|e| format!("{file}: {e}"))?;
             }
+            "--add" => options.add.push(value()?.into()),
             "--warm" => options.warm.push(value()?.into()),
             "--read-all" => options.read_all = true,
+            "--as" => options.as_user = Some(lyite::confine::Ids::parse(&value()?)?),
+            "--server-users" => options.server_users = lyite::confine::Ids::parse_list(&value()?)?,
             other => return Err(format!("unknown flag {other}\n{USAGE}")),
         }
     }

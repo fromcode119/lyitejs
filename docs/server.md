@@ -61,13 +61,19 @@ loading it again. The servers share the memory of what the parent loaded and ran
 and what its renders keep. On Linux:
 
 ```terminal
-$ lyite parent --program prelude.json [--program-env env.json] [--warm request]... [--read-all]
+$ lyite parent --program prelude.json [--program-env env.json] [--add program.json]... [--warm request]... [--read-all] [--as uid:gid --server-users uid:gid,...]
 ```
 
+- `--add <program.json>` adds a program built on the prelude (libraries, components many servers' programs are
+  made of): the parent reads it whole, and a server whose program declares one of its parts the same way shares it.
 - `--warm <file>` is a request the parent answers once before any server is made, so what a first render makes is
   made once, in the parent: the first line is `POST /logic/<entry>` or `PUT /shared/<name>`, the rest is the body.
 - `--read-all` reads the whole shared program before any server is made. It helps when the servers use most of it;
   when each uses a little, the parent holds more than the servers save.
+- `--as uid:gid --server-users uid:gid,...` confines a parent started as root before it reads anything: it becomes
+  `--as`, keeps only the right to become one of the server users (at most 64), and a system-call filter refuses any
+  other user, root included. Its servers give that right up too. A parent started as root runs an added program
+  (`--add` with `--warm`) only confined: the code it runs is code its servers run anyway, as their own users.
 
 The parent takes one JSON order a line on its standard input and answers each on its standard output, after a first
 line `{"ready": true, "pid": <pid>}`:
@@ -78,6 +84,14 @@ line `{"ready": true, "pid": <pid>}`:
   `"max_tasks"` (a process limit the server cannot raise: a positive number; anything else refuses the order), `"cwd"`, and `"env"` (an object of strings: the only
   variables the server sees). Answer: `{"id": "a", "ok": true, "pid": <pid>}`.
 - `{"op": "stop", "id": "a"}` stops it. Answer: `{"id": "a", "ok": true, "stopped": true}`.
+- `{"op": "group", "id": "g", "as": "uid:gid", "servers": ["uid:gid", ...], "add": [...], "warm": [...]}`, to a parent
+  started as root and not confined, makes the parent of a group of servers from this one. It is confined as `--as`
+  and `--server-users` confine before it reads anything of its own, then adds the programs of `add` and answers the
+  requests of `warm`. Its servers share what it added and ran, and what this parent loaded. Answer:
+  `{"id": "g", "ok": true, "pid": <pid>}` once it is ready. A `start` or `stop` with `"group": "g"` is the group's,
+  and makes a server as one of its users only; this parent makes no server as one of them. `{"op": "stop", "id":
+  "g"}` ends the group and everything its users run. Servers of different programs that use the same libraries
+  share them this way, each group holding only code all its servers run.
 - When a server ends, the parent says `{"id": "a", "exited": <code>}` (a signal is 128 plus its number). What a server
   writes goes to the parent's standard error, each line after `[a] `.
 - A server takes its user, groups, limit and directory before it reads its arguments or its program. It does not

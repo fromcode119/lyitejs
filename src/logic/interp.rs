@@ -475,7 +475,7 @@ impl<'p> Interp<'p> {
     }
 
     // ---- classes ---------------------------------------------------------------------------------------------
-    pub fn class(&self, c: &Rc<Cls>, cx: &Cx, name: &str, register: Option<&str>) -> R<V> {
+    pub fn class(&self, c: &Shared<Cls>, cx: &Cx, name: &str, register: Option<&str>) -> R<V> {
         let parent = match &c.ext {
             Some(e) => Some(self.eval(e, cx)?),
             None => None,

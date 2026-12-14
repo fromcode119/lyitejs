@@ -161,6 +161,11 @@ impl Str {
     /// Stops counting the string's owners ([`super::sealed`]), with its hash worked out first, so that taking,
     /// letting go of and hashing it no longer write its memory. It is never freed after this.
     pub fn seal(&self) {
+        // One sealed already, perhaps by the process this one was made from, is left as it is: setting the same
+        // count again would still write its page, and a page written stops being shared.
+        if self.is_sealed() {
+            return;
+        }
         self.hash32();
         self.head().count.set(SEALED);
     }

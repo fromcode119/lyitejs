@@ -4,6 +4,13 @@ What changed in each version of lyite.js, newest first.
 
 ## Unreleased
 
+- `lyite parent` makes the parent of a group of servers from itself (`{"op": "group"}`): it is confined to the
+  group's users before it reads anything, adds the programs named (the libraries the group's servers share), runs
+  the requests named, and makes the group's servers, which share what it added and ran as well as what the first
+  parent loaded. A site's server whose plugins were run in its group's parent holds 4.0 MB of its own instead of
+  5.1 MB, and answers the same; the group holds 2.2 MB of its own. A parent may also be started confined (`--as`,
+  `--server-users`): it keeps only the right to become its servers' users, a system-call filter refuses any other
+  user, and its servers give that right up. A parent started as root runs an added program only confined.
 - A server that runs a program keeps at most `--max-shared-bytes` of the JSON text of its stored values, not only
   the 16 most recent: storing one more forgets the one a render used longest ago, sparing those the latest render
   that named stored values asked for. A server that rendered a site in 16 languages and kept every dictionary holds

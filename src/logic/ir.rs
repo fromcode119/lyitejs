@@ -229,19 +229,28 @@ impl Program {
         self.places.borrow().clone()
     }
 
-    /// Reads and lays out every declaration and module namespace not read yet, so that what is made of them is in
-    /// place before the program is shared ([`super::Logic::read_all`]). Returns how many were read.
-    pub fn read_all(&self) -> usize {
+    /// How many program files are loaded: a program, its preludes and every program added to it.
+    pub fn image_count(&self) -> usize {
+        self.places().images().len()
+    }
+
+    /// Reads and lays out every declaration and module namespace not read yet of the program files from `first` on
+    /// (0: all of them), so that what is made of them is in place before the program is shared
+    /// ([`super::Logic::read_from`]). Nothing read is run. Returns how many were read.
+    pub fn read_from(&self, first: usize) -> usize {
         let places = self.places();
         let mut read = 0;
         for i in 0..self.decls.len() {
-            if self.decls[i].get().is_none() {
+            if self.decls[i].get().is_none() && usize::from(places.at(Table::Globals, i).0) >= first {
                 let _ = self.decl(i);
                 read += 1;
             }
         }
         for i in 0..self.modules.len() {
-            let (_, image, j) = places.at(Table::Modules, i);
+            let (k, image, j) = places.at(Table::Modules, i);
+            if usize::from(k) < first {
+                continue;
+            }
             let name = image.name(Table::Modules, j).to_string();
             if self.modules[i].get().is_none() {
                 let _ = self.module(&name);
@@ -437,7 +446,7 @@ pub struct Global {
     pub ran: std::cell::Cell<bool>,
     #[serde(rename = "fn")]
     pub func: Option<Shared<Func>>,
-    pub cls: Option<Rc<Cls>>,
+    pub cls: Option<Shared<Cls>>,
     /// A module-level `var`: read while its own initialiser runs (`var E = f(E || {})`), it is `undefined`, as a
     /// hoisted `var` is, where a `let` or `const` is not initialised yet.
     #[serde(default, rename = "var")]
@@ -939,7 +948,7 @@ pub enum E {
         func: Shared<Func>,
     },
     #[serde(rename = "class")]
-    Class { cls: Rc<Cls> },
+    Class { cls: Shared<Cls> },
     #[serde(rename = "el")]
     El(Box<El>),
     #[serde(rename = "regex")]

@@ -12,6 +12,7 @@
 
 pub mod alloc;
 pub mod app;
+pub mod confine;
 pub mod fetch;
 pub mod frozen;
 pub mod logic;

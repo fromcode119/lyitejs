@@ -101,7 +101,10 @@ impl<T> Shared<T> {
     /// Stops counting the value's owners, so that taking and letting go of it no longer write its memory. It is
     /// never freed after this.
     pub fn seal(this: &Shared<T>) {
-        this.inner().strong.set(SEALED);
+        // Not written again once sealed: the page may be one this process shares with the one it was made from.
+        if this.inner().strong.get() != SEALED {
+            this.inner().strong.set(SEALED);
+        }
     }
 
     #[inline]
