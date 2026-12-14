@@ -154,6 +154,38 @@ impl Chain {
     }
 }
 
+/// A part's text with the source file of each function in it (`"src":[file,start,end]`) left out: a program numbers
+/// the files it translated on its own, so the same part translated by two programs differs only there. The number
+/// says where a function's text is, for `toString`, and the part's name says the file.
+fn without_source_files(text: &[u8]) -> Vec<u8> {
+    const KEY: &[u8] = b"\"src\":";
+    let mut out = Vec::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        if text[i..].starts_with(KEY) {
+            out.extend_from_slice(KEY);
+            i += KEY.len();
+            while text.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i += 1;
+            }
+            if text.get(i) == Some(&b'[') {
+                out.push(b'[');
+                i += 1;
+                while text
+                    .get(i)
+                    .is_some_and(|b| b.is_ascii_digit() || b.is_ascii_whitespace())
+                {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        out.push(text[i]);
+        i += 1;
+    }
+    out
+}
+
 /// What a call needs besides its arguments: `process.env` and the clock.
 pub struct Host {
     pub env: serde_json::Value,
@@ -179,8 +211,9 @@ impl Logic {
     /// A world of this program grows with it ([`World::grow`]).
     ///
     /// Refused, with nothing changed, when the new file is not built against a loaded one, or declares a part a
-    /// loaded file declares too: a program standing in for its prelude's parts is loaded whole instead
-    /// ([`Logic::from_file`]), since what the loaded files made is bound to their own.
+    /// loaded file declares otherwise: a program standing in for its prelude's parts is loaded whole instead
+    /// ([`Logic::from_file`]), since what the loaded files made is bound to their own. A part it declares as a loaded
+    /// file does (a library file both translated) is the loaded one's.
     pub fn add(&self, path: impl AsRef<std::path::Path>) -> Result<(), String> {
         let path = path.as_ref();
         let loaded = self.files.borrow().clone();
@@ -205,9 +238,17 @@ impl Logic {
             ] {
                 for i in 0..image.len(table) {
                     let name = image.name(table, i);
-                    if places.find(table, name).is_some() {
+                    let Some(at) = places.find(table, name) else {
+                        continue;
+                    };
+                    let (_, loaded, j) = places.at(table, at);
+                    let text = |image: &image::Image, k: usize| {
+                        let (at, len) = image.place(table, k);
+                        image.source().text(at, len).map(|t| without_source_files(&t))
+                    };
+                    if text(loaded, j)? != text(image, i)? {
                         return Err(format!(
-                            "{}: declares {name}, which a loaded program declares",
+                            "{}: declares {name}, which a loaded program declares otherwise",
                             path.display()
                         ));
                     }
