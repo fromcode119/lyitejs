@@ -541,8 +541,9 @@ impl World<'_> {
         self.interp.seal()
     }
 
-    /// Makes room for the declarations of a program added since the world was made ([`Logic::add`]), and gives
-    /// `process.env` the values `env` has, in place of those it had.
+    /// Makes room for the declarations of a program added since the world was made ([`Logic::add`]), gives
+    /// `process.env` the values `env` has, in place of those it had, and draws `Math.random` afresh: the world is now
+    /// another process's, and its numbers are its own.
     pub fn grow(&self, env: &serde_json::Value) {
         let _current = Heap::enter(&self.heap);
         let count = self.interp.prog.global_count();
@@ -552,6 +553,7 @@ impl World<'_> {
         }
         drop(globals);
         self.interp.replace_env(env);
+        self.interp.reseed_random();
     }
 
     /// Objects and scopes the world currently tracks.

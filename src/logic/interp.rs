@@ -344,6 +344,12 @@ impl<'p> Interp<'p> {
         Err(Ctl::Throw(self.error("LyiteUnsupported", what.as_ref())))
     }
 
+    /// Draws `Math.random` from a new state: a world made in one process and served in another (`fork`) must not repeat
+    /// the numbers of every other process made from it.
+    pub fn reseed_random(&self) {
+        self.random_state.set(system_seed());
+    }
+
     /// `Math.random()`: the next number of the generator, in [0, 1) with 52 random bits, as V8 makes it.
     pub fn random(&self) -> f64 {
         let [mut s1, s0] = self.random_state.get();
@@ -3484,4 +3490,23 @@ fn random_seed() -> [u64; 2] {
     use std::hash::{BuildHasher, Hasher};
     let word = || std::collections::hash_map::RandomState::new().build_hasher().finish();
     [word() | 1, word()]
+}
+
+/// Two words of state for `Math.random` read from the system now. A process made by `fork` holds its parent's random
+/// keys, so the keys `random_seed` reads would give every process made from one parent the same numbers.
+fn system_seed() -> [u64; 2] {
+    let mut bytes = [0u8; 16];
+    let read =
+        std::fs::File::open("/dev/urandom").and_then(|mut file| std::io::Read::read_exact(&mut file, &mut bytes));
+    if read.is_err() {
+        // No device to read: the process's own id and the time make it differ from the parent's at least.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        bytes[..8].copy_from_slice(&(now ^ u64::from(std::process::id()).rotate_left(32)).to_le_bytes());
+    }
+    let [a, b] = random_seed();
+    let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]));
+    [(word(0) ^ a) | 1, word(8) ^ b]
 }
