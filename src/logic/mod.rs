@@ -71,7 +71,7 @@ pub(crate) mod vm;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use interp::{Ctl, Interp};
+use interp::{Ctl, Interp, Kept};
 use value::{Heap, V};
 
 /// How many native stacks generator bodies hold on this thread, running, stopped or kept for the next one.
@@ -418,24 +418,58 @@ impl World<'_> {
     /// object, as a module-level value would be: a program that changes it sees the change next time.
     pub fn keep(&self, name: &str, value: &serde_json::Value) {
         let _current = Heap::enter(&self.heap);
-        self.store(name, V::from_json(value));
+        let bytes = serde_json::to_vec(value).map_or(0, |text| text.len());
+        self.store(name, V::from_json(value), bytes);
     }
 
     /// [`World::keep`] for a value given as JSON text, read straight into the world's values.
     pub fn keep_body(&self, name: &str, body: &[u8]) -> Result<(), String> {
         let _current = Heap::enter(&self.heap);
         let v = json_in::value_from_slice(body).map_err(|error| format!("body is not JSON: {error}"))?;
-        self.store(name, v);
+        self.store(name, v, body.len());
         Ok(())
     }
 
-    fn store(&self, name: &str, v: V) {
+    /// Keeps at most `bytes` of JSON text in kept values ([`World::keep`]): keeping one more forgets those used
+    /// longest ago until the rest fit. A forgotten value is answered as not kept, and the host stores it again. The
+    /// values the latest render that named kept values asked for are forgotten only past [`MAX_KEPT`], so a render
+    /// whose values together pass the limit still finds them all once they are stored again. A kept value takes about its text again in objects, and a site in many languages
+    /// has a dictionary for each: without a limit a world holds up to [`MAX_KEPT`] of them.
+    pub fn limit_kept(&self, bytes: usize) {
+        self.interp.kept_limit.set(bytes);
+    }
+
+    fn store(&self, name: &str, value: V, bytes: usize) {
+        let tick = self.interp.kept_tick.get();
+        let named = self.interp.kept_named.borrow();
         let mut kept = self.interp.kept.borrow_mut();
-        kept.retain(|(n, _)| n != name);
-        if kept.len() >= MAX_KEPT {
-            kept.remove(0);
+        kept.retain(|k| k.name != name);
+        kept.push(Kept {
+            name: name.to_string(),
+            value,
+            bytes,
+            used: Cell::new(tick),
+        });
+        let limit = self.interp.kept_limit.get();
+        let mut total: usize = kept.iter().map(|k| k.bytes).sum();
+        while kept.len() > MAX_KEPT || total > limit {
+            // The one just stored stays. Of the others, the one used longest ago goes, sparing those the latest
+            // render that named kept values asked for while there are others; past `MAX_KEPT` even those, so the
+            // count always holds.
+            let others = kept.len() - 1;
+            let oldest = |spare: bool| {
+                kept[..others]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, k)| !spare || !named.contains(&k.name))
+                    .min_by_key(|(_, k)| k.used.get())
+                    .map(|(at, _)| at)
+            };
+            let Some(at) = oldest(true).or_else(|| (kept.len() > MAX_KEPT).then(|| oldest(false)).flatten()) else {
+                break;
+            };
+            total -= kept.remove(at).bytes;
         }
-        kept.push((name.to_string(), v));
     }
 
     /// Renders with kept values placed into the arguments first (see [`World::keep`]).
@@ -480,6 +514,7 @@ impl World<'_> {
         entry: &str,
     ) -> Result<String, Unrendered> {
         let mut pass = 0;
+        self.interp.kept_tick.set(self.interp.kept_tick.get() + 1);
         loop {
             let (values, places, now) = request()?;
             let (r, settled) = self.render_values(entry, values, places, now);
@@ -501,8 +536,21 @@ impl World<'_> {
     ) -> (Result<String, Unrendered>, bool) {
         {
             let kept = self.interp.kept.borrow();
-            for place in places {
-                let Some((_, v)) = kept.iter().find(|(n, _)| *n == place.name) else {
+            let tick = self.interp.kept_tick.get();
+            // What this render names is noted before one it misses is answered, so storing them again forgets
+            // none of them for another.
+            if !places.is_empty() {
+                *self.interp.kept_named.borrow_mut() = places.iter().map(|place| place.name.clone()).collect();
+            }
+            let found: Vec<Option<&Kept>> = places
+                .iter()
+                .map(|place| kept.iter().find(|k| k.name == place.name))
+                .collect();
+            for k in found.iter().flatten() {
+                k.used.set(tick);
+            }
+            for (place, k) in places.iter().zip(found) {
+                let Some(Kept { value: v, .. }) = k else {
                     return (Err(Unrendered::NotKept(place.name.clone())), false);
                 };
                 match values.get(place.arg) {

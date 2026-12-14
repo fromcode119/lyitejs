@@ -312,6 +312,72 @@ fn a_kept_value_is_placed_into_an_argument_and_survives_collection() {
 }
 
 #[test]
+fn kept_values_past_the_limit_forget_the_one_used_longest_ago_but_not_one_the_latest_render_named() {
+    // function f(x) { return x.words.hello; }
+    let x = json!({ "k": "var", "n": "x" });
+    let get = |o: Value, p: &str| json!({ "k": "get", "o": o, "p": { "k": "lit", "v": p } });
+    let logic = program(get(get(x, "words"), "hello"));
+    let world = logic.world(&json!({}));
+    let render = |name: &str| {
+        let place = vec![lyite::logic::Place {
+            arg: 0,
+            key: "words".into(),
+            name: name.into(),
+        }];
+        world.render_with("f", &[json!({})], &place, 0.0)
+    };
+    let words = |hello: &str| json!({ "hello": hello, "padding": "x".repeat(80) });
+    // Room for two of them.
+    world.limit_kept(250);
+    world.keep("en", &words("Hi"));
+    world.keep("de", &words("Hallo"));
+    assert!(matches!(render("en"), Ok(ref s) if s == "Hi"));
+    assert!(matches!(render("de"), Ok(ref s) if s == "Hallo"));
+    assert!(matches!(render("en"), Ok(ref s) if s == "Hi"));
+    // "de" was used longest ago, and the latest render named "en".
+    world.keep("fr", &words("Salut"));
+    assert!(matches!(render("en"), Ok(ref s) if s == "Hi"));
+    assert!(matches!(render("fr"), Ok(ref s) if s == "Salut"));
+    assert!(matches!(render("de"), Err(lyite::logic::Unrendered::NotKept(n)) if n == "de"));
+    // A value larger than the limit is kept while a render needs it: the latest render named "de".
+    world.limit_kept(10);
+    world.keep("de", &words("Hallo"));
+    assert!(matches!(render("de"), Ok(ref s) if s == "Hallo"));
+    assert!(matches!(render("fr"), Err(lyite::logic::Unrendered::NotKept(n)) if n == "fr"));
+    // A render that names two values, neither kept, finds both once they are stored again, though together they
+    // pass the limit; a render that names none (a document around a page) does not change that.
+    let both = vec![
+        lyite::logic::Place {
+            arg: 0,
+            key: "words".into(),
+            name: "a".into(),
+        },
+        lyite::logic::Place {
+            arg: 0,
+            key: "more".into(),
+            name: "b".into(),
+        },
+    ];
+    assert!(
+        matches!(world.render_with("f", &[json!({})], &both, 0.0), Err(lyite::logic::Unrendered::NotKept(n)) if n == "a")
+    );
+    assert!(world.render_with("f", &[json!({})], &[], 0.0).is_err());
+    world.keep("a", &words("A"));
+    world.keep("b", &words("B"));
+    assert!(matches!(world.render_with("f", &[json!({})], &both, 0.0), Ok(ref s) if s == "A"));
+    // Values stored one after another with no render between them are still at most 16, whatever the limit.
+    world.limit_kept(usize::MAX);
+    for i in 0..20 {
+        world.keep(&format!("v{i}"), &words(&i.to_string()));
+    }
+    // The two the latest render named stay, and the 14 stored last.
+    assert!(matches!(render("v5"), Err(lyite::logic::Unrendered::NotKept(n)) if n == "v5"));
+    assert!(matches!(render("v6"), Ok(ref s) if s == "6"));
+    assert!(matches!(render("v19"), Ok(ref s) if s == "19"));
+    assert!(matches!(render("a"), Ok(ref s) if s == "A"));
+}
+
+#[test]
 fn a_weak_map_keeps_an_entry_only_while_its_key_is_reachable() {
     // const cache = new WeakMap(); const keep = {};
     // function f() { cache.set({}, { n: 1 }); if (!cache.has(keep)) cache.set(keep, { n: 7 }); return `${cache.get(keep).n}`; }
