@@ -153,7 +153,13 @@ impl Interp<'_> {
             for w in &reached_weak {
                 if let Kind::Map(pairs) = &w.0.borrow().kind {
                     for (k, v) in pairs.iter() {
-                        if reached(k, epoch) && !reached(v, epoch) {
+                        // A sealed value carries no mark and is never freed, but what was put in it since it was sealed
+                        // is neither: it is passed through once, as a sealed object reached any other way is.
+                        let passed = match v {
+                            V::Obj(o) if Shared::is_sealed(&o.0) => seen.contains(&(&*o.0 as *const _ as usize)),
+                            _ => reached(v, epoch),
+                        };
+                        if reached(k, epoch) && !passed {
                             values.push(v.clone());
                         }
                     }

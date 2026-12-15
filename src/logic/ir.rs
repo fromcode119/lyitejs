@@ -9,9 +9,10 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use super::decode;
 use super::grow::Grow;
 use super::image::{Image, Meta, Places, Table};
-use super::lazy::{Context, Lazy};
+use super::lazy::{Context, Part, Text};
 use super::value::{Layout, Resolved, V};
 
 /// The layout of a scope, filled in by the loader (`resolve.rs`); empty means no scope is made there.
@@ -444,84 +445,244 @@ pub struct Global {
     pub is_var: bool,
 }
 
+/// A function of the program. Most are never called, so until one is it holds only where its parameters and body are;
+/// what is read of it, and made of that, is in one place of its own ([`Read`]).
 #[derive(Deserialize)]
+#[serde(try_from = "FuncText")]
 pub struct Func {
-    /// The body made ready to run, the first time the function is called. Declared first so it is dropped
-    /// before the nodes its closures point into.
-    #[serde(skip)]
-    pub compiled: OnceCell<Box<super::compile::Body>>,
+    read: OnceCell<Box<Read>>,
+    /// Where the parameters and the body are in the program file; `None` for a program not read from one, whose
+    /// functions are read with it.
+    text: Option<Text>,
+    /// The scopes around the function, for when it is laid out.
+    context: std::cell::Cell<Option<Rc<Context>>>,
+    /// The function's `name`: its own, or the one of the variable or key it is assigned to where it is written.
+    pub name: Option<Str>,
     /// Where its text is, for `Function.prototype.toString`.
-    #[serde(default, deserialize_with = "src")]
     pub src: Option<Src>,
-    params: Lazy<Box<[Param]>>,
-    body: Lazy<Box<[S]>>,
-    #[serde(default)]
     pub arrow: bool,
-    #[serde(default, rename = "async")]
     pub is_async: bool,
-    #[serde(default)]
     pub gen: bool,
     /// Whether the function reads `arguments`, so the list is made only for one that does.
-    #[serde(default)]
     pub args: bool,
-    /// The function's `name`: its own, or the one of the variable or key it is assigned to where it is written.
-    #[serde(default)]
-    pub name: Option<Str>,
     /// A method or accessor (`{ m() {} }`, a class's `get x()`): no constructor, so it has no `prototype`.
-    #[serde(default)]
     pub method: bool,
-    #[serde(skip)]
-    pub(super) layout: Lay,
-    #[serde(skip)]
-    laid_out: std::cell::Cell<bool>,
-    #[serde(skip)]
-    context: std::cell::Cell<Option<Rc<Context>>>,
-    /// How the register machine runs it, when it does (see `vm`): worked out when the function is laid out.
-    #[serde(skip)]
-    pub(crate) vm: OnceCell<Box<super::vm::Plan>>,
+    /// Whether what was read of the function has been let go once ([`forget_read`]): read again, it stays.
+    forgotten: std::cell::Cell<bool>,
     /// A class's constructor, which runs only as the tree walk and the compiled closures run it.
-    #[serde(skip)]
     pub(crate) no_vm: std::cell::Cell<bool>,
 }
 
+/// What is read of a function when it is first needed, and what is made of it.
+pub(crate) struct Read {
+    /// The body made ready to run, the first time the function is called. Declared first, with the plan, so they are
+    /// dropped before the nodes they point into.
+    pub compiled: OnceCell<Box<super::compile::Body>>,
+    /// How the register machine runs it, when it does (see `vm`): worked out when the function is laid out.
+    pub vm: OnceCell<Box<super::vm::Plan>>,
+    pub layout: Lay,
+    laid_out: std::cell::Cell<bool>,
+    pub params: Box<[Param]>,
+    pub body: Box<[S]>,
+}
+
+impl Read {
+    fn new(params: Box<[Param]>, body: Box<[S]>) -> Box<Read> {
+        Box::new(Read {
+            compiled: OnceCell::new(),
+            vm: OnceCell::new(),
+            layout: Lay::new(),
+            laid_out: std::cell::Cell::new(false),
+            params,
+            body,
+        })
+    }
+}
+
+/// A function as the program file writes it.
+#[derive(Deserialize)]
+struct FuncText {
+    #[serde(default, deserialize_with = "src")]
+    src: Option<Src>,
+    params: Part<Box<[Param]>>,
+    body: Part<Box<[S]>>,
+    #[serde(default)]
+    arrow: bool,
+    #[serde(default, rename = "async")]
+    is_async: bool,
+    #[serde(default)]
+    gen: bool,
+    #[serde(default)]
+    args: bool,
+    #[serde(default)]
+    name: Option<Str>,
+    #[serde(default)]
+    method: bool,
+}
+
+impl TryFrom<FuncText> for Func {
+    type Error = &'static str;
+
+    fn try_from(f: FuncText) -> Result<Func, &'static str> {
+        let (text, read) = match (f.params, f.body) {
+            (
+                Part::Place { at, len },
+                Part::Place {
+                    at: body,
+                    len: body_len,
+                },
+            ) => (Some(Text::new((at, len), (body, body_len))?), OnceCell::new()),
+            (Part::Written(params), Part::Written(body)) => (None, OnceCell::from(Read::new(params, body))),
+            _ => return Err("a function written in part as a place"),
+        };
+        Ok(Func {
+            read,
+            text,
+            context: std::cell::Cell::new(None),
+            name: f.name,
+            src: f.src,
+            arrow: f.arrow,
+            is_async: f.is_async,
+            gen: f.gen,
+            args: f.args,
+            method: f.method,
+            forgotten: std::cell::Cell::new(false),
+            no_vm: std::cell::Cell::new(false),
+        })
+    }
+}
+
 impl Func {
-    /// The parameters, read the first time they are asked for. Their places are worked out when the function is
-    /// laid out ([`Func::layout`]), which a call does before it binds them.
+    /// The parameters, each with its place in the scope of a call.
     pub fn params(&self) -> &[Param] {
-        self.params.get()
+        &self.read().params
     }
 
     /// The statements of the body, read the first time they are asked for.
     pub fn body(&self) -> &[S] {
-        self.force().1
+        &self.read().body
     }
 
     /// The layout of the scope a call makes, `None` for a function not laid out.
     pub fn layout(&self) -> &Lay {
-        self.force();
-        &self.layout
+        &self.read().layout
     }
 
-    /// Reads the parameters and the body and lays out the function's scope, once: the first call, or the first time
-    /// anything needs to know what the function declares.
-    fn force(&self) -> (&[Param], &[S]) {
-        let (params, body) = (self.params.get(), self.body.get());
-        if !self.laid_out.replace(true) {
-            super::resolve::func(self, params, body, self.context.take());
+    /// How the register machine runs the function; `None` when it does not, or the function has not been read.
+    #[inline]
+    pub(crate) fn plan(&self) -> Option<&super::vm::Plan> {
+        self.read.get()?.vm.get().map(|p| &**p)
+    }
+
+    /// `length`: the parameters before the first with a default or the rest one. Asked of a function that may never
+    /// be called, it does not keep what it reads.
+    pub fn length(&self) -> usize {
+        let count = |params: &[Param]| params.iter().take_while(|p| p.def.is_none() && !p.rest).count();
+        match (self.read.get(), &self.text) {
+            (Some(read), _) => count(&read.params),
+            (None, Some(text)) => count(&text.params::<Box<[Param]>>()),
+            (None, None) => 0,
         }
-        (params, body)
+    }
+
+    /// The function read and laid out: the first call does it, or the first time anything needs to know what the
+    /// function declares.
+    #[inline]
+    pub(crate) fn read(&self) -> &Read {
+        match self.read.get() {
+            Some(read) if read.laid_out.get() => read,
+            _ => self.lay_out(),
+        }
+    }
+
+    #[cold]
+    fn lay_out(&self) -> &Read {
+        let data = DATA_READ.with(|d| d.get());
+        let read = self.read.get_or_init(|| match &self.text {
+            Some(text) => Read::new(text.params(), text.body()),
+            None => Read::new(Box::default(), Box::default()),
+        });
+        read.laid_out.set(true);
+        let context = self.context.take();
+        // What is kept for the life of the process stays (`SEAL_NEW`); so does a body with data in it, which a world
+        // knows by its address, and one whose frames may be stopped part way.
+        let stays = self.text.is_none()
+            || self.forgotten.get()
+            || self.gen
+            || self.is_async
+            || data != DATA_READ.with(|d| d.get())
+            || super::sealed::SEAL_NEW.with(|s| s.get());
+        if !stays {
+            self.context.set(context.clone());
+            // SAFETY: every function of a program is held by a `Shared` (`Global`, `Cls`, `E`).
+            let func = unsafe { Shared::weak_of(self) };
+            READ.with(|r| {
+                let mut read = r.borrow_mut();
+                // A process that never rests would keep a handle of every function of every program it dropped.
+                if read.len() == read.capacity() {
+                    read.retain(|f| f.strong_count() > 0);
+                }
+                read.push(func);
+            });
+        }
+        super::resolve::func(self, read, context);
+        read
+    }
+
+    /// Lets go of what was read of the function and of what was made of it.
+    ///
+    /// # Safety
+    ///
+    /// The function is not running, and nothing borrows its parameters, its body or its code.
+    unsafe fn forget(&self) {
+        self.forgotten.set(true);
+        // SAFETY: a `OnceCell` is an `UnsafeCell`, so its content may be written through a shared reference, and the
+        // caller promises that no borrow of it is left.
+        let read = unsafe { (*(&raw const self.read).cast_mut()).take() };
+        drop(read);
     }
 
     /// Runs `f` on the parameters and the body without keeping them: what a part read only to be looked at costs
     /// nothing once `f` returns.
     pub(crate) fn look<R>(&self, f: impl FnOnce(&[Param], &[S]) -> R) -> R {
-        self.params.with(|params| self.body.with(|body| f(params, body)))
+        match (self.read.get(), &self.text) {
+            (Some(read), _) => f(&read.params, &read.body),
+            (None, Some(text)) => f(&text.params::<Box<[Param]>>(), &text.body::<Box<[S]>>()),
+            (None, None) => f(&[], &[]),
+        }
     }
 
     /// Records the scopes around the function; it is laid out when it is first used.
     pub fn set_context(&self, ctx: Option<Rc<Context>>) {
         self.context.set(ctx);
     }
+}
+
+thread_local! {
+    /// The functions read since [`forget_read`] last ran that it may let go of.
+    static READ: RefCell<Vec<super::sealed::SharedWeak<Func>>> = const { RefCell::new(Vec::new()) };
+    /// How many data literals this thread has read.
+    static DATA_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Lets go of the bodies of the functions read since this last ran: each is read from the program file again if it is
+/// called again, and then stays. Most of what a program runs while it loads runs once (a module's wrapper, the set-up
+/// of a library), and its statements and code would otherwise be held for as long as the process lives. Returns how
+/// many functions were let go.
+///
+/// # Safety
+///
+/// No code of any program runs on this thread, nor is stopped part way.
+pub(super) unsafe fn forget_read() -> usize {
+    let read = READ.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    // Held while they are emptied: a function written in another's body may go with it.
+    let funcs: Vec<Shared<Func>> = read.iter().filter_map(|f| f.upgrade()).collect();
+    for f in &funcs {
+        // SAFETY: the caller's promise; a value made by a function holds the functions written in it, the layouts of
+        // its scopes and its data by themselves, never by a place in the body.
+        unsafe { f.forget() };
+    }
+    funcs.len()
 }
 
 fn initialiser<'de, D: serde::Deserializer<'de>>(d: D) -> Result<RefCell<Option<E>>, D::Error> {
@@ -638,7 +799,7 @@ pub struct MemberDecorators {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "k")]
+#[serde(remote = "Self")]
 pub enum Pat {
     #[serde(rename = "id")]
     Id {
@@ -675,25 +836,25 @@ thread_local! {
 
 /// A name of the program, shared with every other place that writes the same text.
 fn name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Str, D::Error> {
-    let s = <std::borrow::Cow<'de, str>>::deserialize(d)?;
-    Ok(NAMES.with(|names| {
-        let mut names = names.borrow_mut();
-        match names.get(&*s) {
-            Some(found) => found.clone(),
-            None => {
-                let made: Str = Str::from(&*s);
-                // Kept for the life of the process: counting its owners would only write its memory.
-                made.seal();
-                names.insert(made.clone());
-                made
+    decode::with_text(d, |s| {
+        NAMES.with(|names| {
+            let mut names = names.borrow_mut();
+            match names.get(s) {
+                Some(found) => found.clone(),
+                None => {
+                    let made: Str = Str::from(s);
+                    // Kept for the life of the process: counting its owners would only write its memory.
+                    made.seal();
+                    names.insert(made.clone());
+                    made
+                }
             }
-        }
-    }))
+        })
+    })
 }
 
 fn interned<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Str, D::Error> {
-    let s = <std::borrow::Cow<'de, str>>::deserialize(d)?;
-    Ok(super::props::intern(&s))
+    decode::with_text(d, super::props::intern)
 }
 
 #[derive(Deserialize)]
@@ -714,11 +875,25 @@ pub struct PatItem {
     pub def: Option<E>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
 pub enum TplPart {
     Text(String),
     Expr(E),
+}
+
+impl<'de> decode::ByForm<'de> for TplPart {
+    const EXPECTING: &'static str = "a part of a template";
+    fn text<X: serde::de::Error>(s: &str) -> Result<TplPart, X> {
+        Ok(TplPart::Text(s.to_string()))
+    }
+    fn object<M: serde::de::MapAccess<'de>>(map: M) -> Result<TplPart, M::Error> {
+        decode::node_in(map).map(TplPart::Expr)
+    }
+}
+
+impl<'de> Deserialize<'de> for TplPart {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<TplPart, D::Error> {
+        decode::by_form(d)
+    }
 }
 
 #[derive(Deserialize)]
@@ -728,7 +903,7 @@ pub struct Case {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "k")]
+#[serde(remote = "Self")]
 pub enum S {
     #[serde(rename = "let")]
     Let { pat: Pat, v: E },
@@ -827,7 +1002,7 @@ pub enum S {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "k")]
+#[serde(remote = "Self")]
 pub enum E {
     #[serde(rename = "lit")]
     Lit(Lit),
@@ -973,6 +1148,8 @@ pub enum E {
     Pattern { pat: Box<Pat> },
 }
 
+decode::nodes!(Pat, S, E);
+
 /// An element written in the code. Boxed in [`E`], where it is rare, so the node every expression is stays small.
 #[derive(Deserialize)]
 pub struct El {
@@ -1020,6 +1197,9 @@ struct LitText {
 
 impl From<LitText> for Lit {
     fn from(l: LitText) -> Lit {
+        if l.j.is_some() || l.file.is_some() || l.v.is_object() || l.v.is_array() {
+            DATA_READ.with(|d| d.set(d.get() + 1));
+        }
         match (l.j, l.file) {
             (Some(j), _) => Lit::Text(j.into()),
             (None, Some(f)) => Lit::File(f.into()),
@@ -1189,18 +1369,23 @@ impl std::ops::Deref for Op {
 
 impl<'de> Deserialize<'de> for Op {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let text = <std::borrow::Cow<'de, str>>::deserialize(d)?;
-        let code = OpCode::of(&text);
+        decode::with_text(d, Op::of)?.map_err(serde::de::Error::custom)
+    }
+}
+
+impl Op {
+    fn of(text: &str) -> Result<Op, &'static str> {
+        let code = OpCode::of(text);
         // `<=`, `>=`, `==` and `!=` end in `=` but compare; only the others are compound assignments.
         let bin = match text.strip_suffix('=') {
             Some(base) if code == OpCode::Other && !base.is_empty() => OpCode::of(base),
             _ => code,
         };
-        let id = match KNOWN.iter().position(|k| *k == &*text) {
+        let id = match KNOWN.iter().position(|k| *k == text) {
             Some(i) => i,
             None => {
-                let mut extra = EXTRA.lock().map_err(|_| serde::de::Error::custom("operator table"))?;
-                let at = match extra.iter().position(|k| *k == &*text) {
+                let mut extra = EXTRA.lock().map_err(|_| "operator table")?;
+                let at = match extra.iter().position(|k| *k == text) {
                     Some(i) => i,
                     None => {
                         extra.push(Box::leak(text.to_string().into_boxed_str()));
@@ -1210,7 +1395,7 @@ impl<'de> Deserialize<'de> for Op {
                 KNOWN.len() + at
             }
         };
-        let id = u16::try_from(id).map_err(|_| serde::de::Error::custom("too many operators"))?;
+        let id = u16::try_from(id).map_err(|_| "too many operators")?;
         Ok(Op { id, code, bin })
     }
 }

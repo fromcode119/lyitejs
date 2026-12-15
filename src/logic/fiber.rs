@@ -249,6 +249,13 @@ thread_local! {
     static SPARE: RefCell<Vec<Stack>> = const { RefCell::new(Vec::new()) };
     /// Stacks reserved on this thread and not yet released: in use or spare.
     static RESERVED: Cell<usize> = const { Cell::new(0) };
+    /// Fibers of this thread whose function has started and has not ended.
+    static UNFINISHED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How many fibers of this thread have started and not ended: running, or stopped part way.
+pub fn unfinished() -> usize {
+    UNFINISHED.with(Cell::get)
 }
 
 /// How many fiber stacks this thread holds, in use or kept for the next fiber.
@@ -314,7 +321,13 @@ impl Fiber {
         let p = self.0;
         unsafe {
             debug_assert!(!(*p).finished);
+            if !self.started() {
+                UNFINISHED.with(|n| n.set(n.get() + 1));
+            }
             arch::lyite_fiber_switch(std::ptr::addr_of_mut!((*p).caller_sp), (*p).fiber_sp, p as usize);
+            if (*p).finished {
+                UNFINISHED.with(|n| n.set(n.get() - 1));
+            }
             if let Some(panic) = (*p).panic.take() {
                 std::panic::resume_unwind(panic);
             }
@@ -358,6 +371,9 @@ impl Drop for Fiber {
         // A fiber dropped while stopped is never continued: what its stack holds is not dropped, only the memory
         // is kept for another fiber. A function that never started is dropped as a value.
         let inner = unsafe { Box::from_raw(self.0) };
+        if inner.start.is_none() && !inner.finished {
+            let _ = UNFINISHED.try_with(|n| n.set(n.get() - 1));
+        }
         let Inner { start, stack, .. } = *inner;
         drop(start);
         if let Some(s) = stack {

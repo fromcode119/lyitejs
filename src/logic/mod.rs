@@ -11,6 +11,7 @@ mod compile;
 mod grow;
 pub(crate) use compile::whole_text;
 mod date_format;
+mod decode;
 mod fetch;
 mod fiber;
 mod gc;
@@ -279,7 +280,7 @@ impl Logic {
                 // SAFETY: a function of a declaration the program keeps; declarations never move (`grow.rs`).
                 let f = unsafe { &*f };
                 let _ = f.layout();
-                if f.vm.get().is_none() && !f.no_vm.get() {
+                if f.plan().is_none() && !f.no_vm.get() {
                     let _ = compile::Body::of_func(f);
                 } else {
                     vm::prepare(f);
@@ -609,8 +610,21 @@ impl World<'_> {
         }
         self.unreleased.set(0);
         self.interp.forget_units();
+        self.forget_code();
         release_free_memory();
         release_unused_stack();
+    }
+
+    /// Lets go of the code read since the world last rested, to be read again if it is called again
+    /// ([`ir::forget_read`]). Returns how many functions were let go.
+    fn forget_code(&self) -> usize {
+        // A render on the stack, of this world or another, or one stopped part way runs in code that has to stay.
+        if Heap::entered() || fiber::unfinished() != 0 {
+            return 0;
+        }
+        // SAFETY: every render enters its world's heap for as long as it runs, so none is below this call, and none is
+        // stopped.
+        unsafe { ir::forget_read() }
     }
 
     /// Frees everything no longer reachable from the world. Returns how many objects and scopes went.
@@ -788,5 +802,50 @@ impl KeepRead {
 impl Drop for KeepRead {
     fn drop(&mut self) {
         sealed::SEAL_NEW.with(|s| s.set(self.0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `tests/fixtures/rested/page.ts` as the compiler translates it: closures, a class and a generator made while the
+    /// program loads, and data a function returns by identity.
+    #[test]
+    fn code_let_go_at_rest_is_read_again_and_then_stays() {
+        let dir = std::env::temp_dir().join(format!("lyite-rested-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("program.json");
+        std::fs::write(&path, include_str!("../../tests/fixtures/rested/program.json")).unwrap();
+        let logic = Logic::from_file(&path).unwrap();
+        let world = logic.world(&serde_json::json!({}));
+        let page = |n: usize| {
+            let out = world.render("page", &["t".into()], 0.0).unwrap();
+            assert_eq!(out, format!("t|{n}|14|8|{}|p0,p1,p2|true|3|2", n + 1));
+        };
+        page(1);
+        let first = world.forget_code();
+        assert!(first > 5, "{first} functions let go");
+        // Nothing has been read since, so there is nothing to let go of.
+        assert_eq!(world.forget_code(), 0);
+        page(2);
+        page(3);
+        // What was called again stays; a function written in another is read anew with it, so it goes once more.
+        let second = world.forget_code();
+        assert!(second < first, "{second} functions let go again");
+        page(4);
+        assert_eq!(world.forget_code(), 0);
+        world.rest();
+        page(5);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_code_is_let_go_while_a_world_works() {
+        let logic = Logic::from_json(include_str!("../../tests/fixtures/rested/program.json")).unwrap();
+        let world = logic.world(&serde_json::json!({}));
+        world.render("page", &["t".into()], 0.0).unwrap();
+        let _current = Heap::enter(&world.heap);
+        assert_eq!(world.forget_code(), 0);
     }
 }

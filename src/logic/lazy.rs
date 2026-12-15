@@ -11,7 +11,7 @@
 
 use super::sealed::Shared;
 use serde::Deserialize;
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::value::Layout;
@@ -174,71 +174,85 @@ fn matching_end(text: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-/// Part of a function (its parameters or its body): where it is in the program file until it is first needed, then
-/// what it holds.
-pub struct Lazy<T> {
-    /// The program file, where in it, how long, and which program file it is ([`super::ir::Src::set`]).
-    place: Option<(Rc<std::fs::File>, u64, u32, u16)>,
-    parsed: OnceCell<T>,
+/// Part of a function (its parameters or its body) as its declaration has it.
+pub enum Part<T> {
+    /// Where in the program file it is, and how long.
+    Place {
+        at: u64,
+        len: usize,
+    },
+    Written(T),
 }
 
-impl<T: serde::de::DeserializeOwned + Default> Lazy<T> {
-    /// What the part holds, read from the file the first time.
-    pub fn get(&self) -> &T {
-        self.parsed.get_or_init(|| match &self.place {
-            Some((file, at, len, set)) => super::ir::in_set(*set, || {
-                read_at(file, *at, *len as usize).and_then(|text| parse_at(file, *at, &text))
-            })
-            // The program file was read whole when the program was loaded: a part that no longer reads is a
-            // file changed under the process.
-            .unwrap_or_else(|e| panic!("a function of the program: {e}")),
-            None => T::default(),
-        })
-    }
-}
+impl<'de, T: Deserialize<'de>> super::decode::ByForm<'de> for Part<T> {
+    const EXPECTING: &'static str = "a part of a function";
 
-impl<T: serde::de::DeserializeOwned + Default> Lazy<T> {
-    /// Runs `f` on what the part holds. A part not read yet is read for the call and dropped after it, so looking
-    /// at a function that never runs does not keep its statements in memory.
-    pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
-        if let Some(done) = self.parsed.get() {
-            return f(done);
-        }
-        match &self.place {
-            Some((file, at, len, set)) => {
-                let fresh: T = super::ir::in_set(*set, || {
-                    read_at(file, *at, *len as usize).and_then(|text| parse_at(file, *at, &text))
-                })
-                .unwrap_or_else(|e| panic!("a function of the program: {e}"));
-                f(&fresh)
-            }
-            None => f(self.get()),
-        }
-    }
-}
-
-impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Lazy<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    fn object<M: serde::de::MapAccess<'de>>(map: M) -> Result<Self, M::Error> {
         #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Text<T> {
-            Place { at: u64, len: usize },
-            Read(T),
+        struct Place {
+            at: u64,
+            len: usize,
         }
-        Ok(match Text::<T>::deserialize(d)? {
-            Text::Place { at, len } => {
-                let file = FILE
-                    .with(|f| f.borrow().clone())
-                    .ok_or_else(|| serde::de::Error::custom("a function's place without a program file"))?;
-                Lazy {
-                    place: Some((file, at, len as u32, super::ir::source_set())),
-                    parsed: OnceCell::new(),
-                }
-            }
-            Text::Read(value) => Lazy {
-                place: None,
-                parsed: OnceCell::from(value),
-            },
+        let Place { at, len } = Place::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+        Ok(Part::Place { at, len })
+    }
+
+    fn list<A: serde::de::SeqAccess<'de>>(list: serde::de::value::SeqAccessDeserializer<A>) -> Result<Self, A::Error> {
+        T::deserialize(list).map(Part::Written)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Part<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        super::decode::by_form(d)
+    }
+}
+
+/// Where a function's parameters and body are in the program file.
+pub struct Text {
+    file: Rc<std::fs::File>,
+    params: u64,
+    params_len: u32,
+    /// How far after the parameters the body begins.
+    body: u32,
+    body_len: u32,
+    /// Which program file it is ([`super::ir::Src::set`]).
+    set: u16,
+}
+
+impl Text {
+    /// The places of a function in the program file being read.
+    pub fn new(params: (u64, usize), body: (u64, usize)) -> Result<Text, &'static str> {
+        let file = FILE.with(|f| f.borrow().clone());
+        let short = |n: u64| u32::try_from(n).map_err(|_| "a function too long to read");
+        Ok(Text {
+            file: file.ok_or("a function's place without a program file")?,
+            params: params.0,
+            params_len: short(params.1 as u64)?,
+            body: short(
+                body.0
+                    .checked_sub(params.0)
+                    .ok_or("a function's body before its parameters")?,
+            )?,
+            body_len: short(body.1 as u64)?,
+            set: super::ir::source_set(),
         })
+    }
+
+    pub fn params<T: serde::de::DeserializeOwned>(&self) -> T {
+        self.read(self.params, self.params_len)
+    }
+
+    pub fn body<T: serde::de::DeserializeOwned>(&self) -> T {
+        self.read(self.params + self.body as u64, self.body_len)
+    }
+
+    fn read<T: serde::de::DeserializeOwned>(&self, at: u64, len: u32) -> T {
+        super::ir::in_set(self.set, || {
+            read_at(&self.file, at, len as usize).and_then(|text| parse_at(&self.file, at, &text))
+        })
+        // The program file was read whole when the program was loaded: a part that no longer reads is a file changed
+        // under the process.
+        .unwrap_or_else(|e| panic!("a function of the program: {e}"))
     }
 }

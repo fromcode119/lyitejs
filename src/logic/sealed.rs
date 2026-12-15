@@ -125,6 +125,24 @@ impl<T> Shared<T> {
         }
     }
 
+    /// A handle of the `Shared` that holds `value`.
+    ///
+    /// # Safety
+    ///
+    /// `value` is the value of a live `Shared<T>`.
+    pub unsafe fn weak_of(value: &T) -> SharedWeak<T> {
+        // SAFETY: `Inner` is laid out as written (`repr(C)`), and `value` is its last field; the owner the caller
+        // promises keeps the allocation alive while its handles are counted.
+        unsafe {
+            let inner = (value as *const T)
+                .byte_sub(std::mem::offset_of!(Inner<T>, value))
+                .cast::<Inner<T>>();
+            let weak = &(*inner).weak;
+            weak.set(weak.get().checked_add(1).unwrap_or_else(|| std::process::abort()));
+            SharedWeak(NonNull::new_unchecked(inner.cast_mut()))
+        }
+    }
+
     /// The last owner is letting go: drops the value, then frees the memory unless a [`SharedWeak`] is left.
     #[cold]
     fn free(&mut self) {

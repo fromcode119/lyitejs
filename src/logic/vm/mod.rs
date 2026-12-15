@@ -301,10 +301,10 @@ pub(crate) struct Code {
 /// Whether the machine runs `func`: it is laid out first, which decides.
 #[inline]
 pub fn runs(func: &Func) -> bool {
-    func.vm.get().is_some()
+    func.plan().is_some()
         || enabled() && {
             func.layout();
-            func.vm.get().is_some()
+            func.plan().is_some()
         }
 }
 
@@ -319,14 +319,14 @@ pub(crate) enum Pending {
 
 /// Emits the machine code of `func` now, if the machine runs it, rather than at its first call.
 pub(crate) fn prepare(func: &Func) {
-    if let Some(plan) = func.vm.get() {
+    if let Some(plan) = func.plan() {
         plan.code.get_or_init(|| Box::new(emit::code(func, plan)));
     }
 }
 
 /// A call of `clo`, which the machine runs, with its arguments (taken from the list).
 pub(crate) fn invoke(it: &Interp<'_>, clo: &Closure, this: V, args: &mut [V]) -> R<V> {
-    let plan = clo.func.vm.get().expect("a function the machine runs");
+    let plan = clo.func.plan().expect("a function the machine runs");
     let code = plan.code.get_or_init(|| Box::new(emit::code(&clo.func, plan)));
     let _depth = it.enter()?;
     let frame = Frame::push(it, code.regs as usize)?;

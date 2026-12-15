@@ -1017,12 +1017,7 @@ impl Interp<'_> {
             }
             Kind::Func(c) if !gone => match key {
                 "length" => {
-                    let n = c
-                        .func
-                        .params()
-                        .iter()
-                        .take_while(|p| p.def.is_none() && !p.rest)
-                        .count();
+                    let n = c.func.length();
                     Some((Slot::Data(V::Num(n as f64)), META | frozen))
                 }
                 "name" => Some((
@@ -1033,9 +1028,7 @@ impl Interp<'_> {
             },
             Kind::Class(c) => match key {
                 "length" if !gone => {
-                    let n = c.cls.ctor.as_ref().map_or(0, |f| {
-                        f.params().iter().take_while(|p| p.def.is_none() && !p.rest).count()
-                    });
+                    let n = c.cls.ctor.as_ref().map_or(0, |f| f.length());
                     Some((Slot::Data(V::Num(n as f64)), META | frozen))
                 }
                 "name" if !gone => Some((Slot::Data(V::Str(c.name.clone())), META | frozen)),

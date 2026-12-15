@@ -431,8 +431,7 @@ impl serde::Serialize for Str {
 }
 impl<'de> serde::Deserialize<'de> for Str {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Str, D::Error> {
-        let s = <std::borrow::Cow<'de, str>>::deserialize(d)?;
-        Ok(Str::from(&*s))
+        super::decode::with_text(d, |s| Str::from(s))
     }
 }
 

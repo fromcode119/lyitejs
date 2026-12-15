@@ -4,6 +4,12 @@ What changed in each version of lyite.js, newest first.
 
 ## Unreleased
 
+- What a program adds to a value a `WeakMap` holds is kept when that value was there at the end of the first render.
+  Before, the next collection emptied it, and each render that read it failed with a `TypeError`.
+- A program is read into its nodes without a copy of each object on the way, a function that has not run holds only
+  its place in the program file, and a server that rests lets go of functions that ran since it last rested, to be
+  read again if they are called again. A server made by `lyite parent` holds 0.2 MB less at rest for a small app,
+  0.6 MB less for a middle one and 1.1 MB less for a large one, and renders in the same time.
 - A server that runs a program keeps at most `--max-shared-bytes` of the JSON text of its stored values, not only
   the 16 most recent: storing one more forgets the one a render used longest ago, sparing those the latest render
   that named stored values asked for. A server that rendered a site in 16 languages and kept every dictionary holds

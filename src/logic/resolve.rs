@@ -17,7 +17,7 @@ use super::sealed::Shared;
 use crate::logic::jstr::Str;
 use std::rc::Rc;
 
-use super::ir::{Cls, Func, Global, Lay, Param, Pat, Program, TplPart, E, S};
+use super::ir::{Cls, Func, Global, Lay, Pat, Program, Read, TplPart, E, S};
 use super::lazy::Context;
 use super::value::{Layout, Resolved};
 
@@ -76,13 +76,13 @@ impl Walk {
 }
 
 /// Lays out a function when it is first used: its parameters and body, inside the scopes it was found in.
-pub fn func(f: &Func, params: &[Param], body: &[S], context: Option<Rc<Context>>) {
+pub fn func(f: &Func, read: &Read, context: Option<Rc<Context>>) {
     let (stack, index) = match context {
         Some(c) => (c.stack.clone(), c.index.clone()),
         None => (Vec::new(), Rc::default()),
     };
     let mut r = Resolver::new(stack, index);
-    r.func_now(f, params, body);
+    r.func_now(f, read);
 }
 
 fn add(out: &mut Vec<Str>, n: &Str) {
@@ -262,7 +262,8 @@ impl Resolver {
         }
     }
 
-    fn func_now(&mut self, f: &Func, params: &[Param], body: &[S]) {
+    fn func_now(&mut self, f: &Func, read: &Read) {
+        let (params, body) = (&*read.params, &*read.body);
         let mut names = Vec::new();
         if f.args {
             names.push(Str::from("arguments"));
@@ -274,8 +275,8 @@ impl Resolver {
         // The register machine gets each argument in the register of its place; a plain parameter is that register.
         let mut fixed = Vec::new();
         if let Some(plan) = crate::logic::vm::plan(f, params, body) {
-            let _ = f.vm.set(Box::new(plan));
-            let plan: *const crate::logic::vm::Plan = &**f.vm.get().unwrap();
+            let _ = read.vm.set(Box::new(plan));
+            let plan: *const crate::logic::vm::Plan = &**read.vm.get().unwrap();
             for (i, p) in params.iter().enumerate() {
                 if let Pat::Id { n, .. } = &p.pat {
                     fixed.push((n.clone(), i as u32));
@@ -287,7 +288,7 @@ impl Resolver {
                 inside: 0,
             });
         }
-        self.scope_with(&f.layout, names, &fixed, |r| {
+        self.scope_with(&read.layout, names, &fixed, |r| {
             for p in params {
                 r.pat(&p.pat);
                 if let Some(d) = &p.def {

@@ -142,8 +142,8 @@ impl Body {
     /// The body of `func`, made the first time it is called.
     #[inline]
     pub fn of_func(func: &Func) -> &Body {
-        func.compiled.get_or_init(|| {
-            debug_assert!(func.vm.get().is_none(), "a function the register machine runs");
+        func.read().compiled.get_or_init(|| {
+            debug_assert!(func.plan().is_none(), "a function the register machine runs");
             // In a generator's body, an expression that may stop it keeps its operands (see `held`).
             let outer = GENERATOR.with(|g| g.replace(func.gen));
             let body = Body {
