@@ -2745,9 +2745,7 @@ impl<'p> Interp<'p> {
                                 return Ok(V::Str(c.name.clone()));
                             }
                             if key == "length" && !d.props.contains_key("length") && !gone {
-                                let n = c.cls.ctor.as_ref().map_or(0, |f| {
-                                    f.params().iter().take_while(|p| p.def.is_none() && !p.rest).count()
-                                });
+                                let n = c.cls.ctor.as_ref().map_or(0, |f| f.length());
                                 return Ok(V::Num(n as f64));
                             }
                         }
@@ -2755,12 +2753,7 @@ impl<'p> Interp<'p> {
                         Kind::Func(c) if (key == "length" || key == "name") && !d.props.contains_key(key) => {
                             if d.attrs.is_none() {
                                 return Ok(if key == "length" {
-                                    let n = c
-                                        .func
-                                        .params()
-                                        .iter()
-                                        .take_while(|p| p.def.is_none() && !p.rest)
-                                        .count();
+                                    let n = c.func.length();
                                     V::Num(n as f64)
                                 } else {
                                     V::Str(c.func.name.clone().unwrap_or_else(|| Str::from("")))

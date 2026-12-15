@@ -1370,6 +1370,11 @@ impl Heap {
         HeapGuard(previous)
     }
 
+    /// Whether a world works on this thread: renders, or is being made.
+    pub fn entered() -> bool {
+        Heap::active(|_| ()).is_some()
+    }
+
     /// The heap of the world rendering on this thread, if any.
     #[inline]
     fn active<R>(f: impl FnOnce(&Heap) -> R) -> Option<R> {
