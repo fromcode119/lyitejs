@@ -6,7 +6,7 @@
 //! for property names ([`super::props::intern`]). Two such copies are equal only when they are the same memory, so
 //! a lookup compares their addresses and never their text, and a key's hash is never worked out twice.
 
-use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
+use std::alloc::{alloc, dealloc, handle_alloc_error, realloc, Layout};
 use std::borrow::Borrow;
 use std::cell::Cell;
 use std::collections::hash_map::RandomState;
@@ -33,8 +33,18 @@ struct Head {
 
 /// This string is the one copy of its text kept for property names.
 const INTERNED: u32 = 1;
+/// The block is [`room`] for the text, not its exact size ([`Str::append`]).
+const GROWN: u32 = 2;
 
 const HEAD: usize = std::mem::size_of::<Head>();
+
+/// The size of the block of a string that has been added to: the block's `bytes` rounded up to an eighth of the power
+/// of two below them. A text added to piece by piece then moves once per eighth it grows by, not once per piece, and
+/// no more than an eighth of the block is ever empty.
+fn room(bytes: usize) -> usize {
+    let step = (bytes.next_power_of_two() / 16).max(16);
+    bytes.next_multiple_of(step)
+}
 
 /// The longest text a string holds: its length must fit the header.
 const MAX_LEN: usize = (u32::MAX as usize) - HEAD;
@@ -74,6 +84,54 @@ impl Str {
     fn layout(len: usize) -> Layout {
         // The header's alignment and a whole number of words, as the allocator hands them out anyway.
         Layout::from_size_align(HEAD + len, std::mem::align_of::<Head>()).expect("a string's size")
+    }
+
+    /// The layout this string's block was allocated with.
+    fn own_layout(&self) -> Layout {
+        let head = self.head();
+        let len = head.len as usize;
+        if head.flags.get() & GROWN == 0 {
+            Str::layout(len)
+        } else {
+            Str::layout(room(HEAD + len) - HEAD)
+        }
+    }
+
+    /// Adds `more` to the end of the text where it is, when nothing else holds this string; returns whether it did.
+    /// A loop that builds a long text with `+=` would otherwise copy all of it for each piece.
+    pub fn append(&mut self, more: &str) -> bool {
+        let head = self.head();
+        // Another owner reads the text as it was; the copy kept for property names is found by its text.
+        if head.count.get() != 1 || head.flags.get() & INTERNED != 0 {
+            return false;
+        }
+        let (old, flags) = (self.own_layout(), head.flags.get());
+        let (from, len) = (head.len as usize, head.len as usize + more.len());
+        if len > MAX_LEN / 2 {
+            return false;
+        }
+        let new = Str::layout(room(HEAD + len) - HEAD);
+        // SAFETY: the block was allocated with `old`, and the new size is not zero. This is its only owner and it is
+        // borrowed for writing, so nothing reads the text meanwhile. The new block is large enough for the header and
+        // `len` bytes; `more` is written right after the text there was, and two UTF-8 texts joined are UTF-8.
+        unsafe {
+            let mut p = self.0.as_ptr().cast::<u8>();
+            if new.size() != old.size() {
+                p = realloc(p, old, new.size());
+                let Some(moved) = NonNull::new(p.cast::<Head>()) else {
+                    handle_alloc_error(new)
+                };
+                self.0 = moved;
+            }
+            p.add(HEAD + from).copy_from_nonoverlapping(more.as_ptr(), more.len());
+            self.0.as_ptr().write(Head {
+                count: Cell::new(1),
+                hash: Cell::new(0),
+                len: len as u32,
+                flags: Cell::new(flags | GROWN),
+            });
+        }
+        true
     }
 
     /// A string of `len` bytes that `fill` writes, all of them, as UTF-8.
@@ -230,8 +288,7 @@ impl Str {
     /// The last owner let go.
     #[cold]
     fn free(&mut self) {
-        let head = self.head();
-        let layout = Str::layout(head.len as usize);
+        let layout = self.own_layout();
         // SAFETY: this was the last owner, so nothing reads the block again; it was allocated with this layout.
         unsafe { dealloc(self.0.as_ptr().cast::<u8>(), layout) };
     }
@@ -476,6 +533,30 @@ impl Hasher for KeptHasher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_string_nothing_else_holds_is_added_to_and_any_other_is_left_as_it_is() {
+        let mut s = Str::from("я");
+        let mut text = String::from("я");
+        for i in 0..3000 {
+            let more = ["", "a", "€uro", "a longer piece of text than the others are"][i % 4];
+            s.hash32();
+            assert!(s.append(more));
+            text.push_str(more);
+            assert_eq!(s.as_str(), text);
+            assert_eq!(s, Str::from(text.as_str()), "with the hash of the new text");
+        }
+        assert!(s.own_layout().size() >= HEAD + s.len());
+        assert!(s.own_layout().size() <= (HEAD + s.len()) * 9 / 8 + 16);
+        let held = s.clone();
+        assert!(!s.append("more"));
+        assert_eq!(held.as_str(), text);
+        drop(held);
+        assert!(s.append("more"));
+        let mut sealed = Str::from("sealed");
+        sealed.seal();
+        assert!(!sealed.append("more"));
+    }
 
     #[test]
     fn holds_text_and_counts_owners() {

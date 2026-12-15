@@ -4,7 +4,7 @@
 use crate::logic::jstr::Str;
 
 use super::{Code, Exit, Pending, I, K, NONE};
-use crate::logic::compile::{join, push_num, whole_text, Body};
+use crate::logic::compile::{append, join, push_num, whole_text, Body};
 use crate::logic::generator::Iter;
 use crate::logic::interp::{num_binary, to_i32, type_name, Callee, Ctl, Cx, Interp, R};
 use crate::logic::ir::{OpCode, Pat};
@@ -91,6 +91,15 @@ fn binop(it: &Interp<'_>, k: &K, l: &V, r: &V) -> R<V> {
         }
     }
     it.binary(text, l.clone(), r.clone())
+}
+
+/// `l += r` written over the string in `l`, when it is a long one nothing else holds; whether it was.
+#[inline]
+fn added(it: &Interp<'_>, k: &K, l: &mut V, r: &V) -> R<bool> {
+    match (k, &*l, r) {
+        (K::BinOp(OpCode::Add, _), V::Str(_), V::Str(y)) => append(it, l, y),
+        _ => Ok(false),
+    }
 }
 
 /// The iterators of the `for…of` loops a call is in, innermost last, each with how many values it gave.
@@ -507,6 +516,9 @@ fn exec(
                 }
             }
             I::Bin(d, a, b, x) => {
+                if d == a && a != b && added(it, k!(x), r!(a), r!(b))? {
+                    continue;
+                }
                 let v = binop(it, k!(x), r!(a), r!(b))?;
                 set!(d, v);
             }

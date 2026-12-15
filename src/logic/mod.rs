@@ -52,6 +52,7 @@ mod mapped;
 mod normalize;
 mod normalize_data;
 mod number_format;
+mod places;
 mod plural_rules;
 mod promise;
 mod props;

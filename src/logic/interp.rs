@@ -192,6 +192,8 @@ pub struct Interp<'p> {
     /// The UTF-16 units of the strings last read by index, so a loop over a long string
     /// (`charCodeAt(i)`, `slice`, `length`) does not convert the whole string at every step.
     units: RefCell<Vec<KeptUnits>>,
+    /// Where in the long strings searched last the positions asked for are.
+    pub(super) places: RefCell<super::places::Places>,
     /// Values a host stored by name to pass to later renders without sending them again (see `World::keep`).
     pub kept: RefCell<Vec<Kept>>,
     /// The most bytes of JSON text kept at once (see `World::limit_kept`).
@@ -263,6 +265,7 @@ impl<'p> Interp<'p> {
             react: Default::default(),
             lits: RefCell::new(HashMap::default()),
             units: RefCell::new(Vec::new()),
+            places: RefCell::default(),
             kept: RefCell::new(Vec::new()),
             kept_limit: Cell::new(usize::MAX),
             kept_tick: Cell::new(0),
@@ -3355,13 +3358,19 @@ pub fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 impl<'p> Interp<'p> {
-    /// A string's UTF-16 units, kept for the few strings read last: the same string read again is not converted again.
     /// Forgets the long strings kept as UTF-16 for the next search in them: what a render searched in, kept for
     /// as long as the world rests, would hold its memory for nothing.
     pub(crate) fn forget_units(&self) {
         self.units.borrow_mut().clear();
+        self.places.borrow_mut().clear();
     }
 
+    /// The UTF-16 index of byte `byte` of `s`, as a number value has it.
+    pub(super) fn unit_at(&self, s: &Str, byte: usize) -> f64 {
+        self.places.borrow_mut().unit_at(s, byte) as f64
+    }
+
+    /// A string's UTF-16 units, kept for the few strings read last: the same string read again is not converted again.
     pub(crate) fn units_of(&self, s: &Str) -> Rc<[u16]> {
         const KEPT: usize = 4;
         // A short string converts faster than it is looked up.

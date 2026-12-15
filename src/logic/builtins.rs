@@ -2,7 +2,8 @@
 //! `Math`, `JSON`, regular expressions, `Map`/`Set`, dates in UTC, `Proxy`, `Reflect`, and URI coding.
 //! Anything a render reaches that is not here stops the render with a clear message instead of guessing.
 
-use super::regexp::{utf16_index, Caps, Re, Refused};
+use super::places::utf16_index;
+use super::regexp::{Caps, Re, Refused};
 use crate::logic::jstr::Str;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -2640,7 +2641,7 @@ impl<'p> Interp<'p> {
                             V::Undef,
                             vec![
                                 V::str(matched),
-                                V::Num(utf16_index(&s, offset + at) as f64),
+                                V::Num(self.unit_at(&s, offset + at)),
                                 V::Str(s.clone()),
                             ],
                         )?;
@@ -2688,7 +2689,7 @@ impl<'p> Interp<'p> {
                 let re = regex_of(&o);
                 let flags = regex_flags(&o);
                 match name {
-                    "s.search" => V::Num(re.find(&s).map(|m| utf16_index(&s, m.start()) as f64).unwrap_or(-1.0)),
+                    "s.search" => V::Num(re.find(&s).map(|m| self.unit_at(&s, m.start())).unwrap_or(-1.0)),
                     _ if flags.contains('g') => {
                         let all: Vec<V> = re.find_iter(&s).into_iter().map(|m| V::str(m.as_str())).collect();
                         self.clear_last_index(&pat)?;

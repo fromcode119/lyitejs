@@ -498,31 +498,6 @@ pub fn member(src: &str, flags: &str, key: &str) -> Option<V> {
     }
 }
 
-/// The UTF-16 index of byte `byte` of `s`.
-pub fn utf16_index(s: &str, byte: usize) -> usize {
-    // Counted from the bytes without decoding: every byte that starts a character is one unit, and a character of
-    // four bytes is two (a surrogate pair). The loop has no branches, so it runs many bytes at a time.
-    s.as_bytes()[..byte]
-        .iter()
-        .map(|&b| usize::from(b & 0xc0 != 0x80) + usize::from(b >= 0xf0))
-        .sum()
-}
-
-/// The byte of `s` where UTF-16 index `unit` is, or the next character's when it falls inside a surrogate pair.
-pub fn byte_index(s: &str, unit: usize) -> usize {
-    if unit <= s.len() && s.as_bytes()[..unit].is_ascii() {
-        return unit;
-    }
-    let mut count = 0;
-    for (b, c) in s.char_indices() {
-        if count >= unit {
-            return b;
-        }
-        count += c.len_utf16();
-    }
-    s.len()
-}
-
 /// `AdvanceStringIndex`: one unit on, or a whole surrogate pair with `u` or `v`.
 fn advance(s: &[u16], at: f64, unicode: bool) -> f64 {
     let i = at as usize;
@@ -783,14 +758,14 @@ impl Interp<'_> {
         let sticky = flags.contains('y');
         let target = V::Obj(o.clone());
         let start = if global || sticky { last } else { 0.0 };
-        let len = utf16_index(s, s.len()) as f64;
+        let len = self.places.borrow_mut().len(s) as f64;
         if start > len {
             if global || sticky {
                 self.put_last_index(&target, V::Num(0.0))?;
             }
             return Ok(V::Null);
         }
-        let at = byte_index(s, start as usize);
+        let at = self.places.borrow_mut().byte_at(s, start as usize);
         let found = re
             .captures_at(s, at)
             .filter(|c| !sticky || c.get(0).is_some_and(|m| m.start() == at));
@@ -802,7 +777,7 @@ impl Interp<'_> {
         };
         if global || sticky {
             let end = c.get(0).map_or(0, |m| m.end());
-            self.put_last_index(&target, V::Num(utf16_index(s, end) as f64))?;
+            self.put_last_index(&target, V::Num(self.unit_at(s, end)))?;
         }
         Ok(self.match_result(&re, &c, s, flags.contains('d')))
     }
@@ -814,10 +789,7 @@ impl Interp<'_> {
             .map(|g| g.map(|g| V::str(g.as_str())).unwrap_or(V::Undef))
             .collect();
         let arr = O::new(Kind::Array(items), None);
-        arr.set_own(
-            "index",
-            V::Num(utf16_index(s, c.get(0).map_or(0, |m| m.start())) as f64),
-        );
+        arr.set_own("index", V::Num(self.unit_at(s, c.get(0).map_or(0, |m| m.start()))));
         arr.set_own("input", V::Str(s.clone()));
         let named = |value: &dyn Fn(&str) -> V| -> V {
             if re.capture_names().next().is_none() {
@@ -835,8 +807,8 @@ impl Interp<'_> {
         if indices {
             let pair = |m: Option<M>| match m {
                 Some(m) => self.array(vec![
-                    V::Num(utf16_index(s, m.start()) as f64),
-                    V::Num(utf16_index(s, m.end()) as f64),
+                    V::Num(self.unit_at(s, m.start())),
+                    V::Num(self.unit_at(s, m.end())),
                 ]),
                 None => V::Undef,
             };
@@ -987,7 +959,7 @@ impl Interp<'_> {
     fn regexp_search(&self, rx: &V, s: &Str) -> R<V> {
         if let Some(o) = self.plain_regex(rx) {
             let (re, _) = parts(&o);
-            return Ok(V::Num(re.find(s).map_or(-1.0, |m| utf16_index(s, m.start()) as f64)));
+            return Ok(V::Num(re.find(s).map_or(-1.0, |m| self.unit_at(s, m.start()))));
         }
         let previous = self.get_str(rx, "lastIndex")?;
         if !matches!(previous, V::Num(n) if n == 0.0 && n.is_sign_positive()) {

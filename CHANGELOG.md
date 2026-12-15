@@ -2,6 +2,13 @@
 
 What changed in each version of lyite.js, newest first.
 
+## Unreleased
+
+- A program that walks through a long text piece by piece takes a time that grows with the text, not with its square.
+  Where a match of a regular expression is in a text that is not all ASCII is counted from the last place asked for,
+  not from the start of the text each time; and `text += piece` adds to a long text in place when nothing else holds
+  it, instead of copying it. A function that rewrites the tags of a 350 KB page took 320 ms and takes 4 ms.
+
 ## 0.3.1 · 15 December 2026
 
 - A server of a large app holds 5 to 6 MB less at rest (28.4 MB became 22.6 MB), in the same time for a page.
