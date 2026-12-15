@@ -1078,11 +1078,22 @@ fn compound(
         Some(_) => None,
         None => it.member(t, cx)?,
     };
-    let c = match &place {
+    let mut c = match &place {
         Some(_) => it.read_place(&place, t, cx)?,
         None => cur.get(it, cx)?,
     };
     let rhs = value.get(it, cx)?;
+    if let (V::Str(x), V::Str(y), OpCode::Add, Some((n, r))) = (&c, &rhs, op.bin, resolved) {
+        // The variable lets go of the string it is about to be given again, longer. No code of the program runs in
+        // between, and what could fail is asked first.
+        if x.len() >= ADDED_TO && it.string_size(x.len() + y.len()).is_ok() && cx.scope.set_resolved(r, n, V::Undef) {
+            if !append(it, &mut c, y)? {
+                c = it.binary("+", c, rhs)?;
+            }
+            set_var(it, t, &cx.scope, n, r, c.clone(), cx)?;
+            return Ok(c);
+        }
+    }
     let v = match (&c, &rhs) {
         (V::Num(x), V::Num(y)) if num_binary(op.bin, *x, *y).is_some() => num_binary(op.bin, *x, *y).unwrap(),
         (V::Str(x), V::Str(y)) if op.bin == OpCode::Add => join(it, x, y)?,
@@ -1831,6 +1842,21 @@ fn tpl_units(it: &Interp<'_>, cx: &Cx, done: &str, wtf: &[u16], rest: &[Part]) -
         it.string_size(u.len() * 2)?;
     }
     Ok(V::from_units(&u))
+}
+
+/// A text shorter than this is joined by copying it.
+const ADDED_TO: usize = 1024;
+
+/// `x + y` written over `x`, when `x` is a long string nothing else holds; returns whether it was.
+#[inline]
+pub(crate) fn append(it: &Interp<'_>, x: &mut V, y: &str) -> R<bool> {
+    match x {
+        V::Str(s) if s.len() >= ADDED_TO => {
+            it.string_size(s.len() + y.len())?;
+            Ok(s.append(y))
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Two strings joined, as `binary` joins them for `+`.

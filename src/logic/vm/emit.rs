@@ -320,7 +320,13 @@ impl Emitter<'_> {
                 self.ins.push(I::Ret(r));
             }
             S::Expr { v } => {
-                let t = self.tmp();
+                // What `x += v` gives is not used, and a second register holding it would keep `x`'s string from being
+                // added to in place.
+                let t = match v {
+                    E::Assign { op, t, .. } if op.bin == OpCode::Add => reg_of(t).filter(|&r| self.declared(r)),
+                    _ => None,
+                };
+                let t = t.map_or_else(|| self.tmp(), |r| r as Reg);
                 self.expr(v, t);
             }
             S::Throw { v } => {
