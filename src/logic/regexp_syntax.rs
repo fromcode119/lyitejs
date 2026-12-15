@@ -1115,22 +1115,21 @@ const UNIFORM: &[(u32, u32)] = &[
 ];
 
 /// Every character in order, with only the first of each `UNIFORM` range.
-fn sample_text() -> &'static str {
-    static TEXT: OnceLock<String> = OnceLock::new();
-    TEXT.get_or_init(|| {
-        let mut text = String::new();
-        let mut cp = 0;
-        while cp <= MAX {
-            if let Some(ch) = char::from_u32(cp) {
-                text.push(ch);
-            }
-            cp = match UNIFORM.binary_search_by_key(&cp, |&(a, _)| a) {
-                Ok(i) => UNIFORM[i].1 + 1,
-                Err(_) => cp + 1,
-            };
+///
+/// Made for each property and not kept: it is a megabyte, and a process asks for a few properties, each once.
+fn sample_text() -> String {
+    let mut text = String::with_capacity(1 << 20);
+    let mut cp = 0;
+    while cp <= MAX {
+        if let Some(ch) = char::from_u32(cp) {
+            text.push(ch);
         }
-        text
-    })
+        cp = match UNIFORM.binary_search_by_key(&cp, |&(a, _)| a) {
+            Ok(i) => UNIFORM[i].1 + 1,
+            Err(_) => cp + 1,
+        };
+    }
+    text
 }
 
 fn property_set(body: &str) -> Option<Set> {
@@ -1139,7 +1138,7 @@ fn property_set(body: &str) -> Option<Set> {
     let re = regress::Regex::with_flags(&format!("\\p{{{body}}}+"), "u").ok()?;
     let text = sample_text();
     let mut set = Vec::new();
-    for m in re.find_iter(text) {
+    for m in re.find_iter(&text) {
         let run = &text[m.start()..m.end()];
         let first = run.chars().next()? as u32;
         let last = run.chars().next_back()? as u32;

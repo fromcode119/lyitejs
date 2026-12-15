@@ -58,7 +58,22 @@ pub enum SourceText {
 struct SourceSet {
     dir: Option<std::path::PathBuf>,
     texts: OnceCell<Vec<SourceText>>,
-    read: RefCell<HashMap<u32, Str>>,
+    /// The texts asked for of modules kept in files, by module and place. Only these are held: a module is often a
+    /// megabyte, read for one function whose text a library looks at.
+    read: RefCell<HashMap<(u32, u32, u32), Str>>,
+}
+
+/// The bytes from `start` to `end` of a file, as text; `None` when the file does not have them.
+fn file_text(path: &std::path::Path, start: u32, end: u32) -> Option<Str> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    if u64::from(end) > file.metadata().ok()?.len() {
+        return None;
+    }
+    let mut text = vec![0; end.checked_sub(start)? as usize];
+    file.seek(SeekFrom::Start(start.into())).ok()?;
+    file.read_exact(&mut text).ok()?;
+    String::from_utf8(text).ok().map(Str::from)
 }
 
 /// Where a function's or class's text is: the program file it came from (its place in [`Places`], the deepest
@@ -112,24 +127,18 @@ impl Program {
                 .and_then(|(at, len)| image.source().parse(at, len as usize).ok())
                 .unwrap_or_default()
         });
-        let text = {
-            let cached = set.read.borrow().get(&src.file).cloned();
-            match cached {
-                Some(t) => t,
-                None => {
-                    let t: Str = match texts.get(src.file as usize)? {
-                        SourceText::Text(t) => t.clone(),
-                        SourceText::File { file } => {
-                            let path = set.dir.as_ref()?.join(file);
-                            Str::from(std::fs::read_to_string(path).ok()?)
-                        }
-                    };
-                    set.read.borrow_mut().insert(src.file, t.clone());
-                    t
+        match texts.get(src.file as usize)? {
+            SourceText::Text(t) => t.get(src.start as usize..src.end as usize).map(Str::from),
+            SourceText::File { file } => {
+                let place = (src.file, src.start, src.end);
+                if let Some(t) = set.read.borrow().get(&place) {
+                    return Some(t.clone());
                 }
+                let t = file_text(&set.dir.as_ref()?.join(file), src.start, src.end)?;
+                set.read.borrow_mut().insert(place, t.clone());
+                Some(t)
             }
-        };
-        text.get(src.start as usize..src.end as usize).map(Str::from)
+        }
     }
 }
 
@@ -350,6 +359,7 @@ impl Program {
         let places = self.places();
         let (set, image, j) = places.at(table, i);
         let (at, len) = image.place(table, j);
+        let _code = crate::alloc::for_code();
         let list: Result<Vec<E>, String> =
             in_set(set, || image.source().parse(at, len)).map_err(|e| format!("a module of the program: {e}"));
         if let Ok(list) = &list {
@@ -467,7 +477,7 @@ pub struct Func {
     pub args: bool,
     /// A method or accessor (`{ m() {} }`, a class's `get x()`): no constructor, so it has no `prototype`.
     pub method: bool,
-    /// Whether what was read of the function has been let go once ([`forget_read`]): read again, it stays.
+    /// Whether what was read of the function has been let go once ([`forget_read`]).
     forgotten: std::cell::Cell<bool>,
     /// A class's constructor, which runs only as the tree walk and the compiled closures run it.
     pub(crate) no_vm: std::cell::Cell<bool>,
@@ -597,6 +607,7 @@ impl Func {
 
     #[cold]
     fn lay_out(&self) -> &Read {
+        let _code = crate::alloc::for_code();
         let data = DATA_READ.with(|d| d.get());
         let read = self.read.get_or_init(|| match &self.text {
             Some(text) => Read::new(text.params(), text.body()),
@@ -607,7 +618,6 @@ impl Func {
         // What is kept for the life of the process stays (`SEAL_NEW`); so does a body with data in it, which a world
         // knows by its address, and one whose frames may be stopped part way.
         let stays = self.text.is_none()
-            || self.forgotten.get()
             || self.gen
             || self.is_async
             || data != DATA_READ.with(|d| d.get())
@@ -616,7 +626,14 @@ impl Func {
             self.context.set(context.clone());
             // SAFETY: every function of a program is held by a `Shared` (`Global`, `Cls`, `E`).
             let func = unsafe { Shared::weak_of(self) };
-            READ.with(|r| {
+            let _values = crate::alloc::for_values();
+            let list = if self.forgotten.get() {
+                AGAIN_BYTES.with(|b| b.set(b.get() + self.text.as_ref().map_or(0, Text::len)));
+                &READ_AGAIN
+            } else {
+                &READ
+            };
+            list.with(|r| {
                 let mut read = r.borrow_mut();
                 // A process that never rests would keep a handle of every function of every program it dropped.
                 if read.len() == read.capacity() {
@@ -659,22 +676,34 @@ impl Func {
 }
 
 thread_local! {
-    /// The functions read since [`forget_read`] last ran that it may let go of.
+    /// The functions read for the first time since [`forget_read`] last ran that it may let go of.
     static READ: RefCell<Vec<super::sealed::SharedWeak<Func>>> = const { RefCell::new(Vec::new()) };
+    /// Those read again after it let go of them, and the length of their texts.
+    static READ_AGAIN: RefCell<Vec<super::sealed::SharedWeak<Func>>> = const { RefCell::new(Vec::new()) };
+    static AGAIN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many data literals this thread has read.
     static DATA_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// How much text of functions read again is kept at a rest. Past it they are let go too: the pages of a large program
+/// call thousands of functions between them, and one page only some of those.
+const AGAIN_KEPT: usize = 1 << 20;
+
 /// Lets go of the bodies of the functions read since this last ran: each is read from the program file again if it is
-/// called again, and then stays. Most of what a program runs while it loads runs once (a module's wrapper, the set-up
-/// of a library), and its statements and code would otherwise be held for as long as the process lives. Returns how
-/// many functions were let go.
+/// called again. Most of what a program runs while it loads runs once (a module's wrapper, the set-up of a library),
+/// and its statements and code would otherwise be held for as long as the process lives. What is read again stays, so
+/// a page after a rest is as fast as any, until it comes to more than [`AGAIN_KEPT`]. Returns how many functions were
+/// let go.
 ///
 /// # Safety
 ///
 /// No code of any program runs on this thread, nor is stopped part way.
 pub(super) unsafe fn forget_read() -> usize {
-    let read = READ.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    let mut read = READ.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    if AGAIN_BYTES.with(|b| b.get()) > AGAIN_KEPT {
+        AGAIN_BYTES.with(|b| b.set(0));
+        read.append(&mut READ_AGAIN.with(|r| std::mem::take(&mut *r.borrow_mut())));
+    }
     // Held while they are emptied: a function written in another's body may go with it.
     let funcs: Vec<Shared<Func>> = read.iter().filter_map(|f| f.upgrade()).collect();
     for f in &funcs {
@@ -842,6 +871,7 @@ fn name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Str, D::Error> {
             match names.get(s) {
                 Some(found) => found.clone(),
                 None => {
+                    let _values = crate::alloc::for_values();
                     let made: Str = Str::from(s);
                     // Kept for the life of the process: counting its owners would only write its memory.
                     made.seal();
@@ -1409,5 +1439,25 @@ mod size {
         use super::*;
         assert!(std::mem::size_of::<E>() <= 32);
         assert!(std::mem::size_of::<S>() <= 104);
+    }
+}
+
+#[cfg(test)]
+mod source_text_tests {
+    use super::file_text;
+
+    #[test]
+    fn a_text_is_read_by_its_place_in_the_file() {
+        let path = std::env::temp_dir().join(format!("lyite-source-{}", std::process::id()));
+        std::fs::write(&path, "let a = \"\u{436}\"; function f() {}").unwrap();
+        let text = |start, end| file_text(&path, start, end).map(|t| t.to_string());
+        assert_eq!(text(13, 28).as_deref(), Some(" function f() {"));
+        assert_eq!(text(8, 12).as_deref(), Some("\"\u{436}\""));
+        // Inside a character, past the end, or backwards: no text.
+        assert_eq!(text(10, 12), None);
+        assert_eq!(text(13, 400), None);
+        assert_eq!(text(12, 8), None);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(text(8, 12), None);
     }
 }

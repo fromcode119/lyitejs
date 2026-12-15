@@ -4,6 +4,12 @@ What changed in each version of lyite.js, newest first.
 
 ## 0.3.1 · 15 December 2026
 
+- A server of a large app holds 5 to 6 MB less at rest (28.4 MB became 22.6 MB), in the same time for a page.
+  `Function.prototype.toString` reads the function's own text from the program's files, not its whole module; the
+  table used to work out `\p{...}` is not kept; a server that rests lets go of the regular expressions it compiled,
+  to be compiled again if they are searched with again; code is read into pages of its own, which go back whole when
+  it is let go; and past 1 MB of functions read again after a rest, the next rest lets go of those too.
+- `Date.parse`, `new Date(text)` and `parseFloat` take only the digits 0 to 9, as JavaScript does.
 - What a program adds to a value a `WeakMap` holds is kept when that value was there at the end of the first render.
   Before, the next collection emptied it, and each render that read it failed with a `TypeError`.
 - A program is read into its nodes without a copy of each object on the way, a function that has not run holds only

@@ -623,8 +623,11 @@ impl World<'_> {
             return 0;
         }
         // SAFETY: every render enters its world's heap for as long as it runs, so none is below this call, and none is
-        // stopped.
-        unsafe { ir::forget_read() }
+        // stopped. A search runs no code of a program, so none is under way either.
+        unsafe {
+            regexp::forget_engines();
+            ir::forget_read()
+        }
     }
 
     /// Frees everything no longer reachable from the world. Returns how many objects and scopes went.
