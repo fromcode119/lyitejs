@@ -5,7 +5,8 @@
 //! ECMAScript engine with JavaScript's own semantics; such patterns are written in an application's code.
 
 use crate::logic::jstr::Str;
-use std::rc::Rc;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::rc::{Rc, Weak};
 
 use super::interp::{Interp, R};
 use super::regexp_syntax;
@@ -96,10 +97,50 @@ impl Linear {
 type Names = Rc<[(Str, Vec<usize>)]>;
 
 pub struct Re {
-    engine: Engine,
+    /// The compiled pattern: always there when the pattern is made, and again from its next search on once it was let
+    /// go ([`forget_engines`]).
+    engine: OnceCell<Engine>,
     names: Names,
     /// Written in the program's own code, not built from data.
     trusted: bool,
+    /// The pattern and its flags, to compile it again from.
+    src: Str,
+    flags: Str,
+    /// Whether the compiled pattern was let go once: compiled again, it stays.
+    forgotten: Cell<bool>,
+}
+
+thread_local! {
+    /// The patterns of this thread whose compiled form [`forget_engines`] may let go of.
+    static COMPILED: RefCell<Vec<Weak<Re>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Lets go of the compiled form of every pattern made since this last ran: one searched with again is compiled again,
+/// and then stays. A program makes most of its patterns while it loads, and a page uses few of them. Of those that
+/// stay, the working memory of their searches goes, made again by the next. Returns how many were let go.
+///
+/// # Safety
+///
+/// No search runs on this thread.
+pub(super) unsafe fn forget_engines() -> usize {
+    let mut went = 0;
+    COMPILED.with(|c| {
+        c.borrow_mut().retain(|re| {
+            let Some(re) = re.upgrade() else { return false };
+            // SAFETY: a `OnceCell` is an `UnsafeCell`, so its content may be written through a shared reference, and
+            // an engine is only borrowed by a search, of which the caller promises there is none.
+            let engine = unsafe { &mut *(&raw const re.engine).cast_mut() };
+            if !re.forgotten.replace(true) {
+                went += usize::from(engine.take().is_some());
+            } else if let Some(Engine::Linear(r) | Engine::Slash(r)) = engine.get_mut() {
+                // A clone shares the compiled pattern and starts with no working memory.
+                r.0 = r.0.clone();
+            }
+            true
+        });
+        c.borrow_mut().shrink_to_fit();
+    });
+    went
 }
 
 /// How large a pattern built from data may be: its source, and its translation and compiled program.
@@ -193,7 +234,40 @@ impl Re {
     /// A JavaScript pattern with its flags. `trusted`: the pattern is written in the program's own code; only
     /// such a pattern may run on the backtracking engine, so a pattern built from data runs in linear time or is
     /// refused. A pattern the linear engine expresses exactly runs there, whoever wrote it.
-    pub fn new(src: &str, flags: &str, trusted: bool) -> Result<Re, Refused> {
+    pub fn new(src: &str, flags: &str, trusted: bool) -> Result<Rc<Re>, Refused> {
+        let (engine, names) = Re::compile(src, flags, trusted)?;
+        let re = Rc::new(Re {
+            engine: engine.into(),
+            names,
+            trusted,
+            src: src.into(),
+            flags: flags.into(),
+            forgotten: Cell::new(false),
+        });
+        // What is made to be kept (`SEAL_NEW`) is shared with the processes made from this one: it stays.
+        if !super::sealed::SEAL_NEW.with(|s| s.get()) {
+            COMPILED.with(|c| {
+                let mut c = c.borrow_mut();
+                // A process that never rests would keep a handle of every pattern it dropped.
+                if c.len() == c.capacity() {
+                    c.retain(|re| re.strong_count() > 0);
+                }
+                c.push(Rc::downgrade(&re));
+            });
+        }
+        Ok(re)
+    }
+
+    #[inline]
+    fn engine(&self) -> &Engine {
+        self.engine
+            .get_or_init(|| match Re::compile(&self.src, &self.flags, self.trusted) {
+                Ok((engine, _)) => engine,
+                Err(_) => unreachable!("a pattern that compiled once compiles again"),
+            })
+    }
+
+    fn compile(src: &str, flags: &str, trusted: bool) -> Result<(Engine, Names), Refused> {
         // Patterns can come from data (`new RegExp(text)`): each is bounded in size, before it is read and as it
         // is translated, as well as when it is compiled.
         let limit = if trusted { 1 << 24 } else { DATA_LIMIT };
@@ -205,15 +279,11 @@ impl Re {
         regexp_syntax::validate(src, flags).map_err(Refused::Syntax)?;
         let t = regexp_syntax::translate(src, flags, (!trusted).then_some(limit)).map_err(Refused::Unsupported)?;
         let names: Names = t.names.into();
-        let full = || -> Result<Re, Refused> {
+        let full = || -> Result<(Engine, Names), Refused> {
             let source = t.backtracking_source.as_deref().unwrap_or(src);
             let r = regress::Regex::with_flags(source, regexp_syntax::engine_flags(flags).as_str())
                 .map_err(|e| Refused::Syntax(format!("Invalid regular expression: /{src}/{flags}: {e}")))?;
-            Ok(Re {
-                engine: Engine::Full(r),
-                names: names.clone(),
-                trusted,
-            })
+            Ok((Engine::Full(r), names.clone()))
         };
         if t.backtracks {
             if trusted {
@@ -227,11 +297,7 @@ impl Re {
                     .filter(|r| !r.backtracks);
                 if let Some(r) = linear {
                     if let Ok(re) = Linear::build(&r.rust, limit) {
-                        return Ok(Re {
-                            engine: Engine::Slash(re),
-                            names,
-                            trusted,
-                        });
+                        return Ok((Engine::Slash(re), names));
                     }
                 }
             }
@@ -244,11 +310,7 @@ impl Re {
             return full();
         }
         match Linear::build(&t.rust, limit) {
-            Ok(r) => Ok(Re {
-                engine: Engine::Linear(r),
-                names,
-                trusted,
-            }),
+            Ok(r) => Ok((Engine::Linear(r), names)),
             Err(_) if trusted => full(),
             Err(e) => Err(Refused::Unsupported(format!("regular expression /{src}/{flags}: {e}"))),
         }
@@ -269,7 +331,7 @@ impl Re {
     }
 
     pub fn captures_at<'h>(&self, hay: &'h str, start: usize) -> Option<Caps<'h>> {
-        match &self.engine {
+        match self.engine() {
             // Without groups, only where the match is is wanted: the DFA finds that without the capturing engine.
             Engine::Linear(r) if r.captures_len() == 1 => r.find_at(hay, start).map(|m| Caps {
                 hay,
@@ -334,7 +396,7 @@ impl Re {
     /// Where the first match at or after `start` is, without its groups: the linear engine finds that with its
     /// DFA alone.
     pub fn find_at<'h>(&self, hay: &'h str, start: usize) -> Option<M<'h>> {
-        let (start, end) = match &self.engine {
+        let (start, end) = match self.engine() {
             Engine::Linear(r) => r.find_at(hay, start)?,
             Engine::Slash(_) => return self.captures_at(hay, start).and_then(|c| c.get(0)),
             Engine::Full(r) => {
@@ -374,7 +436,7 @@ impl Re {
 
     /// Whether the pattern matches at or after `start`, without finding where.
     pub fn is_match_at(&self, hay: &str, start: usize) -> bool {
-        match &self.engine {
+        match self.engine() {
             Engine::Linear(r) | Engine::Slash(r) => r.is_match_at(hay, start),
             Engine::Full(r) => start <= hay.len() && r.find_from(hay, start).next().is_some(),
         }
@@ -1270,7 +1332,7 @@ mod flat_tests {
     use super::Re;
     use std::time::{Duration, Instant};
 
-    fn build(src: &str) -> Re {
+    fn build(src: &str) -> std::rc::Rc<Re> {
         match Re::new(src, "i", false) {
             Ok(re) => re,
             Err(_) => panic!("{src} is refused"),
@@ -1387,5 +1449,36 @@ mod prefilter_tests {
     fn a_small_pattern_keeps_its_prefilter() {
         let src = r#"<!--[\s\S]*?-->|<![^>]*>|<\/?([a-zA-Z][a-zA-Z0-9-]*)"#;
         assert_eq!(linear(src, "").0.memory_usage(), usual(src, "").memory_usage());
+    }
+}
+
+#[cfg(test)]
+mod forget_tests {
+    use super::*;
+
+    #[test]
+    fn a_pattern_let_go_is_compiled_again_by_its_next_search() {
+        let made = [
+            (r"a+(b)?", "", true),
+            (r"(?<=x)y", "", true),
+            (r"^/shop(?=\/|$)", "", false),
+            (r"\p{Lu}", "u", true),
+        ]
+        .map(|(src, flags, trusted)| Re::new(src, flags, trusted).ok().unwrap());
+        let found = |re: &Rc<Re>| {
+            ["caab", "xy", "/shop/a", "\u{416}"]
+                .map(|hay| re.captures(hay).map(|c| c.get(0).map(|m| (m.start(), m.end()))))
+        };
+        let before = made.each_ref().map(found);
+        assert_eq!(before[0][0], Some(Some((1, 4))));
+        // SAFETY: nothing on this thread is searching.
+        assert_eq!(unsafe { forget_engines() }, 4);
+        assert!(made.iter().all(|re| re.engine.get().is_none()));
+        assert_eq!(made.each_ref().map(found), before);
+        // Compiled again, a pattern stays, and works on once the memory of its searches is gone.
+        // SAFETY: as above.
+        assert_eq!(unsafe { forget_engines() }, 0);
+        assert!(made.iter().all(|re| re.engine.get().is_some()));
+        assert_eq!(made.each_ref().map(found), before);
     }
 }

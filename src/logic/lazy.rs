@@ -239,6 +239,11 @@ impl Text {
         })
     }
 
+    /// How long the text is, in bytes: what is read of it takes about as much memory.
+    pub fn len(&self) -> usize {
+        self.params_len as usize + self.body_len as usize
+    }
+
     pub fn params<T: serde::de::DeserializeOwned>(&self) -> T {
         self.read(self.params, self.params_len)
     }

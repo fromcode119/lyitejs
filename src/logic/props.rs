@@ -644,7 +644,7 @@ impl Interned {
     }
 
     fn add(&mut self, key: Str, h: u32) {
-        if (self.strs.len() + 1) * 2 > self.slots.len() {
+        if (self.strs.len() + 1) * 4 > self.slots.len() * 3 {
             let mut slots = vec![0u64; (self.slots.len() * 2).max(1024)];
             let mask = slots.len() - 1;
             for (at, k) in self.strs.iter().enumerate() {
@@ -702,6 +702,7 @@ fn intern_hashed(s: &str, h: u32) -> Str {
         return found;
     }
     let add = |keys: &mut Interned, count: usize| {
+        let _values = crate::alloc::for_values();
         let key = Str::from(s);
         key.keep_hash(h);
         if count + keys.strs.len() < INTERN_MAX {

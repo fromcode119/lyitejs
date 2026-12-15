@@ -120,3 +120,31 @@ fn pages_given_back_are_cut_again_without_harm() {
     .join()
     .unwrap();
 }
+
+#[test]
+fn blocks_for_code_keep_apart_from_values() {
+    thread::spawn(|| {
+        lyite::alloc::keep_freed_blocks();
+        for round in 0..20u8 {
+            // Made in turns, as a program's code is read while its values are made.
+            let mut values = Vec::new();
+            let mut code = Vec::new();
+            for i in 0..4_000usize {
+                values.push(vec![round; 1 + i % 300]);
+                let _code = lyite::alloc::for_code();
+                code.push(vec![!round; 1 + i % 300]);
+            }
+            let page = |b: &Vec<u8>| b.as_ptr() as usize / 4096;
+            let pages: std::collections::HashSet<usize> = values.iter().map(page).collect();
+            assert!(
+                code.iter().all(|b| !pages.contains(&page(b))),
+                "code shares a page with a value"
+            );
+            drop(code);
+            lyite::alloc::release_free_pages();
+            assert!(values.iter().enumerate().all(|(i, b)| *b == vec![round; 1 + i % 300]));
+        }
+    })
+    .join()
+    .unwrap();
+}

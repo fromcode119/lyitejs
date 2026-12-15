@@ -436,9 +436,10 @@ fn make_time(y: f64, mo: f64, d: f64, h: f64, mi: f64, s: f64, ms: f64) -> f64 {
 
 /// `Date.parse` for the ISO forms (`2026-12-06`, `2026-12-06T10:00:00.000Z`, with an offset).
 fn parse_date(s: &str) -> f64 {
-    // Compiled once: a page may parse a date for every item of a list.
+    // Compiled once: a page may parse a date for every item of a list. `[0-9]` and not `\d`, which is every digit of
+    // every script: those are no date in JavaScript, and their table is most of the compiled pattern.
     static DATE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = DATE.get_or_init(|| regex::Regex::new(r"^([+-]?\d{4,6})(?:-(\d{2})(?:-(\d{2}))?)?(?:([T ])(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?)?\s*(Z|[+-]\d{2}(?::?\d{2})?)?$").unwrap());
+    let re = DATE.get_or_init(|| regex::Regex::new(r"^([+-]?[0-9]{4,6})(?:-([0-9]{2})(?:-([0-9]{2}))?)?(?:([T ])([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]{1,9}))?)?)?\s*(Z|[+-][0-9]{2}(?::?[0-9]{2})?)?$").unwrap());
     let Some(c) = re.captures(s.trim()) else {
         return parse_us_date(s.trim());
     };
@@ -486,7 +487,8 @@ fn parse_date(s: &str) -> f64 {
 fn parse_us_date(s: &str) -> f64 {
     static US: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = US.get_or_init(|| {
-        regex::Regex::new(r"^(\d{1,2})/(\d{1,2})/(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$").unwrap()
+        regex::Regex::new(r"^([0-9]{1,2})/([0-9]{1,2})/([0-9]{4})(?:\s+([0-9]{1,2}):([0-9]{2})(?::([0-9]{2}))?)?$")
+            .unwrap()
     });
     let Some(c) = re.captures(s) else {
         return f64::NAN;
@@ -901,7 +903,7 @@ impl<'p> Interp<'p> {
             None => {
                 // Patterns can come from data (`new RegExp(text)`): the cache is bounded, and so is each pattern.
                 let r = match Re::new(src, flags, trusted) {
-                    Ok(r) => Rc::new(r),
+                    Ok(r) => r,
                     Err(Refused::Syntax(e)) => return Err(Ctl::Throw(self.error("SyntaxError", &e))),
                     Err(Refused::Unsupported(e)) => return self.unsupported(e),
                 };
@@ -1660,7 +1662,10 @@ impl<'p> Interp<'p> {
                 let t = s.trim_start();
                 static FLOAT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
                 let re = FLOAT.get_or_init(|| {
-                    regex::Regex::new(r"^[+-]?(Infinity|\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)").unwrap()
+                    regex::Regex::new(
+                        r"^[+-]?(Infinity|[0-9]+\.?[0-9]*(?:[eE][+-]?[0-9]+)?|\.[0-9]+(?:[eE][+-]?[0-9]+)?)",
+                    )
+                    .unwrap()
                 });
                 V::Num(
                     re.find(t)
@@ -3765,5 +3770,18 @@ mod date_tests {
         );
         assert_eq!(super::json_quote("é\"ü\u{1F600}\n"), "\"é\\\"ü\u{1F600}\\n\"");
         assert_eq!(super::json_quote(""), "\"\"");
+    }
+}
+
+#[cfg(test)]
+mod date_parse_tests {
+    use super::parse_date;
+
+    #[test]
+    fn only_the_digits_zero_to_nine_make_a_date() {
+        assert_eq!(parse_date("2026-12-06"), 1_796_515_200_000.0);
+        assert_eq!(parse_date("12/06/2026 10:30"), 1_796_515_200_000.0 + 37_800_000.0);
+        assert!(parse_date("\u{662}\u{660}\u{662}\u{666}-12-06").is_nan());
+        assert!(parse_date("2026-\u{967}\u{968}-06").is_nan());
     }
 }

@@ -143,6 +143,7 @@ impl Body {
     #[inline]
     pub fn of_func(func: &Func) -> &Body {
         func.read().compiled.get_or_init(|| {
+            let _code = crate::alloc::for_code();
             debug_assert!(func.plan().is_none(), "a function the register machine runs");
             // In a generator's body, an expression that may stop it keeps its operands (see `held`).
             let outer = GENERATOR.with(|g| g.replace(func.gen));

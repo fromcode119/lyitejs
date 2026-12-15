@@ -24,13 +24,16 @@
 //! never kept on a list. So a keeping thread leaves the system's allocator nearly alone, and a process made from it
 //! ([`start_afresh`]) does not write the pages of that allocator it shares.
 //!
+//! The code of a program is read when it is called and let go when the server rests ([`for_code`]): its blocks are cut
+//! from chunks of their own, so the pages it was on go back whole instead of holding the values made while it ran.
+//!
 //! Opt in from a binary: `#[global_allocator] static A: lyite::alloc::Small = lyite::alloc::Small;`, then
 //! `lyite::alloc::keep_freed_blocks()` on each thread that renders.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, UnsafeCell};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
 /// Classes of small blocks, 8 bytes apart up to [`SMALL`]; past it, four classes to each doubling up to [`LARGEST`].
 const SMALL_CLASSES: usize = 32;
@@ -51,6 +54,41 @@ const REGION: usize = 1 << 30;
 /// What a thread takes from the region at a time.
 const CHUNK: usize = 1 << 18;
 
+/// What a chunk of the region is for: what programs make, or the code read of them.
+const VALUES: usize = 0;
+const CODE: usize = 1;
+const KINDS: usize = 2;
+
+/// Which of them each chunk was taken for: a freed block goes back to the lists of its own.
+static KIND: [AtomicU8; REGION / CHUNK] = [const { AtomicU8::new(VALUES as u8) }; REGION / CHUNK];
+
+/// What the block at `p`, of the region, is for.
+#[inline]
+fn kind_of(p: usize) -> usize {
+    KIND[(p - BASE.load(Ordering::Relaxed)) / CHUNK].load(Ordering::Relaxed) as usize
+}
+
+/// While it lives, the blocks this thread asks for are cut from the chunks of one kind ([`for_code`], [`for_values`]).
+pub struct For(usize);
+
+/// For what is read of a program to be run and let go of later, all at once: its blocks share no page with others, so
+/// its pages go back to the system when it goes ([`release_free_pages`]).
+pub fn for_code() -> For {
+    For(LOCAL.with(|l| l.kind.replace(CODE)))
+}
+
+/// For what is made while code is read and outlives it, such as a name met for the first time: one such block would
+/// hold a page of code for as long as the process lives.
+pub fn for_values() -> For {
+    For(LOCAL.with(|l| l.kind.replace(VALUES)))
+}
+
+impl Drop for For {
+    fn drop(&mut self) {
+        LOCAL.with(|l| l.kind.set(self.0));
+    }
+}
+
 /// The free blocks of one size class, linked through the blocks themselves.
 #[derive(Clone, Copy)]
 struct List {
@@ -67,10 +105,12 @@ const EMPTY: List = List {
 /// up once.
 struct Local {
     on: Cell<bool>,
-    lists: UnsafeCell<[List; CLASSES]>,
+    lists: UnsafeCell<[[List; CLASSES]; KINDS]>,
+    /// What blocks are asked for now: [`VALUES`] or [`CODE`]. Each has lists and a chunk of its own.
+    kind: Cell<usize>,
     /// Where the next block is cut, and where the thread's chunk of the region ends.
-    next: Cell<usize>,
-    end: Cell<usize>,
+    next: [Cell<usize>; KINDS],
+    end: [Cell<usize>; KINDS],
     /// Runs of the region this thread gave back to the system ([`release_free_pages`]), start and end: blocks are
     /// cut from them again before a new chunk is taken.
     spare: UnsafeCell<[(usize, usize); SPARE]>,
@@ -87,9 +127,10 @@ thread_local! {
     static LOCAL: Local = const {
         Local {
             on: Cell::new(false),
-            lists: UnsafeCell::new([EMPTY; CLASSES]),
-            next: Cell::new(0),
-            end: Cell::new(0),
+            lists: UnsafeCell::new([[EMPTY; CLASSES]; KINDS]),
+            kind: Cell::new(VALUES),
+            next: [const { Cell::new(0) }; KINDS],
+            end: [const { Cell::new(0) }; KINDS],
             spare: UnsafeCell::new([(0, 0); SPARE]),
             spares: Cell::new(0),
         }
@@ -105,7 +146,7 @@ impl Drop for EndOfThread {
         LOCAL.with(|l| {
             l.on.set(false);
             let lists = unsafe { &mut *l.lists.get() };
-            for (c, list) in lists.iter_mut().enumerate() {
+            for (c, list) in lists.iter_mut().flat_map(|of| of.iter_mut().enumerate()) {
                 let mut p = std::mem::replace(list, EMPTY).head;
                 while !p.is_null() {
                     let next = unsafe { *(p as *mut *mut u8) };
@@ -125,10 +166,10 @@ impl Drop for EndOfThread {
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// How much of the region threads have taken.
 static TAKEN: AtomicUsize = AtomicUsize::new(0);
-/// Free blocks of the region that a thread without a list of its own gave up, by class: a keeping thread takes
+/// Free blocks of the region that a thread without a list of its own gave up, by kind and class: a keeping thread takes
 /// the whole list when its own is empty. Blocks are only pushed one at a time, and a list is only taken whole, so
 /// no block is ever seen under another's hands.
-static SHARED: [AtomicPtr<u8>; CLASSES] = [const { AtomicPtr::new(null_mut()) }; CLASSES];
+static SHARED: [[AtomicPtr<u8>; CLASSES]; KINDS] = [const { [const { AtomicPtr::new(null_mut()) }; CLASSES] }; KINDS];
 
 /// Whether `p` is a block of the region.
 #[inline]
@@ -139,7 +180,7 @@ fn in_region(p: *mut u8) -> bool {
 
 /// Gives a freed block of the region, of class `c`, to every thread.
 fn share(c: usize, p: *mut u8) {
-    let head = &SHARED[c];
+    let head = &SHARED[kind_of(p as usize)][c];
     let mut old = head.load(Ordering::Relaxed);
     loop {
         // SAFETY: the block is free and holds nothing, and `p` is the only way to it.
@@ -261,9 +302,10 @@ pub unsafe fn release_pages(p: *mut u8, len: usize) {
 #[inline]
 fn cut(l: &Local, c: usize) -> Option<*mut u8> {
     let size = class_size(c);
-    let at = l.next.get();
-    if at + size <= l.end.get() {
-        l.next.set(at + size);
+    let kind = l.kind.get();
+    let at = l.next[kind].get();
+    if at + size <= l.end[kind].get() {
+        l.next[kind].set(at + size);
         return Some(at as *mut u8);
     }
     cut_slow(l, size)
@@ -272,15 +314,17 @@ fn cut(l: &Local, c: usize) -> Option<*mut u8> {
 #[cold]
 fn cut_slow(l: &Local, size: usize) -> Option<*mut u8> {
     // A run given back to the system comes first: its pages are memory again only once a block is cut from them.
+    let kind = l.kind.get();
     let n = l.spares.get();
     // SAFETY: this thread's own runs.
     let spare = unsafe { &mut *l.spare.get() };
-    if let Some(k) = (0..n).rev().find(|&k| spare[k].1 - spare[k].0 >= size) {
+    let fits = |&k: &usize| spare[k].1 - spare[k].0 >= size && kind_of(spare[k].0) == kind;
+    if let Some(k) = (0..n).rev().find(fits) {
         let (start, end) = spare[k];
         spare[k] = spare[n - 1];
         l.spares.set(n - 1);
-        l.next.set(start + size);
-        l.end.set(end);
+        l.next[kind].set(start + size);
+        l.end[kind].set(end);
         return Some(start as *mut u8);
     }
     let base = reserve();
@@ -293,8 +337,9 @@ fn cut_slow(l: &Local, size: usize) -> Option<*mut u8> {
         TAKEN.store(REGION, Ordering::Relaxed);
         return None;
     }
-    l.next.set(base + at + size);
-    l.end.set(base + at + CHUNK);
+    KIND[at / CHUNK].store(kind as u8, Ordering::Relaxed);
+    l.next[kind].set(base + at + size);
+    l.end[kind].set(base + at + CHUNK);
     Some((base + at) as *mut u8)
 }
 
@@ -356,7 +401,7 @@ unsafe fn give_back(_: usize, _: usize) {}
 unsafe fn release_from(l: &Local) {
     let lists = unsafe { &mut *l.lists.get() };
     let mut count = 0usize;
-    for list in lists.iter() {
+    for list in lists.iter().flatten() {
         let mut p = list.head;
         while !p.is_null() {
             count += in_region(p) as usize;
@@ -377,7 +422,7 @@ unsafe fn release_from(l: &Local) {
     // SAFETY: `count` slots, each written below before it is read.
     let blocks = unsafe { std::slice::from_raw_parts_mut(table, count) };
     let mut n = 0;
-    for (c, list) in lists.iter().enumerate() {
+    for (c, list) in lists.iter().flat_map(|of| of.iter().enumerate()) {
         let mut p = list.head;
         while !p.is_null() {
             if in_region(p) {
@@ -396,7 +441,8 @@ unsafe fn release_from(l: &Local) {
         let start = blocks[i].0;
         let mut end = start + blocks[i].1;
         let mut j = i + 1;
-        while j < count && blocks[j].0 == end {
+        // A run stays within the chunks of one kind, whose lists its blocks came from.
+        while j < count && blocks[j].0 == end && kind_of(end) == kind_of(start) {
             end += blocks[j].1;
             j += 1;
         }
@@ -415,7 +461,7 @@ unsafe fn release_from(l: &Local) {
     if l.spares.get() > before {
         // The lists again, without the blocks of the runs kept; their links are read here, so their pages go back
         // only after.
-        for list in lists.iter_mut() {
+        for list in lists.iter_mut().flatten() {
             let mut kept: *mut u8 = null_mut();
             let mut tail: *mut u8 = null_mut();
             let mut p = list.head;
@@ -497,16 +543,17 @@ fn heap_end() -> usize {
 pub fn start_afresh() {
     INHERITED.store(TAKEN.load(Ordering::Relaxed), Ordering::Relaxed);
     INHERITED_HEAP.store(heap_end(), Ordering::Relaxed);
-    for head in &SHARED {
+    for head in SHARED.iter().flatten() {
         head.store(null_mut(), Ordering::Relaxed);
     }
     LOCAL.with(|l| {
         // SAFETY: this thread's own lists; nothing else reads them.
-        unsafe { *l.lists.get() = [EMPTY; CLASSES] };
+        unsafe { *l.lists.get() = [[EMPTY; CLASSES]; KINDS] };
         l.spares.set(0);
         // The rest of the current chunk may share a page with blocks already cut.
-        l.next.set(0);
-        l.end.set(0);
+        for at in l.next.iter().chain(&l.end) {
+            at.set(0);
+        }
     });
 }
 
@@ -674,13 +721,13 @@ impl Small {
                 if !l.on.get() {
                     return null_mut();
                 }
-                let list = &mut (*l.lists.get())[c];
+                let list = &mut (*l.lists.get())[l.kind.get()][c];
                 let p = list.head;
                 if !p.is_null() {
                     list.head = *(p as *mut *mut u8);
                     return p;
                 }
-                let p = SHARED[c].swap(null_mut(), Ordering::Acquire);
+                let p = SHARED[l.kind.get()][c].swap(null_mut(), Ordering::Acquire);
                 if !p.is_null() {
                     list.head = *(p as *mut *mut u8);
                     return p;
@@ -697,11 +744,11 @@ impl Small {
             if !l.on.get() {
                 return null_mut();
             }
-            let list = &mut (*l.lists.get())[c];
+            let list = &mut (*l.lists.get())[l.kind.get()][c];
             let mut p = list.head;
             if p.is_null() {
                 // Blocks other threads freed come first, then a fresh one from this thread's chunk.
-                p = SHARED[c].swap(null_mut(), Ordering::Acquire);
+                p = SHARED[l.kind.get()][c].swap(null_mut(), Ordering::Acquire);
                 if !p.is_null() {
                     list.head = *(p as *mut *mut u8);
                     // The list's length is a count of what the system made; blocks of the region are not counted.
@@ -744,7 +791,8 @@ impl Small {
             if !l.on.get() {
                 return false;
             }
-            let list = &mut (*l.lists.get())[c];
+            let kind = if ours { kind_of(ptr as usize) } else { VALUES };
+            let list = &mut (*l.lists.get())[kind][c];
             if !ours {
                 // Blocks the system made are kept only so far.
                 if list.len >= KEEP {
