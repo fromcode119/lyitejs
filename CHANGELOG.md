@@ -10,6 +10,9 @@ What changed in each version of lyite.js, newest first.
   its place in the program file, and a server that rests lets go of functions that ran since it last rested, to be
   read again if they are called again. A server made by `lyite parent` holds 0.2 MB less at rest for a small app,
   0.6 MB less for a middle one and 1.1 MB less for a large one, and renders in the same time.
+- `process.env` is an empty object, as in Node, when the host gives no environment. Before, a server made by
+  `lyite parent` without `--program-env` set it to `null`, so a program that read `process.env.NAME` failed with a
+  `TypeError` there, while the same program ran under `lyite serve`.
 - A server that runs a program keeps at most `--max-shared-bytes` of the JSON text of its stored values, not only
   the 16 most recent: storing one more forgets the one a render used longest ago, sparing those the latest render
   that named stored values asked for. A server that rendered a site in 16 languages and kept every dictionary holds

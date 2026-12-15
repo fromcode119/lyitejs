@@ -33,7 +33,7 @@ export type AppFile = {
 
 export type Config = { server?: string; export?: string; mount?: string };
 
-const HERE = path.dirname(new URL(import.meta.url).pathname);
+const HERE = import.meta.dirname;
 const SERVER_ENTRIES = ['entry-server', 'entry.server', 'server-entry', 'server'];
 const EXTENSIONS = ['.tsx', '.ts', '.jsx', '.js'];
 
