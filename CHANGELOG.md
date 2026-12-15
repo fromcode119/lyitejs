@@ -8,6 +8,9 @@ What changed in each version of lyite.js, newest first.
   Where a match of a regular expression is in a text that is not all ASCII is counted from the last place asked for,
   not from the start of the text each time; and `text += piece` adds to a long text in place when nothing else holds
   it, instead of copying it. A function that rewrites the tags of a 350 KB page took 320 ms and takes 4 ms.
+- Assigning to a variable of a module that has its value writes it where it is, without looking its name up twice.
+  The first page of a large app in a new process, whose style library keeps its place in module variables, took
+  264 ms and takes 165 ms.
 
 ## 0.3.1 · 15 December 2026
 

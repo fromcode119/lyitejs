@@ -433,7 +433,9 @@ impl<'p> Interp<'p> {
         } else {
             V::Undef
         };
-        self.set_global(id, value.clone());
+        if let Some(i) = slot {
+            self.globals.borrow_mut()[i] = Some(value.clone());
+        }
         self.busy.borrow_mut().remove(id);
         Ok(value)
     }
@@ -2135,7 +2137,19 @@ impl<'p> Interp<'p> {
             }
             E::Pattern { pat } => self.bind(pat, value, cx, false),
             // A module-level `let`: initialised first, as the module would be before any function runs.
-            E::Ref { id, .. } => {
+            E::Ref { id, g } => {
+                // Its place is known from when the code was laid out: one that has its value already is written
+                // there, with no lookup by name.
+                if let Some(&i) = g.get() {
+                    // What it held is let go of once the globals are free again.
+                    let mut globals = self.globals.borrow_mut();
+                    if let Some(slot) = &mut globals[i] {
+                        let held = std::mem::replace(slot, value);
+                        drop(globals);
+                        drop(held);
+                        return Ok(());
+                    }
+                }
                 self.global(id)?;
                 self.set_global(id, value);
                 Ok(())
