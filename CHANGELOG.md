@@ -2,7 +2,7 @@
 
 What changed in each version of lyite.js, newest first.
 
-## Unreleased
+## 0.3.1 · 15 December 2026
 
 - What a program adds to a value a `WeakMap` holds is kept when that value was there at the end of the first render.
   Before, the next collection emptied it, and each render that read it failed with a `TypeError`.
